@@ -52,10 +52,12 @@ class S1ConfigTests(unittest.TestCase):
         """Pilot (3e-4) and the learning-rate search: the middle tau, delta 12's steps, one seed."""
         import tomllib
         pilot = tomllib.loads((FOLDER / "s1-pilot.toml").read_text())
-        for name, rate in (("s1-pilot", 0.0003), ("s1-lr-1e-4", 0.0001), ("s1-lr-1e-3", 0.001)):
+        for name, rate, tau in (("s1-pilot", 0.0003, MIDDLE_TAU), ("s1-lr-1e-4", 0.0001, MIDDLE_TAU),
+                                ("s1-lr-1e-3", 0.001, MIDDLE_TAU), ("s1-tau-p25", 0.0003, 0.01),
+                                ("s1-tau-p75", 0.0003, 0.06557459677419375)):
             with self.subTest(name=name):
                 config = load_distill_config(FOLDER / f"{name}.toml")
-                hyper = DistillHyperparameters(tau=MIDDLE_TAU, learning_rate=rate, batch_rows=512,
+                hyper = DistillHyperparameters(tau=tau, learning_rate=rate, batch_rows=512,
                                                gradient_steps=S1_GRADIENT_STEPS, data_fraction=1.0)
                 self.assertEqual(config.distill, hyper)
                 self.assertEqual(config.model, STUDENT)

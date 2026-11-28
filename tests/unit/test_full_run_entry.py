@@ -6,6 +6,7 @@ from collections import Counter
 import contextlib
 import hashlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from scripts.neural import full_run_entry as full
 from spire_learn.neural import search_view
+from spire_learn.neural.config import model_config_hash
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.noncombat_heuristic import CardPriority, NoncombatHeuristic, RoomFlags
 from spire_learn.neural.standard_stream import PANEL_SEED_OFFSET
@@ -310,6 +312,61 @@ class CommandLineTests(unittest.TestCase):
                        "--output", str(self.root / "smoke")])
         with self.assertRaisesRegex(AssertionError, "run_chunk reached"):
             full.main([*self.TEACHER, "--runs", "0:1", "--output", str(self.root / "panel")])
+
+    def test_student_player_arguments(self):
+        out = str(self.root / "out")
+        common = ("--runs", "0:1", "--seed", "1", "--output", out)
+        self.assertIn("absolute path", self._main("--combat-player", "student:relative/train", *common))
+        self.assertIn("--teachers is only for teacher",
+                      self._main("--combat-player", "student:/abs/train", "--teachers", "t.json", *common))
+        self.assertEqual(full.parse_player("student:/abs/train"), ("student", "/abs/train"))
+
+
+class StudentResolveTests(unittest.TestCase):
+    """``student:`` resolves the chosen checkpoint like ``student_eval_entry.load_student`` (no torch)."""
+
+    def _directory(self, **changes):
+        temp = tempfile.TemporaryDirectory(prefix="student-run-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        identity, _ = full.student_model()
+        trained = {"model_id": identity.model_id, "features_id": identity.features_id, "action_id": identity.action_id,
+                   "objective_id": identity.objective_id, "config_hashes": dict(identity.config_hashes)}
+        summary = {"schema": "spire-learn-distill-train-summary-v1", "status": "complete", "identity": trained,
+                   "chosen": {"checkpoint": "elsewhere/checkpoint-best", "step": 7}, "final": {"step": 9}}
+        summary.update(changes)
+        (root / "summary.json").write_text(json.dumps(summary))
+        (root / "checkpoint-best").mkdir()
+        return root
+
+    def test_template_is_a_three_head_distill_student(self):
+        identity, model_config = full.student_model()
+        self.assertEqual(model_config.value_heads, 3)
+        self.assertEqual(identity.objective_id, "spire-learn-combat-distill-v1")
+        self.assertEqual(identity.config_hashes["model"], model_config_hash(model_config))
+
+    def test_chosen_checkpoint_resolved_with_summary_sha(self):
+        root = self._directory()
+        record = full.resolve_student(str(root))
+        self.assertEqual(record["checkpoint"], str(root / "checkpoint-best"))
+        self.assertEqual(record["training_summary_sha256"],
+                         hashlib.sha256((root / "summary.json").read_bytes()).hexdigest())
+
+    def test_faults_raise(self):
+        with self.assertRaises(OSError):
+            full.resolve_student(str(self.enterContext(tempfile.TemporaryDirectory())))  # no summary.json
+        root = self._directory()
+        wrong = json.loads((root / "summary.json").read_text())["identity"]
+        for key, value in (("objective_id", "spire-learn-combat-winloss-v1"), ("model_id", "other-family"),
+                           ("config_hashes", {"model": "0" * 64})):
+            with self.subTest(key=key):
+                bad = self._directory(identity={**wrong, key: value})
+                with self.assertRaises(ValueError):
+                    full.resolve_student(str(bad))
+        with self.assertRaises(ValueError):
+            full.resolve_student(str(self._directory(status="running")))
+        with self.assertRaises(ValueError):
+            full.resolve_student("relative/train")
 
 
 class RootRefusalTextTests(unittest.TestCase):

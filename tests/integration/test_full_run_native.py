@@ -261,14 +261,23 @@ class SmokeTests(unittest.TestCase):
     def test_student_player_run(self):
         full = self.full
         from spire_learn.neural.schema import parse_combat_descriptor
-        from tests.neural.test_policy_player import save_fixture_checkpoint
+        from dataclasses import replace
+
+        from spire_learn.neural.model_families import build_family_policy
+        from tests.neural.test_transformer import save_student
 
         identity, model_config = full.student_model()
         _, revision, _, _ = full._check_gym(None)
         schema = parse_combat_descriptor(full.compact_descriptor(), revision=revision)
         train = self.parent / "student-train"
         train.mkdir()
-        save_fixture_checkpoint(train / "checkpoint-best", schema, model_config, identity)
+        # A genuine distillation checkpoint (the trainer's layout): {model, distill} hashes, no PPO hash.
+        # Evaluation compares the model hash only, so the fixture's distill hash is any valid digest.
+        saved = replace(identity, config_hashes={**identity.config_hashes, "distill": "d" * 64})
+        policy = build_family_policy(identity.model_id, schema, model_config, seed=5, device="cpu",
+                                     objective_id=identity.objective_id, model_id=identity.model_id,
+                                     features_id=identity.features_id)
+        save_student(train / "checkpoint-best", policy, saved)
         (train / "summary.json").write_text(json.dumps({
             "schema": "spire-learn-distill-train-summary-v1", "status": "complete",
             "identity": {"model_id": identity.model_id, "features_id": identity.features_id,

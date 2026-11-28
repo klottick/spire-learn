@@ -17,7 +17,14 @@ Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: c
   frame. A root refused with a ``RunUnsupportedBoundaryError`` whose class is in
   ``ROOT_REFUSAL_CLASSES`` plays the teacher's ``playout_choice`` and is counted; any other refusal
   class, and every ``RunStateError`` at a live root, is a fault and raises.
-- ``checkpoint:<path>`` plays ``CheckpointPlayer(deterministic=True)`` on the bridged ``CombatFrame``.
+- ``checkpoint:<path>`` plays ``CheckpointPlayer(deterministic=True)`` on the bridged ``CombatFrame``
+  (the PPO r1 checkpoint: ``label.MIXED_MODEL_CONFIG``, one value head, the win/loss objective).
+- ``student:<absolute distill_train output dir>`` plays a distilled student the same way (reflex argmax,
+  same bridged frame, policy built through the model-family registry). The checkpoint is resolved as
+  ``student_eval_entry.load_student`` does (``summary.json``'s ``chosen.checkpoint``, delta 12), against the
+  identity and model config (three value heads) of ``STUDENT_TEMPLATE``, the student-eval template; any
+  difference, a missing summary, an unknown family or a non-finite legal logit raises. ``--teachers`` is
+  refused. ``summary.json`` records the resolved checkpoint, its file hashes and the training summary sha256.
 
 Caps: ``TURN_CAP`` actions in one public turn and ``FIGHT_CAP`` actions in one fight, ``RUN_CAP``
 decisions in one run. A cap censors the run (its floors and the reason are kept). Gym faults,
@@ -72,6 +79,7 @@ CHUNK_RUNS = 8
 
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
+STUDENT_TEMPLATE = _ROOT / "configs/neural/distill-gym-1.2.5/student-eval-template.toml"
 CHARACTER = "ironclad"
 ASCENSION = 20
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/full-run")
@@ -120,9 +128,41 @@ def run_id(index: int, *, smoke: bool = False) -> str:
 
 def parse_player(text: str) -> tuple[str, str]:
     kind, sep, value = text.partition(":")
-    if not sep or not value or kind not in ("teacher", "checkpoint"):
-        raise argparse.ArgumentTypeError("must be teacher:<name> or checkpoint:<path>")
+    if not sep or not value or kind not in ("teacher", "checkpoint", "student"):
+        raise argparse.ArgumentTypeError("must be teacher:<name> or checkpoint:<path> or student:<absolute path>")
+    if kind == "student" and not Path(value).is_absolute():
+        raise argparse.ArgumentTypeError("student:<path> must be an absolute path (a distill_train output directory)")
     return kind, value
+
+
+def student_model(template: Path = STUDENT_TEMPLATE):
+    """``(NeuralIdentity, ModelConfig)`` a student must declare: the student-eval template's own."""
+    import tomllib
+
+    from scripts.neural import student_eval_entry as student_eval
+    from spire_learn.neural.contracts import ModelConfig, NeuralIdentity
+
+    # The template is a CUDA config; this harness plays on CPU and uses no GPU, so its gpu_wait rule is moot.
+    declared = student_eval.check_template(template, {"gym_revision": GYM_REVISION, "gpu_wait": {}})
+    fields = tomllib.loads(Path(template).read_text())["model"]
+    model_config = ModelConfig(fields["embedding_width"], fields["hidden_width"], fields["max_parameters"],
+                               fields["value_heads"])
+    identity = NeuralIdentity(
+        model_id=declared["model_id"], features_id=declared["features_id"], action_id=declared["action_id"],
+        objective_id=declared["objective_id"],
+        accepted_raw_mode_mappings=dict(declared["accepted_raw_mode_mappings"]),
+        config_hashes=dict(declared["config_hashes"]))
+    return identity, model_config
+
+
+def resolve_student(directory: str, template: Path = STUDENT_TEMPLATE) -> dict:
+    """The finished distillation output's chosen checkpoint record, checked against the template identity."""
+    from scripts.neural import student_eval_entry as student_eval
+
+    declared = student_eval.check_template(template, {"gym_revision": GYM_REVISION, "gpu_wait": {}})
+    if student_model(template)[1].value_heads != 3:
+        raise ValueError("the student template must declare three value heads")
+    return student_eval.load_student(Path(directory), declared)
 
 
 def _runs(text: str) -> tuple[int, int]:
@@ -150,6 +190,7 @@ class PlayContext:
     mapping: str | None
     priority_path: str
     gym_revision: str
+    student_template: str | None = None  # student: the template whose identity and model config the policy uses
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -176,7 +217,8 @@ def compact_descriptor() -> dict:
 
 def _resources(context: PlayContext, env):
     """(bridge, compact View, heuristic, player, turn column), built once per process."""
-    key = ("resources", context.player_kind, context.checkpoint, context.priority_path, context.gym_revision)
+    key = ("resources", context.player_kind, context.checkpoint, context.priority_path, context.gym_revision,
+           context.student_template)
     if key not in _CACHE:
         from spire_learn.neural.compact_bridge import CompactBridge
         from spire_learn.neural.schema import parse_combat_descriptor
@@ -187,6 +229,12 @@ def _resources(context: PlayContext, env):
         bridge = CompactBridge(env.combat_observation_spec(), compact, schema)
         heuristic = NoncombatHeuristic(env.observation_spec(), CardPriority.load(context.priority_path))
         player = None
+        if context.player_kind == "student":
+            from spire_learn.neural.policy_player import CheckpointPlayer
+
+            identity, model_config = student_model(Path(context.student_template))
+            player = CheckpointPlayer(context.checkpoint, schema, seed=0, model_config=model_config,
+                                      expected_identity=identity, deterministic=True)
         if context.player_kind == "checkpoint":
             from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
 
@@ -509,8 +557,13 @@ def run_chunk(args, output: Path) -> dict:
     wall_start = perf_counter()
     kind, value = args.combat_player
     teacher = teacher_sha = calibrated = None
-    checkpoint = None
-    if kind == "teacher":
+    checkpoint = student = None
+    model_config = label.MIXED_MODEL_CONFIG
+    if kind == "student":
+        student = resolve_student(value)
+        model_config = student_model()[1]
+        checkpoint = label.checkpoint_sha256(Path(student["checkpoint"]))
+    elif kind == "teacher":
         if args.teachers is None:
             raise ValueError("teacher:<name> needs --teachers")
         teacher, teacher_sha, calibrated = entry._teacher(args.teachers, value, None, allow_uncalibrated=True)
@@ -526,18 +579,22 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError(f"--runs must lie inside the {RUN_PANEL_SIZE}-run panel")
     jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke), run_id=run_id(index, smoke=args.smoke),
                    research_seed=args.seed) for index in range(first, first + count)]
-    context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=None if checkpoint is None else str(value),
+    context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
+                                                                  student["checkpoint"] if student else str(value)),
                           mapping=mapping if kind == "checkpoint" else None,
-                          priority_path=str(args.priority), gym_revision=live_revision)
+                          priority_path=str(args.priority), gym_revision=live_revision,
+                          student_template=str(STUDENT_TEMPLATE) if student else None)
     compact = compact_descriptor()
     provenance = {
         "schema": SCHEMA, "gym_revision": live_revision, "gym_build": gym_build, "rules_epoch": live.rules_epoch,
-        "learner": label._learner_state(), "combat_player": f"{kind}:{value}" if kind == "teacher" else "checkpoint",
+        "learner": label._learner_state(), "combat_player": f"{kind}:{value}" if kind == "teacher" else kind,
         "teacher": value if kind == "teacher" else None, "config_sha256": teacher_sha,
         "teacher_config": None if teacher is None else entry._teacher_config(teacher),
         "teachers_sha256": None if args.teachers is None or kind != "teacher" else label._file_sha256(args.teachers),
         "calibrated": calibrated, "uncalibrated_allowed": True if kind == "teacher" else None,
-        "checkpoint": checkpoint, "checkpoint_model_config": model_config_hash_payload(label.MIXED_MODEL_CONFIG) if checkpoint else None,
+        "checkpoint": checkpoint, "checkpoint_model_config": model_config_hash_payload(model_config) if checkpoint else None,
+        "student": None if student is None else {**student, "template": str(STUDENT_TEMPLATE.relative_to(_ROOT)),
+                                                  "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": HEURISTIC_ID,
         "priority": {"id": priority.id, "path": str(args.priority.relative_to(_ROOT)) if args.priority.is_relative_to(_ROOT)
@@ -580,7 +637,7 @@ def run_chunk(args, output: Path) -> dict:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--combat-player", type=parse_player, required=True,
-                        help="teacher:<name> (from --teachers) or checkpoint:<directory>")
+                        help="teacher:<name> (from --teachers), checkpoint:<directory> or student:<absolute distill_train output directory>")
     parser.add_argument("--teachers", type=Path, help="teacher configs for teacher:<name>")
     parser.add_argument("--runs", type=_runs, required=True, metavar="FIRST:COUNT",
                         help=f"panel indices to play (at most {CHUNK_RUNS} per call)")
@@ -607,7 +664,7 @@ def main(argv=None):
     kind, value = args.combat_player
     if kind == "teacher" and args.teachers is None:
         parser.error("teacher:<name> needs --teachers")
-    if kind == "checkpoint" and args.teachers is not None:
+    if kind in ("checkpoint", "student") and args.teachers is not None:
         parser.error("--teachers is only for teacher:<name>")
     if args.parallel > CHUNK_RUNS:
         parser.error(f"--parallel must be at most {CHUNK_RUNS}")

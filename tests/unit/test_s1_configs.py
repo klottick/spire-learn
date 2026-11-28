@@ -70,6 +70,18 @@ class S1ConfigTests(unittest.TestCase):
                     self.assertEqual(document[key], pilot[key])
         self.assertEqual(S1_GRADIENT_STEPS, round(6 * 1_460_864 / 512))
 
+    def test_final_seed2_differs_from_the_pilot_only_in_seed_and_output(self):
+        import tomllib
+        pilot = tomllib.loads((FOLDER / "s1-pilot.toml").read_text())
+        final = tomllib.loads((FOLDER / "s1-final-seed2.toml").read_text())
+        self.assertEqual(final.pop("seed"), 2)
+        self.assertTrue(final.pop("output_root").endswith("/distill/train/s1-final-seed2"))
+        pilot.pop("seed"), pilot.pop("output_root")
+        self.assertEqual(final, pilot)
+        config = load_distill_config(FOLDER / "s1-final-seed2.toml")
+        self.assertEqual(config.seed, 2)
+        self.assertEqual(config.distill, load_distill_config(FOLDER / "s1-pilot.toml").distill)
+
     def test_model_matches_r1_apart_from_value_heads(self):
         r1 = _canonical_hash(model_config_hash_payload(ModelConfig(16, 64, 10_000_000)))
         self.assertEqual(r1, R1_MODEL_HASH)

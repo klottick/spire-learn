@@ -1,5 +1,5 @@
 # Standard v1.2.5 PPO from distilled S1 (seed 2), warm-started with baseline-standard-1.2.4-r2's seeds.
-# Only gym_revision and output_root differ from baseline-standard-1.2.4-r2; the Task 14 pilot may change
+# Only gym_revision, output_root and the PPO learning rate differ from baseline-standard-1.2.4-r2.
 # ppo.learning_rate: 1e-4, chosen by the Task 14 pilot (settled win rate 0.777 vs 0.670 at 3e-4). This file grants no execution authority.
 schema = "spire-learn-neural-config-v1"
 mode = "standard-standalone"

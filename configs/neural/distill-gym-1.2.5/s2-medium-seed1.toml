@@ -27,6 +27,7 @@ learning_rate = 0.0003
 batch_rows = 512
 gradient_steps = 17120  # round(6 * 1460864 train rows / 512) (delta 12)
 data_fraction = 1.0
+microbatch_rows = 256  # memory only, outside the hash: 512 rows OOM under the 8 GiB cap; 256 peaks at 4.0 GB (profile-s2, 2026-11-29)
 
 [identity]
 model_id = "spire-learn-combat-entity-transformer-v1"

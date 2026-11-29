@@ -12,7 +12,7 @@ import unittest
 from spire_learn.neural import cases, transformer
 from spire_learn.neural.config import (
     TRANSFORMER_FEATURES_ID, TRANSFORMER_MODEL_ID, TRANSFORMER_PARAMETER_CAP, DistillHyperparameters,
-    distill_config_hash, load_distill_config, load_neural_config, model_config_hash, transformer_size,
+    distill_config_hash, distill_hash_payload, load_distill_config, load_neural_config, model_config_hash, transformer_size,
 )
 from spire_learn.neural.schema import parse_combat_descriptor
 
@@ -38,8 +38,9 @@ class S2ConfigTests(unittest.TestCase):
                 config = load_distill_config(FOLDER / f"{name}.toml")
                 self.assertEqual(config.model, MEDIUM)
                 self.assertEqual(config.model_table, "transformer")
-                self.assertEqual(config.distill, HYPER)
-                self.assertIsNone(config.distill.microbatch_rows)
+                self.assertEqual(distill_hash_payload(config.distill), distill_hash_payload(HYPER))  # the hashed settings
+                self.assertEqual(distill_config_hash(config.distill), distill_config_hash(HYPER))
+                self.assertEqual(config.distill.microbatch_rows, 256)
                 self.assertEqual((config.seed, config.eval_every, config.device), (seed, 1000, "cuda:0"))
                 self.assertEqual(config.runtime_gpu_uuid, s1.runtime_gpu_uuid)
                 self.assertEqual(config.environment_revision, s1.environment_revision)
@@ -61,6 +62,12 @@ class S2ConfigTests(unittest.TestCase):
         self.assertEqual(one, two)
         self.assertEqual(one["transformer"], {"layers": 4, "width": 256, "heads": 8,
                                               "number_encoding": "bucket", "value_heads": 3})
+
+    def test_microbatch_is_256_in_both_seeds(self):
+        for seed in (1, 2):
+            config = load_distill_config(FOLDER / f"s2-medium-seed{seed}.toml")
+            self.assertEqual(config.distill.microbatch_rows, 256)
+            self.assertEqual(config.distill.effective_microbatch_rows, 256)
 
     def test_parameter_count_is_under_the_cap(self):
         descriptor = json.loads((ROOT / "tests/fixtures/neural/standard-combat-compact-4d19806.json").read_text())

@@ -37,13 +37,11 @@ This document reports Task 15 of the distillation parts 3–5 plan (`docs/superp
 - **G4 passes, but PPO makes the student worse.** The distilled-start PPO arm beats the from-scratch baselines (69 to 32 pooled, p 3.0 × 10⁻⁴, +7.3 points, and 202 and 185 wins against 179 and 166). It does so by starting far ahead: the distilled student before any PPO wins 233 and 225, and every PPO checkpoint of both arms is lower, with finals at 202 and 185 (75 to 4 against the start, p 5.2 × 10⁻¹⁸). On the boss panel the arms fall from 172 and 156 to 121 and 108. PPO's win/loss objective undoes part of what distillation taught. "Distillation alone is the result" (the spec's fallback for a failed G4) is the better description, although the gate itself passes.
 - **The decline diagnostic is inconclusive by its pre-registered reading.** Both arm-A branches score 170 and 171 against the 186 they start from, so the decline reproduced after branching. The no-level-4 branches score 166 and 184: B1 does not beat its paired A run, B2 does, and only B1 falls below the band. Reading line 4 holds. The boss panel is reported alongside; two of the four branches are still pending.
 
-<!-- PENDING: boss-panel results of decline branches B1 and B2 (see the decline section). -->
 - **Student agreement is near the teacher's own ceiling.** On the validation set the students agree with the labelled choice 0.41 to 0.42 of the time (strict) and 0.50 to 0.52 (tie-aware). The teacher's own rerun agrees with its recorded choice 0.4315 and 0.593 on sampled selection decisions. Weak labels, not network capacity, are therefore the likelier limit of agreement. On the panels, the students agree with the teacher's recorded first decision in 0.38 to 0.44 of 256 cases (selection) and PPO in 0.22 to 0.24.
 - **HP kept.** On the selection panel the students keep 0.54 to 0.57 of max HP (teacher 0.623, PPO 0.35 to 0.39). On the boss panel they keep 0.31 to 0.34 (teacher 0.391, PPO 0.16 to 0.18).
 - **Run panel (reported only).** Played over 64 full Ironclad A20 runs, S1 seed 1 reaches 12.17 floors on average and S1 seed 2 11.31, against 11.91 for `current-v2`, 7.81 for `current` and 7.23 for PPO r1. Neither student differs from `current-v2` (sign test p 0.71 and 0.20). No run of any player wins.
-- **Size and data trends.** One transformer size (5.45M parameters) against S1 (0.36M) is a two-point size trend. The data curve (25%, 50% and 100% of the training shards, one seed) is pending.
+- **Size and data trends.** One transformer size (5.45M parameters) against S1 (0.36M) is a two-point size trend. On the data curve (25%, 50% and 100% of the training shards, one seed), selection wins go 222, 227 and 233, boss wins 159, 161 and 172, and validation regret 0.0411, 0.0401 and 0.0397. More labels from the same teacher help a little, with diminishing returns in regret. The panel steps are within the two S1 seeds' spread (8 selection and 16 boss wins), so this is a trend, not a measured gain.
 
-<!-- PENDING: summary sentence on the S1 data curve (see "Size and data trends"). -->
 
 ## What was run, and what was not
 
@@ -373,16 +371,15 @@ In the from-scratch baselines r2 fell from 186 selection wins at 75% of training
 3. Both B runs fall more than 6 wins below 186 (below 180). Level 4 is not implicated.
 4. Anything else. Inconclusive.
 
-Selection-panel wins and the boss panel alongside (wins out of 256; escaped / censored in brackets; boss results of B1 and B2 are pending):
+Selection-panel wins and the boss panel alongside (wins out of 256; escaped / censored in brackets):
 
 | Branch | Selection, start (r2 at 75%) | Selection, branch final | Boss, start | Boss, branch final |
 | --- | ---: | ---: | ---: | ---: |
 | A1: recipe, r2's seeds | 186 (1 / 3) | 170 (1 / 5) | 108 (2 / 6) | 76 (2 / 3) |
 | A2: recipe, new seeds | 186 (1 / 3) | 171 (0 / 1) | 108 (2 / 6) | 104 (0 / 3) |
-| B1: no level 4, r2's seeds | 186 (1 / 3) | 166 (1 / 1) | 108 (2 / 6) | pending |
-| B2: no level 4, new seeds | 186 (1 / 3) | 184 (1 / 3) | 108 (2 / 6) | pending |
+| B1: no level 4, r2's seeds | 186 (1 / 3) | 166 (1 / 1) | 108 (2 / 6) | 91 (2 / 6) |
+| B2: no level 4, new seeds | 186 (1 / 3) | 184 (1 / 3) | 108 (2 / 6) | 93 (2 / 7) |
 
-<!-- PENDING: boss-panel re-evaluations of decline branches B1 and B2 (runs/gym-1.2.5/standard-decline-b1-boss and -b2-boss). Fill the two "pending" boss cells above and the boss sentence below. They do not change the reading, which uses selection wins only. -->
 
 **Reading applied.**
 
@@ -407,7 +404,7 @@ The pairwise tests (exact McNemar on selection cases, dropping escaped and censo
 (The first column counts wins for the first-named run, so for "vs start" it counts wins of the branch.) Read together:
 
 - **A reproduces the decline, B only half does.** Both A branches lose about 15 wins. B2 loses 2, but B1 loses 20 (p 0.0094 against the start). The two B runs differ by 18 wins with the same recipe, while the two A runs are level (170 and 171). With two seeds per arm, that spread cannot be assigned to the recipe or to the seed. The pooled B-against-A comparison is flat (58 to 50, p 0.50).
-- **The boss panel disagrees with the selection panel at A1.** A1 falls from 108 to 76 boss wins, A2 only to 104, and the two A runs differ in 17 cases won only by A1 against 45 won only by A2 (p 5 × 10⁻⁴). The decline at A1 is larger on the boss panel than on the selection panel, and at A2 it is nearly absent there. B1 and B2 boss results are pending.
+- **The boss panel disagrees with the selection panel at A1.** A1 falls from 108 to 76 boss wins, A2 only to 104, and the two A runs differ in 17 cases won only by A1 against 45 won only by A2 (p 5 × 10⁻⁴). The decline at A1 is larger on the boss panel than on the selection panel, and at A2 it is nearly absent there. On the boss panel both B branches also fall, to 91 and 93: B2, which held its selection wins (184), still loses 15 boss wins. So without level 4 the boss panel declines too, which argues against level 4 as the sole cause. The reading uses selection wins only, so it is unchanged.
 - **Training win rate** over the second half of each branch (the final 202,752 decisions): A1 0.674, A2 0.690, B1 0.654 and B2 0.678, so the two arms are not separated by it.
 - **What this does and does not say.** The one consistent finding is that both A branches end about 15 wins below their start. That is also near r1's plateau (176 to 179), and 186 is the highest selection result of any PPO checkpoint, so some regression from that start is expected even without any decline. The branches cannot separate a real late-training decline from that regression. Whether level 4 matters is untested at this size: B's case draws differ from A's, so even a significant B-against-A result would have been "suggestive", and the one seed that held up (B2) cannot be told from seed noise. Curriculum tuning is a spec non-goal, so the diagnostic stops here.
 
@@ -428,12 +425,12 @@ The transformer has about 15 times the parameters. It lowers validation regret b
 
 **Data.** S1 was also trained on 25% and 50% of the training shards (one seed, seed 1, the same 17,120 steps, so more passes over less data: about 24, 12 and 6 passes), to show whether the students are limited by data.
 
-<!-- PENDING: S1 data curve (distill/train/s1-data-25 and s1-data-50 and their panel evaluations runs/gym-1.2.5/student-eval/s1-data-25-{selection,boss} and s1-data-50-{selection,boss}) are still running. Fill the table and replace the sentence under it. -->
+Validation regret falls with more data (0.0411, 0.0401, 0.0397), but by less each time the data doubles. Agreement barely moves. Panel wins rise with data on both panels (selection 222 to 233, boss 159 to 172), but each step is within one seed's noise.
 
 | Training data | Train rows | Chosen step | Regret | Strict / tie-aware agreement | Selection wins | Boss wins |
 | --- | ---: | --- | ---: | --- | --- | --- |
-| 25% (64 shards) | 364,180 | pending | pending | pending | pending | pending |
-| 50% (128 shards) | 731,419 | pending | pending | pending | pending | pending |
+| 25% (64 shards) | 364,180 | 16000 | 0.0411 | 0.405 / 0.501 | 222 | 159 |
+| 50% (128 shards) | 731,419 | 17000 | 0.0401 | 0.412 / 0.506 | 227 | 161 |
 | 100% (256 shards; the S1 pilot) | 1,460,864 | 15000 | 0.0397 | 0.410 / 0.504 | 233 | 172 |
 
 The 100% row is S1 seed 1 (the pilot). With one seed, differences of a few wins are within seed noise (the two S1 seeds differ by 8 selection wins and 16 boss wins). The data curve is not a gate.

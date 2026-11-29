@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import tempfile
 import tomllib
 import unittest
 
@@ -30,6 +31,8 @@ TEMPLATE_OWN = {("environment", "gym_revision"), ("output_root",), ("ppo", "lear
                 ("accepted_identities", 0, "config_hashes", "ppo")}
 
 
+# Task 14 step 1 chose 1e-4 for the distilled arm (settled win rate 0.777 against 0.670 at 3e-4).
+CHOSEN_RATE = 1e-4
 BUDGET_LEAVES = frozenset(("budgets", key) for key in ("max_optimizer_steps", "max_training_decisions",
                                                           "max_environment_actions", "max_wall_seconds"))
 
@@ -93,7 +96,7 @@ class DistillPlanTests(unittest.TestCase):
                 self.assertEqual((plan["gym_revision"], plan["initial_checkpoint"]), (GYM, checkpoint))
                 self.assertEqual(plan["template"], f"configs/neural/{name}/template.toml")
                 self.assertTrue(plan.get("evaluate", True))
-                self._check_template(name, source, seeds, output_root=output_root)
+                self._check_template(name, source, seeds, output_root=output_root, rate=CHOSEN_RATE)
         r2 = _plan("baseline-standard-1.2.4-r2")
         for arm, recipe, seeds in self.DECLINE:
             name = f"baseline-standard-1.2.5-decline-{arm}"
@@ -139,8 +142,8 @@ class DistillPlanTests(unittest.TestCase):
                 self.assertGreaterEqual(config.budgets.max_optimizer_steps, 24 * 256)
                 changed = _template_diff(N / "baseline-standard-1.2.5-distill/template.toml", N / name / "template.toml")
                 rate_leaves = {("ppo", "learning_rate"), ("accepted_identities", 0, "config_hashes", "ppo")}
-                # 3e-4 is the base rate (its PPO hash is unchanged); 1e-4 changes the rate and the hash.
-                self.assertEqual(changed, {("output_root",)} | BUDGET_LEAVES | (rate_leaves if rate != 3e-4 else set()))
+                # The base now carries the chosen rate; the other pilot differs in the rate and its hash.
+                self.assertEqual(changed, {("output_root",)} | BUDGET_LEAVES | (rate_leaves if rate != CHOSEN_RATE else set()))
         three, one = (load_neural_config(N / f"baseline-standard-1.2.5-distill-pilot-{t}/template.toml")
                       for t in ("3e-4", "1e-4"))
         self.assertNotEqual(three.accepted_identities[0].config_hashes["ppo"],
@@ -148,28 +151,25 @@ class DistillPlanTests(unittest.TestCase):
         self.assertEqual(three.accepted_identities[0].config_hashes["model"],
                          one.accepted_identities[0].config_hashes["model"])
 
-    def test_pilot_learning_rate_edit_is_allowed(self):
-        # The Task 14 pilot edits ppo.learning_rate; the identity's PPO hash follows it (the loader checks it).
-        import tempfile
-
+    def test_full_runs_carry_the_pilot_rate_and_its_hash(self):
+        # Task 14 step 1 chose 1e-4; the identity's PPO hash follows it, and a stale hash is refused.
         from spire_learn.neural.config import _canonical_hash
 
         for name, source in (("baseline-standard-1.2.5-distill", "baseline-standard-1.2.4"),
                              ("baseline-standard-1.2.5-distill-r2", "baseline-standard-1.2.4-r2")):
-            text = (N / name / "template.toml").read_text()
-            ppo = tomllib.loads(text)["ppo"]
-            old_hash = _canonical_hash(ppo)
-            new_hash = _canonical_hash({**ppo, "learning_rate": 1e-4})
-            edited = text.replace("learning_rate = 0.0003", "learning_rate = 0.0001").replace(old_hash, new_hash)
-            with self.subTest(plan=name), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / name / "template.toml"
-                path.parent.mkdir()
-                path.write_text(edited)
-                self.assertEqual(_template_diff(N / source / "template.toml", path) - TEMPLATE_OWN, set())
-                self.assertIn(("ppo", "learning_rate"), _template_diff(N / name / "template.toml", path))
-                with self.assertRaisesRegex(ValueError, "component hash"):
-                    load_neural_config(_write(path.with_name("stale.toml"),
-                                              text.replace("learning_rate = 0.0003", "learning_rate = 0.0001")))
+            with self.subTest(plan=name):
+                text = (N / name / "template.toml").read_text()
+                document = tomllib.loads(text)
+                self.assertEqual(document["ppo"]["learning_rate"], CHOSEN_RATE)
+                self.assertEqual(document["accepted_identities"][0]["config_hashes"]["ppo"],
+                                 _canonical_hash(document["ppo"]))
+                self.assertEqual(_template_diff(N / source / "template.toml", N / name / "template.toml") - TEMPLATE_OWN,
+                                 set())
+                self.assertEqual(load_neural_config(N / name / "template.toml").ppo.learning_rate, CHOSEN_RATE)
+                with tempfile.TemporaryDirectory() as directory:
+                    with self.assertRaisesRegex(ValueError, "component hash"):
+                        load_neural_config(_write(Path(directory) / "stale.toml",
+                                                  text.replace("learning_rate = 0.0001", "learning_rate = 0.0003")))
 
     def test_decline_start_is_r2s_near_1216512_checkpoint(self):
         # r2's quarter thresholds: near-1216512 is segment 297 on shard 296, so the branch resumes at shard 297.

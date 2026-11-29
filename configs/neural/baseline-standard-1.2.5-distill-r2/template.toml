@@ -1,6 +1,6 @@
 # Standard v1.2.5 PPO from distilled S1 (seed 2), warm-started with baseline-standard-1.2.4-r2's seeds.
-# Only gym_revision and output_root differ from baseline-standard-1.2.4-r2; the Task 14 pilot may change
-# ppo.learning_rate (then recompute config_hashes.ppo). This file grants no execution authority.
+# Only gym_revision, output_root and the PPO learning rate differ from baseline-standard-1.2.4-r2.
+# ppo.learning_rate: 1e-4, chosen by the Task 14 pilot (settled win rate 0.777 vs 0.670 at 3e-4). This file grants no execution authority.
 schema = "spire-learn-neural-config-v1"
 mode = "standard-standalone"
 operation = "train"
@@ -29,7 +29,7 @@ hidden_width = 64
 max_parameters = 10000000
 
 [ppo]
-learning_rate = 0.0003
+learning_rate = 0.0001
 gamma = 0.99
 gae_lambda = 0.95
 clip_epsilon = 0.2
@@ -62,7 +62,7 @@ standard-standalone = "spire-learn-standard-combat-compact-v1@49cd162afb9710bc6a
 
 [accepted_identities.config_hashes]
 model = "4fb628e06bf4952847795ac5d8548d12dfeede4c97e874ab843857ae0f91cd2f"
-ppo = "f08075e0b01a15095b542fc20cba11c3258381bcb5721bb5066a4448e43c9e2a"
+ppo = "4bed15945ab780d4af312574f697fef583bbc87becb13cba5a1fce843ba00532"
 
 [runtime]
 gpu_uuid = "GPU-c05e0ce3-c1c2-0c54-14e6-8a4a2eccaa1d"

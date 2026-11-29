@@ -80,8 +80,8 @@ every differing root for review.
   `test_standard_stream_smoke_gym_1_2_6` (a gym-1.2.4 table on v1.2.6); the
   gated compact tests also run on v1.2.6.
 
-**Determinism check** (controller, runtime container, _pending_; learner
-`<LEARNER_SHA>`, profile `configs/neural/gym-1.2.6/runtime.json`). Same checks as
+**Determinism check** (controller, runtime container, 2026-11-29; learner
+`0dfd5af`, clean, in an isolated worktree root, profile `configs/neural/gym-1.2.6/runtime.json`). Same checks as
 v1.2.5, in `artifacts/development/neural-combat/gym-1.2.6/`. Each run goes through
 `scripts/neural/runtime_container.py`; `R` is the learner root, `A` is
 `$R/artifacts/development/neural-combat/gym-1.2.6` and `RC` is
@@ -104,21 +104,25 @@ RC --entry search_teacher_entry.py --output $A/cost-current --cpus 12 --memory 1
 
 The comparison is every shared key of every decision row except `cpu_seconds`, and
 `case_id`, `outcome`, `censor_reason`, `steps` and `hp_after_cleanup` of every fight row.
-- **Entry smoke** (`--train-sample 4`): _pending_. Provenance should record the live
+- **Entry smoke** (`--train-sample 4`): passed, 2 victories and 2 deaths. Provenance records the live
   `gym_revision` `c5b79b9…`, `source_digest` `609269a5…`, `rules_epoch` `gym-1.2.4`
   and the unchanged recipe SHA-256 `5d53d065…`.
-- **Descriptors:** _pending_ (ten captures, compared byte for byte with v1.2.4's and v1.2.5's).
-- **Qualification:** _pending_ (one reset per mode).
-- **Card metadata:** _pending_ (fingerprint `effbb810…`, 0 alias rejections).
+- **Descriptors:** all ten captures are byte-identical to v1.2.5's.
+- **Qualification:** passed (one reset per mode).
+- **Card metadata:** fingerprint `effbb810…`, 0 alias rejections.
 - **v1 `current` on `--train-sample 200`, seed 2026112501,** compared with
-  `gym-1.2.4/t3/cost-current` and `gym-1.2.5/cost-current`: _pending_. Decision rows
-  (5,217 on v1.2.5) and fight rows (200): <N> and <N> equal / <N> differing. Any
-  differing root is listed with its refusal or fault class; a root that changed
-  must be one of the Runic Dome roots the Gym describes.
-- **Panels:** _pending_ (optional: `current` on both panels against the v1.2.5 run).
-- **Gated native tests** on v1.2.6: _pending_.
-- **Teacher cost unit:** _pending_ (`cpu_seconds_per_searched_decision` <X>, against
-  0.2815 on v1.2.4 and 0.2836 on v1.2.5). The tree budgets are verified only if it moves outside plus or minus 15%.
+  `gym-1.2.4/t3/cost-current` and `gym-1.2.5/cost-current`: **identical** to both. Every decision
+  row and all 200 fight rows match, with 174 victories and 26 deaths, and 36 branch refusals on each side.
+- **Panels:** `current-v2` (the labelling teacher) on the selection and boss panels, seed 20261117, compared
+  with `runs/gym-1.2.5/value-v2/current-v2-{selection,boss}`: **identical** on both. Selection has 233 victories,
+  22 deaths and 1 censored, with 11 branch refusals; boss has 180 victories, 74 deaths and 2 escaped, with 223 branch refusals. No sampled root
+  was one of the Runic Dome roots the fix changes, so the fix is not exercised here. The roots it changes faulted on v1.2.5.
+- **Gated native tests** on v1.2.6: `--search-value-native` passed (1 test, OK).
+- **Teacher cost unit:** `cpu_seconds_per_searched_decision` was 0.2916, against 0.2815 on v1.2.4 (+3.6%) and
+  0.2836 on v1.2.5. That is inside plus or minus 15%, so the tree budgets were not re-verified and `teachers.json` is unchanged.
+  Panel cost for `current-v2` is 0.841 against 0.848 on selection and 0.478 against 0.470 on boss.
+- **Verdict:** v1.2.6 joins epoch `gym-1.2.4` as a drop-in. The distillation dataset (`dataset-v1`) stays as labelled on
+  v1.2.5. Chunk 1168, excluded after the `spire-3zm` fault, stays out of it by the user's 2026-11-29 ruling.
 
 ## Drop-in v1.2.5 (2026-11-26)
 

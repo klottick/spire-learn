@@ -82,6 +82,24 @@ class S1ConfigTests(unittest.TestCase):
         self.assertEqual(config.seed, 2)
         self.assertEqual(config.distill, load_distill_config(FOLDER / "s1-pilot.toml").distill)
 
+    def test_data_curve_configs_differ_from_the_pilot_only_in_fraction(self):
+        import tomllib
+        pilot = tomllib.loads((FOLDER / "s1-pilot.toml").read_text())
+        for pct, frac in ((25, 0.25), (50, 0.5)):
+            with self.subTest(pct=pct):
+                config = load_distill_config(FOLDER / f"s1-data-{pct}.toml")
+                hyper = DistillHyperparameters(tau=MIDDLE_TAU, learning_rate=0.0003, batch_rows=512,
+                                               gradient_steps=S1_GRADIENT_STEPS, data_fraction=frac)
+                self.assertEqual(config.distill, hyper)
+                document = tomllib.loads((FOLDER / f"s1-data-{pct}.toml").read_text())
+                self.assertEqual(document["identity"]["config_hashes"]["distill"], distill_config_hash(hyper))
+                self.assertTrue(document.pop("output_root").endswith(f"/distill/train/s1-data-{pct}"))
+                expected = {**pilot, "distill": {**pilot["distill"], "data_fraction": frac}}
+                expected.pop("output_root")
+                expected["identity"] = {**pilot["identity"], "config_hashes": {**pilot["identity"]["config_hashes"],
+                                                                              "distill": distill_config_hash(hyper)}}
+                self.assertEqual(document, expected)
+
     def test_model_matches_r1_apart_from_value_heads(self):
         r1 = _canonical_hash(model_config_hash_payload(ModelConfig(16, 64, 10_000_000)))
         self.assertEqual(r1, R1_MODEL_HASH)

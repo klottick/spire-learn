@@ -30,6 +30,10 @@ TEMPLATE_OWN = {("environment", "gym_revision"), ("output_root",), ("ppo", "lear
                 ("accepted_identities", 0, "config_hashes", "ppo")}
 
 
+BUDGET_LEAVES = frozenset(("budgets", key) for key in ("max_optimizer_steps", "max_training_decisions",
+                                                          "max_environment_actions", "max_wall_seconds"))
+
+
 def _leaves(value, path=()):
     if isinstance(value, dict):
         for key, child in value.items():
@@ -65,14 +69,14 @@ class DistillPlanTests(unittest.TestCase):
                 "runs/gym-1.2.5/standard-distill-r2"))
     DECLINE = (("a1", RECIPE, "r2"), ("a2", RECIPE, "new"), ("b1", NOLEVEL4, "r2"), ("b2", NOLEVEL4, "new"))
 
-    def _check_template(self, name, source, seeds, *, output_root):
+    def _check_template(self, name, source, seeds, *, output_root, rate=3e-4, extra=frozenset()):
         template = N / name / "template.toml"
         changed = _template_diff(N / source / "template.toml", template)
-        self.assertLessEqual(changed - {("seeds", key) for key in SEEDS["r1"]}, TEMPLATE_OWN, name)
+        self.assertLessEqual(changed - {("seeds", key) for key in SEEDS["r1"]}, TEMPLATE_OWN | extra, name)
         config = load_neural_config(template)  # its declared model and PPO hashes match its settings
         self.assertEqual(config.environment_revision, GYM)
         self.assertEqual(vars(config.seed_streams), SEEDS[seeds])
-        self.assertEqual(config.ppo.learning_rate, 3e-4)  # the v1.2.4 rate until the Task 14 pilot
+        self.assertEqual(config.ppo.learning_rate, rate)  # the v1.2.4 rate unless a pilot changes it
         self.assertTrue(str(config.output_root).endswith(output_root), config.output_root)
         identity = config.accepted_identities[0]
         self.assertEqual((identity.model_id, identity.features_id, identity.action_id, identity.objective_id),
@@ -106,6 +110,43 @@ class DistillPlanTests(unittest.TestCase):
                                  r2["target_learned_decisions"])
                 self._check_template(name, "baseline-standard-1.2.4-r2", seeds,
                                      output_root=f"runs/gym-1.2.5/standard-decline-{arm}")
+
+    def test_pilot_plans_differ_only_where_intended(self):
+        base = _plan("baseline-standard-1.2.5-distill")
+        pilot_own = (PLAN_OWN - {"gym_revision"}) | {"evaluate", "target_learned_decisions", "wall_seconds", "gpu_wait",
+                                "runner_timeout_seconds", "retain_near_decisions", "notes"}
+        for tag, rate in (("3e-4", 3e-4), ("1e-4", 1e-4)):
+            name = f"baseline-standard-1.2.5-distill-pilot-{tag}"
+            with self.subTest(plan=name):
+                plan = _plan(name)
+                self.assertEqual({k for k in set(plan) | set(base) if plan.get(k) != base.get(k)}, pilot_own)
+                self.assertIs(plan["evaluate"], False)
+                self.assertEqual(plan["target_learned_decisions"], 24 * 4096)  # 24 shards of 4096 decisions
+                self.assertEqual(plan["retain_near_decisions"], [])
+                self.assertEqual(plan["initial_checkpoint"],
+                                 f"artifacts/development/neural-combat/distill/export/s1-seed-1-pilot-{tag}/checkpoint")
+                self.assertEqual((plan["gym_revision"], plan["recipe"], plan["segment"], plan["qualification"]),
+                                 (GYM, RECIPE, base["segment"], base["qualification"]))
+                self.assertEqual(plan["template"], f"configs/neural/{name}/template.toml")
+                self.assertIn(f"pilot-{tag}", plan["baseline_id"])
+                # The run must fit its walls and the caps must clear the target (the loader checks the timeout).
+                self.assertLessEqual(plan["wall_seconds"]["training"], plan["wall_seconds"]["total"])
+                config = self._check_template(name, "baseline-standard-1.2.5-distill", "r1",
+                                              output_root=f"runs/gym-1.2.5/standard-distill-pilot-{tag}", rate=rate,
+                                              extra=BUDGET_LEAVES)
+                self.assertEqual(config.budgets.max_wall_seconds, plan["wall_seconds"]["training"])
+                self.assertGreater(config.budgets.max_training_decisions, plan["target_learned_decisions"])
+                self.assertGreaterEqual(config.budgets.max_optimizer_steps, 24 * 256)
+                changed = _template_diff(N / "baseline-standard-1.2.5-distill/template.toml", N / name / "template.toml")
+                rate_leaves = {("ppo", "learning_rate"), ("accepted_identities", 0, "config_hashes", "ppo")}
+                # 3e-4 is the base rate (its PPO hash is unchanged); 1e-4 changes the rate and the hash.
+                self.assertEqual(changed, {("output_root",)} | BUDGET_LEAVES | (rate_leaves if rate != 3e-4 else set()))
+        three, one = (load_neural_config(N / f"baseline-standard-1.2.5-distill-pilot-{t}/template.toml")
+                      for t in ("3e-4", "1e-4"))
+        self.assertNotEqual(three.accepted_identities[0].config_hashes["ppo"],
+                            one.accepted_identities[0].config_hashes["ppo"])
+        self.assertEqual(three.accepted_identities[0].config_hashes["model"],
+                         one.accepted_identities[0].config_hashes["model"])
 
     def test_pilot_learning_rate_edit_is_allowed(self):
         # The Task 14 pilot edits ppo.learning_rate; the identity's PPO hash follows it (the loader checks it).

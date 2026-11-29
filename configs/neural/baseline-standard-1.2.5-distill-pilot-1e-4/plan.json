@@ -1,0 +1,58 @@
+{
+  "arm": "mixed",
+  "baseline_id": "baseline-standard-1.2.5-distill-pilot-1e-4-20261129",
+  "evaluate": false,
+  "evaluation": {
+    "action_selection": "deterministic",
+    "case_actions": 1024,
+    "case_seconds": 120
+  },
+  "gpu_wait": {
+    "max_total_seconds": 3600,
+    "min_free_bytes": 13958643712,
+    "poll_seconds": 30
+  },
+  "gym_revision": "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1",
+  "initial_checkpoint": "artifacts/development/neural-combat/distill/export/s1-seed-1-pilot-1e-4/checkpoint",
+  "max_new_output_bytes": 51539607552,
+  "max_turn_actions": 500,
+  "notes": [
+    "Task 14 step 1 pilot at ppo.learning_rate 1e-4: PPO from exported S1 seed 1 with r1's seeds, evaluate false, no panels; the full distilled arm's learning rate is chosen from the two pilots' training_stream.settled_win_rate",
+    "target 98304 is 24 x 4096; the 16-row profile produced 4096 learned decisions per shard, so the run spans 24 shards and the second-half window starts at shard 12 exactly (49152 decisions); 25 shards would put the half point mid-segment",
+    "98304 / 165 decisions/s (the 16-row profile's measured rate) is about 596 s, so the 1800 s training wall leaves about 3x headroom for qualification and start-up; there is no evaluation, so total wall is 2400 s",
+    "template caps scale the full plan's ratios to the target: 16384 optimizer steps (24 shards x 256 is 6144), 102400 decisions (one shard above the target) and 500000 environment actions",
+    "gpu_wait max_total_seconds is cut to 3600 and the timeout to 10800 s, which exceeds 2400 + 3600 + 30 + 1200 so the entry can publish summary.json",
+    "retain_near_decisions is [] because the loader requires the key; no panels are evaluated, so only the final checkpoint (recorded by every run) matters",
+    "the pilot is chosen on summary.json training_stream.settled_win_rate (second-half training win rate, victories over victories plus deaths); that criterion favours the smaller rate, and no panels are used",
+    "shards 0-23 sit entirely in the recipe's level-0 curriculum stage (level 1 starts at shard 99), so the settled rate is comparable between the two pilots, which see the same fights, but not with the full run's"
+  ],
+  "qualification": {
+    "max_environment_actions": 512,
+    "max_updates": 1
+  },
+  "qualifications": [
+    "RNG-001",
+    "TIME-001",
+    "standard-standalone Ironclad, Ascension 20 only",
+    "one replicate",
+    "simulator only; no original-game transfer claim",
+    "one player's data: Baalorlord",
+    "burning elites labelled only from green_key_taken_log; burning kind is sampled",
+    "potions assumed empty where tagged",
+    "not comparable with M10 results (different Standard observation/action view)"
+  ],
+  "recipe": "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json",
+  "retain_near_decisions": [],
+  "runner_timeout_seconds": 10800,
+  "schema": "spire-learn-baseline-plan-v1",
+  "segment": {
+    "max_environment_actions": 4096,
+    "max_updates": 8
+  },
+  "target_learned_decisions": 98304,
+  "template": "configs/neural/baseline-standard-1.2.5-distill-pilot-1e-4/template.toml",
+  "wall_seconds": {
+    "total": 2400,
+    "training": 1800
+  }
+}

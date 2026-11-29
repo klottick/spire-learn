@@ -1,0 +1,38 @@
+{
+  "schema": "spire-learn-gym-runtime-profile-v2",
+  "gym_revision": "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1",
+  "native_sha256": "6d0744bb2e570dc27d3dbad4672cf6a57ef41a421a3efb750e79792e1e49a77f",
+  "wheel_sha256": "1b5bccdb63745d0c2b82a5b6babc91397e9040b340d98b686ed11f1365728474",
+  "wheel_path": "artifacts/development/neural-combat/gym-1.2.6/inputs/spire_lab-1.2.6-cp312-cp312-manylinux_2_34_x86_64.whl",
+  "package_overlay": "artifacts/development/neural-combat/gym-1.2.6/site",
+  "dependency_venv": "artifacts/development/neural-combat/task-8/runtime-output/cuda-setup-20261028-a/install-work/venv-cuda",
+  "dependency_lock_sha256": "92022c4b8f68dd7c5bad091b558744ffb30c627292135b7ab18a179f2fd65b45",
+  "delivery_manifest_sha256": "82899b413cf3feb6754a54c219aed6ddb2655db25603b18cac925563e1917841",
+  "common_view_fingerprint": "4c73f7de04d7b2875f473f8034c1cbacf984ea2d52d0a9428289c30cf1dff463",
+  "run_observation_fingerprint": "28d92d89c437eea7fdc260240585bca466dee1fd74b9b3eb38513d2b34b0be64",
+  "qualification_report": null,
+  "qualification_scope": null,
+  "historical_controls": "Existing one-use campaign controls remain pinned to their original runtime. These templates and this profile grant no execution authority.",
+  "card_metadata_fingerprint": "effbb810d345e906f6e20b47bd972e35d72ef48141378d54bd28b54afac5f406",
+  "checkpoint_policy": "fresh weights required; no legacy vocabulary checkpoint evaluation, warm start or resume",
+  "qualification_process": null,
+  "qualification_tool_exit": null,
+  "standard_fingerprints": {
+    "combat": "5d8147e13ded030c7faa501a8202eb2588915c2e1330b30cac5b06afc9f9916e",
+    "run": "bf8e1d111bbf2171594231b99d8d6b701244249abfbb90a11e86c4b4a405f7ae",
+    "combat_compact": "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8",
+    "combat_compact_play": "fbfade07003bd64ad6071243ec3a52e23413c88c5758ca702a515945935439ae"
+  },
+  "build_identity": {
+    "dirty": false,
+    "extension": "spire-python",
+    "features": [
+      "spire-python/extension"
+    ],
+    "file_digest": "58ce24b6a4a8ddac3254f7a85d8b8ee78a008cc8ac57e945b9959ac8205a130a",
+    "profile": "release",
+    "revision": "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1",
+    "rust_version": "1.99.0",
+    "source_digest": "609269a548d4468230c5011faf19e4f5e0f4ce4ef652c73547f93070417ff23c"
+  }
+}

@@ -1,6 +1,6 @@
 # Spire Gym 1.0.0 and Standard adoption
 
-Updated **2026-11-26** (current release `v1.2.5`, build `731fca0`, a drop-in in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
+Updated **2026-11-29** (current release `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, both drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
 and supports the Gym 1.0.0 common, Standard combat and Standard Run contracts.
 The native extension revision is
 `1929e18b9f44372e020877bd62f2a5c9dee3e64e` (tag `v1.0.0` is `fc3c0118`,
@@ -8,6 +8,117 @@ documentation/data only). The release build identity is `release`, clean, with
 feature `spire-python/extension`, source digest
 `d4b3121226cfbb030b89731ed7ea3773f5c2b44988c9ec01c2355d53f2dfa9b2` and file
 digest `dce682976f221f5686d16beda7ced03f0221624da0a9b83e8b5969f7300f60ce`.
+
+## Drop-in v1.2.6 (2026-11-29)
+
+Learn's newest templates are `configs/neural/gym-1.2.6/`. They pin Gym release
+`v1.2.6`, revision `c5b79b9e60c41283760b7418ed26cc6b8edb2dd1`, as a second drop-in
+inside the rules epoch `gym-1.2.4`, on the v1.2.5 precedent below. The `v1.2.5` and
+`v1.2.4` contracts, profiles and templates stay byte-identical and valid, and
+in-flight or finished work on them still validates. Checkpoints, run-states tables,
+recipes and panels cross between all three releases.
+
+| Item | Value |
+| --- | --- |
+| Packet | `~/.local/share/spire-gym/evidence/builds/c5b79b9/packet/` (read-only; never the network) |
+| Wheel SHA-256 | `1b5bccdb63745d0c2b82a5b6babc91397e9040b340d98b686ed11f1365728474` |
+| `_native` SHA-256 | `6d0744bb2e570dc27d3dbad4672cf6a57ef41a421a3efb750e79792e1e49a77f` |
+| `delivery_manifest_sha256` (SHA-256 of `DELIVERY.md`) | `82899b413cf3feb6754a54c219aed6ddb2655db25603b18cac925563e1917841` |
+| `build_info()` | version `1.2.6`, `dirty=false`, `release`, feature `spire-python/extension`, Rust `1.99.0` |
+| `source_digest` / `file_digest` | `609269a548d4468230c5011faf19e4f5e0f4ce4ef652c73547f93070417ff23c` / `58ce24b6a4a8ddac3254f7a85d8b8ee78a008cc8ac57e945b9959ac8205a130a` |
+| Rules IDs | Unchanged: Standard `spire-gym-native-standard-rules-v9`; M10/Gym66 `spire-gym-native-m10-rules-v6`; M9 `spire-gym-native-m9-rules-v7` |
+| Fingerprints | All 14 descriptor fingerprints, replay digests and Heart pins unchanged (packet `delivery.json`: all match the `6a05ad3` build) |
+| Search and belief contracts | Unchanged: `spire-gym-public-search-v1`, `spire-gym-public-belief-v1` |
+| `rules_epoch` | `gym-1.2.4` (shared with `v1.2.4` and `v1.2.5`) |
+
+**Gym changes** (`docs/releases/v1.2.6.md` at the tag; PR #134, `spire-3zm`):
+1. A fix for Runic Dome stand-in moves. When an enemy dropped to 0 HP during its
+   own move, the public stand-in for that move was the species' first attack,
+   whatever its place in the move cycle (a Spire Spear killed in Skewer, a Spire
+   Shield killed in Smash). The redrawn worlds then held a history the game cannot
+   produce, and the next branch step that stopped at a selection faulted. The
+   stand-in is now the first attack the cycle allows. Only those roots get new
+   root digests or worlds; they faulted before. Gameplay and every other root are
+   unchanged.
+2. A new backstop root refusal, `HiddenWorldInvalid`, with the reason "a redrawn
+   hidden-move world is not a valid combat state". No supported content is known
+   to reach it.
+3. Redacted search core faults carry `fault_class`: `kind` from a closed
+   vocabulary (`CORE_FAULT_KINDS`) and a static `checkpoint` (or `None`). It is
+   an attribute of the scalar `RunFaultError` and a key of the `step_many` and
+   `playout_many` fault records. The message (`search core fault (redacted)`) and
+   the existing keys are unchanged.
+
+All three were checked against the packet and the wheel's `_native.pyi` and
+extension strings, and against the Gym source at `c5b79b9`.
+
+**Epoch decision.** As for v1.2.5: no rules ID, fingerprint or replay digest
+changes, so the release stays in `gym-1.2.4`. The one behavioural difference,
+the Runic Dome fix, changes search results only on roots that faulted before, so
+the determinism check below must reproduce v1.2.5's decisions exactly or report
+every differing root for review.
+
+**Learn changes.**
+- `GYM_V1_2_6_CONTRACT` is `GYM_V1_2_5_CONTRACT` with v1.2.6's revision, build
+  identity and smoke tests (`tiered_playouts` stays true). The registry, the
+  accepted runtime revisions and every epoch-based revision guard (the ones
+  added for v1.2.5) accept it with no further code change; resume stays strict.
+- `search_view.ROOT_REFUSAL_CLASSES` gains "a redrawn hidden-move world is not a
+  valid combat state" (25 classes; the other 24 are unchanged at v1.2.6, checked
+  against `belief.rs` at `c5b79b9`). The distillation labeller and the full-run
+  harness read that set, so they accept the new class and still abort on any
+  other unknown text.
+- `worker_faults.fault_class_text` appends ` [fault_class kind=K checkpoint=C]`
+  to a worker fault's message when the Gym error carries `fault_class`. On v1.2.5
+  the attribute is absent and the message is unchanged. The `step_many` and
+  `playout_many` fault details are formatted as dicts into the error text, so
+  their `fault_class` key already appears there.
+- Added the six `configs/neural/gym-1.2.6/` files: the v1.2.5 ones with the
+  revision and run output directories changed. The package overlay is the wheel
+  extracted unchanged; the dependency venv is v1.2.4's.
+- Tests: `tests/unit/test_neural_gym_1_2_6.py`; gated smoke
+  `test_standard_stream_smoke_gym_1_2_6` (a gym-1.2.4 table on v1.2.6); the
+  gated compact tests also run on v1.2.6.
+
+**Determinism check** (controller, runtime container, _pending_; learner
+`<LEARNER_SHA>`, profile `configs/neural/gym-1.2.6/runtime.json`). Same checks as
+v1.2.5, in `artifacts/development/neural-combat/gym-1.2.6/`. Each run goes through
+`scripts/neural/runtime_container.py`; `R` is the learner root, `A` is
+`$R/artifacts/development/neural-combat/gym-1.2.6` and `RC` is
+`python3.12 $R/scripts/neural/runtime_container.py --profile $R/configs/neural/gym-1.2.6/runtime.json --root $R --authority "<user authority>"`.
+
+```
+RC --entry search_teacher_entry.py --output $A/entry-smoke --cpus 2 --memory 4g --timeout 1800 -- \
+   --recipe $R/configs/neural/baalorlord-standard-gym-1.2.4/recipe.json --train-sample 4 --seed 2026112501 \
+   --teacher current --teachers $R/configs/neural/search-teacher-gym-1.2.4/teachers.json --output $A/entry-smoke --workers 1 --parallel 1
+RC --entry capture_gym_descriptors.py --output $A/descriptors --cpus 2 --memory 4g -- \
+   $A/descriptors --revision c5b79b9e60c41283760b7418ed26cc6b8edb2dd1 --compact
+RC --entry qualify_gym_v1.py --output $A/qualification --cpus 2 --memory 4g -- \
+   --output $A/qualification --profile-dir $R/configs/neural/gym-1.2.6
+RC --entry standard_names_probe.py --output $A/card-metadata --cpus 2 --memory 4g -- \
+   $R/configs/neural/standard/name-aliases.json
+RC --entry search_teacher_entry.py --output $A/cost-current --cpus 12 --memory 16g --timeout 14400 -- \
+   --recipe $R/configs/neural/baalorlord-standard-gym-1.2.4/recipe.json --train-sample 200 --seed 2026112501 \
+   --teacher current --teachers $R/configs/neural/search-teacher-gym-1.2.4/teachers.json --output $A/cost-current --workers 1 --parallel 12
+```
+
+The comparison is every shared key of every decision row except `cpu_seconds`, and
+`case_id`, `outcome`, `censor_reason`, `steps` and `hp_after_cleanup` of every fight row.
+- **Entry smoke** (`--train-sample 4`): _pending_. Provenance should record the live
+  `gym_revision` `c5b79b9…`, `source_digest` `609269a5…`, `rules_epoch` `gym-1.2.4`
+  and the unchanged recipe SHA-256 `5d53d065…`.
+- **Descriptors:** _pending_ (ten captures, compared byte for byte with v1.2.4's and v1.2.5's).
+- **Qualification:** _pending_ (one reset per mode).
+- **Card metadata:** _pending_ (fingerprint `effbb810…`, 0 alias rejections).
+- **v1 `current` on `--train-sample 200`, seed 2026112501,** compared with
+  `gym-1.2.4/t3/cost-current` and `gym-1.2.5/cost-current`: _pending_. Decision rows
+  (5,217 on v1.2.5) and fight rows (200): <N> and <N> equal / <N> differing. Any
+  differing root is listed with its refusal or fault class; a root that changed
+  must be one of the Runic Dome roots the Gym describes.
+- **Panels:** _pending_ (optional: `current` on both panels against the v1.2.5 run).
+- **Gated native tests** on v1.2.6: _pending_.
+- **Teacher cost unit:** _pending_ (`cpu_seconds_per_searched_decision` <X>, against
+  0.2815 on v1.2.4 and 0.2836 on v1.2.5). The tree budgets are verified only if it moves outside plus or minus 15%.
 
 ## Drop-in v1.2.5 (2026-11-26)
 

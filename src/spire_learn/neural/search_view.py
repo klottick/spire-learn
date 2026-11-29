@@ -150,7 +150,7 @@ def _native_contract():
     return contract_for_revision(_native.build_info().get('revision'))
 
 
-# Every root refusal class ``refusal_class`` can return for a Gym v1.2.5 (rules epoch gym-1.2.4)
+# Every root refusal class ``refusal_class`` can return for a Gym v1.2.5 or v1.2.6 (rules epoch gym-1.2.4)
 # ``UnsupportedBoundary`` at a public search root: the reasons of spire-core ``combat::belief::Unsupported``
 # (``reason()``) and its ``DisallowedContinuation`` labels, all under 80 characters. A ``state: `` class or
 # any other text is outside this set.
@@ -160,6 +160,8 @@ ROOT_REFUSAL_CLASSES = frozenset({
     'the combat is not at a published decision', 'hidden intents are not modelled', 'a card read a hidden intent',
     'an executed enemy move was not identifiable', 'a hidden pre-rolled value was shown by damage',
     'draw knowledge exceeds the exact model', 'a pre-rolled value has no consistent set',
+    # Added in Gym v1.2.6 (belief.rs ``HiddenWorldInvalid``, a backstop)
+    'a redrawn hidden-move world is not a valid combat state',
     # Unsupported::DisallowedContinuation labels
     'a nested card play holds an enemy target', 'enemy spawn or replacement in progress',
     'a rolled enemy branch awaits its move', 'a queued repeat holds a randomly chosen target',

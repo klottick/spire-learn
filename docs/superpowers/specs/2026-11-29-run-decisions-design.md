@@ -6,7 +6,7 @@ Status: draft for user approval (brainstormed 2026-11-29). Approach chosen by th
 
 The user's goal is to win Slay the Spire at Ascension 20 from Neow to the Heart with Ironclad, Silent, Defect and Watcher, on Spire Gym Standard rules. For this project, a win is a Heart kill, which needs all three keys. Ironclad comes first.
 
-Combat is no longer the binding limit. The distilled S1 combat student plays fights about as well as the `current-v2` search teacher (`docs/neural-distillation-gym-1.2.4.md`). Yet every player dies in Act 1 on the 64-run panel, at about 12 floors, because the hand-written `noncombat-heuristic-v1` builds weak decks and takes poor paths (`docs/neural-full-run-panel.md`).
+Combat is no longer the binding limit. The distilled S1 combat student plays fights about as well as the `current-v2` search teacher (`docs/neural-distillation-gym-1.2.4.md`). Yet almost every run on the 64-run panel ends in Act 1 (S1 and the teacher reach about 12 floors), because the hand-written `noncombat-heuristic-v1` builds weak decks and takes poor paths (`docs/neural-full-run-panel.md`).
 
 This project replaces that heuristic with learned decisions for card rewards, rest sites, boss relics, events, Neow, shops, paths and keys. The user wants this for two reasons:
 - less hand-tuning;
@@ -175,7 +175,7 @@ Inputs the logs never provide are not used by imitation-trained heads. These are
 ### Stage 1: imitation and keys
 
 - **Harness first.** The harness has never driven key actions or Act 4: today it ends at `act3_no_keys`. Stage 1 begins with a smoke run through the Heart, using `current-v2` and smoke seeds. It checks that each key (Recall, the Sapphire chest choice, the burning elite) is a distinct legal action the player can take, and that the Act 4 route and the Heart fight run without faults.
-- **Combat coverage.** S1's train-split fights include Act 4, the Heart route (`docs/neural-standard-baseline-gym-1.2.4.md`), so S1 can fight there. Heart wins still depend heavily on combat, so R2 is ranked on floors first.
+- **Combat coverage.** The combat panels include Act 4 cases, and S1 was trained on the same train-split stream. But its Act 4 strength has never been reported on its own, and PPO, the earlier learner, was weakest there (`docs/neural-standard-baseline-gym-1.2.4.md`, by-act table). The smoke run and the R2 report therefore give S1's Act 4 and Heart results separately. Heart wins depend heavily on combat, so R2 is ranked on floors first.
 
 - Train the scorer on the strong decision types: card reward, boss relic, rest site and mapped events. Use cross-entropy over the offered options, select on selection-split negative log-likelihood and top-1 agreement, and do not touch the final split.
 - **Paths:** `path-rules-v1`, written from the heuristics the user will supply and pre-registered before any panel run. It includes the emerald key (the burning elite). Stage 0 does not depend on these rules; R2 does.
@@ -192,7 +192,7 @@ Inputs the logs never provide are not used by imitation-trained heads. These are
     - the heuristic with only the imitated card-reward head swapped in;
     - the stage-1 player with keys off.
     Taking keys may cost early floors, for example on the emerald elite, and these arms make that visible.
-  - Power: with 256 pairs and about a third tied (as in R1), the test detects a directional share of about 60%.
+  - Power: with 256 pairs and about a third tied (as in R1), about 171 pairs are decisive. A pass needs 99 of them (57.9%) to go one way. Power is about 74% at a true 60% share and 88% at 62%.
   - Also reported: act-boss clears, keys collected, HP entering each boss, fallbacks and caps.
 
 ### `path-rules-v1` (from the user's heuristics, 2026-11-29)
@@ -205,6 +205,7 @@ The user's heuristics, as given:
 - **The hard pool is a big step up.** In Act 1, keep hard-pool fights to a minimum until after the first fire.
 
 How the rules use them (my design; the constants are pre-registered before any panel run):
+- **Map inputs are public only.** Path search and every map-reading head use an allow-list of `map_nodes` columns: floor, x, y, kind, burning, visited and revealed. `resolved_room` is used only for nodes already visited, so it never reveals a `?` room ahead. A test checks that changing a non-allowed or unvisited `resolved_room` value changes no score. The reachable-subtree summary in the option encoder is built from the same allow-list.
 - **Path search.**
   - At each map choice, list every path from the current node to the act boss on the visible public map; act maps are small.
   - Score each path and take the first step of the best one. Ties go to the lowest legal index.
@@ -212,8 +213,9 @@ How the rules use them (my design; the constants are pre-registered before any p
   - Before scoring, build Standard combat catalog entries from the current public state: deck, relics, counters, potions and HP. Each entry uses one elite encounter from the current act's elite set, which is game knowledge, not the hidden next elite.
   - Play each entry a few times with the run's combat player, on research seeds.
   - The result is the expected HP loss and the death rate. "Poor at elites" means the death rate or expected loss is above a pre-registered threshold.
-  - For the emerald key, the same probe runs with the burning buffs, and its threshold is stricter.
-  - The probe only simulates publicly possible fights with their own seeds, so it reads no hidden state. Its cost is recorded per decision.
+  - For the emerald key, the same probe runs with each of the Gym's four burning types (`strength`, `max_hp`, `metallicize`, `regeneration`) and averages over them, with a stricter threshold.
+  - The probe only simulates publicly possible fights with their own seeds, so it reads no hidden state.
+  - Cost: its CPU is part of each run's CPU. It is not in the 20–40 CPU-second estimate above, so stage 1 measures it. Probe size (fights per elite) is a pre-registered constant, and results are cached per (deck, relics, HP bucket, act) within a run. The stage-2 budget is set from the measured total.
 - **Path score:**
   - **Elite–fire combos:** credit an elite only when the deck is ready and a usable fire follows it before the next elite or the boss.
   - **Fire value** is the sum of its usable actions: resting unless Coffee Dripper, smithing unless Fusion Hammer. A fire with neither (both relics) is worth little.

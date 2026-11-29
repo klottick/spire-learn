@@ -171,9 +171,10 @@ the dataset of 1.53 million `current-v2` labels, the distilled students, PPO
 started from distilled weights and gates G2–G4. The S1 students win 233 and 225
 of 256 selection-panel cases against the teacher's 233 and PPO's 179 and 166.
 G2 and G4 pass and G3 fails (S2 Medium does not beat S1), though PPO fine-tuning
-lowers the distilled student. The transformer stage was cut down by ruling (no
-S3, one size), and the data curve and part of the decline diagnostic are still
-pending.
+lowers the distilled student. The transformer stage was cut down by ruling: S3 and
+the full transformer grid were not run, and S2 was tried at one size. The data
+curve (one seed) shows a small, diminishing gain from more labels, and the PPO
+decline diagnostic is inconclusive by its pre-registered reading.
 
 The separately approved fresh-weight campaign on this release has now completed
 its development comparisons. Across 438,272 learned decisions, the final mixed

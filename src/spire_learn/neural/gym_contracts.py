@@ -275,12 +275,33 @@ GYM_V1_2_5_CONTRACT = replace(
     ),
     tiered_playouts=True,
 )
+# A drop-in on v1.2.5: the same rules IDs, descriptor fingerprints, replay digests and rules epoch. It fixes
+# Runic Dome stand-in moves after an enemy dies during its own move (only those roots get new digests; they
+# faulted before), adds the ``HiddenWorldInvalid`` root refusal and ``fault_class`` on redacted search core
+# faults. Checkpoints, tables and recipes cross between v1.2.4, v1.2.5 and v1.2.6.
+GYM_V1_2_6_CONTRACT = replace(
+    GYM_V1_2_5_CONTRACT,
+    source_revision="c5b79b9e60c41283760b7418ed26cc6b8edb2dd1",
+    runtime_revisions=("c5b79b9e60c41283760b7418ed26cc6b8edb2dd1",),
+    build=BuildIdentity(
+        "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1",
+        "609269a548d4468230c5011faf19e4f5e0f4ce4ef652c73547f93070417ff23c",
+        "58ce24b6a4a8ddac3254f7a85d8b8ee78a008cc8ac57e945b9959ac8205a130a",
+        "release",
+        ("spire-python/extension",),
+    ),
+    standard_stream_smoke_tests=(
+        "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_6",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+    ),
+)
 CONTRACTS_BY_REVISION: dict[str, GymContract] = {
     revision: contract
     for contract in (
         LEGACY_CONTRACT, CURRENT_CONTRACT, GYM_V1_CONTRACT, GYM_8726D467_CONTRACT,
         GYM_V1_1_0_CONTRACT, GYM_V1_1_1_CONTRACT, GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT,
-        GYM_V1_2_5_CONTRACT,
+        GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT,
     )
     for revision in contract.runtime_revisions
 }

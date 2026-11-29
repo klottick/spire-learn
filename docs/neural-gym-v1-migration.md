@@ -81,7 +81,8 @@ every differing root for review.
   gated compact tests also run on v1.2.6.
 
 **Determinism check** (controller, runtime container, 2026-11-29; learner
-`0dfd5af`, clean, in an isolated worktree root, profile `configs/neural/gym-1.2.6/runtime.json`). Same checks as
+`0dfd5af`, clean, in an isolated worktree root). Passed. Every run exited 0 with
+`learner_changed` false (worktree root, profile `configs/neural/gym-1.2.6/runtime.json`). Same checks as
 v1.2.5, in `artifacts/development/neural-combat/gym-1.2.6/`. Each run goes through
 `scripts/neural/runtime_container.py`; `R` is the learner root, `A` is
 `$R/artifacts/development/neural-combat/gym-1.2.6` and `RC` is
@@ -104,24 +105,27 @@ RC --entry search_teacher_entry.py --output $A/cost-current --cpus 12 --memory 1
 
 The comparison is every shared key of every decision row except `cpu_seconds`, and
 `case_id`, `outcome`, `censor_reason`, `steps` and `hp_after_cleanup` of every fight row.
-- **Entry smoke** (`--train-sample 4`): passed, 2 victories and 2 deaths. Provenance records the live
+- **Entry smoke** (`--train-sample 4`). Passed, 2 victories and 2 deaths. Provenance records the live
   `gym_revision` `c5b79b9…`, `source_digest` `609269a5…`, `rules_epoch` `gym-1.2.4`
   and the unchanged recipe SHA-256 `5d53d065…`.
-- **Descriptors:** all ten captures are byte-identical to v1.2.5's.
-- **Qualification:** passed (one reset per mode).
-- **Card metadata:** fingerprint `effbb810…`, 0 alias rejections.
+- **Descriptors.** All ten captures are byte-identical to v1.2.5's.
+- **Qualification.** Passed (one reset per mode).
+- **Card metadata.** Fingerprint `effbb810…`, 0 alias rejections.
 - **v1 `current` on `--train-sample 200`, seed 2026112501,** compared with
-  `gym-1.2.4/t3/cost-current` and `gym-1.2.5/cost-current`: **identical** to both. Every decision
-  row and all 200 fight rows match, with 174 victories and 26 deaths, and 36 branch refusals on each side.
-- **Panels:** `current-v2` (the labelling teacher) on the selection and boss panels, seed 20261117, compared
-  with `runs/gym-1.2.5/value-v2/current-v2-{selection,boss}`: **identical** on both. Selection has 233 victories,
-  22 deaths and 1 censored, with 11 branch refusals; boss has 180 victories, 74 deaths and 2 escaped, with 223 branch refusals. No sampled root
-  was one of the Runic Dome roots the fix changes, so the fix is not exercised here. The roots it changes faulted on v1.2.5.
-- **Gated native tests** on v1.2.6: `--search-value-native` passed (1 test, OK).
-- **Teacher cost unit:** `cpu_seconds_per_searched_decision` was 0.2916, against 0.2815 on v1.2.4 (+3.6%) and
+  `gym-1.2.4/t3/cost-current` and `gym-1.2.5/cost-current`. **Identical** to both:
+  - all 5,217 decision rows and all 200 fight rows match;
+  - 174 victories and 26 deaths, with 36 branch refusals on each side.
+- **Panels.** `current-v2` (the labelling teacher) on the selection and boss panels, seed 20261117, compared
+  with `runs/gym-1.2.5/value-v2/current-v2-{selection,boss}`. **Identical** on both:
+  - selection: 6,625 decision rows; 233 victories, 22 deaths and 1 censored; 11 branch refusals;
+  - boss: 8,167 decision rows; 180 victories, 74 deaths and 2 escaped; 223 branch refusals.
+  Every row equals v1.2.5's, so no sampled root was one the fix changes. Those roots faulted on v1.2.5,
+  so the fix itself is not exercised here.
+- **Gated native tests** on v1.2.6. `--search-value-native` passed (1 test, OK).
+- **Teacher cost unit.** `cpu_seconds_per_searched_decision` was 0.2916, against 0.2815 on v1.2.4 (+3.6%) and
   0.2836 on v1.2.5. That is inside plus or minus 15%, so the tree budgets were not re-verified and `teachers.json` is unchanged.
   Panel cost for `current-v2` is 0.841 against 0.848 on selection and 0.478 against 0.470 on boss.
-- **Verdict:** v1.2.6 joins epoch `gym-1.2.4` as a drop-in. The distillation dataset (`dataset-v1`) stays as labelled on
+- **Verdict.** v1.2.6 joins epoch `gym-1.2.4` as a drop-in. The distillation dataset (`dataset-v1`) stays as labelled on
   v1.2.5. Chunk 1168, excluded after the `spire-3zm` fault, stays out of it by the user's 2026-11-29 ruling.
 
 ## Drop-in v1.2.5 (2026-11-26)

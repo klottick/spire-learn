@@ -246,12 +246,24 @@ class RunGatesTest(GateTestCase):
 
 class PairGateTest(GateTestCase):
     def pair_arm(self, name, floors=lambda i: 20, **over):
-        options = {"noncombat": FULL, "seed": 2026120101, **over}
+        options = {"noncombat": FULL, "seed": 2026120101, "turn_cap": 500, "fight_cap": 10000,
+                   "run_cap": 100000, "rules_epoch": "epoch", "config_sha256": "config", **over}
         return write_arm(self.root, name, floors, **options)
 
     def run_pair(self, a, b, name="pair"):
         out = self.root / f"{name}.json"
         return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out))
+
+    def test_pair_refuses_missing_identity_key(self):
+        a, b = self.pair_arm("a"), self.pair_arm("b")
+        for directory in a + b:
+            path = Path(directory) / "summary.json"
+            data = json.loads(path.read_text())
+            del data["provenance"]["rules_epoch"]
+            path.write_text(json.dumps(data))
+        for name, arm in (("a", a), ("b", b)):
+            with self.subTest(arm=name), self.assertRaisesRegex(rg.GateInputError, "rules_epoch"):
+                rg.load_arm(arm, name, pair=True)
 
     def test_pair_records_stage1_provenance_and_accepts_identical_arms(self):
         stage1 = {"policy_summary_sha256": "policy", "path_rules_sha256": "paths",

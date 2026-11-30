@@ -116,6 +116,10 @@ def _identity(summary: dict, *, pair: bool = False) -> dict:
     panel = p.get("panel") or {}
     learner = p.get("learner") or {}
     gym_build = p.get("gym_build") or {}
+    try:
+        pair_identity = {key: p[key] for key in PAIR_IDENTITY_FIELDS} if pair else {}
+    except KeyError as exc:
+        raise GateInputError(f"missing pair identity key {exc.args[0]}") from exc
     return {"panel_identity": panel.get("identity"), "panel_name": panel.get("name"),
             "character": p.get("character"), "combat_player": p.get("combat_player"),
             "checkpoint": p.get("checkpoint"),
@@ -124,7 +128,7 @@ def _identity(summary: dict, *, pair: bool = False) -> dict:
             "partition": p.get("partition"),
             "learner_revision": learner.get("revision"), "learner_dirty": learner.get("dirty"),
             "gym_build_dirty": gym_build.get("dirty"),
-            **({field: p.get(field) for field in PAIR_IDENTITY_FIELDS} if pair else {})}
+            **pair_identity}
 
 
 def _check_clean(identity: dict, name: str, chunk: str) -> None:

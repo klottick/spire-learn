@@ -76,10 +76,10 @@ class DerivationTest(unittest.TestCase):
                 self.assertIn(name, sb.BOSS_POOLS[act])
                 self.assertIn(name, ENCOUNTERS)
 
-    def test_verified_boss_is_the_only_boss_entry_point(self):
+    def test_public_boss_entry_points(self):
         self.assertFalse(hasattr(sb, "boss_from_seed"))
         public = {name for name in dir(sb) if "boss" in name and not name.startswith("_") and callable(getattr(sb, name))}
-        self.assertEqual(public, {"derived_bosses", "verified_boss"})  # derived_bosses: names, bare seed
+        self.assertEqual(public, {"derived_bosses", "verified_boss", "boss_status"})  # derived_bosses: names, bare seed
 
     def test_roll_past_the_weights_raises(self):
         class Draw:
@@ -138,6 +138,12 @@ class VerificationTest(unittest.TestCase):
         fights[20] = ("M", second.hallway[0])  # the second act 2 hallway fight is a different draw
         self.assertFalse(sb.verify_run(_run(1, str(seed), fights=fights), "ironclad"))
 
+    def test_verified_boss_abstains_on_derivation_error(self):
+        run = _run(1, "31337")
+        with mock.patch.object(sb, "derivation", side_effect=sb.SeedDerivationError("unsupported draw")):
+            self.assertIsNone(sb.verified_boss(run, 1))
+            self.assertEqual(sb.boss_status(run, 1), "abstained")
+
     def test_verified_boss_none_when_unverified_or_disabled(self):
         seed = 31337
         verified = _run(1, str(seed), fights=_act1_fights(seed))
@@ -147,6 +153,8 @@ class VerificationTest(unittest.TestCase):
             for act in (1, 2, 3):
                 self.assertEqual(sb.verified_boss(verified, act), ENCOUNTERS[names[act - 1]])
                 self.assertIsNone(sb.verified_boss(unverified, act))
+                self.assertEqual(sb.boss_status(verified, act), "verified")
+                self.assertEqual(sb.boss_status(unverified, act), "unverified")
             self.assertIsNone(sb.verified_boss(verified, 4))
             with self.assertRaises(ValueError):  # as the record builder does for an unknown character
                 sb.verified_boss(dict(verified, character_chosen="NECROMANCER"), 1)

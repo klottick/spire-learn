@@ -78,6 +78,7 @@ class EncodeTests(unittest.TestCase):
         self.assertAlmostEqual(plain[7], 120 / 500)
         self.assertEqual(plain[8:11], [0.0, 1.0, 0.0])
         self.assertEqual(plain[11:13], [0.0, 0.0])  # no Neow's Lament counter known
+        self.assertAlmostEqual(plain[13], len(state().deck) / 40)  # deck size
         counted = encode(vocab, state(counters=(("neows_lament", 2), ("other_relic", 9))), [], "event")["scalars"]
         self.assertAlmostEqual(counted[11], 2 / 3)
         self.assertEqual(counted[12], 1.0)

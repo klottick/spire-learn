@@ -195,6 +195,35 @@ class RunPolicyTests(unittest.TestCase):
             path.write_text(original)
             load_run_policy(output)
 
+    def test_load_refuses_retired_architecture(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = train_fixture(Path(directory))
+            self.assertEqual(summary["architecture"], "run-policy-arch-v2")
+            path = output / "summary.json"
+            original = path.read_text()
+            data = json.loads(original)
+            data.update(schema="spire-learn-run-policy-summary-v1")
+            data.pop("architecture")
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(RunPolicyError, "retired"):
+                load_run_policy(output)
+            path.write_text(original)
+            # An old checkpoint whose hash is recorded in a (re-written) v2 summary is still refused.
+            checkpoint = output / "checkpoint-best.pt"
+            payload = self.torch.load(checkpoint, map_location="cpu", weights_only=True)
+            payload.update(schema="spire-learn-run-policy-checkpoint-v1")
+            payload.pop("architecture")
+            self.torch.save(payload, checkpoint)
+            from spire_learn.neural.run_policy import sha256_file
+
+            data = json.loads(original)
+            data["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(RunPolicyError, "retired"):
+                load_run_policy(output)
+
     def test_non_finite_selection_nll_names_the_epoch(self):
         from unittest import mock
 

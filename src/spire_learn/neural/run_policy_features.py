@@ -25,7 +25,8 @@ ACTS = 4
 EXTRA_WIDTH = 3          # the log's widest extra tuple has 2 entries
 EXTRA_FEATURES = 2 * EXTRA_WIDTH
 UPGRADE_BUCKETS = 6
-SCALAR_WIDTH = ACTS + 4 + 3 + 2
+DECK_SCALE = 40
+SCALAR_WIDTH = ACTS + 4 + 3 + 2 + 1  # act, floor/hp/max_hp/gold, keys, Neow's Lament (2), deck size
 VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v1"
 SPLITS = ("train", "selection", "final")
 COUNTER = "neows_lament"
@@ -83,7 +84,8 @@ def _scalars(state: RunStateRecord) -> list[float]:
     known = COUNTER in counters
     lament = max(0, counters[COUNTER]) / 3 if known else 0.0  # -2 means spent
     return [*act, state.floor / FLOOR_SCALE, state.hp / max(state.max_hp, 1), state.max_hp / 100,
-            state.gold / 500, *(1.0 if key else 0.0 for key in state.keys), lament, 1.0 if known else 0.0]
+            state.gold / 500, *(1.0 if key else 0.0 for key in state.keys), lament, 1.0 if known else 0.0,
+            len(state.deck) / DECK_SCALE]
 
 
 def _extra(option: Option) -> list[float]:

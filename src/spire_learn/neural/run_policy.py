@@ -23,8 +23,11 @@ from spire_learn.neural.run_policy_features import (
 from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v1"
-CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v1"
+SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v2"
+CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v2"
+# v2: per-part LayerNorms, mean-pooled deck, scalars through their own Linear (v1 squashed scalars under one norm).
+ARCHITECTURE = "run-policy-arch-v2"
+_RETIRED_SCHEMAS = {"spire-learn-run-policy-summary-v1", "spire-learn-run-policy-checkpoint-v1"}
 SUMMARY, VOCAB, CONFIG, CHECKPOINT = "summary.json", "vocab.json", "config.toml", "checkpoint-best.pt"
 
 
@@ -98,8 +101,9 @@ def _module_class():
             self.kinds = nn.Embedding(vocab_sizes["kinds"], embed, padding_idx=1)
             self.types = nn.Embedding(vocab_sizes["types"], embed)
             self.extras = nn.Linear(EXTRA_FEATURES, embed)
-            state_width = 3 * embed + SCALAR_WIDTH
-            self.state_norm = nn.LayerNorm(state_width)
+            state_width = 4 * embed
+            self.deck_norm, self.relic_norm, self.potion_norm = (nn.LayerNorm(embed) for _ in range(3))
+            self.scalar_proj = nn.Sequential(nn.Linear(SCALAR_WIDTH, embed), nn.ReLU())
             blocks: list[nn.Module] = []
             width = state_width + 2 * embed
             for _ in range(layers):
@@ -116,10 +120,10 @@ def _module_class():
             return total / mask.sum(dim=1, keepdim=True).clamp(min=1.0) if mean else total
 
         def encode_state(self, batch):
-            deck = self._pool(batch["deck_ids"], batch["deck_mask"], batch["deck_up"], mean=False)
-            relics = self._pool(batch["relic_ids"], batch["relic_mask"], mean=True)
-            potions = self._pool(batch["potion_ids"], batch["potion_mask"], mean=True)
-            return self.state_norm(torch.cat([deck, relics, potions, batch["scalars"]], dim=-1))
+            deck = self.deck_norm(self._pool(batch["deck_ids"], batch["deck_mask"], batch["deck_up"], mean=True))
+            relics = self.relic_norm(self._pool(batch["relic_ids"], batch["relic_mask"], mean=True))
+            potions = self.potion_norm(self._pool(batch["potion_ids"], batch["potion_mask"], mean=True))
+            return torch.cat([deck, relics, potions, self.scalar_proj(batch["scalars"])], dim=-1)
 
         def forward(self, batch):
             """(option logits [B, max_options] with padded options at -inf, value [B, 2] = floors/57, P(win))."""
@@ -236,10 +240,10 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
     (output / VOCAB).write_text(json.dumps(vocab.to_json(), sort_keys=True, separators=(",", ":")) + "\n",
                                 encoding="utf-8")
     shutil.copyfile(config_path, output / CONFIG)
-    torch.save({"schema": CHECKPOINT_SCHEMA, "vocab_sizes": vocab.sizes, "settings": model.settings,
+    torch.save({"schema": CHECKPOINT_SCHEMA, "architecture": ARCHITECTURE, "vocab_sizes": vocab.sizes, "settings": model.settings,
                 "state_dict": best_state}, output / CHECKPOINT)
     summary = {
-        "schema": SUMMARY_SCHEMA, "status": "complete", "seed": config.seed,
+        "schema": SUMMARY_SCHEMA, "architecture": ARCHITECTURE, "status": "complete", "seed": config.seed,
         "rows": {"train": len(train), "selection": len(selection), "final": "never read"},
         "epochs_run": len(history), "history": history,
         "chosen": {"checkpoint": CHECKPOINT, "epoch": best["epoch"], "selection_nll": best["nll"]},
@@ -279,7 +283,11 @@ def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
 
     directory = Path(directory)
     summary = json.loads((directory / SUMMARY).read_text(encoding="utf-8"))
-    if summary.get("schema") != SUMMARY_SCHEMA or summary.get("status") != "complete":
+    if summary.get("schema") in _RETIRED_SCHEMAS or (
+            "architecture" in summary and summary["architecture"] != ARCHITECTURE):
+        raise RunPolicyError(f"summary.json is from a retired run-policy architecture ({summary.get('schema')}); "
+                             f"this code needs {ARCHITECTURE}: retrain")
+    if summary.get("schema") != SUMMARY_SCHEMA or summary.get("architecture") != ARCHITECTURE or summary.get("status") != "complete":
         raise RunPolicyError("summary.json is not a complete run-policy summary")
     hashes, chosen = summary.get("hashes"), summary.get("chosen")
     if not isinstance(hashes, dict) or not isinstance(chosen, dict):
@@ -298,6 +306,8 @@ def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
     torch.set_num_threads(1)
     vocab = FeatureVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
     payload = torch.load(directory / name, map_location="cpu", weights_only=True)
+    if payload.get("schema") in _RETIRED_SCHEMAS or payload.get("architecture") != ARCHITECTURE:
+        raise RunPolicyError(f"checkpoint is from a retired run-policy architecture; this code needs {ARCHITECTURE}: retrain")
     if payload.get("schema") != CHECKPOINT_SCHEMA or payload["vocab_sizes"] != vocab.sizes:
         raise RunPolicyError("checkpoint schema or vocabulary sizes disagree")
     model = RunPolicy(payload["vocab_sizes"], **payload["settings"])

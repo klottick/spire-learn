@@ -399,6 +399,20 @@ v2 is better.
 The adopted seed was chosen on the selection panel, so it is a model-selection result. `final-512` was not
 played. No arm reached an Act 3 clear, Act 4 or the Heart.
 
+#### Adopted stage-1 baseline
+
+- Directory `artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train`
+- Training seed 20261201
+- Learner revision `b28fad586a949226d2bd51fbc9c8ace6044a0aac`
+- `summary.json` SHA-256 `3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede`
+- `checkpoint-best.pt` SHA-256 `38f5694f0a175ad3cdfc0c1b1f83f5bf1f2bfeb93de49398e2ef990684117f7b`
+- `config.toml` SHA-256 `bbf2d7beffd27b1b0829ac0c78660eb378777ff2d19ed885f36c95a2cc214192`
+- `vocab.json` SHA-256 `26e81b1d448972724560f6f9a4d40163a7900b30947e39e417e026d93cdc073c`
+- Dataset SHA-256 `50a4515bb04b9b9088bb50686725fb0a60e1d02771f5f5e1b62f7c0942fb516f`
+
+`policy-ironclad-v2/train` (seed 20261129) is the arm that failed R3 and was not adopted.
+Pin the adopted baseline by its `summary.json` SHA-256 so the identity survives directory changes.
+
 ### Qualifications
 
 - Simulator results only, with the RNG-001 and TIME-001 qualifications above; project seeds are not original-game

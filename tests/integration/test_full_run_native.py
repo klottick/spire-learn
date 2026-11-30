@@ -20,6 +20,7 @@ numpy, torch and the Gym are imported lazily, never at discovery.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -308,7 +309,8 @@ class SmokeTests(unittest.TestCase):
 
 
 S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"
-POLICY = "artifacts/development/neural-combat/run-decisions/policy-ironclad-v2/train"
+POLICY = "artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train"
+POLICY_SUMMARY_SHA256 = "3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede"
 ALIASES = ROOT / "configs/neural/standard/name-aliases.json"
 EVENT_MAP = ROOT / "configs/neural/run-decisions/event-map.json"
 STAGE1_RUNS = 8
@@ -320,7 +322,24 @@ def _require_inputs(case, *relative):
     """Inside the container a missing S1 or policy input is a failure, never a skip (Ruling 15)."""
     for path in relative:
         case.assertTrue((ROOT / path).is_dir(), f"missing native input {path} under {ROOT} (Ruling 15: not a skip)")
-        case.assertTrue((ROOT / path / "summary.json").is_file(), f"{path} has no summary.json")
+        summary = ROOT / path / "summary.json"
+        case.assertTrue(summary.is_file(), f"{path} has no summary.json")
+        if path == POLICY:
+            case.assertEqual(hashlib.sha256(summary.read_bytes()).hexdigest(), POLICY_SUMMARY_SHA256,
+                             f"{summary} has a different SHA-256 from the adopted stage-1 baseline")
+
+
+class NativeInputTests(unittest.TestCase):
+    def test_adopted_policy_summary_is_pinned(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sys.modules[__name__], "ROOT", Path(directory)):
+            policy = Path(directory) / POLICY
+            policy.mkdir(parents=True)
+            (policy / "summary.json").write_bytes(b"summary")
+            with patch.object(sys.modules[__name__], "POLICY_SUMMARY_SHA256", hashlib.sha256(b"summary").hexdigest()):
+                _require_inputs(self, POLICY)
+                (policy / "summary.json").write_bytes(b"changed")
+                with self.assertRaisesRegex(AssertionError, "SHA-256"):
+                    _require_inputs(self, POLICY)
 
 
 def _read_jsonl(path):

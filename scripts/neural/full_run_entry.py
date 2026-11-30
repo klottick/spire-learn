@@ -60,6 +60,7 @@ from pathlib import Path
 import platform
 import random
 import sys
+from typing import Protocol
 from time import perf_counter, process_time
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -71,7 +72,7 @@ from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F401
-from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, NoncombatHeuristic, RoomFlags
+from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural.scenario_support import content_sha256
 
 # Pinned plan constants.
@@ -209,16 +210,27 @@ def parse_noncombat_player(text: str) -> NoncombatSpec:
         raise argparse.ArgumentTypeError("stage1:<dir> needs an absolute policy directory")
     values = {"arm": "full", "keys": "on"}
     allowed = {"arm": ("full", "card-only"), "keys": ("on", "off")}
+    seen: set[str] = set()
     for option in options:
         name, eq, value = option.partition("=")
         if not eq or name not in allowed or value not in allowed[name]:
             raise argparse.ArgumentTypeError(f"bad stage1 option {option!r}: arm=full|card-only, keys=on|off")
+        if name in seen:
+            raise argparse.ArgumentTypeError(f"repeated stage1 option {name!r}")
+        seen.add(name)
         values[name] = value
     return NoncombatSpec("stage1", directory, values["arm"], values["keys"] == "on")
 
 
-class NoncombatPlayer:
-    """Protocol: ``choose(observation, legal, flags) -> Choice``; ``NoncombatHeuristic`` already fits it."""
+class NoncombatPlayer(Protocol):
+    """``NoncombatHeuristic`` already fits this; Task 9's stage-1 player implements it too."""
+
+    def choose(self, observation, legal, flags) -> Choice: ...
+
+
+def victory_terminals(panel: str) -> list[str]:
+    """The terminals that count as ``victory``: the legacy pair on r1-64, only the Heart elsewhere."""
+    return list(VICTORY_TERMINALS) if panel == LEGACY_PANEL else ["heart_victory"]
 
 
 def noncombat_player(context, heuristic):
@@ -735,7 +747,7 @@ def run_chunk(args, output: Path) -> dict:
         "character": character, "ascension": ASCENSION, "creation": "experienced", "neow": "full",
         "capacity_preset": compact["semantics"]["capacity_preset"], "compact_fingerprint": compact["fingerprint"],
         "combat_view_fingerprint": live.standard_combat_fingerprint,
-        "victory_terminals": list(VICTORY_TERMINALS), "gpu_seconds": 0, "parallel": args.parallel,
+        "victory_terminals": victory_terminals(panel), "gpu_seconds": 0, "parallel": args.parallel,
         "priority_preregistered": priority.sha256 == PRIORITY_SHA256,
         "thread_pin": {**{name: os.environ.get(name) for name in label._THREAD_VARIABLES},
                        "torch_threads": 1 if checkpoint else None},

@@ -9,7 +9,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -403,20 +405,59 @@ class HarnessPanelTests(unittest.TestCase):
             full.run_chunk(args, Path("/nonexistent/never-created"))
 
     def test_resources_key_includes_character_and_noncombat(self):
-        context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="c", mapping=None,
-                                   priority_path="p", gym_revision="r")
-        silent = full.PlayContext(**{**context.__dict__, "character": "silent"})
-        other = full.PlayContext(**{**context.__dict__, "noncombat": full.parse_noncombat_player("stage1:/a")})
-        self.assertNotEqual(context, silent)
+        base = full.PlayContext(player_kind="teacher", teacher={}, checkpoint=None, mapping=None,
+                                priority_path="p", gym_revision="r")
+        silent = full.PlayContext(**{**base.__dict__, "character": "silent"})
+        stage1 = full.PlayContext(**{**base.__dict__, "noncombat": full.parse_noncombat_player("stage1:/a")})
         built = []
-        def fake_compact():
-            raise AssertionError("stop")
-        keys = []
-        with patch.object(full, "compact_descriptor", side_effect=lambda: keys.append(1) or fake_compact()):
-            for item in (context, silent, other):
-                with self.assertRaises(AssertionError):
-                    full._resources(item, None)
-        self.assertEqual(len(keys), 3)  # three distinct cache keys, none served from another
+
+        class Env:
+            def combat_observation_spec(self):
+                return {}
+
+            def observation_spec(self):
+                return {}
+
+        def constructor(name):
+            def build(*args, **kwargs):
+                built.append(name)
+                return object()
+            return build
+
+        modules = {
+            "spire_learn.neural.compact_bridge": types.SimpleNamespace(CompactBridge=constructor("bridge")),
+            "spire_learn.neural.schema": types.SimpleNamespace(parse_combat_descriptor=constructor("schema")),
+            "spire_learn.neural.search_view": types.SimpleNamespace(View=constructor("view")),
+        }
+        with patch.dict(full._CACHE, {}, clear=True), patch.dict(sys.modules, modules), \
+                patch.object(full, "compact_descriptor", return_value={"fingerprint": "f"}), \
+                patch.object(full.label, "_turn_column", return_value=6), \
+                patch.object(full, "NoncombatHeuristic", constructor("heuristic")), \
+                patch.object(full.CardPriority, "load", return_value=None):
+            first = full._resources(base, Env())
+            self.assertEqual(built.count("bridge"), 1)
+            self.assertIs(full._resources(base, Env()), first)  # same context: a cache hit
+            self.assertEqual(built.count("bridge"), 1)
+            self.assertIsNot(full._resources(silent, Env()), first)  # only the character differs: a miss
+            self.assertEqual(built.count("bridge"), 2)
+            self.assertIsNot(full._resources(stage1, Env()), first)  # only the non-combat spec differs: a miss
+            self.assertEqual(built.count("bridge"), 3)
+            self.assertEqual(len(full._CACHE), 3)
+
+    def test_victory_terminals_by_panel(self):
+        self.assertEqual(full.victory_terminals("r1-64"), list(full.VICTORY_TERMINALS))
+        for panel in ("selection-256", "final-512", "smoke"):
+            self.assertEqual(full.victory_terminals(panel), ["heart_victory"])
+
+    def test_repeated_noncombat_option_refused(self):
+        for bad in ("stage1:/abs,arm=full,arm=card-only", "stage1:/abs,keys=on,keys=on"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                full.parse_noncombat_player(bad)
+
+    def test_noncombat_player_is_a_protocol(self):
+        from typing import Protocol
+        self.assertTrue(issubclass(full.NoncombatPlayer, Protocol))
+        self.assertTrue(callable(full.NoncombatPlayer.choose))
 
     def test_heart_fields_in_run_row(self):
         heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))

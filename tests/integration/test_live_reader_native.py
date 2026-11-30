@@ -15,7 +15,7 @@ non-combat boundary, checks ``RunObservationReader`` and the event map against t
 - state parity at ``card_reward`` and ``boss_relic`` against the log convention, built from the run's own public
   history (``ParityTrace``; relics at card rewards are not asserted here because the heuristic takes a floor's
   relic before its card reward by design; the stage-1 parity run in ``test_full_run_native`` asserts them);
-- counter parity: every live relic counter other than Neow's Lament leaves the policy features unchanged.
+- counter parity: shared values follow the convention table. The v1 policy uses only Neow's Lament.
 
 Evidence (public data only) goes to ``live-reader-check.json`` under ``SPIRE_LEARN_RUNNER_OUTPUT``.
 numpy and the Gym are imported lazily, never at discovery.
@@ -46,10 +46,8 @@ EVIDENCE = {"schema": "spire-learn-live-reader-check-v2", "characters": {}, "flo
 NEUTRAL_CHOICES = (None, "proceed", "skip", "open_chest", "leave", "card_reward", "potion")
 RESOURCE_FIELDS = ("hp", "max_hp", "gold")
 REWARD_ROOMS = ("rewards", "card_reward")
-# What may change HP, max HP or gold between a card reward on floor F and the end of F, where the log convention
-# reads them (documented residuals: the card pick itself with Ceramic Fish or Darkstone Periapt, Singing Bowl's
-# +2 max HP, and a relic taken after the card reward whose pickup changes them, such as Strawberry or Old Coin).
-AFTER_CARD_REWARD_SOURCES = frozenset({"card", "singing_bowl", "relic"})
+COUNTER_CONVENTIONS = json.loads((ROOT / "configs/neural/run-decisions/counter-conventions.json").read_text(
+    encoding="utf-8"))
 
 
 def _modules():
@@ -143,13 +141,10 @@ class ParityTrace:
 
     Built from the run's own public history, at each boundary: the reader's record and the choice kind of the move
     played. For a ``card_reward`` on floor F >= 1 the log reads relics and keys entering F (here: the record at the
-    last boundary before F, a map move) and HP, max HP and gold at the end of F (here: the record at the last
-    boundary on F, whose move must change nothing). So the live record must equal the entry relics and keys, and
-    every HP, max-HP or gold change between the card reward and the end of F must come from an allowed source
-    (``AFTER_CARD_REWARD_SOURCES``, counted as residuals); gold taken after the card reward fails. A relic
-    difference is allowed (counted) only when the relic was already held when the floor's reward screen opened
-    (gained earlier on F, e.g. in an event, which no reward order can undo). A ``boss_relic`` on floor F must equal
-    the entry record exactly (relics, keys, HP, max HP, gold): the log reads it entering F. Floor 0 (Neow's card
+    last boundary before F, a map move) and resources at the end of F less fixed reward-relic pickup deltas.
+    Unexpected fixed pickup deltas are counted separately from other relic effects. Gold left until after the
+    card reward fails. Relics already held when rewards open are a counted same-floor event residual. A
+    ``boss_relic`` on floor F must equal the entry record exactly (relics, keys, HP, max HP, gold). Floor 0 (Neow's card
     choice) uses the starter state in the log while live play has the Neow cost applied: recorded, not asserted.
     """
 
@@ -157,24 +152,57 @@ class ParityTrace:
         self.run_id, self.relics_at_card_reward = run_id, relics_at_card_reward
         self.steps: list[dict] = []
         self.failures: list[str] = []
-        self.checked, self.residuals = Counter(), Counter()
+        self.checked, self.residuals = Counter(relic_pickup=0, shared_counter=0), Counter()
         self.counter_relics: Counter = Counter()
+        self.shared_counter_checks: Counter = Counter()
         self.floor0: list[dict] = []
 
-    def add(self, reader, observation, legal, action) -> None:
+    def add(self, reader, observation, legal, action, *, completed_fights=None) -> None:
         from spire_learn.neural.run_record import STRONG_TYPES
 
         legal = [int(i) for i in legal]
         record = reader.record(observation)
         decision = reader.decision_type(observation, legal)
-        chosen = reader._actions(observation, [int(action)])[0]["choice"]
+        chosen = reader._actions(observation, [int(action)])[0]
+        relic = None
+        if chosen["choice"] == "relic":
+            relic = reader._known_name("relic", reader._cell(observation, "offers", chosen["row"], "relic_kind"),
+                                       "selected relic offer")
+        self._shared_counter_values(record, completed_fights)
         self.steps.append({"record": record, "room": reader._room(observation), "decision": decision,
-                           "choice": chosen})
+                           "choice": chosen["choice"], "relic": relic})
         if decision in STRONG_TYPES:
             self._counter_parity(record, decision)
 
     def _fail(self, text: str) -> None:
         self.failures.append(f"{self.run_id}: {text}")
+
+    def _shared_counter_values(self, record, completed_fights) -> None:
+        from spire_learn.neural.run_policy_features import SHARED_COUNTERS
+
+        previous = self.steps[-1] if self.steps else None
+        previous_values = dict(previous["record"].relic_counters) if previous else {}
+        values = dict(record.relic_counters)
+        for relic in SHARED_COUNTERS:
+            if relic not in record.relics:
+                continue
+            self.checked["shared_counter"] += 1
+            self.shared_counter_checks[relic] += 1
+            convention = COUNTER_CONVENTIONS[relic]
+            allowed = convention["gym_values"]
+            value, prior = values.get(relic), previous_values.get(relic)
+            expected = allowed
+            if relic == "neows_lament" and completed_fights is not None:
+                expected = [allowed[min(completed_fights, len(allowed) - 1)]]
+            elif prior is None:
+                expected = [convention["gym_initial"]]
+            elif prior in allowed and relic == "girya":
+                expected = [min(max(allowed), prior + (previous["choice"] == "lift"))]
+            elif prior in allowed and relic == "omamori":
+                # Public observations include successful obtains, not suppressed curse attempts.
+                expected = [candidate for candidate in allowed if candidate <= prior]
+            if value not in expected:
+                self._fail(f"floor {record.floor}: {relic} counter {value!r}, expected one of {expected}")
 
     def _counter_parity(self, record, decision) -> None:
         """Only Neow's Lament's counter reaches the policy; dropping any other live counter changes no feature."""
@@ -221,17 +249,12 @@ class ParityTrace:
             self.residuals["card_reward_unbounded_floor"] += 1
             return
         self.checked["card_reward"] += 1
-        for k in range(index, last):
-            before, after = self.steps[k]["record"], self.steps[k + 1]["record"]
-            changed = [name for name in RESOURCE_FIELDS if getattr(before, name) != getattr(after, name)]
-            if not changed:
-                continue
-            source = self.steps[k]["choice"]
-            if source in AFTER_CARD_REWARD_SOURCES:
-                self.residuals[f"after_card_reward:{source}:{'+'.join(changed)}"] += 1
-            else:
-                self._fail(f"floor {live.floor}: {changed} changed by {source!r} after the card reward "
-                           "(the log reads them at the end of the floor)")
+        if any(step["decision"] == "card_reward" for step in self.steps[first:index]):
+            self.residuals["after_card_reward:relic_other:additional_reward"] += 1
+        else:
+            # The first card reward already covers later actions on this floor.
+            for k in range(index, last):
+                self._reward_resources(self.steps[k], self.steps[k + 1]["record"])
         entry = self.steps[first - 1]["record"]
         if live.keys != entry.keys:
             self._fail(f"floor {live.floor}: keys {live.keys} at the card reward, {entry.keys} entering the floor")
@@ -241,10 +264,36 @@ class ParityTrace:
         while (opening > first and self.steps[opening - 1]["room"] in REWARD_ROOMS):
             opening -= 1
         if self.steps[opening]["record"].relics == live.relics:
-            self.residuals["relic_gained_on_floor_before_rewards"] += 1
+            self.residuals["after_card_reward:relic_other:gained_before_rewards"] += 1
         else:
             self._fail(f"floor {live.floor}: a relic was taken from the reward screen before the card reward "
                        f"({sorted(set(live.relics) - set(entry.relics))})")
+
+    def _reward_resources(self, step, after) -> None:
+        from spire_learn.neural.expert_decisions import (
+            PICKUPS_BEFORE_CARD_REWARD, _pickup_delta_with_relics, _pickup_has_variable_hp, pickup_delta,
+        )
+
+        before, source, relic = step["record"], step["choice"], step["relic"]
+        actual = {field: getattr(after, field) - getattr(before, field) for field in RESOURCE_FIELDS}
+        changed = [field for field, value in actual.items() if value]
+        if (source == "relic" and relic is not None and relic not in PICKUPS_BEFORE_CARD_REWARD
+                and any(pickup_delta(relic).values())):
+            self.checked["relic_pickup"] += 1
+            expected = _pickup_delta_with_relics(relic, before.relics)
+            variable_hp = _pickup_has_variable_hp(relic, before.relics)
+            fixed = [field for field in RESOURCE_FIELDS if field != "hp" or not variable_hp]
+            mismatches = [field for field in fixed if actual[field] != expected[field]]
+            if mismatches:
+                self.residuals[f"after_card_reward:relic_pickup:{'+'.join(mismatches)}"] += 1
+            changed = [field for field in changed if field not in fixed]
+        if not changed:
+            return
+        if source in {"relic", "card", "singing_bowl"}:
+            self.residuals[f"after_card_reward:relic_other:{'+'.join(changed)}"] += 1
+        else:
+            self._fail(f"floor {before.floor}: {changed} changed by {source!r} after the card reward "
+                       "(the log reads them at the end of the floor)")
 
     def _boss_relic(self, index: int) -> None:
         live = self.steps[index]["record"]
@@ -269,7 +318,8 @@ class ParityTrace:
 
     def evidence(self) -> dict:
         return {"checked": dict(self.checked), "residuals": dict(self.residuals),
-                "counter_relics": dict(self.counter_relics), "floor0_diffs": self.floor0,
+                "counter_relics": dict(self.counter_relics), "shared_counter_checks": dict(self.shared_counter_checks),
+                "floor0_diffs": self.floor0,
                 "failures": self.failures}
 
 

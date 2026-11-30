@@ -560,5 +560,52 @@ class FixRoundOneTest(unittest.TestCase):
         self.assertEqual(_row(run, "card_reward", 3).state.potions, ("block_potion", None))
 
 
+class PickupDeltaTest(unittest.TestCase):
+    def test_pickup_deltas_applied_only_for_same_floor_relics_at_card_reward(self):
+        run = _base()
+        _add_relic(run, "Strawberry", 4)
+        _add_relic(run, "Old Coin", 4)
+        _add_relic(run, "Ceramic Fish", 4)
+        _add_relic(run, "Mango", 2)
+        _add_relic(run, "Pear", 4)
+        run["event_choices"].append({"floor": 4, "event_name": "Big Fish", "relics_obtained": ["Pear"]})
+        run["gold_per_floor"][3] = 560
+
+        row = _row(run, "card_reward", 4)
+        self.assertEqual((row.state.hp, row.state.max_hp, row.state.gold), (43, 68, 260))
+        self.assertIn("mango", row.state.relics)
+        entering = ed.record_at(run, 5, NAMES, None, after_fight=False)
+        self.assertEqual((entering.hp, entering.max_hp, entering.gold), (50, 75, 560))
+        self.assertEqual(ed.pickup_delta("ceramic_fish"), {"max_hp": 0, "hp": 0, "gold": 0})
+
+
+    def test_pickup_effects_with_blockers_and_variable_healing(self):
+        # (held relics, pickup, end-of-floor (hp, max_hp, gold), reconstructed resources, HP bounded)
+        cases = (
+            (("Mark of the Bloom",), "Strawberry", (50, 82, 260), (50, 75, 260), False),
+            (("Ectoplasm", "Bloody Idol"), "Old Coin", (50, 75, 260), (50, 75, 260), False),
+            ((), "Lee's Waffle", (82, 82, 260), (75, 75, 260), True),
+            (("Mark of the Bloom",), "Lee's Waffle", (50, 82, 260), (50, 75, 260), False),
+            (("Bloody Idol",), "Old Coin", (55, 75, 560), (55, 75, 260), True),
+            (("Bloody Idol", "Mark of the Bloom"), "Old Coin", (50, 75, 560), (50, 75, 260), False),
+            ((), "Tiny House", (55, 80, 310), (55, 80, 310), False),
+            ((), "Strawberry", (7, 82, 260), None, False),
+        )
+        for held, pickup, end, expected, bounded in cases:
+            with self.subTest(held=held, pickup=pickup):
+                run = _base()
+                for name in held:
+                    _add_relic(run, name, 2)
+                _add_relic(run, pickup, 4)
+                run["current_hp_per_floor"][3], run["max_hp_per_floor"][3], run["gold_per_floor"][3] = end
+                if expected is None:
+                    self.assertEqual([drop.reason for drop in _drops(run, "card_reward", 4)],
+                                     ["reward_pickup_resources_invalid"])
+                    continue
+                row = _row(run, "card_reward", 4)
+                self.assertEqual((row.state.hp, row.state.max_hp, row.state.gold), expected)
+                self.assertEqual("reward_pickup_hp_bounded" in row.tags, bounded)
+
+
 if __name__ == "__main__":
     unittest.main()

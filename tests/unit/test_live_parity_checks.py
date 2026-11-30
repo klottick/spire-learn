@@ -6,27 +6,29 @@ and are reused by the stage-1 parity run in ``tests.integration.test_full_run_na
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
+from tests.integration.test_full_run_native import _lament_action, _parity_runs
 from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
 from tests.unit.test_run_record import DESCRIPTOR, base, v
 
 READER = RunObservationReader(DESCRIPTOR)
 
 
-def boundary(room, floor, *, hp=60, max_hp=80, gold=100, vajra=False, offers=(), move=False):
+def boundary(room, floor, *, hp=60, max_hp=80, gold=100, vajra=False, relic="vajra", offers=(), move=False):
     """A boundary on ``floor`` offering ``offers`` (choice kinds); returns (observation, legal)."""
     b = base(room)
     b.scalar("context", floor=floor)
     b.scalar("player", hp=hp, max_hp=max_hp, gold=gold)
     if vajra:
-        b.row("relics", 2, relic_kind=v("relic", "vajra"))
+        b.row("relics", 2, relic_kind=v("relic", relic))
     legal = []
     for row, choice in enumerate(offers):
         values = {"card_kind": v("card", "anger")} if choice == "card" else {}
         if choice == "relic":
-            values = {"relic_kind": v("relic", "vajra")}
+            values = {"relic_kind": v("relic", relic)}
         legal.append(b.offer(row, choice, **values))
     if move:
         b.row("map_nodes", 0, floor=floor + 1, x=0, y=floor + 1, kind=v("map_kind", "monster"), burning=0,
@@ -43,14 +45,14 @@ def play(trace, steps):
     return trace
 
 
-def elite_floor(order, *, relic_hp=7):
+def elite_floor(order, *, relic_hp=7, relic="vajra"):
     """Floor 0 map, then an elite floor 1 whose rewards are taken in ``order`` (gold, card, relic), then a map."""
     gold, hp, max_hp, vajra = 100, 60, 80, False
     steps = [(*boundary("map", 0, move=True), 0)]
     left = ["gold", "relic", "card_reward"]
     for item in order:
         offers = left + ["proceed"]
-        steps.append((*boundary("rewards", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, offers=offers),
+        steps.append((*boundary("rewards", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, relic=relic, offers=offers),
                       offers.index("card_reward" if item == "card" else item)))
         if item == "card":
             steps.append((*boundary("card_reward", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra,
@@ -62,8 +64,8 @@ def elite_floor(order, *, relic_hp=7):
         else:
             vajra, max_hp, hp = True, max_hp + relic_hp, hp + relic_hp
             left.remove("relic")
-    steps.append((*boundary("rewards", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, offers=("proceed",)), 0))
-    steps.append((*boundary("map", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, move=True), 0))
+    steps.append((*boundary("rewards", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, relic=relic, offers=("proceed",)), 0))
+    steps.append((*boundary("map", 1, hp=hp, max_hp=max_hp, gold=gold, vajra=vajra, relic=relic, move=True), 0))
     return steps
 
 
@@ -72,7 +74,41 @@ class ParityTraceTests(unittest.TestCase):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["gold", "card", "relic"]))
         self.assertEqual(trace.failures, [])
         self.assertEqual(trace.checked["card_reward"], 1)
-        self.assertEqual(trace.residuals["after_card_reward:relic:hp+max_hp"], 1)
+        self.assertEqual(trace.residuals["after_card_reward:relic_other:hp+max_hp"], 1)
+
+    def test_relic_pickup_and_other_residuals_are_split(self):
+        for delta, expected in ((7, 0), (6, 1), (0, 1)):
+            with self.subTest(delta=delta):
+                steps = elite_floor(["gold", "card", "relic"], relic_hp=delta, relic="strawberry")
+                trace = play(ParityTrace("r", relics_at_card_reward=True), steps)
+                self.assertEqual(trace.checked["relic_pickup"], 1)
+                self.assertEqual(trace.residuals["after_card_reward:relic_pickup:hp+max_hp"], expected)
+                self.assertEqual(trace.residuals["after_card_reward:relic_other:hp+max_hp"], 0)
+
+    def test_multiple_card_rewards_count_one_check_per_pickup(self):
+        steps = elite_floor(["gold", "card", "relic"], relic="strawberry")
+        second_reward = (*boundary("card_reward", 1, gold=125, offers=("card", "skip")), 1)
+        steps.insert(4, second_reward)
+        trace = play(ParityTrace("r", relics_at_card_reward=True), steps)
+        self.assertEqual((trace.checked["card_reward"], trace.checked["relic_pickup"]), (2, 1))
+        self.assertEqual(trace.residuals["after_card_reward:relic_other:additional_reward"], 1)
+
+    def test_variable_hp_and_already_applied_equip_are_other_residuals(self):
+        obs, _ = boundary("rewards", 1)
+        record = READER.record(obs)
+        cases = (
+            ("lees_waffle", (), {"hp": 87, "max_hp": 87}, 1, "hp"),
+            ("old_coin", ("bloody_idol",), {"hp": 65, "gold": 400}, 1, "hp"),
+            ("tiny_house", (), {"hp": 65, "max_hp": 85}, 0, "hp+max_hp"),
+        )
+        for relic, held, resources, checked, other in cases:
+            with self.subTest(relic=relic):
+                trace = ParityTrace("r", relics_at_card_reward=True)
+                before = replace(record, relics=held)
+                trace._reward_resources({"record": before, "choice": "relic", "relic": relic},
+                                        replace(before, **resources))
+                self.assertEqual(trace.checked["relic_pickup"], checked)
+                self.assertEqual(dict(trace.residuals), {f"after_card_reward:relic_other:{other}": 1})
 
     def test_gold_after_the_card_reward_fails(self):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["card", "gold", "relic"]))
@@ -97,7 +133,7 @@ class ParityTraceTests(unittest.TestCase):
         steps[1][0]["relics_occupied"][2] = 0
         trace = play(ParityTrace("r", relics_at_card_reward=True), steps)
         self.assertEqual(trace.failures, [])
-        self.assertEqual(trace.residuals["relic_gained_on_floor_before_rewards"], 1)
+        self.assertEqual(trace.residuals["after_card_reward:relic_other:gained_before_rewards"], 1)
 
     def test_neow_card_choice_is_recorded_not_asserted(self):
         steps = [(*boundary("card_reward", 0, offers=("card", "leave")), 1), (*boundary("map", 0, move=True), 0)]
@@ -117,6 +153,57 @@ class ParityTraceTests(unittest.TestCase):
         trace = play(ParityTrace("r", relics_at_card_reward=True), run(170))
         self.assertEqual(len(trace.failures), 1)
         self.assertIn("gold", trace.failures[0])
+
+    def test_live_lament_counter_checks_completed_combats(self):
+        trace = ParityTrace("r", relics_at_card_reward=True)
+        for fights, counter in enumerate((3, 2, 1, -2, -2, 0)):
+            obs, legal = boundary("map", fights, move=True)
+            obs["relics_occupied"][2] = 1
+            obs["relics"][2] = [v("relic", "neows_lament"), counter]
+            obs["relics_known"][2] = [1, 1]
+            trace.add(READER, obs, legal, legal[0], completed_fights=fights)
+        self.assertEqual(trace.shared_counter_checks["neows_lament"], 6)
+        self.assertEqual(len(trace.failures), 1)
+        self.assertIn("neows_lament counter 0, expected one of [-2]", trace.failures[0])
+
+    def test_first_shared_counter_must_match_initial_or_post_fight_value(self):
+        cases = (
+            ("omamori", 2, None, True), ("omamori", 1, None, False),
+            ("girya", 0, None, True), ("girya", 1, None, False),
+            ("neows_lament", 3, None, True), ("neows_lament", 2, None, False),
+            ("neows_lament", 2, 1, True), ("neows_lament", 3, 1, False),
+        )
+        for relic, value, completed, valid in cases:
+            with self.subTest(relic=relic, value=value, completed=completed):
+                trace = ParityTrace("r", relics_at_card_reward=True)
+                obs, legal = boundary("map", completed or 0, move=True)
+                obs["relics_occupied"][2] = 1
+                obs["relics"][2] = [v("relic", relic), value]
+                obs["relics_known"][2] = [1, 1]
+                trace.add(READER, obs, legal, legal[0], completed_fights=completed)
+                self.assertEqual(trace.checked["shared_counter"], 1)
+                self.assertEqual(trace.shared_counter_checks[relic], 1)
+                self.assertEqual(not trace.failures, valid)
+
+    def test_lament_action_reads_legal_neow_rewards(self):
+        offers = base("neow")
+        gold = offers.offer(0, "neow_blessing", neow_reward=v("neow_reward", "gold"))
+        unknown = offers.offer(1, "neow_blessing")
+        lament = offers.offer(2, "neow_blessing", neow_reward=v("neow_reward", "lament"))
+        legacy = offers.offer(3, "neow_lament")
+        self.assertEqual(_lament_action(READER, offers.obs, [gold, unknown, lament]), lament)
+        self.assertIsNone(_lament_action(READER, offers.obs, [gold, unknown]))
+        self.assertEqual(_lament_action(READER, offers.obs, [legacy]), legacy)
+        offers.scalar("context", room_kind=v("room", "map"))
+        self.assertIsNone(_lament_action(READER, offers.obs, [lament]))
+
+    def test_parity_smoke_range_override(self):
+        self.assertEqual(_parity_runs(None, 64), (8, 4))
+        self.assertEqual(_parity_runs("0:64", 64), (0, 64))
+        self.assertEqual(_parity_runs("63:1", 64), (63, 1))
+        for invalid in ("", "8", "-1:4", "8:0", "63:2", "1:2:3"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "SPIRE_LEARN_PARITY_RUNS"):
+                _parity_runs(invalid, 64)
 
     def test_counter_parity_on_strong_boundaries(self):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["gold", "card", "relic"]))

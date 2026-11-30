@@ -1,0 +1,142 @@
+{
+  "neows_lament": {
+    "gym_values": [
+      3,
+      2,
+      1,
+      -2
+    ],
+    "gym_initial": 3,
+    "gym": "Starts at 3, decrements at combat start, replacing the last charge with -2.",
+    "log": "3 minus logged fights before the boundary, or -2 from the third fight onward.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relics.rs:145-149",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relics.rs:233"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:1228-1231",
+      "src/spire_learn/neural/run_states.py:1262-1263",
+      "src/spire_learn/neural/run_states.py:1415-1419"
+    ],
+    "shared": true,
+    "reason": "Both count remaining affected combats and publish -2 after the third combat starts. A post-fight card reward includes the fight just completed."
+  },
+  "omamori": {
+    "gym_values": [
+      2,
+      1,
+      0
+    ],
+    "gym_initial": 2,
+    "gym": "Starts with 2 charges, losing one for each non-direct curse obtain it negates.",
+    "log": "2 minus reconstructed curse negations before the boundary. Ambiguous negations prevent an exact reconstruction.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:140-146",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:220"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:727-766",
+      "src/spire_learn/neural/run_states.py:1274-1275"
+    ],
+    "shared": true,
+    "reason": "Both represent the two remaining charges, including a published 0 when spent, on rows whose negations can be reconstructed."
+  },
+  "girya": {
+    "gym_values": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "gym_initial": 0,
+    "gym": "Starts at 0 and increments on each LIFT, capped at 3.",
+    "log": "Number of prior LIFT choices since acquisition, capped at 3.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:223",
+      "spire-lab@v1.2.7:crates/spire-core/src/run/rooms/rest.rs:50-55"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:1276-1278"
+    ],
+    "shared": true,
+    "reason": "Both represent lifts taken and explicitly include the initial 0."
+  },
+  "ancient_tea_set": {
+    "gym_values": [
+      0,
+      1
+    ],
+    "gym_initial": 0,
+    "gym": "Publishes 0 if absent from the counter map, 1 when armed. Turn-start consumes the charge and stores 0.",
+    "log": "Explicit 1 if a rest site was visited after acquisition or the last fight. The unarmed value is omitted.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:44-48",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:121-123"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:1279-1282"
+    ],
+    "shared": false,
+    "reason": "Active values can agree, but the log omits unarmed 0. Gym's campfire hook also uses or_insert(1), which leaves a stored 0 unchanged."
+  },
+  "maw_bank": {
+    "gym_values": [
+      0,
+      1
+    ],
+    "gym_initial": 0,
+    "gym": "Publishes 0 while active and stores 1 on ShopPurchase.",
+    "log": "Uses shop spending dates and validates lifetime gold from relic_stats. Records 1 when spent and omits the active value.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:127-130"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:1210-1225",
+      "src/spire_learn/neural/run_states.py:1426-1439"
+    ],
+    "shared": false,
+    "reason": "The active Gym value 0 is missing in the log and the lifetime total can leave the spend boundary unknown."
+  },
+  "nloths_hungry_face": {
+    "gym_values": [
+      0,
+      1
+    ],
+    "gym_initial": 0,
+    "gym": "Publishes 0 before the first non-boss chest open and 1 after the callback.",
+    "log": "Omits the initial value and infers 1 only when a relic or Sapphire Key claim proves a chest opened.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:314-319"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:612-617",
+      "src/spire_learn/neural/run_states.py:1283-1292"
+    ],
+    "shared": false,
+    "reason": "The active Gym value 0 is missing and the spent chest's own missing reward can leave its opening unprovable."
+  },
+  "lizard_tail": {
+    "gym_values": [
+      0,
+      1
+    ],
+    "gym_initial": 0,
+    "gym": "Publishes 0 until the revive hook stores 1.",
+    "log": "Omits the unused value and marks the counter unknown once a revive could have occurred and the use floor cannot be recovered.",
+    "gym_sources": [
+      "spire-lab@v1.2.7:crates/spire-core/src/items/mod.rs:25-55",
+      "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/accepted_law.rs:41-46"
+    ],
+    "log_sources": [
+      "src/spire_learn/neural/run_states.py:1264-1273"
+    ],
+    "shared": false,
+    "reason": "The log omits the initial 0 and cannot place Gym's spent 1 at the fight where the revive occurred."
+  }
+}

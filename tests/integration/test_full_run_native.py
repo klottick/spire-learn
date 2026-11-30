@@ -11,7 +11,9 @@
 - Stage-1 state parity (final review I3, Ruling X): a few in-process stage-1 runs traced at every non-combat boundary;
   at each ``card_reward`` and ``boss_relic`` the reader's record matches the log convention built from the run's own
   public history (``test_live_reader_native.ParityTrace``, relics included), every strong option is one the log
-  path emits, and no live relic counter other than Neow's Lament reaches the policy features.
+  path emits, fixed relic pickup deltas match, and published shared counters follow their conventions.
+  Set ``SPIRE_LEARN_PARITY_RUNS=FIRST:COUNT`` to sweep a different range of smoke-panel indices.
+  Set ``SPIRE_LEARN_PARITY_LAMENT=1`` to play a focused public Neow's Lament counter probe.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -501,6 +503,31 @@ class Stage1SmokeTests(unittest.TestCase):
 PARITY_RUNS = (8, 4)  # smoke-panel indices 8-11: disjoint from the 8-run smoke above
 
 
+def _parity_runs(override: str | None, panel_size: int) -> tuple[int, int]:
+    if override is None:
+        return PARITY_RUNS
+    first, sep, count = override.partition(":")
+    if not sep or not first.isdecimal() or not count.isdecimal():
+        raise ValueError("SPIRE_LEARN_PARITY_RUNS must be FIRST:COUNT")
+    start, length = int(first), int(count)
+    if not length or start + length > panel_size:
+        raise ValueError(f"SPIRE_LEARN_PARITY_RUNS must select a nonempty range within {panel_size} smoke runs")
+    return start, length
+
+
+def _lament_action(reader, observation, legal) -> int | None:
+    if reader._room(observation) != "neow":
+        return None
+    for action in reader._actions(observation, legal):
+        if action["choice"] == "neow_lament":
+            return action["index"]
+        if action["choice"] == "neow_blessing":
+            reward = reader._cell(observation, "offers", action["row"], "neow_reward")
+            if reader._name("neow_reward", reward) == "lament":
+                return action["index"]
+    return None
+
+
 class Stage1ParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -511,14 +538,23 @@ class Stage1ParityTests(unittest.TestCase):
         """In-process (``--parallel 1``) so the boundary hook sees every move of every run."""
         full = self.full
         _require_inputs(self, S1_STUDENT, POLICY)
+        from spire_learn.neural.run_policy_features import SHARED_COUNTERS
         from spire_learn.neural.run_record import STRONG_TYPES
         from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
 
         sets = log_emittable_sets("ironclad")
         traces, players, not_emittable = {}, [], []
         original = full.noncombat_move
+        resource_fields = full.fight_resource_fields
+        completed_fights = 0
+
+        def count_finished_fights(*args):
+            nonlocal completed_fights
+            completed_fights += 1
+            return resource_fields(*args)
 
         def traced(heuristic, observation, legal, flags, rules, fallbacks, player=None):
+            nonlocal completed_fights
             reader = getattr(player, "reader", None)
             if reader is not None:
                 decision = reader.decision_type(observation, legal)
@@ -531,36 +567,144 @@ class Stage1ParityTests(unittest.TestCase):
             action = original(heuristic, observation, legal, flags, rules, fallbacks, player)
             if reader is not None:
                 if id(player) not in traces:
+                    completed_fights = 0  # this player first appears at Neow, before combat
                     players.append(player)  # a fresh Stage1Player per run; kept alive so ids stay distinct
                     traces[id(player)] = ParityTrace(f"stage1-parity-{len(traces)}", relics_at_card_reward=True)
-                traces[id(player)].add(reader, observation, legal, action)
+                traces[id(player)].add(reader, observation, legal, action, completed_fights=completed_fights)
             return action
 
-        output = self.parent / "stage1-parity"
-        first, count = PARITY_RUNS
-        argv = ["--panel", "smoke", "--character", "ironclad", "--combat-player", f"student:{ROOT / S1_STUDENT}",
-                "--noncombat-player", f"stage1:{ROOT / POLICY}", "--runs", f"{first}:{count}", "--seed",
-                "2026113004", "--parallel", "1", "--output", str(output)]
-        with patch.object(full, "noncombat_move", traced):
-            self.assertEqual(full.main(argv), 0)
+        first, count = _parity_runs(os.environ.get("SPIRE_LEARN_PARITY_RUNS"), full.panel_size("smoke"))
+        card_reward_first = keys_off_only_option = 0
+        with (patch.object(full, "noncombat_move", traced),
+              patch.object(full, "fight_resource_fields", count_finished_fights)):
+            for start in range(first, first + count, full.CHUNK_RUNS):
+                length = min(full.CHUNK_RUNS, first + count - start)
+                name = "stage1-parity" if length == count else f"stage1-parity-{start}"
+                output = self.parent / name
+                argv = ["--panel", "smoke", "--character", "ironclad",
+                        "--combat-player", f"student:{ROOT / S1_STUDENT}",
+                        "--noncombat-player", f"stage1:{ROOT / POLICY}", "--runs", f"{start}:{length}",
+                        "--seed", "2026113004", "--parallel", "1", "--output", str(output)]
+                self.assertEqual(full.main(argv), 0)
+                stage1 = json.loads((output / "summary.json").read_text())["aggregates"]["stage1"]
+                card_reward_first += stage1["card_reward_first"]
+                keys_off_only_option += stage1["keys_off_only_option"]
         self.assertEqual(len(traces), count)
         for trace in traces.values():
             trace.check()
         failures = [failure for trace in traces.values() for failure in trace.failures]
-        summary = json.loads((output / "summary.json").read_text())
-        evidence = {"schema": "spire-learn-stage1-parity-evidence-v1", "runs": list(PARITY_RUNS),
-                    "card_reward_first": summary["aggregates"]["stage1"]["card_reward_first"],
-                    "keys_off_only_option": summary["aggregates"]["stage1"]["keys_off_only_option"],
+        coverage = {
+            "relic_pickup": sum(trace.checked["relic_pickup"] for trace in traces.values()),
+            "shared_counter_checks": {
+                relic: sum(trace.shared_counter_checks[relic] for trace in traces.values())
+                for relic in SHARED_COUNTERS
+            },
+        }
+        evidence = {"schema": "spire-learn-stage1-parity-evidence-v1", "runs": [first, count],
+                    "card_reward_first": card_reward_first, "keys_off_only_option": keys_off_only_option,
+                    "coverage": coverage,
                     "parity": {trace.run_id: trace.evidence() for trace in traces.values()},
                     "not_emittable": not_emittable}
         text = json.dumps(evidence, indent=1, sort_keys=True) + "\n"
         (self.parent / "stage1-parity-evidence.json").write_text(text, encoding="utf-8")
-        print(json.dumps({"stage1_parity": {name: trace["checked"] for name, trace in evidence["parity"].items()},
-                          "card_reward_first": evidence["card_reward_first"]}, sort_keys=True))
+        print(json.dumps({
+            "runs": evidence["runs"],
+            "coverage": coverage,
+            "stage1_parity": {name: trace["checked"] for name, trace in evidence["parity"].items()},
+            "card_reward_first": evidence["card_reward_first"],
+        }, sort_keys=True))
         self.assertEqual(not_emittable, [], f"{len(not_emittable)} live strong options the log never emits")
         self.assertEqual(failures, [], f"{len(failures)} stage-1 state parity failures")
+        pickup_residuals = {trace.run_id: {key: count for key, count in trace.residuals.items()
+                                          if key.startswith("after_card_reward:relic_pickup:")}
+                            for trace in traces.values()}
+        self.assertEqual(sum(sum(counts.values()) for counts in pickup_residuals.values()), 0, pickup_residuals)
         self.assertGreater(sum(trace.checked["card_reward"] for trace in traces.values()), 0,
                            "no card reward was checked for state parity")
+
+    def test_native_neows_lament_counter(self):
+        if os.environ.get("SPIRE_LEARN_PARITY_LAMENT") != "1":
+            self.skipTest("set SPIRE_LEARN_PARITY_LAMENT=1 for the focused native counter probe")
+        _require_inputs(self, S1_STUDENT, POLICY)
+        from spire_lab.gymnasium import RunEnv
+        from tests.integration.test_live_reader_native import COUNTER_CONVENTIONS, ParityTrace
+
+        full = self.full
+        _, revision, _, mapping = full._check_gym(None)
+        student = full.resolve_student(str(ROOT / S1_STUDENT))
+        context = full.PlayContext(
+            player_kind="student", teacher=None, checkpoint=str(student["checkpoint"]), mapping=mapping,
+            priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision=revision,
+            student_template=str(ROOT / full.STUDENT_TEMPLATE), panel="smoke",
+            noncombat=full.parse_noncombat_player(f"stage1:{ROOT / POLICY}"),
+        )
+        relic = "neows_lament"
+        expected = dict(enumerate(COUNTER_CONVENTIONS[relic]["gym_values"]))
+        last_fight = max(expected)
+        # Skip the default Stage 1 smoke and parity ranges (0–11).
+        attempted = range(12, min(36, full.panel_size("smoke")))
+        original_move, resource_fields = full.noncombat_move, full.fight_resource_fields
+        runs, skipped = {}, []
+
+        class EndProbe(Exception):
+            """Stop before acting on a boundary that ends this test-only probe."""
+
+        def count_finished_fights(*args):
+            nonlocal completed_fights
+            completed_fights += 1
+            return resource_fields(*args)
+
+        def probe_move(heuristic, observation, legal, flags, rules, fallbacks, player=None):
+            reader = player.reader
+            if not trace.steps:
+                action = _lament_action(reader, observation, legal)
+                if action is None:
+                    skipped.append(index)
+                    raise EndProbe
+                trace.add(reader, observation, legal, action, completed_fights=0)
+                return action
+
+            record = reader.record(observation)
+            if relic not in record.relics:
+                trace._fail(f"floor {record.floor}: Lament missing after choosing it at Neow")
+                raise EndProbe
+
+            observed[completed_fights] = dict(record.relic_counters).get(relic)
+            if completed_fights >= last_fight:
+                trace._shared_counter_values(record, completed_fights)
+                raise EndProbe
+            action = original_move(heuristic, observation, legal, flags, rules, fallbacks, player)
+            trace.add(reader, observation, legal, action, completed_fights=completed_fights)
+            return action
+
+        with (patch.object(full, "noncombat_move", probe_move),
+              patch.object(full, "fight_resource_fields", count_finished_fights)):
+            for index in attempted:
+                completed_fights, observed = 0, {}
+                trace = ParityTrace(f"lament-smoke-{index:03d}", relics_at_card_reward=True)
+                job = full.RunJob(index=index, seed=full.run_seed(index, panel="smoke"),
+                                  run_id=trace.run_id, research_seed=2026113004,
+                                  ordinal=full.run_ordinal(index, panel="smoke"))
+                env = RunEnv(full.CHARACTER, full.ASCENSION, profile="standard", partition=full.panel_partition("smoke"))
+                try:
+                    full.play_run(env, job, context)
+                except EndProbe:
+                    pass
+                finally:
+                    env.close()
+                if trace.steps:
+                    runs[index] = {"counter_by_completed_fights": observed, "parity": trace.evidence()}
+                if trace.failures or observed == expected:
+                    break
+
+        evidence = {"schema": "spire-learn-native-lament-parity-v1", "skipped_no_offer": skipped, "runs": runs}
+        (self.parent / "lament-parity-evidence.json").write_text(
+            json.dumps(evidence, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"lament_parity": evidence}, sort_keys=True))
+        self.assertTrue(runs, f"no legal Lament offer among {len(attempted)} smoke indices starting at {attempted.start}")
+        self.assertEqual(trace.failures, [], "live Neow's Lament counter parity failures")
+        self.assertEqual(observed, expected, "no Lament run showed all four counter states through three completed fights")
+        self.assertGreaterEqual(trace.shared_counter_checks[relic], 3, "too few live Lament counter comparisons")
 
 
 if __name__ == "__main__":

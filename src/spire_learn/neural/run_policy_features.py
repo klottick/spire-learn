@@ -3,8 +3,8 @@
 IDs: 0 is unknown and 1 is padding; known names start at 2. The name vocabulary (cards, relics, potions
 and option idents share one table; the option kind tells them apart) is built from train rows only.
 Decision kinds and types come from the fixed ``OPTION_KINDS`` and ``STRONG_TYPES``. Encoding reads the
-public run-state record and option list only. The sole relic counter used is Neow's Lament, the one
-counter the log path and the live Gym give with the same meaning.
+public run-state record and option list only. SHARED_COUNTERS identifies counters with matching
+log and Gym conventions. The v1 encoder uses Neow's Lament.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ SCALAR_WIDTH = ACTS + 4 + 3 + 2 + 1  # act, floor/hp/max_hp/gold, keys, Neow's L
 VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v1"
 SPLITS = ("train", "selection", "final")
 COUNTER = "neows_lament"
+# See configs/neural/run-decisions/counter-conventions.json.
+SHARED_COUNTERS: tuple[str, ...] = (COUNTER, "omamori", "girya")
 
 
 class FeatureVocab:

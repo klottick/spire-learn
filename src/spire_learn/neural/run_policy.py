@@ -6,6 +6,7 @@ neither torch nor numpy: torch is imported inside the functions that use it.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
@@ -14,15 +15,16 @@ import math
 import re
 from pathlib import Path
 import shutil
+from time import perf_counter, process_time
 import tomllib
 from typing import Any
 
 from spire_learn.neural.run_policy_features import (
-    EXTRA_FEATURES as V4_EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
+    ALL_TYPES, EXTRA_FEATURES as V4_EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
     FeatureVocab as PolicyVocab, V3FeatureVocab as FeatureVocab,
-    collate as collate_policy, collate_v3 as collate, encode, encode_row, read_rows,
+    collate as collate_policy, collate_v3 as collate, encode, encode_row, extend_vocab, read_rows,
 )
-from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunStateRecord
+from spire_learn.neural.run_record import BOSS_UNKNOWN, CLONE_TYPES, STRONG_TYPES, Option, RunStateRecord
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v3"
@@ -33,6 +35,7 @@ ARCHITECTURE_V4 = "run-policy-arch-v4"
 SUMMARY_SCHEMA_V4 = "spire-learn-run-policy-summary-v4"
 CHECKPOINT_SCHEMA_V4 = "spire-learn-run-policy-checkpoint-v4"
 RETURN_SCALE = 50
+ADOPTED_V3_SHA = "3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede"
 _POLICY_SCHEMAS = {
     ARCHITECTURE: (SUMMARY_SCHEMA, CHECKPOINT_SCHEMA, 2),
     ARCHITECTURE_V4: (SUMMARY_SCHEMA_V4, CHECKPOINT_SCHEMA_V4, 3),
@@ -72,23 +75,44 @@ class RunPolicyConfig:
     threads: int = 8
 
 
+@dataclass(frozen=True)
+class Round0Config(RunPolicyConfig):
+    seed: int = 20261202
+    clone_weight: float = 1.0
+    expert_weight: float = 1.0
+    return_weight: float = 0.5
+    clone_holdout_share: float = 0.1
+
+
+def load_round0_config(path: Path) -> Round0Config:
+    with Path(path).open("rb") as handle:
+        return _run_policy_config(tomllib.load(handle), Round0Config)
+
+
 def load_run_policy_config(path: Path) -> RunPolicyConfig:
     with Path(path).open("rb") as handle:
         data = tomllib.load(handle)
     return _run_policy_config(data)
 
 
-def _run_policy_config(data: Mapping) -> RunPolicyConfig:
-    fields = RunPolicyConfig.__dataclass_fields__
+def _run_policy_config(data: Mapping, config_class=RunPolicyConfig) -> RunPolicyConfig:
+    fields = config_class.__dataclass_fields__
     unknown = sorted(set(data) - set(fields))
     if unknown:
         raise RunPolicyError(f"unknown config keys: {unknown}")
-    config = RunPolicyConfig(**data)
+    config = config_class(**data)
     if config.device != "cpu":
         raise RunPolicyError(f"device must be 'cpu' (CUDA is refused), got {config.device!r}")
     if min(config.batch, config.max_epochs, config.patience, config.threads, config.embed, config.hidden) < 1 \
             or config.layers < 1:
         raise RunPolicyError("batch, epochs, patience, threads and widths must be positive")
+    if isinstance(config, Round0Config):
+        if not 0 < config.clone_holdout_share < 1:
+            raise RunPolicyError("clone_holdout_share must be between 0 and 1")
+        for name in ("clone_weight", "expert_weight", "return_weight", "value_weight"):
+            weight = getattr(config, name)
+            if not math.isfinite(weight) or weight < 0:
+                raise RunPolicyError(f"{name} must be finite and nonnegative")
     return config
 
 
@@ -186,9 +210,10 @@ def losses(model, batch: Mapping[str, Any], *, value_weight: float):
     return policy + value_weight * value_loss, policy, value_loss
 
 
-def prepare_eval(encodings: Sequence[dict], types: Sequence[str], *, batch_size: int = 512) -> list:
+def prepare_eval(encodings: Sequence[dict], types: Sequence[str], *, batch_size: int = 512, v4: bool = False) -> list:
     """Collate an evaluation set into tensor batches once: a list of (tensors, decision types)."""
-    return [(to_tensors(collate(encodings[start:start + batch_size])), list(types[start:start + batch_size]))
+    batch_rows = collate_policy if v4 else collate
+    return [(to_tensors(batch_rows(encodings[start:start + batch_size])), list(types[start:start + batch_size]))
             for start in range(0, len(encodings), batch_size)]
 
 
@@ -197,7 +222,8 @@ def evaluate(model, batches: Sequence) -> dict:
     import torch
 
     model.eval()
-    totals = {name: [0, 0.0, 0] for name in (*STRONG_TYPES, "all")}
+    types = ALL_TYPES if model.value_outputs == 3 else STRONG_TYPES
+    totals = {name: [0, 0.0, 0] for name in (*types, "all")}
     with torch.no_grad():
         for part, kinds in batches:
             logits, _ = model(part)
@@ -292,7 +318,8 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
     return summary
 
 
-def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapping, parents: Mapping) -> dict:
+def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapping, parents: Mapping,
+                       training: Mapping | None = None) -> dict:
     """Write a new v4 policy directory, with the complete summary published last."""
     import torch
 
@@ -303,7 +330,8 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapp
     if config_settings.pop("value_outputs", 3) != 3:
         raise RunPolicyError("v4 config requires three value outputs")
     dimensions = {key: model.settings[key] for key in ("embed", "hidden", "layers")}
-    config = _run_policy_config(dimensions | config_settings)
+    config_class = Round0Config if training is not None else RunPolicyConfig
+    config = _run_policy_config(dimensions | config_settings, config_class)
     if any(getattr(config, key) != value for key, value in dimensions.items()):
         raise RunPolicyError("config dimensions do not match the model settings")
     dataset_sha256 = provenance.get("dataset_sha256")
@@ -328,6 +356,10 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapp
                "seed": config.seed, "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes,
                "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
                "torch_version": torch.__version__, "provenance": dict(provenance), "parents": dict(parents)}
+    if training is not None:
+        summary = {**training, **summary,
+                   "chosen": {**training["chosen"], **summary["chosen"]},
+                   "hashes": {**training["hashes"], **hashes}}
     _write_json_new(output / SUMMARY, summary)
     return summary
 
@@ -403,7 +435,10 @@ def _load_run_policy(directory: Path, summary: dict) -> RunPolicyPlayerModel:
                              ("checkpoint", name, "checkpoint_sha256")):
         if sha256_file(directory / file) != hashes[key]:
             raise RunPolicyError(f"{label} hash does not match summary.json")
-    load_run_policy_config(directory / CONFIG)  # the recorded config must still be a CPU config
+    if architecture == ARCHITECTURE_V4 and "clone_counts" in summary:
+        load_round0_config(directory / CONFIG)
+    else:
+        load_run_policy_config(directory / CONFIG)
     torch.set_num_threads(1)
     vocab = PolicyVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
     if isinstance(vocab, FeatureVocab) != (architecture == ARCHITECTURE):
@@ -480,3 +515,266 @@ def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: PolicyVo
         target.narrow(axis, 0, original.shape[axis]).copy_(original)
         expanded.append(name)
     return model, TransferReport(summary_hash, tuple(copied), tuple(expanded))
+
+
+@dataclass(frozen=True)
+class CloneRow:
+    run: str
+    decision: int
+    type: str
+    record: RunStateRecord
+    options: tuple[Option, ...]
+    chosen: int
+    rule: str
+    return_to_go: float
+
+
+class CloneRows(list[CloneRow]):
+    """Rule labels plus the joined, deduplicated value dataset and input provenance."""
+
+    def __init__(self):
+        super().__init__()
+        self.value_rows: list[CloneRow] = []
+        self.dropped_single_option: Counter[str] = Counter()
+        self.chunks: list[dict] = []
+        self.parent_shas: set[str] = set()
+
+    @property
+    def dataset_sha256(self) -> str:
+        manifest = [chunk["hashes"] for chunk in self.chunks]
+        return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
+def _jsonl(path: Path):
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
+def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
+    """Load train round-0 rule labels and join both decision streams to their run returns."""
+    rows = CloneRows()
+    run_ids: set[str] = set()
+    for directory in sorted(map(Path, chunk_dirs)):
+        paths = {name: directory / f"{name}.jsonl" for name in ("runs", "clone_decisions", "policy_decisions")}
+        chunk = {"path": str(directory), "hashes": {name: sha256_file(path) for name, path in paths.items()}}
+        summary_path = directory / SUMMARY
+        if summary_path.exists():
+            chunk["summary_sha256"] = sha256_file(summary_path)
+            provenance = json.loads(summary_path.read_bytes())["provenance"]
+            if provenance.get("partition") != "train":
+                raise RunPolicyError(f"{directory}: clone runs must use the train partition")
+            chunk["provenance"] = provenance
+        returns = {}
+        censored = 0
+        for run in _jsonl(paths["runs"]):
+            run_id = run["run_id"]
+            if run_id in run_ids:
+                raise RunPolicyError(f"duplicate clone run {run_id!r}")
+            run_ids.add(run_id)
+            episode_return = float(run["episode_return"])
+            if not math.isfinite(episode_return):
+                raise RunPolicyError(f"non-finite episode return for clone run {run_id!r}")
+            censored += bool(run.get("censored"))
+            returns[run_id] = episode_return
+            if "stage1" in run:
+                rows.parent_shas.add(run["stage1"]["policy_summary_sha256"])
+        chunk["runs"] = len(returns)
+        chunk["censored_runs"] = censored
+        rows.chunks.append(chunk)
+
+        seen = {}
+        for stream in ("clone_decisions", "policy_decisions"):
+            is_clone = stream == "clone_decisions"
+            for data in _jsonl(paths[stream]):
+                run_id, decision = data["run"], data["decision"]
+                if data.get("partition") != "train":
+                    raise RunPolicyError(f"{run_id}: clone runs must use the train partition")
+                if data.get("round") != 0 or run_id not in returns:
+                    raise RunPolicyError(f"{run_id}: decision must belong to a round-0 run in this chunk")
+                rows.parent_shas.add(data["policy_summary_sha256"])
+                kind, rule, chosen = data["type"], data["rule"], data["chosen"]
+                if kind not in ALL_TYPES or (is_clone and (
+                    data.get("clone") is not True or kind not in CLONE_TYPES or rule.startswith("policy:")
+                )):
+                    raise RunPolicyError(f"{run_id}: invalid {stream} row for {kind!r}")
+                options = tuple(Option.from_json(option) for option in data["options"])
+                if type(chosen) is not int or not 0 <= chosen < len(options):
+                    raise RunPolicyError(f"{run_id}: chosen must index a recorded option")
+                target = returns[run_id] - float(data["return_before"])
+                if not math.isfinite(target):
+                    raise RunPolicyError(f"{run_id}: non-finite return target")
+                record = RunStateRecord.from_json(data["record"])
+                key = (run_id, decision)
+                if key in seen:
+                    origin, old_record, old_target = seen[key]
+                    if origin == stream or (old_record, old_target) != (record, target):
+                        raise RunPolicyError(f"conflicting decision {key!r} in {stream}")
+                    seen[key] = (stream, old_record, old_target)
+                    continue
+                seen[key] = (stream, record, target)
+                row = CloneRow(run_id, decision, kind, record, options, chosen, rule, target)
+                rows.value_rows.append(row)
+                if is_clone:
+                    if len(options) == 1:
+                        rows.dropped_single_option[kind] += 1
+                    else:
+                        rows.append(row)
+    return rows
+
+
+def round0_holdout(run: str, config: Round0Config) -> bool:
+    digest = hashlib.sha256(f"{config.seed}:{run}".encode()).digest()
+    return int.from_bytes(digest, "big") < int(config.clone_holdout_share * (1 << 256))
+
+
+def _clone_census(counts: Mapping[str, int]) -> dict:
+    # The 256-run census reports multi-option counts for map and raw counts elsewhere.
+    census = {"map": 1628, "shop": 520, "neow": 256, "event": 744,
+              "deck_select": 457, "potion_reward": 783, "emerald_reward": 2}
+    comparison = {}
+    for kind, count in census.items():
+        expected = count * (4096 // 256)
+        actual = counts[kind]
+        comparison[kind] = {"actual": actual, "expected": expected,
+                            "within_tolerance": abs(actual - expected) <= 0.1 * expected}
+    return comparison
+
+
+def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir: Path, adopted_dir: Path,
+                 output: Path, *, adopted_sha: str = ADOPTED_V3_SHA, provenance: Mapping | None = None) -> dict:
+    """Transfer the pinned v3 policy and train the clone, expert anchor and return objectives on CPU."""
+    if isinstance(config, Round0Config):
+        config = _run_policy_config(asdict(config), Round0Config)
+    else:
+        config = load_round0_config(config)
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        raise RunPolicyError("output must be a new directory")
+    if clone_rows.parent_shas != {adopted_sha}:
+        raise RunPolicyError("clone decisions must come from the adopted v3 summary SHA-256")
+
+    clone_train, clone_holdout = [], []
+    for row in clone_rows:
+        split = clone_holdout if round0_holdout(row.run, config) else clone_train
+        split.append(row)
+    expert_path = Path(expert_dir) / "ironclad.jsonl"
+    expert = read_rows(expert_path)
+    expert_train = [row for row in expert if row.split == "train"]
+    expert_selection = [row for row in expert if row.split == "selection"]
+    if not all((clone_train, clone_holdout, expert_train, expert_selection, clone_rows.value_rows)):
+        raise RunPolicyError("round 0 needs clone train/holdout, expert train/selection and return targets")
+
+    adopted_dir = Path(adopted_dir)
+    summary = json.loads((adopted_dir / SUMMARY).read_bytes())
+    if sha256_file(adopted_dir / SUMMARY) != adopted_sha or summary.get("architecture") != ARCHITECTURE:
+        raise RunPolicyError("adopted policy must have the pinned v3 summary SHA-256")
+    v3 = PolicyVocab.from_json(json.loads((adopted_dir / VOCAB).read_bytes()))
+    # Reuse the record-name collection used by the expert trainer. Keep the v3 boss table.
+    names = PolicyVocab.build(_CloneVocabRow(row.record, row.options) for row in clone_train).names
+    vocab = extend_vocab(v3, names, sorted({option.kind for row in clone_train for option in row.options}),
+                         sorted({row.type for row in clone_train}))
+
+    import torch
+    import torch.nn.functional as F
+
+    settings = {name: getattr(config, name) for name in ("embed", "hidden", "layers")}
+    torch.manual_seed(config.seed)
+    model, transfer = transfer_from_v3(adopted_dir, adopted_sha, vocab, settings)
+    torch.set_num_threads(config.threads)  # transfer's loader pins one thread
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
+    shuffler = torch.Generator().manual_seed(config.seed)
+
+    def encode_clone(row):
+        return {**encode(vocab, row.record, row.options, row.type), "chosen": row.chosen}
+
+    clone_enc = [encode_clone(row) for row in clone_train]
+    expert_enc = [encode_row(vocab, row) for row in expert_train]
+    # The return head consumes state alone, so no options are needed for this stream.
+    return_enc = [encode(vocab, row.record, (), row.type) for row in clone_rows.value_rows]
+    targets = [row.return_to_go / RETURN_SCALE for row in clone_rows.value_rows]
+    clone_eval = prepare_eval([encode_clone(row) for row in clone_holdout], [row.type for row in clone_holdout], v4=True)
+    expert_eval = prepare_eval([encode_row(vocab, row) for row in expert_selection],
+                               [row.type for row in expert_selection], v4=True)
+
+    best_nll = math.inf
+    best_epoch = 0
+    best_state = None
+    history = []
+    cpu_start, wall_start = process_time(), perf_counter()
+    for epoch in range(1, config.max_epochs + 1):
+        model.train()
+        # Each optimizer step sees all three objectives. Cycle the shorter shuffled batch streams.
+        batches = [_round0_batches(len(data), config.batch, shuffler)
+                   for data in (clone_enc, expert_enc, return_enc)]
+        steps = max(map(len, batches))
+        running = 0.0
+        for step in range(steps):
+            clone_ids, expert_ids, return_ids = (indices[step % len(indices)] for indices in batches)
+            clone_batch = to_tensors(collate_policy([clone_enc[i] for i in clone_ids]))
+            expert_batch = to_tensors(collate_policy([expert_enc[i] for i in expert_ids]))
+            return_batch = to_tensors(collate_policy([return_enc[i] for i in return_ids]))
+            logits, _ = model(clone_batch)
+            clone_nll = F.cross_entropy(logits, clone_batch["chosen"])
+            _, expert_nll, expert_value = losses(model, expert_batch, value_weight=config.value_weight)
+            prediction = model.value(model.encode_state(return_batch))[:, 2]
+            return_mse = F.mse_loss(prediction, torch.tensor([targets[i] for i in return_ids], dtype=prediction.dtype))
+            loss = (config.clone_weight * clone_nll + config.expert_weight * expert_nll
+                    + config.value_weight * expert_value + config.return_weight * return_mse)
+            if not torch.isfinite(loss):
+                raise RunPolicyError(f"non-finite round-0 training loss at epoch {epoch}")
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            running += loss.item()
+
+        clone_metrics, expert_metrics = evaluate(model, clone_eval), evaluate(model, expert_eval)
+        clone_nll, expert_nll = clone_metrics["all"]["nll"], expert_metrics["all"]["nll"]
+        nll = config.clone_weight * clone_nll + config.expert_weight * expert_nll
+        if not math.isfinite(nll):
+            raise RunPolicyError(f"non-finite round-0 selection NLL at epoch {epoch}")
+        history.append({"epoch": epoch, "optimizer_steps": steps, "train_loss": running / steps,
+                        "selection_nll": nll, "clone_holdout_nll": clone_nll, "expert_selection_nll": expert_nll})
+        if nll < best_nll:
+            best_nll, best_epoch = nll, epoch
+            best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+            best_metrics = {"clone_holdout": clone_metrics, "expert_selection": expert_metrics}
+        elif epoch - best_epoch >= config.patience:
+            break
+
+    model.load_state_dict(best_state)
+    counts = Counter({kind: 0 for kind in CLONE_TYPES})
+    counts.update(row.type for row in clone_rows)
+    return save_run_policy_v4(model, vocab, asdict(config), output, parents={
+        "v3_summary_sha256": transfer.source_summary_sha256,
+    }, provenance={
+        **(provenance or {}), "round": 0, "clone_chunks": clone_rows.chunks,
+        "expert": str(expert_path), "adopted": str(adopted_dir), "return_scale": RETURN_SCALE,
+        "training_cpu_seconds": process_time() - cpu_start, "training_wall_seconds": perf_counter() - wall_start,
+        "gpu_seconds": 0, "qualifications": ["RNG-001", "TIME-001", "simulator-only"],
+    }, training={
+        "rows": {"clone_train": len(clone_train), "clone_holdout": len(clone_holdout),
+                 "return_train": len(return_enc), "expert_train": len(expert_train),
+                 "expert_selection": len(expert_selection), "expert_final": "excluded",
+                 "clone_runs": sum(chunk["runs"] for chunk in clone_rows.chunks),
+                 "censored_clone_runs": sum(chunk["censored_runs"] for chunk in clone_rows.chunks)},
+        "clone_counts": dict(counts), "clone_dropped_single_option": dict(clone_rows.dropped_single_option),
+        "clone_census": _clone_census(counts), "history": history, "epochs_run": len(history),
+        "chosen": {"epoch": best_epoch, "selection_nll": best_nll}, "selection": best_metrics,
+        "hashes": {"clone_dataset_sha256": clone_rows.dataset_sha256, "expert_dataset_sha256": sha256_file(expert_path)},
+    })
+
+
+@dataclass(frozen=True)
+class _CloneVocabRow:
+    state: RunStateRecord
+    options: tuple[Option, ...]
+    split: str = "train"
+
+
+def _round0_batches(size: int, batch_size: int, shuffler) -> list[list[int]]:
+    import torch
+
+    order = torch.randperm(size, generator=shuffler).tolist()
+    return [order[start:start + batch_size] for start in range(0, size, batch_size)]

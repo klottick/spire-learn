@@ -142,3 +142,43 @@ class RunPolicyV4Tests(unittest.TestCase):
                 record = RunStateRecord.from_json(row["record"])
                 options = [Option.from_json(option) for option in row["options"]]
                 self.assert_close(player.scores(record, options, row["decision_type"]), row["logits"])
+
+    def test_round0_summary_records_parents(self):
+        from spire_learn.neural.run_policy import (
+            SUMMARY, Round0Config, build_clone_rows, load_run_policy, round0_holdout, sha256_file, train_round0,
+        )
+        from tests.unit.test_run_policy_clone import clone_row, write_chunk, write_rows
+
+        adopted, parent_sha, _ = self.fixture()
+        root = adopted.parent
+        config = Round0Config(**SETTINGS, threads=1, max_epochs=2, batch=2)
+        runs = {False: [], True: []}
+        for i in range(100):
+            run = f"run{i}"
+            runs[round0_holdout(run, config)].append(run)
+        train_run, holdout_run = runs[False][0], runs[True][0]
+        train_row = clone_row(train_run, policy_summary_sha256=parent_sha)
+        holdout_row = clone_row(holdout_run, policy_summary_sha256=parent_sha)
+        holdout_row["options"][0] = {"kind": "key", "ident": "holdout_only"}
+        policy = clone_row(train_run, decision=2, type="card_reward", policy_summary_sha256=parent_sha,
+                           clone=False, rule="policy:card_reward")
+        rows = build_clone_rows([write_chunk(root / "chunk", [train_row, holdout_row], [policy])])
+        expert = root / "expert"
+        expert.mkdir()
+        dataset = expert / "ironclad.jsonl"
+        write_rows(dataset, [make_row(0).to_json(), make_row(1, "selection").to_json(), {"split": "final"}])
+        output = root / "round0"
+        summary = train_round0(config, rows, expert, adopted, output, adopted_sha=parent_sha)
+
+        self.assertEqual(summary, json.loads((output / SUMMARY).read_bytes()))
+        self.assertEqual(summary["parents"]["v3_summary_sha256"], parent_sha)
+        self.assertEqual(summary["hashes"]["clone_dataset_sha256"], rows.dataset_sha256)
+        self.assertEqual(summary["hashes"]["expert_dataset_sha256"], sha256_file(dataset))
+        self.assertEqual(summary["rows"]["return_train"], 3)
+        self.assertEqual(summary["rows"]["clone_train"], 1)
+        self.assertEqual(summary["rows"]["clone_holdout"], 1)
+        self.assertEqual(summary["chosen"]["selection_nll"], min(row["selection_nll"] for row in summary["history"]))
+        player = load_run_policy(output)
+        self.assertIn("emerald", player.vocab.names)
+        self.assertNotIn("holdout_only", player.vocab.names)
+        self.assertEqual(player.model.value_outputs, 3)

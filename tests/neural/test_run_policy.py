@@ -36,7 +36,7 @@ def make_row(index: int, split: str = "train", *, count: int | None = None) -> D
         character="ironclad", ascension=20, act=1 + index % 3, floor=1 + index % 50, hp=40 + index % 40, max_hp=80,
         gold=index * 7 % 300, deck=tuple((rng.choice(CARDS), index % 2, 0) for _ in range(5 + index % 7)),
         relics=("burning_blood",), potions=(None, "fire_potion" if index % 2 else None), keys=(False, False, False),
-        relic_counters=(("neows_lament", 2),) if index % 4 == 0 else ())
+        relic_counters=(("neows_lament", 2),) if index % 4 == 0 else (), boss="slime_boss")
     return DecisionRow(
         run_id=f"run{index}", character="ironclad", split=split, type="card_reward" if index % 3 else "campfire",
         floor=state.floor, state=state, options=tuple(Option("card", ident) for ident in idents),
@@ -319,7 +319,7 @@ class RunPolicyTests(unittest.TestCase):
                 deck=tuple((rng.choice(names), rng.choice((0, 0, 1)), 0) for _ in range(rng.randint(15, 40))),
                 relics=tuple(rng.sample(relics, rng.randint(1, 4))),
                 potions=tuple(rng.choice((None, "fire_potion", "block_potion")) for _ in range(3)),
-                keys=(False, False, False), relic_counters=())
+                keys=(False, False, False), relic_counters=(), boss="slime_boss")
             return DecisionRow(
                 run_id=f"run{index}", character="ironclad", split=split, type="campfire", floor=state.floor,
                 state=state, options=options, chosen=0 if state.hp / state.max_hp < 0.35 else 1,

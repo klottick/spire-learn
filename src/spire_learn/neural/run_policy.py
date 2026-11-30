@@ -20,7 +20,7 @@ from typing import Any
 from spire_learn.neural.run_policy_features import (
     EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, FeatureVocab, collate, encode, encode_row, read_rows,
 )
-from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
+from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunStateRecord
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v3"
@@ -198,8 +198,6 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
 
     The final split is dropped while reading. ``output`` must be absent or empty.
     """
-    import torch
-
     config = load_run_policy_config(config_path)
     output = Path(output)
     if output.exists() and any(output.iterdir()):
@@ -207,9 +205,14 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
     rows = read_rows(dataset_path)
     train = [row for row in rows if row.split == "train"]
     selection = [row for row in rows if row.split == "selection"]
-    if not train or not selection:
-        raise RunPolicyError("the dataset needs train and selection rows")
     vocab = FeatureVocab.build(train)
+    if not set(vocab.bosses) - {BOSS_UNKNOWN}:
+        raise RunPolicyError("the dataset looks pre-v2: train rows have no boss field with a named boss")
+    if not selection:
+        raise RunPolicyError("the dataset needs selection rows")
+
+    import torch
+
     train_enc = [encode_row(vocab, row) for row in train]
     sel_batches = prepare_eval([encode_row(vocab, row) for row in selection], [row.type for row in selection])
 

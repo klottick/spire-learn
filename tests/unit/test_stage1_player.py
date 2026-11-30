@@ -139,6 +139,7 @@ class StrongTypeTests(unittest.TestCase):
         choice = pl.choose(b.obs, [0, 1, 2], RoomFlags())
         self.assertEqual(choice.action, 2)  # position 1 of [bash, anger], action index 2
         self.assertEqual(pl.last["chosen"], 1)
+        self.assertEqual(pl.last["record"], pl.reader.record(b.obs).to_json())
         self.assertNotEqual(skipped, 2)
 
     def test_scorer_length_mismatch_is_an_error(self):

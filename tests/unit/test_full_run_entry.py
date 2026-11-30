@@ -216,8 +216,8 @@ class ScriptedRun:
         self.at += 1
         if self.at == len(self.boundaries):
             self.at -= 1
-            return self.terminal[0], 0.0, True, False, {"terminal_reason": self.terminal[1]}
-        return self.boundaries[self.at][0], 0.0, False, False, {}
+            return self.terminal[0], 0.0, True, False, {"terminal_reason": self.terminal[1], "reward_events": []}
+        return self.boundaries[self.at][0], 0.0, False, False, {"reward_events": []}
 
 
 class FightEndStateTests(unittest.TestCase):

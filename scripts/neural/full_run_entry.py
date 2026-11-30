@@ -162,15 +162,15 @@ def panel_partition(panel: str) -> str:
 
 
 def run_ordinal(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER,
-                round: int | None = None) -> int:
+                round_index: int | None = None) -> int:
     """``smoke`` is the legacy ``--smoke`` (r1-64 only); new panels are named by ``panel``."""
     if panel == STAGE2_TRAIN_PANEL:
-        if smoke or type(round) is not int or not 0 <= round < STAGE2_TRAIN_ROUNDS:
+        if smoke or type(round_index) is not int or not 0 <= round_index < STAGE2_TRAIN_ROUNDS:
             raise ValueError("stage2-train requires --round in 0..63 and does not support --smoke")
         if type(index) is not int or not 0 <= index < STAGE2_TRAIN_ROUND_SIZE:
             raise ValueError(f"index {index} is outside the {panel} panel")
-        return char_block(character) + round * STAGE2_TRAIN_ROUND_SIZE + index
-    if round is not None:
+        return char_block(character) + round_index * STAGE2_TRAIN_ROUND_SIZE + index
+    if round_index is not None:
         raise ValueError("--round is only valid on stage2-train")
     if panel == LEGACY_PANEL:
         if character != CHARACTER:
@@ -185,34 +185,34 @@ def run_ordinal(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, c
 
 
 def run_seed(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER,
-             round: int | None = None) -> int:
+             round_index: int | None = None) -> int:
     replica = STAGE2_TRAIN_REPLICA if panel == STAGE2_TRAIN_PANEL else 0
     return environment_seed_for(panel_partition(panel), replica=replica,
-                                ordinal=run_ordinal(index, smoke=smoke, panel=panel, character=character, round=round))
+                                ordinal=run_ordinal(index, smoke=smoke, panel=panel, character=character, round_index=round_index))
 
 
-def stage2_train_seed(character: str, round: int, index: int) -> int:
-    return run_seed(index, panel=STAGE2_TRAIN_PANEL, character=character, round=round)
+def stage2_train_seed(character: str, round_index: int, index: int) -> int:
+    return run_seed(index, panel=STAGE2_TRAIN_PANEL, character=character, round_index=round_index)
 
 
-def panel_seeds(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round: int | None = None) -> list[int]:
-    return [run_seed(index, panel=panel, character=character, round=round) for index in range(panel_size(panel))]
+def panel_seeds(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> list[int]:
+    return [run_seed(index, panel=panel, character=character, round_index=round_index) for index in range(panel_size(panel))]
 
 
-def panel_settings(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round: int | None = None) -> dict:
-    if panel == LEGACY_PANEL and round is None:
+def panel_settings(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> dict:
+    if panel == LEGACY_PANEL and round_index is None:
         return PANEL_SETTINGS
-    offset = run_ordinal(0, panel=panel, character=character, round=round)
+    offset = run_ordinal(0, panel=panel, character=character, round_index=round_index)
     replica = STAGE2_TRAIN_REPLICA if panel == STAGE2_TRAIN_PANEL else 0
     return {**{k: v for k, v in PANEL_SETTINGS.items() if k not in ("keys", "panel_size", "seed_offset", "seed_rule")},
             "character": character, "panel": panel, "panel_size": panel_size(panel), "seed_offset": offset,
             "seed_rule": f"environment_seed_for('{panel_partition(panel)}', replica={replica}, ordinal=seed_offset + index)"}
 
 
-def panel_identity(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round: int | None = None) -> str:
+def panel_identity(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> str:
     """sha256 of the run panel's seed list, partition and settings (character included)."""
-    return content_sha256({"seeds": panel_seeds(panel, character, round=round), "partition": panel_partition(panel),
-                           "settings": panel_settings(panel, character, round=round)})
+    return content_sha256({"seeds": panel_seeds(panel, character, round_index=round_index), "partition": panel_partition(panel),
+                           "settings": panel_settings(panel, character, round_index=round_index)})
 
 
 def run_id(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL) -> str:
@@ -360,7 +360,7 @@ class PlayContext:
     character: str = CHARACTER
     noncombat: NoncombatSpec = NoncombatSpec()
     panel: str = LEGACY_PANEL
-    round: int | None = None
+    round_index: int | None = None
     policy_summary_sha256: str | None = None
 
 
@@ -658,12 +658,20 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             if row is not None:
                 policy_rows.append({"run": job.run_id, "decision": decisions, **row,
                                     "return_before": episode_return, "partition": panel_partition(context.panel),
-                                    "round": context.round, "policy_summary_sha256": context.policy_summary_sha256,
+                                    "round": context.round_index, "policy_summary_sha256": context.policy_summary_sha256,
                                     "logp": None, "sampled": False})
         observation, reward, terminated, truncated, info = env.step(action)
         episode_return += float(reward)
-        for event in info.get("reward_events", ()):
-            reward_events[event["kind"]] += float(event["amount"])
+        events = info.get("reward_events")
+        if events is None:
+            raise RunFault(f"{job.run_id}: missing reward_events at decision {decisions}")
+        for event in events:
+            try:
+                reward_events[event["kind"]] += float(event["amount"])
+            except KeyError as error:
+                raise RunFault(
+                    f"{job.run_id}: reward_events item missing kind or amount at decision {decisions}"
+                ) from error
         decisions += 1
         if truncated:
             raise RunFault(f"{job.run_id}: a Standard Run step reported truncation")
@@ -675,6 +683,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                 combat = env.combat_view()
                 finish_fight(parse_lifecycle(combat["info"], view=STANDARD_COMBAT_V1), combat["obs"])
             break
+    event_total = sum(reward_events.values())
+    if not abs(event_total - episode_return) <= 1e-9:
+        raise RunFault(f"{job.run_id}: reward_events total {event_total} differs from episode_return {episode_return}")
     if terminal_reason is not None and terminal_reason not in ("death", "empty_deck", *VICTORY_TERMINALS):
         raise RunFault(f"{job.run_id} ended with an unknown terminal reason {terminal_reason!r}")
     died = terminal_reason == "death"
@@ -820,7 +831,7 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
     }
 
 
-def _validate_panel_request(panel, character, round, smoke, runs, seed):
+def _validate_panel_request(panel, character, round_index, smoke, runs, seed):
     first, count = runs
     limit = TRAIN_CHUNK_RUNS if panel == STAGE2_TRAIN_PANEL else CHUNK_RUNS
     if not 1 <= count <= limit:
@@ -830,7 +841,7 @@ def _validate_panel_request(panel, character, round, smoke, runs, seed):
     size = panel_size(panel)
     if first < 0 or (not smoke and first + count > size):
         raise ValueError(f"--runs must lie inside the {size}-run panel (indices 0..{size - 1}) unless --smoke")
-    run_ordinal(first, smoke=smoke, panel=panel, character=character, round=round)
+    run_ordinal(first, smoke=smoke, panel=panel, character=character, round_index=round_index)
     if panel == STAGE2_TRAIN_PANEL and seed != S2_TRAIN_SEED:
         raise ValueError(f"stage2-train requires --seed {S2_TRAIN_SEED}")
 
@@ -867,9 +878,9 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError("--priority is not the pre-registered priority list (only --smoke may use another)")
 
     first, count = args.runs
-    jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke, panel=panel, character=character, round=round_index),
+    jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index),
                    run_id=run_id(index, smoke=args.smoke, panel=panel), research_seed=args.seed,
-                   ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character, round=round_index))
+                   ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index))
             for index in range(first, first + count)]
     stage1_provenance = _stage1_provenance(noncombat, panel) if noncombat.kind == "stage1" else None
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
@@ -877,12 +888,12 @@ def run_chunk(args, output: Path) -> dict:
                           mapping=mapping if kind == "checkpoint" else None,
                           priority_path=str(args.priority), gym_revision=live_revision,
                           student_template=str(STUDENT_TEMPLATE) if student else None,
-                          character=character, noncombat=noncombat, panel=panel, round=round_index,
+                          character=character, noncombat=noncombat, panel=panel, round_index=round_index,
                           policy_summary_sha256=stage1_provenance["policy_summary_sha256"] if stage1_provenance else None)
     panel_provenance = None
     if not args.smoke:
-        settings = panel_settings(panel, character, round=round_index)
-        panel_provenance = {"identity": panel_identity(panel, character, round=round_index), "size": panel_size(panel),
+        settings = panel_settings(panel, character, round_index=round_index)
+        panel_provenance = {"identity": panel_identity(panel, character, round_index=round_index), "size": panel_size(panel),
                             "seed_offset": settings["seed_offset"], "settings": settings, "name": panel}
         if panel == STAGE2_TRAIN_PANEL:
             panel_provenance.update(partition="train", round=round_index, replica=STAGE2_TRAIN_REPLICA)

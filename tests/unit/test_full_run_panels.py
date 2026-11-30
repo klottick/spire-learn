@@ -2,9 +2,13 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import re
+import tempfile
 import unittest
+from argparse import Namespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.neural import full_run_entry as full
@@ -48,3 +52,44 @@ class Stage2PanelTests(unittest.TestCase):
                 full.main([*common, "--panel", panel, "--runs", f"0:{count}", *extra])
             run.assert_not_called()
             self.assertIn("COUNT", stderr.getvalue())
+
+    def chunk_args(self, **overrides):
+        return Namespace(**{
+            "panel": "stage2-train", "character": "ironclad", "round": 3, "smoke": False,
+            "runs": (0, 1), "seed": 2026120201, "parallel": 1, "combat_player": ("checkpoint", "/fake"),
+            "noncombat_player": full.NoncombatSpec(), "priority": full._ROOT / full.PRIORITY_PATH,
+            "teachers": None, **overrides,
+        })
+
+    def test_stage2_train_chunk_summary_provenance(self):
+        live = SimpleNamespace(rules_epoch="fake", standard_combat_fingerprint="fake")
+        compact = {"fingerprint": "fake", "semantics": {"capacity_preset": "fake"}}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(full, "_check_gym", return_value=({}, "fake", live, None)), \
+                patch.object(full, "compact_descriptor", return_value=compact), \
+                patch.object(full.label, "checkpoint_sha256", return_value="fake"), \
+                patch.object(full, "_results", return_value=iter(())):
+            output = Path(directory) / "chunk"
+            full.run_chunk(self.chunk_args(), output)
+            panel = json.loads((output / "summary.json").read_text())["provenance"]["panel"]
+        self.assertEqual((panel["partition"], panel["round"], panel["replica"]), ("train", 3, 200))
+
+    def test_stage2_train_cli_refuses_invalid_round_or_seed(self):
+        common = ["--panel", "stage2-train", "--combat-player", "checkpoint:/fake", "--runs", "0:1",
+                  "--output", str(full.OUTPUT_ROOT / "unit-stage2-panel")]
+        for round_args, seed, message in (
+            ([], "2026120201", "requires --round in 0..63"),
+            (["--round", "-1"], "2026120201", "requires --round in 0..63"),
+            (["--round", "64"], "2026120201", "requires --round in 0..63"),
+            (["--round", "3"], "1", "requires --seed 2026120201"),
+        ):
+            with self.subTest(round_args=round_args, seed=seed), patch.object(full, "run_chunk") as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                full.main([*common, *round_args, "--seed", seed])
+            run.assert_not_called()
+            self.assertIn(message, stderr.getvalue())
+
+    def test_stage2_train_chunk_refuses_unpinned_seed(self):
+        with patch.object(full.label, "checkpoint_sha256", side_effect=AssertionError("read checkpoint")), \
+                self.assertRaisesRegex(ValueError, "requires --seed 2026120201"):
+            full.run_chunk(self.chunk_args(seed=1), Path("/unused"))

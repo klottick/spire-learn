@@ -1,0 +1,189 @@
+"""Run-policy model, trainer and loader (torch; runtime container only, route ``--run-policy``).
+
+numpy and torch are imported lazily so host discovery skips cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+
+from spire_learn.neural.expert_decisions import DecisionRow
+from spire_learn.neural.run_record import Option, RunStateRecord
+
+CARDS = ("anger", "cleave", "clash", "headbutt", "iron_wave", "pommel_strike", "shrug_it_off", "twin_strike")
+
+
+def _torch():
+    try:
+        import numpy  # noqa: F401
+        import torch
+    except ImportError:
+        raise unittest.SkipTest("numpy and torch are only importable in the runtime container")
+    return torch
+
+
+def make_row(index: int, split: str = "train", *, count: int | None = None) -> DecisionRow:
+    rng = random.Random(index)
+    count = count or rng.randint(2, 5)
+    idents = rng.sample(CARDS, count)
+    state = RunStateRecord(
+        character="ironclad", ascension=20, act=1 + index % 3, floor=1 + index % 50, hp=40 + index % 40, max_hp=80,
+        gold=index * 7 % 300, deck=tuple((rng.choice(CARDS), index % 2, 0) for _ in range(5 + index % 7)),
+        relics=("burning_blood",), potions=(None, "fire_potion" if index % 2 else None), keys=(False, False, False),
+        relic_counters=(("neows_lament", 2),) if index % 4 == 0 else ())
+    return DecisionRow(
+        run_id=f"run{index}", character="ironclad", split=split, type="card_reward" if index % 3 else "campfire",
+        floor=state.floor, state=state, options=tuple(Option("card", ident) for ident in idents),
+        chosen=rng.randrange(count), run_floor_reached=57 if index % 5 == 0 else 20 + index % 30,
+        run_victory=index % 5 == 0, tags=())
+
+
+def write_dataset(path: Path, rows) -> None:
+    path.write_text("".join(json.dumps(row.to_json()) + "\n" for row in rows), encoding="utf-8")
+
+
+CONFIG = """seed = 7
+lr = 3e-3
+weight_decay = 1e-4
+batch = 16
+max_epochs = 2
+patience = 4
+embed = 8
+hidden = 16
+layers = 2
+device = "cpu"
+threads = 1
+"""
+
+
+def train_fixture(root: Path) -> tuple[Path, dict]:
+    from spire_learn.neural.run_policy import train_run_policy
+
+    config = root / "config.toml"
+    config.write_text(CONFIG)
+    dataset = root / "rows.jsonl"
+    rows = ([make_row(i) for i in range(48)] + [make_row(100 + i, "selection") for i in range(16)]
+            + [make_row(200 + i, "final") for i in range(8)])
+    write_dataset(dataset, rows)
+    output = root / "out"
+    return output, train_run_policy(config, dataset, output)
+
+
+class RunPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.torch = _torch()
+
+    def test_forward_shapes_and_mask(self):
+        from spire_learn.neural.run_policy import RunPolicy, to_tensors
+        from spire_learn.neural.run_policy_features import FeatureVocab, collate, encode_row
+
+        rows = [make_row(0, count=2), make_row(1, count=5), make_row(2, count=3)]
+        vocab = FeatureVocab.build(rows)
+        model = RunPolicy(vocab.sizes, embed=8, hidden=16, layers=2).eval()
+        batch = to_tensors(collate([encode_row(vocab, row) for row in rows]))
+        logits, value = model(batch)
+        self.assertEqual(tuple(logits.shape), (3, 5))
+        self.assertEqual(tuple(value.shape), (3, 2))
+        mask = batch["option_mask"] > 0
+        self.assertTrue(self.torch.isinf(logits[~mask]).all() and (logits[~mask] < 0).all())
+        self.assertTrue(self.torch.isfinite(logits[mask]).all())
+        probabilities = self.torch.softmax(logits, dim=-1)
+        self.assertTrue(self.torch.allclose(probabilities.sum(-1), self.torch.ones(3)))
+        self.assertEqual(float(probabilities[~mask].sum()), 0.0)
+        self.assertTrue(((value >= 0) & (value <= 1)).all())
+
+    def test_unknown_option_scores_finite(self):
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy_features import FeatureVocab
+
+        vocab = FeatureVocab.build([make_row(0)])
+        player = RunPolicyPlayerModel(RunPolicy(vocab.sizes, embed=8, hidden=16), vocab)
+        state = make_row(0).state
+        options = [Option("card", "never_seen"), Option("brand_new_kind", "x", 3, (1, 2, 3, 4, 5)), Option("skip", "skip")]
+        scores = player.scores(state, options, "unheard_of_type")
+        self.assertEqual(len(scores), 3)
+        self.assertTrue(all(isinstance(s, float) and abs(s) < 1e6 for s in scores))
+        self.assertEqual(player.scores(state, [], "card_reward"), [])
+
+    def test_overfit_tiny_dataset(self):
+        from spire_learn.neural.run_policy import RunPolicy, losses, to_tensors
+        from spire_learn.neural.run_policy_features import FeatureVocab, collate, encode_row
+
+        rows = [make_row(i) for i in range(32)]
+        vocab = FeatureVocab.build(rows)
+        self.torch.manual_seed(3)
+        model = RunPolicy(vocab.sizes, embed=16, hidden=64, layers=2)
+        batch = to_tensors(collate([encode_row(vocab, row) for row in rows]))
+        optimizer = self.torch.optim.AdamW(model.parameters(), lr=3e-3)
+        for _ in range(200):
+            total, _, _ = losses(model, batch, value_weight=0.1)
+            optimizer.zero_grad()
+            total.backward()
+            optimizer.step()
+        model.eval()
+        logits, _ = model(batch)
+        self.assertEqual(float((logits.argmax(-1) == batch["chosen"]).float().mean()), 1.0)
+
+    def test_final_rows_never_reach_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, summary = train_fixture(Path(directory))
+        self.assertEqual(summary["rows"]["train"], 48)
+        self.assertEqual(summary["rows"]["selection"], 16)
+        self.assertEqual(summary["rows"]["final"], "never read")
+        self.assertEqual(sum(summary["selection"][t]["rows"] for t in ("card_reward", "campfire")), 16)
+
+    def test_checkpoint_roundtrip_and_hash_check(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = train_fixture(Path(directory))
+            self.assertEqual(set(summary["hashes"]),
+                             {"dataset_sha256", "config_sha256", "vocab_sha256", "checkpoint_sha256"})
+            self.assertEqual(summary["chosen"]["checkpoint"], "checkpoint-best.pt")
+            player = load_run_policy(output)
+            row = make_row(100, "selection")
+            first = player.scores(row.state, row.options, row.type)
+            self.assertEqual(first, load_run_policy(output).scores(row.state, row.options, row.type))
+            self.assertEqual(len(first), len(row.options))
+            self.assertEqual(self.torch.get_num_threads(), 1)
+            for name in ("vocab.json", "config.toml", "checkpoint-best.pt"):
+                path = output / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.subTest(name=name), self.assertRaises(RunPolicyError):
+                    load_run_policy(output)
+                path.write_bytes(original)
+            load_run_policy(output)
+
+    def test_refuses_cuda_device(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(CONFIG.replace('device = "cpu"', 'device = "cuda:0"'))
+            with self.assertRaises(RunPolicyError):
+                load_run_policy_config(config)
+        from scripts.neural import run_policy_train_entry as entry
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(CONFIG.replace('device = "cpu"', 'device = "cuda"'))
+            code = entry.main(["--config", str(config), "--dataset", str(config), "--output",
+                               str(Path(directory) / "out")])
+            self.assertEqual(code, 1)
+            self.assertFalse((Path(directory) / "out").exists())
+
+    def test_shipped_config_loads(self):
+        from spire_learn.neural.run_policy import load_run_policy_config
+
+        config = load_run_policy_config(Path(__file__).resolve().parents[2]
+                                        / "configs/neural/run-decisions/run-policy-ironclad-v1.toml")
+        self.assertEqual((config.seed, config.batch, config.patience, config.device), (20261129, 256, 4, "cpu"))
+
+
+if __name__ == "__main__":
+    unittest.main()

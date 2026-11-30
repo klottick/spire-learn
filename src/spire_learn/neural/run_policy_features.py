@@ -1,0 +1,164 @@
+"""Feature vocabulary, encoding and batching for the run-decision policy (stdlib only).
+
+IDs: 0 is unknown and 1 is padding; known names start at 2. The name vocabulary (cards, relics, potions
+and option idents share one table; the option kind tells them apart) is built from train rows only.
+Decision kinds and types come from the fixed ``OPTION_KINDS`` and ``STRONG_TYPES``. Encoding reads the
+public run-state record and option list only. The sole relic counter used is Neow's Lament, the one
+counter the log path and the live Gym give with the same meaning.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+import json
+from pathlib import Path
+from typing import Any
+
+from spire_learn.neural.expert_decisions import DecisionRow
+from spire_learn.neural.run_record import OPTION_KINDS, STRONG_TYPES, Option, RunStateRecord
+
+UNKNOWN_ID = 0
+PAD_ID = 1
+FIRST_ID = 2
+FLOOR_SCALE = 57
+ACTS = 4
+EXTRA_WIDTH = 3          # the log's widest extra tuple has 2 entries
+EXTRA_FEATURES = 2 * EXTRA_WIDTH
+UPGRADE_BUCKETS = 6
+SCALAR_WIDTH = ACTS + 4 + 3 + 2
+VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v1"
+SPLITS = ("train", "selection", "final")
+COUNTER = "neows_lament"
+
+
+class FeatureVocab:
+    def __init__(self, names: Sequence[str]):
+        self.names = tuple(names)
+        self._name_ids = {name: FIRST_ID + index for index, name in enumerate(self.names)}
+        self._kind_ids = {kind: FIRST_ID + index for index, kind in enumerate(OPTION_KINDS)}
+        self._type_ids = {kind: FIRST_ID + index for index, kind in enumerate(STRONG_TYPES)}
+
+    @classmethod
+    def build(cls, rows: Iterable[DecisionRow]) -> "FeatureVocab":
+        """Names seen in train rows only (sorted, so row order never changes an id)."""
+        names: set[str] = set()
+        for row in rows:
+            if row.split != "train":
+                continue
+            names.update(card for card, _, _ in row.state.deck)
+            names.update(row.state.relics)
+            names.update(potion for potion in row.state.potions if potion is not None)
+            names.update(option.ident for option in row.options)
+        return cls(sorted(names))
+
+    @property
+    def sizes(self) -> dict[str, int]:
+        return {"names": FIRST_ID + len(self._name_ids), "kinds": FIRST_ID + len(self._kind_ids),
+                "types": FIRST_ID + len(self._type_ids)}
+
+    def name_id(self, name: str) -> int:
+        return self._name_ids.get(name, UNKNOWN_ID)
+
+    def kind_id(self, kind: str) -> int:
+        return self._kind_ids.get(kind, UNKNOWN_ID)
+
+    def type_id(self, decision_type: str) -> int:
+        return self._type_ids.get(decision_type, UNKNOWN_ID)
+
+    def to_json(self) -> dict:
+        return {"schema": VOCAB_SCHEMA, "names": list(self.names), "kinds": list(OPTION_KINDS),
+                "types": list(STRONG_TYPES)}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "FeatureVocab":
+        if (data.get("schema") != VOCAB_SCHEMA or tuple(data.get("kinds", ())) != OPTION_KINDS
+                or tuple(data.get("types", ())) != STRONG_TYPES):
+            raise ValueError("vocabulary does not match this code's schema, kinds or types")
+        return cls(data["names"])
+
+
+def _scalars(state: RunStateRecord) -> list[float]:
+    act = [1.0 if state.act == index + 1 else 0.0 for index in range(ACTS)]
+    counters = dict(state.relic_counters)
+    known = COUNTER in counters
+    lament = max(0, counters[COUNTER]) / 3 if known else 0.0  # -2 means spent
+    return [*act, state.floor / FLOOR_SCALE, state.hp / max(state.max_hp, 1), state.max_hp / 100,
+            state.gold / 500, *(1.0 if key else 0.0 for key in state.keys), lament, 1.0 if known else 0.0]
+
+
+def _extra(option: Option) -> list[float]:
+    values = list(option.extra[:EXTRA_WIDTH])
+    return [*(value / 4 for value in values), *([0.0] * (EXTRA_WIDTH - len(values))),
+            *([1.0] * len(values)), *([0.0] * (EXTRA_WIDTH - len(values)))]
+
+
+def encode(vocab: FeatureVocab, state: RunStateRecord, options: Sequence[Option], decision_type: str) -> dict:
+    """One decision as lists of ints and floats; unknown names, kinds and types map to ``UNKNOWN_ID``."""
+    return {
+        "deck_ids": [vocab.name_id(card) for card, _, _ in state.deck],
+        "deck_up": [min(max(upgrades, 0), UPGRADE_BUCKETS - 1) for _, upgrades, _ in state.deck],
+        "relic_ids": [vocab.name_id(relic) for relic in state.relics],
+        "potion_ids": [vocab.name_id(potion) for potion in state.potions if potion is not None],
+        "scalars": _scalars(state),
+        "type_id": vocab.type_id(decision_type),
+        "option_kinds": [vocab.kind_id(option.kind) for option in options],
+        "option_ids": [vocab.name_id(option.ident) for option in options],
+        "option_up": [min(max(option.upgrades, 0), UPGRADE_BUCKETS - 1) for option in options],
+        "option_extra": [_extra(option) for option in options],
+    }
+
+
+def encode_row(vocab: FeatureVocab, row: DecisionRow) -> dict:
+    encoded = encode(vocab, row.state, row.options, row.type)
+    encoded.update(chosen=row.chosen, floors=min(row.run_floor_reached / FLOOR_SCALE, 1.0),
+                   win=1.0 if row.run_victory else 0.0)
+    return encoded
+
+
+def _pad(sequences: list[list], width: int, fill: Any) -> list[list]:
+    return [sequence + [fill] * (width - len(sequence)) for sequence in sequences]
+
+
+def _masks(sequences: list[list], width: int) -> list[list[float]]:
+    return [[1.0] * len(sequence) + [0.0] * (width - len(sequence)) for sequence in sequences]
+
+
+def collate(encodings: Sequence[dict]) -> dict:
+    """Pad to the batch maximum (at least one slot); padded options are masked with 0.0."""
+    batch: dict[str, Any] = {}
+    for name, mask_name, fill in (("deck_ids", "deck_mask", PAD_ID), ("relic_ids", "relic_mask", PAD_ID),
+                                  ("potion_ids", "potion_mask", PAD_ID)):
+        sequences = [list(e[name]) for e in encodings]
+        width = max(1, *(len(s) for s in sequences))
+        batch[name] = _pad(sequences, width, fill)
+        batch[mask_name] = _masks(sequences, width)
+    ups = [list(e["deck_up"]) for e in encodings]
+    batch["deck_up"] = _pad(ups, len(batch["deck_ids"][0]), 0)
+    options = max(1, *(len(e["option_ids"]) for e in encodings))
+    for name, fill in (("option_kinds", PAD_ID), ("option_ids", PAD_ID), ("option_up", 0)):
+        batch[name] = _pad([list(e[name]) for e in encodings], options, fill)
+    batch["option_extra"] = _pad([list(e["option_extra"]) for e in encodings], options, [0.0] * EXTRA_FEATURES)
+    batch["option_mask"] = _masks([list(e["option_ids"]) for e in encodings], options)
+    batch["scalars"] = [list(e["scalars"]) for e in encodings]
+    batch["type_ids"] = [e["type_id"] for e in encodings]
+    for target in ("chosen", "floors", "win"):
+        if all(target in e for e in encodings):
+            batch[target] = [e[target] for e in encodings]
+    return batch
+
+
+def read_rows(path: Path) -> list[DecisionRow]:
+    """Strong rows of the train and selection splits. Final-split rows are dropped before they are parsed."""
+    rows: list[DecisionRow] = []
+    with Path(path).open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            data = json.loads(line)
+            split = data.get("split")
+            if split not in SPLITS:
+                raise ValueError(f"line {number}: unknown split {split!r}")
+            if split == "final" or data.get("type") not in STRONG_TYPES:
+                continue
+            rows.append(DecisionRow.from_json(data))
+    return rows

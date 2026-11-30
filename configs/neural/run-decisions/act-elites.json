@@ -1,0 +1,13 @@
+{
+  "schema": "spire-learn-act-elites-v1",
+  "1": ["gremlin_nob", "lagavulin", "three_sentries"],
+  "2": ["gremlin_leader", "slavers", "book_of_stabbing"],
+  "3": ["giant_head", "nemesis", "reptomancer"],
+  "source": {
+    "1": "spire-lab crates/spire-core/src/combat/enemies/mod.rs:979-981 (act 1, EncounterKind::Elite); run/rooms/act1.rs:30 (elite cycle)",
+    "2": "spire-lab crates/spire-core/src/combat/enemies/mod.rs:990-992 (act 2, EncounterKind::Elite; slavers is Blue, Taskmaster and Red); run/rooms/act2.rs:22 (elite cycle)",
+    "3": "spire-lab crates/spire-core/src/combat/enemies/mod.rs:1005-1007 (act 3, EncounterKind::Elite); run/rooms/act3.rs:19 (elite cycle)"
+  },
+  "vocabulary": "the encounter vocabulary of the Standard Run descriptor (standard-run-731fca0.json)",
+  "burning_types": ["strength", "max_hp", "metallicize", "regeneration"]
+}

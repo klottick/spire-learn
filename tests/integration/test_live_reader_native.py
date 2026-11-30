@@ -85,12 +85,17 @@ def _starter_run(character: str) -> dict:
     return run
 
 
-def _expected_floor0(character: str):
+def _expected_floor0(character: str, boss: str):
     from spire_learn.neural import expert_decisions as ed
     from spire_learn.neural.run_states import Drop
     from spire_learn.neural.standard_names import load_aliases
 
-    record = ed.record_at(_starter_run(character), 0, load_aliases(ALIASES), None, after_fight=False)
+    run = _starter_run(character)
+    # Synthetic logs use the public Act 1 boss from the starting observation.
+    log_bosses = {"guardian": "The Guardian", "hexaghost": "Hexaghost", "slime_boss": "Slime Boss"}
+    if boss in log_bosses:
+        run["damage_taken"] = [{"floor": 16, "enemies": log_bosses[boss]}]
+    record = ed.record_at(run, 0, load_aliases(ALIASES), None, after_fight=False)
     if isinstance(record, Drop):
         raise AssertionError(f"the synthetic {character} starter run does not rebuild: {record}")
     return record
@@ -239,7 +244,8 @@ class ParityTrace:
     def _card_reward(self, index: int) -> None:
         live = self.steps[index]["record"]
         if live.floor == 0:
-            self.floor0.append(_floor0_diff(live, _expected_floor0(live.character)))
+            initial_boss = self.steps[0]["record"].boss
+            self.floor0.append(_floor0_diff(live, _expected_floor0(live.character, initial_boss)))
             self.residuals["floor0_neow_cost"] += 1
             return
         first, last = self._span(index)
@@ -370,11 +376,11 @@ class Checker:
             return
         if self.first:
             self.first = False
-            diff = _floor0_diff(record, _expected_floor0(self.character))
+            diff = _floor0_diff(record, _expected_floor0(self.character, record.boss))
             self.floor0.append({"run_id": self.job.run_id, "diff": diff})
             if diff:
                 self._fail(f"floor-0 record differs from the log path: {diff}")
-        if record.floor >= 1 and record.act == 1 and record.boss not in reader.vocab["encounter"][1:]:
+        if record.act == 1 and record.boss not in reader.vocab["encounter"][1:]:
             self._fail(f"act boss {record.boss!r} is not a known encounter id at floor {record.floor}")
         if not 0 < record.hp <= record.max_hp:
             self._fail(f"hp {record.hp} / max_hp {record.max_hp} at floor {record.floor}")
@@ -543,10 +549,12 @@ class LiveReaderTests(unittest.TestCase):
                 live = reader.record(observation)
             finally:
                 env.close()
-            # The Neow screen has no map: the live boss is hidden, as on the log path's floor-0 record.
+            # Gym v1.2.7 hides the Neow boss and would fail this check by design.
             self.assertIn(ed.ACT4_BOSS, reader.vocab["encounter"])
-            self.assertEqual(live.boss, "boss_hidden")
-            expected = _expected_floor0(character)
+            self.assertNotEqual(live.boss, "boss_hidden")
+            self.assertIn(live.boss, reader.vocab["encounter"][1:])
+            expected = _expected_floor0(character, live.boss)
+            self.assertEqual(live.boss, expected.boss)
             diffs[character] = _floor0_diff(live, expected)
             EVIDENCE["floor0"][character] = {"live": live.to_json(), "log": expected.to_json(), "diff": diffs[character]}
         _write_evidence(self.parent)

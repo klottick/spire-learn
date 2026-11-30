@@ -11,7 +11,13 @@ import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
 from tests.integration.test_full_run_native import _lament_action, _parity_runs
-from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
+from tests.integration.test_live_reader_native import (
+    ParityTrace,
+    _expected_floor0,
+    _floor0_diff,
+    log_emittable,
+    log_emittable_sets,
+)
 from tests.unit.test_run_record import DESCRIPTOR, base, v
 
 READER = RunObservationReader(DESCRIPTOR)
@@ -70,6 +76,12 @@ def elite_floor(order, *, relic_hp=7, relic="vajra"):
 
 
 class ParityTraceTests(unittest.TestCase):
+    def test_floor0_parity_compares_logged_boss(self):
+        expected = _expected_floor0("ironclad", "hexaghost")
+        live = _expected_floor0("ironclad", "slime_boss")
+        self.assertEqual(expected.boss, "hexaghost")
+        self.assertEqual(_floor0_diff(live, expected), {"boss": {"live": "slime_boss", "log": "hexaghost"}})
+
     def test_stage1_order_passes_with_counted_residuals(self):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["gold", "card", "relic"]))
         self.assertEqual(trace.failures, [])

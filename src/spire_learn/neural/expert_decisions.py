@@ -55,7 +55,7 @@ from typing import Callable, Mapping
 from spire_learn.neural import run_states as rs
 from spire_learn.neural.entry_resources import load_entry_resources
 from spire_learn.neural.event_map import EventMap
-from spire_learn.neural.run_record import BOSS_HIDDEN, BOSS_UNKNOWN, STRONG_TYPES, Option, RunRecordError, RunStateRecord
+from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunRecordError, RunStateRecord
 from spire_learn.neural.run_states import Drop, RunHistory, as_int
 from spire_learn.neural.standard_names import NameAliases, split_card
 from spire_learn.neural.standard_stream import run_split
@@ -170,10 +170,7 @@ def act_boss(run: dict, act: int, encounter_map: Mapping[str, str]) -> str | Non
 
 
 def _with_boss(run: dict, record: RunStateRecord, boss_source: BossSource | None) -> RunStateRecord:
-    """``record`` with its act boss: logged, else from ``boss_source``, else ``boss_unknown``. Floor 0 is
-    ``boss_hidden``: the live Neow screen has no map, so it never publishes the boss."""
-    if record.floor == 0:
-        return replace(record, boss=BOSS_HIDDEN)
+    """``record`` with its act boss: logged, else from ``boss_source``, else ``boss_unknown``."""
     encounters = _encounter_map()
     boss = act_boss(run, record.act, encounters)
     if boss is None and boss_source is not None:

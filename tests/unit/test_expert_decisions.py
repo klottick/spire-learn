@@ -100,13 +100,24 @@ class ActBossTest(unittest.TestCase):
         _boss_fight(run, 16, "Slime Boss")
         self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
 
-    def test_floor0_rows_use_boss_hidden(self):
+    def test_floor0_rows_use_act_1_boss(self):
         run = _base()
+        self.assertEqual(_row(run, "neow", 0).state.boss, "boss_unknown")
+        calls = []
+
+        def source(run, act):
+            calls.append(act)
+            return "hexaghost"
+
+        self.assertEqual(ed.record_at(run, 0, NAMES, None, after_fight=False, boss_source=source).boss,
+                         "hexaghost")
+        self.assertEqual(calls, [1])
         _boss_fight(run, 16, "Slime Boss")
-        self.assertEqual(_row(run, "neow", 0).state.boss, "boss_hidden")
-        self.assertEqual(ed.record_at(run, 0, NAMES, None, after_fight=False,
-                                      boss_source=lambda run, act: "hexaghost").boss, "boss_hidden")
-        self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
+        self.assertEqual(_row(run, "neow", 0).state.boss, "slime_boss")
+        calls.clear()
+        self.assertEqual(ed.record_at(run, 0, NAMES, None, after_fight=False, boss_source=source).boss,
+                         "slime_boss")
+        self.assertEqual(calls, [])
 
     def test_boss_source_validated_and_act_range(self):
         for bad in ("", "not_an_encounter"):
@@ -203,9 +214,10 @@ class CardRewardTest(unittest.TestCase):
         run["neow_bonus_log"]["goldGained"] = 0
         run["card_choices"].insert(0, {"floor": 0, "picked": "Flex", "not_picked": ["Havoc", "Clash"]})
         run["master_deck"].append("Flex")
+        _boss_fight(run, 16, "Slime Boss")
         starter = RunStateRecord(character="ironclad", ascension=20, act=1, floor=0, hp=68, max_hp=75, gold=99,
                                  deck=STARTER, relics=("burning_blood",), potions=(None, None),
-                                 keys=(False, False, False), boss="boss_hidden")
+                                 keys=(False, False, False), boss="slime_boss")
         row = _row(run, "card_reward", 0)
         self.assertEqual(row.state, starter)
         self.assertEqual((row.options, row.chosen), ((_card("havoc"), _card("clash"), _card("flex"), SKIP), 2))

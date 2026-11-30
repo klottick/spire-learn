@@ -5,6 +5,7 @@ numpy and torch are imported lazily so host discovery skips cleanly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -200,7 +201,7 @@ class RunPolicyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output, summary = train_fixture(Path(directory))
-            self.assertEqual(summary["architecture"], "run-policy-arch-v2")
+            self.assertEqual(summary["architecture"], "run-policy-arch-v3")
             path = output / "summary.json"
             original = path.read_text()
             data = json.loads(original)
@@ -210,7 +211,7 @@ class RunPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(RunPolicyError, "retired"):
                 load_run_policy(output)
             path.write_text(original)
-            # An old checkpoint whose hash is recorded in a (re-written) v2 summary is still refused.
+            # An old checkpoint whose hash is recorded in a (re-written) v3 summary is still refused.
             checkpoint = output / "checkpoint-best.pt"
             payload = self.torch.load(checkpoint, map_location="cpu", weights_only=True)
             payload.update(schema="spire-learn-run-policy-checkpoint-v1")
@@ -222,6 +223,27 @@ class RunPolicyTests(unittest.TestCase):
             data["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(RunPolicyError, "retired"):
+                load_run_policy(output)
+
+    def test_load_refuses_arch_v2(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy, sha256_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = train_fixture(Path(directory))
+            path = output / "summary.json"
+            old_summary = dict(summary, schema="spire-learn-run-policy-summary-v2",
+                               architecture="run-policy-arch-v2")
+            path.write_text(json.dumps(old_summary))
+            with self.assertRaisesRegex(RunPolicyError, "summary.json.*retired.*run-policy-arch-v3.*retrain"):
+                load_run_policy(output)
+
+            checkpoint = output / "checkpoint-best.pt"
+            payload = self.torch.load(checkpoint, map_location="cpu", weights_only=True)
+            payload.update(schema="spire-learn-run-policy-checkpoint-v2", architecture="run-policy-arch-v2")
+            self.torch.save(payload, checkpoint)
+            summary["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
+            path.write_text(json.dumps(summary))
+            with self.assertRaisesRegex(RunPolicyError, "checkpoint.*retired.*run-policy-arch-v3.*retrain"):
                 load_run_policy(output)
 
     def test_non_finite_selection_nll_names_the_epoch(self):
@@ -305,6 +327,37 @@ class RunPolicyTests(unittest.TestCase):
             return rest - smith
 
         self.assertGreaterEqual(gap(0.1) - gap(0.9), 1.0)
+
+    def test_boss_signal_survives_state_encoding(self):
+        """Each realistic state appears with both bosses and opposite labels."""
+        from spire_learn.neural.run_policy import load_run_policy, train_run_policy
+
+        bosses = ("the_guardian", "hexaghost")
+        options = (Option("rest_action", "rest"), Option("rest_action", "smith"))
+
+        def paired_rows(indices, split):
+            for index in indices:
+                template = make_row(index, split, count=2)
+                rng = random.Random(index)
+                deck = tuple((rng.choice(CARDS), rng.choice((0, 0, 1)), 0) for _ in range(rng.randint(15, 40)))
+                state = replace(template.state, deck=deck)
+                for chosen, boss in enumerate(bosses):
+                    yield replace(template, state=replace(state, boss=boss), type="campfire",
+                                  options=options, chosen=chosen)
+
+        rows = [*paired_rows(range(64), "train"), *paired_rows(range(1000, 1032), "selection")]
+        config = CONFIG.replace("max_epochs = 2", "max_epochs = 20").replace("patience = 4", "patience = 20")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.toml").write_text(config)
+            write_dataset(root / "rows.jsonl", rows)
+            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
+            self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
+            player = load_run_policy(root / "out")
+
+        for example in paired_rows([5000], "selection"):
+            scores = player.scores(example.state, example.options, example.type)
+            self.assertGreater(scores[example.chosen], scores[1 - example.chosen])
 
     def test_shipped_config_loads(self):
         from spire_learn.neural.run_policy import load_run_policy_config

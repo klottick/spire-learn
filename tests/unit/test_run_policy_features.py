@@ -59,6 +59,27 @@ class VocabTests(unittest.TestCase):
         # A kind the vocabulary does not know is unknown too, not an error.
         self.assertEqual(encode(vocab, record, [Option("brand_new", "x")], "card_reward")["option_kinds"], [UNKNOWN_ID])
 
+    def test_boss_feature_encoded_and_unknown_distinct(self):
+        rows = [row(state=state(boss="the_guardian")),
+                row("selection", state=state(boss="hexaghost")),
+                row("final", state=state(boss="slime_boss"))]
+        vocab = FeatureVocab.build(rows)
+        restored = FeatureVocab.from_json(vocab.to_json())
+
+        def boss_id(boss):
+            return encode(restored, state(boss=boss), [], "campfire")["boss_id"]
+
+        known = boss_id("the_guardian")
+        unknown = boss_id("boss_unknown")
+        self.assertNotIn(known, (UNKNOWN_ID, PAD_ID, unknown))
+        self.assertNotIn(unknown, (UNKNOWN_ID, PAD_ID))
+        self.assertEqual(boss_id("boss_hidden"), unknown)
+        self.assertEqual(boss_id("hexaghost"), UNKNOWN_ID)
+        self.assertEqual(boss_id("slime_boss"), UNKNOWN_ID)
+        self.assertEqual(collate([encode_row(restored, rows[0]), encode_row(restored, rows[1])])["boss_ids"],
+                         [known, UNKNOWN_ID])
+        self.assertEqual(vocab.to_json(), FeatureVocab.build(reversed(rows)).to_json())
+
     def test_known_type_and_kind_ids(self):
         vocab = FeatureVocab.build([row()])
         encoded = encode(vocab, state(), [Option("card", "anger")], "campfire")
@@ -67,7 +88,7 @@ class VocabTests(unittest.TestCase):
 
 
 class EncodeTests(unittest.TestCase):
-    def test_scalars_and_counter(self):
+    def test_shared_counter_and_count_scalar_layout(self):
         vocab = FeatureVocab.build([row()])
         plain = encode(vocab, state(), [Option("card", "anger")], "card_reward")["scalars"]
         self.assertEqual(len(plain), SCALAR_WIDTH)
@@ -77,14 +98,16 @@ class EncodeTests(unittest.TestCase):
         self.assertAlmostEqual(plain[6], 80 / 100)
         self.assertAlmostEqual(plain[7], 120 / 500)
         self.assertEqual(plain[8:11], [0.0, 1.0, 0.0])
-        self.assertEqual(plain[11:13], [0.0, 0.0])  # no Neow's Lament counter known
-        self.assertAlmostEqual(plain[13], len(state().deck) / 40)  # deck size
-        counted = encode(vocab, state(counters=(("neows_lament", 2), ("other_relic", 9))), [], "event")["scalars"]
-        self.assertAlmostEqual(counted[11], 2 / 3)
-        self.assertEqual(counted[12], 1.0)
-        spent = encode(vocab, state(counters=(("neows_lament", -2),)), [], "event")["scalars"]
-        self.assertEqual(spent[11:13], [0.0, 1.0])
-        # Other counters change nothing.
+        self.assertEqual(SCALAR_WIDTH, 20)
+        self.assertEqual(plain[11:], [0.0] * 6 + [1 / 40, 1 / 30, 0.0])
+        counted = state(relics=("burning_blood", "girya", "neows_lament", "omamori"),
+                        potions=(None, "fire_potion", "block_potion", None),
+                        counters=(("girya", 1), ("neows_lament", -2), ("omamori", 0), ("other_relic", 9)))
+        self.assertEqual(encode(vocab, counted, [], "event")["scalars"][11:],
+                         [-2 / 3, 1.0, 0.0, 1.0, 1 / 3, 1.0, 1 / 40, 4 / 30, 2 / 5])
+        active = state(counters=(("neows_lament", 2), ("omamori", 1)))
+        self.assertEqual(encode(vocab, active, [], "event")["scalars"][11:17],
+                         [2 / 3, 1.0, 1 / 2, 1.0, 0.0, 0.0])
         other = encode(vocab, state(counters=(("other_relic", 9),)), [], "event")["scalars"]
         self.assertEqual(other, plain)
 

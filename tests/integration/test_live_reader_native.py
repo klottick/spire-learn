@@ -210,10 +210,10 @@ class ParityTrace:
                 self._fail(f"floor {record.floor}: {relic} counter {value!r}, expected one of {expected}")
 
     def _counter_parity(self, record, decision) -> None:
-        """Only Neow's Lament's counter reaches the policy; dropping any other live counter changes no feature."""
+        """Only counters shared with the log path reach the policy."""
         from dataclasses import replace
 
-        from spire_learn.neural.run_policy_features import COUNTER, FeatureVocab, encode
+        from spire_learn.neural.run_policy_features import SHARED_COUNTERS, FeatureVocab, encode
 
         vocab = FeatureVocab(())
         encoded = encode(vocab, record, [], decision)
@@ -221,7 +221,7 @@ class ParityTrace:
             self.counter_relics[relic] += 1
             stripped = replace(record, relic_counters=tuple(p for p in record.relic_counters if p[0] != relic))
             changed = encode(vocab, stripped, [], decision) != encoded
-            if changed != (relic == COUNTER):
+            if changed != (relic in SHARED_COUNTERS):
                 self._fail(f"relic counter {relic} {'changes' if changed else 'does not change'} the policy "
                            f"features at {decision} floor {record.floor}")
 

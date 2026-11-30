@@ -12,6 +12,10 @@ from pathlib import Path
 from scripts.neural import run_gates as rg
 
 
+FULL = {"kind": "stage1", "policy": "/p", "arm": "full", "keys": "on"}
+CARD = {"kind": "stage1", "policy": "/p", "arm": "card-only", "keys": "off"}
+
+
 def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dict:
     return {"index": i, "seed": 1000 + i, "floors_reached": floors, "heart_victory": heart,
             "censored": censored, "censor_reason": "run_cap" if censored else None}
@@ -84,8 +88,8 @@ class RunGatesTest(unittest.TestCase):
     def test_r2_pass_and_fail_exit_codes(self) -> None:
         out = self.root / "o.json"
         h = write_arm(self.root, "h", lambda i: 20)
-        good = write_arm(self.root, "s", lambda i: 20 + (i % 2) * 3, noncombat={"kind": "stage1"})
-        extra = write_arm(self.root, "x", lambda i: 20 - (i % 2) * 3, noncombat={"kind": "stage1", "arm": "c"})
+        good = write_arm(self.root, "s", lambda i: 20 + (i % 2) * 3, noncombat=FULL)
+        extra = write_arm(self.root, "x", lambda i: 20 - (i % 2) * 3, noncombat=CARD)
         code, _ = self.run_cli("r2", "--stage1", *good, "--heuristic", *h,
                                "--arm", "worse=" + ",".join(extra), "--out", str(out))
         self.assertEqual(code, 0)
@@ -95,11 +99,11 @@ class RunGatesTest(unittest.TestCase):
         self.assertEqual(doc["report_only"]["worse"]["lower"], 128)  # report-only arm never changes the exit
         self.assertEqual(doc["censoring"]["stage1"]["total"], 0)
         self.assertEqual(doc["provenance"]["panel_identity"], "pid")
-        bad = write_arm(self.root, "b", lambda i: 20 - (i % 2) * 3, noncombat={"kind": "stage1"})
+        bad = write_arm(self.root, "b", lambda i: 20 - (i % 2) * 3, noncombat=FULL)
         code, _ = self.run_cli("r2", "--stage1", *bad, "--heuristic", *h, "--out", str(out))
         self.assertEqual(code, 5)
         self.assertEqual(json.loads(out.read_text())["verdict"], "FAIL")
-        same = write_arm(self.root, "e", lambda i: 20, noncombat={"kind": "stage1"})
+        same = write_arm(self.root, "e", lambda i: 20, noncombat=FULL)
         code, _ = self.run_cli("r2", "--stage1", *same, "--heuristic", *h, "--out", str(out))
         self.assertEqual(code, 5)
 
@@ -134,16 +138,78 @@ class RunGatesTest(unittest.TestCase):
         out = self.root / "o.json"
         h = write_arm(self.root, "h", lambda i: 20, capped=lambda i: i < 2)
         # stage-1 would pass, but has 3 more capped runs (5 vs 2)
-        s = write_arm(self.root, "s", lambda i: 25, capped=lambda i: i < 5)
+        s = write_arm(self.root, "s", lambda i: 25, capped=lambda i: i < 5, noncombat=FULL)
         code, _ = self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out.as_posix())
         self.assertEqual(code, 6)
         doc = json.loads(out.read_text())
         self.assertEqual(doc["verdict"], "STOP")
         self.assertEqual((doc["censoring"]["stage1"]["total"], doc["censoring"]["heuristic"]["total"]), (5, 2))
         # two more is not enough; capped runs keep their floors
-        s = write_arm(self.root, "t", lambda i: 25, capped=lambda i: i < 4)
+        s = write_arm(self.root, "t", lambda i: 25, capped=lambda i: i < 4, noncombat=FULL)
         code, _ = self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out.as_posix())
         self.assertEqual(code, 0)
+
+    def test_arm_roles_verified(self) -> None:
+        out = str(self.root / "o.json")
+        h = write_arm(self.root, "h", lambda i: 20)
+        s = write_arm(self.root, "s", lambda i: 25, noncombat=FULL)
+        c = write_arm(self.root, "c", lambda i: 25, noncombat=CARD)
+        keysoff = write_arm(self.root, "k", lambda i: 25, noncombat={**FULL, "keys": "off"})
+        otherpol = write_arm(self.root, "q", lambda i: 25, noncombat={**CARD, "policy": "/z"})
+        bad = {
+            "swapped": ("r2", "--stage1", *h, "--heuristic", *s),
+            "same dir both sides": ("r2", "--stage1", *h, "--heuristic", *h),
+            "report-only as stage1": ("r2", "--stage1", *c, "--heuristic", *h),
+            "keys off gated": ("r2", "--stage1", *keysoff, "--heuristic", *h),
+            "arm is heuristic": ("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(h)),
+            "arm equals gated": ("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(s)),
+            "arm other policy": ("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(otherpol)),
+            "duplicate arms": ("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(c),
+                               "--arm", "y=" + ",".join(c)),
+        }
+        for label, args in bad.items():
+            self.assertEqual(self.run_cli(*args, "--out", out)[0], 2, label)
+        self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h,
+                                      "--arm", "x=" + ",".join(c), "--out", out)[0], 0)
+
+    def test_stage1_hash_mismatch_refused(self) -> None:
+        out = str(self.root / "o.json")
+        h = write_arm(self.root, "h", lambda i: 20)
+        blk = {"policy_summary_sha256": "a", "path_rules_sha256": "r", "act_elites_sha256": "e"}
+        s = write_arm(self.root, "s", lambda i: 25, noncombat=FULL, stage1=blk)
+        c = write_arm(self.root, "c", lambda i: 25, noncombat=CARD,
+                      stage1={**blk, "path_rules_sha256": None, "act_elites_sha256": None})
+        self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(c),
+                                      "--out", out)[0], 0)
+        c2 = write_arm(self.root, "d", lambda i: 25, noncombat=CARD, stage1={**blk, "policy_summary_sha256": "b"})
+        self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(c2),
+                                      "--out", out)[0], 2)
+
+    def test_partition_and_panel_pinned(self) -> None:
+        out = str(self.root / "o.json")
+        for label, over in {"partition": {"partition": "final"},
+                            "panel": {"panel": {"identity": "pid", "name": "final-512"}}}.items():
+            h = write_arm(self.root, "h" + label, lambda i: 20, **over)
+            s = write_arm(self.root, "s" + label, lambda i: 25, noncombat=FULL, **over)
+            self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out)[0], 2, label)
+
+    def test_malformed_rows_refused(self) -> None:
+        out = str(self.root / "o.json")
+        h = write_arm(self.root, "h", lambda i: 20)
+        for n, (field, value) in enumerate([("floors_reached", None), ("floors_reached", "9"),
+                                             ("heart_victory", 1), ("censored", "no"), ("censored", None)]):
+            s = write_arm(self.root, f"s{n}", lambda i: 25, noncombat=FULL)
+            path = Path(s[0]) / "runs.jsonl"
+            rows = [json.loads(x) for x in path.read_text().splitlines()]
+            rows[3][field] = value
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out)[0], 2, (field, value))
+        s = write_arm(self.root, "sm", lambda i: 25, noncombat=FULL)
+        path = Path(s[0]) / "runs.jsonl"
+        rows = [json.loads(x) for x in path.read_text().splitlines()]
+        del rows[3]["floors_reached"]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out)[0], 2)
 
 
 if __name__ == "__main__":

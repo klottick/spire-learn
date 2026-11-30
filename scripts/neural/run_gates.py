@@ -114,7 +114,7 @@ def load_arm(dirs: list[str], name: str) -> dict:
     if not dirs:
         raise GateInputError(f"arm {name} has no chunk directories")
     rows: list[dict] = []
-    identity = noncombat = None
+    identity = noncombat = stage1 = None
     for d in dirs:
         root = Path(d)
         try:
@@ -126,13 +126,14 @@ def load_arm(dirs: list[str], name: str) -> dict:
         try:
             chunk_identity = _identity(summary)
             chunk_noncombat = summary["provenance"]["noncombat_player"]
+            chunk_stage1 = summary["provenance"].get("stage1")
             lines = (root / "runs.jsonl").read_text().splitlines()
             rows.extend(json.loads(line) for line in lines if line.strip())
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise GateInputError(f"arm {name}: {d} is malformed ({exc!r})") from exc
         if identity is None:
-            identity, noncombat = chunk_identity, chunk_noncombat
-        elif chunk_identity != identity or chunk_noncombat != noncombat:
+            identity, noncombat, stage1 = chunk_identity, chunk_noncombat, chunk_stage1
+        elif chunk_identity != identity or chunk_noncombat != noncombat or chunk_stage1 != stage1:
             raise GateInputError(f"arm {name}: chunk {d} differs in provenance from the arm's first chunk")
     try:
         indices = sorted(row["index"] for row in rows)
@@ -145,7 +146,12 @@ def load_arm(dirs: list[str], name: str) -> dict:
         for field in ("seed", "floors_reached", "heart_victory", "censored", "censor_reason"):
             if field not in row:
                 raise GateInputError(f"arm {name}: run {row['index']} lacks {field!r}")
-    return {"rows": rows, "identity": identity, "noncombat_player": noncombat}
+        if type(row["floors_reached"]) is not int:
+            raise GateInputError(f"arm {name}: run {row['index']} floors_reached is not an integer")
+        for field in ("heart_victory", "censored"):
+            if type(row[field]) is not bool:
+                raise GateInputError(f"arm {name}: run {row['index']} {field} is not a boolean")
+    return {"rows": rows, "identity": identity, "noncombat_player": noncombat, "stage1": stage1}
 
 
 def check_shared(arms: dict[str, dict]) -> dict:
@@ -158,9 +164,41 @@ def check_shared(arms: dict[str, dict]) -> dict:
             raise GateInputError(f"arm {name} differs from {names[0]} in {diff}")
     if first["panel_identity"] is None or first["research_seed"] is None:
         raise GateInputError("summaries lack panel identity or research seed")
+    if first["partition"] != "selection" or first["panel_name"] != "selection-256":
+        raise GateInputError(f"arms must be the selection-256 panel on the selection partition "
+                             f"(got {first['panel_name']!r}, {first['partition']!r})")
     if first["research_seed"] != R2_SEED:
         raise GateInputError(f"research seed {first['research_seed']} is not the pre-registered {R2_SEED}")
     return first
+
+
+def _is_stage1(spec) -> bool:
+    return isinstance(spec, dict) and spec.get("kind") == "stage1"
+
+
+def check_roles(stage1: dict, heuristic: dict, extra: dict[str, dict]) -> None:
+    """Arm roles are verified from the recorded non-combat player, not trusted from the flags."""
+    if _is_stage1(heuristic["noncombat_player"]) or not isinstance(heuristic["noncombat_player"], str):
+        raise GateInputError("--heuristic must record the heuristic non-combat player, not stage1")
+    gated = stage1["noncombat_player"]
+    if not (_is_stage1(gated) and gated.get("arm") == "full" and gated.get("keys") == "on"):
+        raise GateInputError("--stage1 must record a stage1 player with arm=full, keys=on")
+    specs = []
+    for name, arm in extra.items():
+        if not _is_stage1(arm["noncombat_player"]):
+            raise GateInputError(f"--arm {name} must record a stage1 player")
+        if arm["noncombat_player"] == gated:
+            raise GateInputError(f"--arm {name} duplicates the gated stage1 spec")
+        if arm["noncombat_player"] in specs:
+            raise GateInputError(f"--arm {name} duplicates another report-only arm's spec")
+        specs.append(arm["noncombat_player"])
+    arms = [stage1, *extra.values()]
+    if len({json.dumps(a["noncombat_player"].get("policy")) for a in arms}) != 1:
+        raise GateInputError("stage1 arms must share the same policy")
+    for key in ("policy_summary_sha256", "path_rules_sha256", "act_elites_sha256"):
+        values = {json.dumps((a["stage1"] or {}).get(key)) for a in arms} - {"null"}
+        if len(values) > 1:
+            raise GateInputError(f"stage1 arms disagree on {key}")
 
 
 def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None) -> dict:
@@ -169,6 +207,7 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
     arms = {"stage1": stage1, "heuristic": heuristic, **extra}
     if len(arms) != 2 + len(extra):
         raise GateInputError("a --arm name collides with stage1 or heuristic")
+    check_roles(stage1, heuristic, extra)
     shared = check_shared(arms)
     cmp_main = compare(stage1["rows"], heuristic["rows"])
     censoring = {n: censored_count(a["rows"]) for n, a in arms.items()}

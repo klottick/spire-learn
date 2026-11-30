@@ -308,7 +308,7 @@ class SmokeTests(unittest.TestCase):
 
 
 S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"
-POLICY = "artifacts/development/neural-combat/run-decisions/policy-ironclad-v1/train"
+POLICY = "artifacts/development/neural-combat/run-decisions/policy-ironclad-v2/train"
 ALIASES = ROOT / "configs/neural/standard/name-aliases.json"
 EVENT_MAP = ROOT / "configs/neural/run-decisions/event-map.json"
 STAGE1_RUNS = 8

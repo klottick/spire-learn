@@ -1,21 +1,26 @@
-"""Pre-registered gate R2: stage-1 non-combat player against the heuristic on the selection panel.
+"""Pre-registered paired gates R2 and R3 on the selection panel.
 
 Paired by run index over the 256-run selection panel. Runs are ranked by
 (floors reached, Heart victory); the exact two-sided McNemar test is applied to
 the counts of runs the stage-1 arm ranks higher and lower (ties dropped). A
 capped (censored) run keeps its floors and is flagged and counted per arm.
-Every chunk of every arm must record the same learner revision and Gym revision, with
-a clean learner tree and a clean Gym build (a dirty or unrecorded state is refused).
+Each arm must record one clean learner revision and a clean Gym build. All arms
+share the Gym revision. R2 also requires one learner revision across arms.
 
 Stdlib only. Usage:
   PYTHONPATH=. python3 scripts/neural/run_gates.py r2 --stage1 DIR [DIR...] \
       --heuristic DIR [DIR...] [--arm name=DIR,DIR...]... --out r2.json
 
+  PYTHONPATH=.:src python3 scripts/neural/run_gates.py pair --a DIR [DIR...] \
+      --b DIR [DIR...] --out r3.json
+
 Each DIR is a chunk directory holding runs.jsonl and summary.json from
-full_run_entry.py. Exit codes: 0 PASS (p < 0.05 and higher > lower), 5 FAIL,
-6 STOP (stage-1 has at least 3 more capped runs than the heuristic; needs a user
-ruling), 2 input error. ``--arm`` arms are report-only: they are compared with the
-heuristic and checked like the others but never change the exit code.
+full_run_entry.py. Exit codes are 0 PASS, 5 FAIL, 6 STOP, and 2 input error.
+A candidate with at least 3 more capped runs than its baseline triggers STOP.
+R2 passes for p < 0.05 and higher > lower. Its ``--arm`` entries are report-only.
+R3 compares candidate --a with baseline --b, both full stage-1 players with keys
+on. It refuses a significant loss (p < 0.05 and lower > higher), applies the
+same censor stop, and requires a new output path.
 """
 
 from __future__ import annotations
@@ -30,6 +35,8 @@ from scripts.neural.standard_results import mcnemar_exact
 
 R2_SEED = 2026112901
 R2_ALPHA = 0.05
+R3_SEED = 2026120101
+R3_ALPHA = 0.05
 PANEL_RUNS = 256
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261129
@@ -101,7 +108,7 @@ def censored_count(rows: list[dict]) -> dict:
 
 
 def _identity(summary: dict) -> dict:
-    """What every chunk of every arm must share, including the learner commit and both trees' dirty state."""
+    """Provenance fields compared within and across arms."""
     p = summary["provenance"]
     panel = p.get("panel") or {}
     learner = p.get("learner") or {}
@@ -174,21 +181,24 @@ def load_arm(dirs: list[str], name: str) -> dict:
     return {"rows": rows, "identity": identity, "noncombat_player": noncombat, "stage1": stage1}
 
 
-def check_shared(arms: dict[str, dict]) -> dict:
+def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
+                 allow_learner_revision_difference: bool = False) -> dict:
     names = list(arms)
     first = arms[names[0]]["identity"]
+    if allow_learner_revision_difference:
+        first = {k: v for k, v in first.items() if k != "learner_revision"}
     for name in names[1:]:
         other = arms[name]["identity"]
-        if other != first:
-            diff = sorted(k for k in first if first[k] != other[k])
+        diff = sorted(k for k in first if first[k] != other[k])
+        if diff:
             raise GateInputError(f"arm {name} differs from {names[0]} in {diff}")
     if first["panel_identity"] is None or first["research_seed"] is None:
         raise GateInputError("summaries lack panel identity or research seed")
     if first["partition"] != "selection" or first["panel_name"] != "selection-256":
         raise GateInputError(f"arms must be the selection-256 panel on the selection partition "
                              f"(got {first['panel_name']!r}, {first['partition']!r})")
-    if first["research_seed"] != R2_SEED:
-        raise GateInputError(f"research seed {first['research_seed']} is not the pre-registered {R2_SEED}")
+    if first["research_seed"] != seed:
+        raise GateInputError(f"research seed {first['research_seed']} is not the pre-registered {seed}")
     return first
 
 
@@ -221,6 +231,12 @@ def check_roles(stage1: dict, heuristic: dict, extra: dict[str, dict]) -> None:
             raise GateInputError(f"stage1 arms disagree on {key}")
 
 
+def _verdict(censor_margin: int, passes: bool) -> str:
+    if censor_margin >= CENSOR_STOP_MARGIN:
+        return "STOP"
+    return "PASS" if passes else "FAIL"
+
+
 def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None) -> dict:
     """Each argument is a ``load_arm`` result. Returns the verdict document."""
     extra = extra or {}
@@ -232,14 +248,9 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
     cmp_main = compare(stage1["rows"], heuristic["rows"])
     censoring = {n: censored_count(a["rows"]) for n, a in arms.items()}
     margin = censoring["stage1"]["total"] - censoring["heuristic"]["total"]
-    if margin >= CENSOR_STOP_MARGIN:
-        verdict = "STOP"
-    elif cmp_main["p"] < R2_ALPHA and cmp_main["higher"] > cmp_main["lower"]:
-        verdict = "PASS"
-    else:
-        verdict = "FAIL"
+    passes = cmp_main["p"] < R2_ALPHA and cmp_main["higher"] > cmp_main["lower"]
     return {
-        "gate": "R2", "verdict": verdict, "alpha": R2_ALPHA,
+        "gate": "R2", "verdict": _verdict(margin, passes), "alpha": R2_ALPHA,
         "rank_key": ["floors_reached", "heart_victory"],
         "stage1_minus_heuristic_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
         **cmp_main,
@@ -247,6 +258,32 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
         "censoring": censoring,
         "provenance": {**shared,
                        "noncombat_player": {n: a["noncombat_player"] for n, a in arms.items()}},
+    }
+
+
+def evaluate_pair(candidate: dict, baseline: dict) -> dict:
+    """Evaluate the candidate against the baseline for gate R3."""
+    arms = {"a": candidate, "b": baseline}
+    for name, arm in arms.items():
+        spec = arm["noncombat_player"]
+        if not (_is_stage1(spec) and spec.get("arm") == "full" and spec.get("keys") == "on"):
+            raise GateInputError(f"--{name} must record a stage1 player with arm=full, keys=on")
+    shared = check_shared(arms, seed=R3_SEED, allow_learner_revision_difference=True)
+    paired = compare(candidate["rows"], baseline["rows"])
+    censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
+    margin = censoring["a"]["total"] - censoring["b"]["total"]
+    significant_loss = paired["lower"] > paired["higher"] and paired["p"] < R3_ALPHA
+    return {
+        "gate": "R3", "verdict": _verdict(margin, not significant_loss), "alpha": R3_ALPHA,
+        "rank_key": ["floors_reached", "heart_victory"],
+        "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
+        **paired,
+        "censoring": censoring,
+        "provenance": {
+            **shared,
+            "identities": {name: arm["identity"] for name, arm in arms.items()},
+            "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
+        },
     }
 
 
@@ -258,20 +295,29 @@ def main(argv: list[str] | None = None) -> int:
     r2.add_argument("--heuristic", nargs="+", required=True)
     r2.add_argument("--arm", action="append", default=[], metavar="NAME=DIR,DIR")
     r2.add_argument("--out", type=Path, required=True)
+    pair = sub.add_parser("pair")
+    pair.add_argument("--a", nargs="+", required=True, help="candidate chunk directories")
+    pair.add_argument("--b", nargs="+", required=True, help="baseline chunk directories")
+    pair.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     try:
-        extra: dict[str, dict] = {}
-        for spec in args.arm:
-            name, _, dirs = spec.partition("=")
-            if not name or not dirs or name in extra:
-                raise GateInputError(f"bad or duplicate --arm {spec!r}")
-            extra[name] = load_arm(dirs.split(","), name)
-        result = evaluate(load_arm(args.stage1, "stage1"), load_arm(args.heuristic, "heuristic"), extra)
-    except GateInputError as exc:
+        if args.gate == "pair":
+            result = evaluate_pair(load_arm(args.a, "a"), load_arm(args.b, "b"))
+            with args.out.open("x") as output:
+                output.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        else:
+            extra: dict[str, dict] = {}
+            for spec in args.arm:
+                name, _, dirs = spec.partition("=")
+                if not name or not dirs or name in extra:
+                    raise GateInputError(f"bad or duplicate --arm {spec!r}")
+                extra[name] = load_arm(dirs.split(","), name)
+            result = evaluate(load_arm(args.stage1, "stage1"), load_arm(args.heuristic, "heuristic"), extra)
+            args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    except (GateInputError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_INPUT
-    args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    print(f"R2 {result['verdict']}: higher={result['higher']} lower={result['lower']} "
+    print(f"{result['gate']} {result['verdict']}: higher={result['higher']} lower={result['lower']} "
           f"ties={result['ties']} p={result['p']:.4g}")
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "STOP": EXIT_STOP}[result["verdict"]]
 

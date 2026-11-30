@@ -21,9 +21,16 @@ MAP_COLUMNS = ("floor", "x", "y", "kind", "burning", "visited", "revealed")
 # Events whose handlers publish no event_stage/event_option; their options are named by choice kind.
 ACCEPTED_HANDLER_EVENTS = frozenset(
     {"upgrade_shrine", "purifier", "ancient_writing", "joust", "falling", "tomb_of_lord_red_mask"})
-# Choice kinds that only appear after an accepted-handler event's first decision.
-LATER_STAGE_CHOICES = frozenset({"joust_continue", "joust_result"})
 REST_ACTIONS = frozenset({"rest", "smith", "lift", "toke", "dig"})
+# Choice kinds an accepted-handler event offers at its first decision (spire-lab m8_support/mod.rs:73-78
+# prefers one of these and falls back to ``leave`` when none is offered) and those that only follow it.
+FIRST_STAGE_CHOICES = frozenset({
+    "shrine_upgrade", "shrine_remove", "ancient_elegance", "ancient_simplicity", "joust_murderer", "joust_owner",
+    "falling_lose", "tomb_gold", "tomb_offer_gold"})
+LATER_STAGE_CHOICES = frozenset({"joust_continue", "joust_result"})
+CARD_REWARD_CHOICES = frozenset({"card", "skip", "singing_bowl"})
+BOSS_RELIC_CHOICES = frozenset({"relic", "skip"})
+CAMPFIRE_CHOICES = REST_ACTIONS | {"recall"}
 KEY_CHOICES = {"recall": "ruby", "sapphire": "sapphire", "emerald": "emerald"}
 SELECTION_VERBS = ("select", "confirm", "cancel")
 
@@ -116,6 +123,8 @@ class RunObservationReader:
         for row in range(len(occupied)):
             if occupied[row]:
                 card = self._name("card", self._cell(observation, "permanent_cards", row, "card_kind"))
+                if card is None:
+                    raise RunRecordError(f"permanent card row {row} has no published card kind")
                 deck.append((card, self._cell(observation, "permanent_cards", row, "upgrades") or 0,
                              self._cell(observation, "permanent_cards", row, "misc") or 0))
         occupied = observation["relics_occupied"]
@@ -203,26 +212,43 @@ class RunObservationReader:
 
     def _event_is_first_stage(self, observation, event: str | None, actions) -> bool:
         if event in ACCEPTED_HANDLER_EVENTS:
-            return not any(item["choice"] in LATER_STAGE_CHOICES for item in actions)
+            choices = {item["choice"] for item in actions}
+            return bool(choices & FIRST_STAGE_CHOICES) and not choices & LATER_STAGE_CHOICES
         stages = [self._cell(observation, "offers", item["row"], "event_stage")
                   for item in actions if item["choice"] == "event_option"]
         return bool(stages) and all(stage == 0 for stage in stages)
+
+    def _smith_candidate(self, observation, item: dict) -> bool:
+        """A legal ``select`` of an eligible, not yet selected permanent-card row."""
+        row = item["row"]
+        if item["verb"] != "select" or item["group"] != "selection" or row < 0:
+            return False
+        if self._cell(observation, "selection", row, "eligible") == 0:
+            return False
+        if self._cell(observation, "selection", row, "selected") == 1:
+            return False
+        if self._name("row_group", self._cell(observation, "selection", row, "source_group")) != "permanent_cards":
+            return False
+        card_row = self._cell(observation, "selection", row, "source_row")
+        return card_row is not None and card_row >= 0
 
     def decision_type(self, observation, legal: Sequence[int]) -> str | None:
         actions = self._actions(observation, sorted(int(index) for index in legal))
         if any(item["verb"] in SELECTION_VERBS for item in actions):
             operation = self._name("selection_operation", self._scalar(observation, "selection_counts", "operation"))
-            return "smith_target" if operation == "smith" else None
+            if operation != "smith":
+                return None
+            return "smith_target" if any(self._smith_candidate(observation, item) for item in actions) else None
         room = self._room(observation)
         choices = {item["choice"] for item in actions}
         if room == "map":
             return "map" if any(item["verb"] == "move" and item["group"] == "map_nodes" for item in actions) else None
         if room == "card_reward":
-            return "card_reward"
+            return "card_reward" if choices & CARD_REWARD_CHOICES else None
         if room == "boss_relic_choice":
-            return "boss_relic"
+            return "boss_relic" if choices & BOSS_RELIC_CHOICES else None
         if room == "campfire":
-            return "campfire"
+            return "campfire" if choices & CAMPFIRE_CHOICES else None
         if "sapphire" in choices:
             return "sapphire"
         if room == "rewards" and "emerald" in choices:
@@ -254,9 +280,7 @@ class RunObservationReader:
             cell = lambda name: self._cell(observation, "map_nodes", row, name)  # noqa: E731
             return Option("map_node", self._name("map_kind", cell("kind")), extra=(cell("x"), cell("y"), cell("burning")))
         if decision == "smith_target":
-            if item["verb"] != "select" or item["group"] != "selection" or row < 0:
-                return None
-            if self._name("row_group", self._cell(observation, "selection", row, "source_group")) != "permanent_cards":
+            if not self._smith_candidate(observation, item):
                 return None
             card_row = self._cell(observation, "selection", row, "source_row")
             card = self._name("card", self._cell(observation, "permanent_cards", card_row, "card_kind"))
@@ -268,6 +292,8 @@ class RunObservationReader:
         if decision == "emerald_reward":
             return None
         if decision == "event" and event in ACCEPTED_HANDLER_EVENTS:
+            if choice not in FIRST_STAGE_CHOICES and choice != "leave":
+                return None
             return Option("event_option", f"{event}:{choice}", extra=(-1,))
         if choice == "card":
             card = self._name("card", self._cell(observation, "offers", row, "card_kind"))

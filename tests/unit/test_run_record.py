@@ -6,20 +6,20 @@ import json
 from pathlib import Path
 import unittest
 
-from spire_learn.neural.run_record import OPTION_KINDS, Option, RunObservationReader, RunStateRecord
+from spire_learn.neural.run_record import OPTION_KINDS, Option, RunObservationReader, RunRecordError, RunStateRecord
 
 VOCAB = {
     "card": ["padding", "bash", "defend", "strike", "pommel_strike", "anger"],
     "relic": ["padding", "burning_blood", "vajra", "pen_nib"],
     "potion": ["padding", "fire_potion", "block_potion"],
     "character": ["padding", "ironclad", "silent", "defect", "watcher"],
-    "event": ["padding", "big_fish", "upgrade_shrine", "joust"],
-    "room": ["padding", "map", "card_reward", "campfire", "event", "shop", "rewards", "treasure", "neow"],
+    "event": ["padding", "big_fish", "upgrade_shrine", "joust", "falling"],
+    "room": ["padding", "map", "card_reward", "campfire", "event", "shop", "rewards", "treasure", "neow", "boss_relic_choice"],
     "map_kind": ["padding", "monster", "elite", "shop", "rest", "question", "treasure", "boss", "event"],
     "verb": ["padding", "move", "choose", "select", "confirm", "cancel"],
     "row_group": ["none", "player", "map_nodes", "permanent_cards", "offers", "selection"],
     "choice": ["padding", "card", "emerald", "event_option", "joust_continue", "leave", "proceed", "recall",
-               "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge"],
+               "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge", "joust_murderer", "falling_lose", "confirm_skip", "cancel_skip"],
     "selection_operation": ["padding", "smith", "shop_purge"],
 }
 CAP = {"map_nodes": 4, "map_edges": 4, "permanent_cards": 6, "relics": 4, "potions": 4, "offers": 6,
@@ -237,9 +237,80 @@ class RunRecordTests(unittest.TestCase):
         option = Option("event_option", "x:y", 1, (-1, 2))
         self.assertEqual(Option.from_json(json.loads(json.dumps(option.to_json()))), option)
 
-    def test_option_kinds_cover_emitted_kinds(self):
-        self.assertIn("map_node", OPTION_KINDS)
-        self.assertIn("deck_card", OPTION_KINDS)
+    def test_post_choice_screens_are_not_decisions(self):
+        for event, choices in (("upgrade_shrine", ("leave",)), ("upgrade_shrine", ("proceed",)),
+                               ("falling", ("leave",)), ("joust", ("leave",))):
+            b = base("event", event)
+            legal = [b.offer(row, choice) for row, choice in enumerate(choices)]
+            self.assertIsNone(self.reader.decision_type(b.obs, legal), (event, choices))
+            self.assertEqual(self.reader.options(b.obs, legal), [])
+        for room, choice in (("campfire", "proceed"), ("card_reward", "confirm_skip"),
+                             ("card_reward", "cancel_skip"), ("boss_relic_choice", "proceed")):
+            b = base(room)
+            legal = [b.offer(0, choice)]
+            self.assertIsNone(self.reader.decision_type(b.obs, legal), (room, choice))
+
+    def test_accepted_handler_first_stage_with_leave(self):
+        b = base("event", "joust")
+        bet, leave = b.offer(0, "joust_murderer"), b.offer(1, "leave")
+        self.assertEqual(self.reader.decision_type(b.obs, [bet, leave]), "event")
+        self.assertEqual([option for _, option in self.reader.options(b.obs, [bet, leave])], [
+            Option("event_option", "joust:joust_murderer", extra=(-1,)), Option("event_option", "joust:leave", extra=(-1,))])
+        f = base("event", "falling")
+        lose = f.offer(0, "falling_lose")
+        self.assertEqual(self.reader.decision_type(f.obs, [lose]), "event")
+
+    def test_boss_relic_boundary(self):
+        b = base("boss_relic_choice")
+        relic, skip = b.offer(0, "relic", relic_kind=v("relic", "vajra")), b.offer(1, "skip")
+        self.assertEqual(self.reader.decision_type(b.obs, [relic, skip]), "boss_relic")
+        self.assertEqual(self.reader.options(b.obs, [relic, skip]),
+                         [(relic, Option("relic", "vajra")), (skip, Option("skip", "skip"))])
+
+    def test_smith_confirm_step_and_guards(self):
+        def smith(eligible=1, selected=0, source_row=1):
+            s = base("campfire")
+            s.scalar("selection_counts", operation=v("selection_operation", "smith"))
+            s.row("selection", 0, source_group=v("row_group", "permanent_cards"), source_row=source_row,
+                  eligible=eligible, selected=selected)
+            return s, s.action("select", "selection", 0)
+
+        s, pick = smith()
+        confirm = s.action("confirm")
+        self.assertEqual(self.reader.decision_type(s.obs, [confirm]), None)
+        self.assertEqual(self.reader.options(s.obs, [confirm]), [])
+        self.assertEqual(self.reader.decision_type(s.obs, [pick, confirm]), "smith_target")
+        for kwargs in ({"eligible": 0}, {"selected": 1}):
+            s, pick = smith(**kwargs)
+            self.assertIsNone(self.reader.decision_type(s.obs, [pick]), kwargs)
+            self.assertEqual(self.reader.options(s.obs, [pick]), [])
+        s, pick = smith(source_row=-1)
+        s.obs["selection_known"][0][1] = 1
+        self.assertIsNone(self.reader.decision_type(s.obs, [pick]))
+        s, pick = smith()
+        s.obs["selection_known"][0][1] = 0  # source_row unpublished
+        self.assertIsNone(self.reader.decision_type(s.obs, [pick]))
+
+    def test_unknown_deck_card_raises(self):
+        b = base()
+        b.obs["permanent_cards_known"][0][0] = 0
+        with self.assertRaises(RunRecordError):
+            self.reader.record(b.obs)
+
+    def test_every_returned_option_kind_is_declared(self):
+        seen = []
+        for room, choices in (("card_reward", ("card", "skip", "singing_bowl", "leave")),
+                              ("campfire", ("rest", "smith", "recall")), ("treasure", ("relic", "sapphire")),
+                              ("boss_relic_choice", ("relic", "skip")), ("rewards", ("emerald",))):
+            b = base(room)
+            legal = [b.offer(row, choice) for row, choice in enumerate(choices)]
+            seen += self.reader.options(b.obs, legal)
+        m = base("map")
+        m.row("map_nodes", 0, kind=v("map_kind", "shop"), x=0, y=0, burning=0, visited=0, revealed=1)
+        seen += self.reader.options(m.obs, [m.action("move", "map_nodes", 0)])
+        self.assertGreaterEqual(len(seen), 12)
+        for _, option in seen:
+            self.assertIn(option.kind, OPTION_KINDS)
 
 
 if __name__ == "__main__":

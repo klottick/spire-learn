@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 import contextlib
 import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -320,6 +323,191 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("--teachers is only for teacher",
                       self._main("--combat-player", "student:/abs/train", "--teachers", "t.json", *common))
         self.assertEqual(full.parse_player("student:/abs/train"), ("student", "/abs/train"))
+
+
+class HarnessPanelTests(unittest.TestCase):
+    CHARACTERS = ("ironclad", "silent", "defect", "watcher")
+
+    def test_legacy_panel_identity_unchanged(self):
+        legacy = "098eb73c9968a36db773b76e88027ba2400c446b94c32bf0ea9e92fda35a2b58"
+        self.assertEqual(full.panel_identity(), legacy)
+        self.assertEqual(full.panel_identity("r1-64", "ironclad"), legacy)
+        self.assertEqual(full.run_id(3), "run-03")
+        self.assertEqual(full.run_id(3, smoke=True), "smoke-03")
+        self.assertEqual(full.run_ordinal(5, smoke=True), 2 ** 34 + 64 + 5)
+
+    def test_panels_disjoint(self):
+        # The legacy --smoke (2**34 + 64 + i) is excluded on purpose: it overlaps Ironclad selection-256 indices
+        # 64-127, and legacy smoke runs are never results.
+        seen = {}
+        def add(partition, ordinal, label):
+            self.assertNotIn((partition, ordinal), seen, f"{label} collides with {seen.get((partition, ordinal))}")
+            seen[(partition, ordinal)] = label
+        # The pinned PANELS make r1-64 the first 64 runs of Ironclad selection-256 (same ordinals 2**34 + i):
+        # an overlap by construction, asserted here rather than hidden. Everything else must be disjoint.
+        for index in range(64):
+            self.assertEqual(full.run_seed(index), full.run_seed(index, panel="selection-256"))
+            add("selection", full.run_ordinal(index), f"r1-64/{index}")
+        for panel in ("selection-256", "final-512", "smoke"):
+            for character in self.CHARACTERS:
+                for index in range(full.panel_size(panel)):
+                    if panel == "selection-256" and character == "ironclad" and index < 64:
+                        continue
+                    add(full.panel_partition(panel), full.run_ordinal(index, panel=panel, character=character),
+                        f"{panel}/{character}/{index}")
+        # The shard, M10 and combat-panel ordinals live below 2**34.
+        self.assertGreater(min(ordinal for _, ordinal in seen), PANEL_SEED_OFFSET + 2 ** 32 - 1)
+        seeds = [environment_seed_for(part, replica=0, ordinal=ordinal) for part, ordinal in seen]
+        self.assertEqual(len(set(seeds)), len(seeds))
+
+    def test_final_panel_uses_final_partition(self):
+        self.assertEqual(full.panel_partition("final-512"), "final")
+        self.assertEqual(full.panel_partition("selection-256"), "selection")
+        seed = full.run_seed(0, panel="final-512", character="silent")
+        self.assertEqual(seed, environment_seed_for("final", replica=0, ordinal=2 ** 34 + 2 ** 22))
+        self.assertGreaterEqual(seed, 2 ** 48)
+        self.assertEqual(full.run_seed(0, panel="selection-256"), environment_seed_for("selection", replica=0,
+                                                                                       ordinal=2 ** 34))
+        self.assertEqual(full.run_ordinal(2, panel="smoke", character="watcher"), 2 ** 35 + 3 * 2 ** 22 + 2)
+
+    def test_new_panel_sizes_and_run_ids(self):
+        self.assertEqual([full.panel_size(p) for p in ("r1-64", "selection-256", "final-512", "smoke")],
+                         [64, 256, 512, 64])
+        self.assertEqual(full.run_id(7, panel="selection-256"), "run-007")
+        self.assertEqual(full.run_id(300, panel="final-512"), "run-300")
+        self.assertEqual(len(full.panel_seeds("final-512", "defect")), 512)
+        with self.assertRaises(ValueError):
+            full.run_ordinal(256, panel="selection-256")
+        identities = {full.panel_identity(p, c) for p in ("selection-256", "final-512") for c in self.CHARACTERS}
+        self.assertEqual(len(identities), 8)
+
+    def test_parse_noncombat_player(self):
+        self.assertEqual(full.parse_noncombat_player("heuristic"), full.NoncombatSpec())
+        spec = full.parse_noncombat_player("stage1:/abs/policy")
+        self.assertEqual((spec.kind, spec.policy, spec.arm, spec.keys), ("stage1", "/abs/policy", "full", True))
+        spec = full.parse_noncombat_player("stage1:/abs/policy,arm=card-only,keys=off")
+        self.assertEqual((spec.arm, spec.keys), ("card-only", False))
+        for bad in ("stage1:relative/policy", "stage1:", "stage1:/abs,arm=wide", "stage1:/abs,keys=maybe",
+                    "stage1:/abs,speed=1", "policy:/abs", "random"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                full.parse_noncombat_player(bad)
+
+    def test_stage1_fails_fast_before_any_run(self):
+        args = argparse.Namespace(combat_player=("checkpoint", "/x"), panel="smoke", character="silent",
+                                  noncombat_player=full.parse_noncombat_player("stage1:/abs/policy"),
+                                  smoke=False, runs=(0, 1))
+        with patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                patch.object(full, "_results", side_effect=AssertionError("run played")), \
+                self.assertRaisesRegex(ValueError, "not implemented"):
+            full.run_chunk(args, Path("/nonexistent/never-created"))
+        args.combat_player = ("teacher", "t")
+        with self.assertRaisesRegex(ValueError, "fast combat player"):
+            full.run_chunk(args, Path("/nonexistent/never-created"))
+
+    def test_resources_key_includes_character_and_noncombat(self):
+        base = full.PlayContext(player_kind="teacher", teacher={}, checkpoint=None, mapping=None,
+                                priority_path="p", gym_revision="r")
+        silent = full.PlayContext(**{**base.__dict__, "character": "silent"})
+        stage1 = full.PlayContext(**{**base.__dict__, "noncombat": full.parse_noncombat_player("stage1:/a")})
+        built = []
+
+        class Env:
+            def combat_observation_spec(self):
+                return {}
+
+            def observation_spec(self):
+                return {}
+
+        def constructor(name):
+            def build(*args, **kwargs):
+                built.append(name)
+                return object()
+            return build
+
+        modules = {
+            "spire_learn.neural.compact_bridge": types.SimpleNamespace(CompactBridge=constructor("bridge")),
+            "spire_learn.neural.schema": types.SimpleNamespace(parse_combat_descriptor=constructor("schema")),
+            "spire_learn.neural.search_view": types.SimpleNamespace(View=constructor("view")),
+        }
+        with patch.dict(full._CACHE, {}, clear=True), patch.dict(sys.modules, modules), \
+                patch.object(full, "compact_descriptor", return_value={"fingerprint": "f"}), \
+                patch.object(full.label, "_turn_column", return_value=6), \
+                patch.object(full, "NoncombatHeuristic", constructor("heuristic")), \
+                patch.object(full.CardPriority, "load", return_value=None):
+            first = full._resources(base, Env())
+            self.assertEqual(built.count("bridge"), 1)
+            self.assertIs(full._resources(base, Env()), first)  # same context: a cache hit
+            self.assertEqual(built.count("bridge"), 1)
+            self.assertIsNot(full._resources(silent, Env()), first)  # only the character differs: a miss
+            self.assertEqual(built.count("bridge"), 2)
+            self.assertIsNot(full._resources(stage1, Env()), first)  # only the non-combat spec differs: a miss
+            self.assertEqual(built.count("bridge"), 3)
+            self.assertEqual(len(full._CACHE), 3)
+
+    def test_victory_terminals_by_panel(self):
+        self.assertEqual(full.victory_terminals("r1-64"), list(full.VICTORY_TERMINALS))
+        for panel in ("selection-256", "final-512", "smoke"):
+            self.assertEqual(full.victory_terminals(panel), ["heart_victory"])
+
+    def test_repeated_noncombat_option_refused(self):
+        for bad in ("stage1:/abs,arm=full,arm=card-only", "stage1:/abs,keys=on,keys=on"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                full.parse_noncombat_player(bad)
+
+    def test_noncombat_player_is_a_protocol(self):
+        from typing import Protocol
+        self.assertTrue(issubclass(full.NoncombatPlayer, Protocol))
+        self.assertTrue(callable(full.NoncombatPlayer.choose))
+
+    def test_heart_fields_in_run_row(self):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        def terminal(**keys):
+            boundary = Boundary("heart_victory", act=4, floor=57)
+            boundary.set("context", None, **keys)
+            return boundary.obs
+        rewards = Boundary("rewards", floor=2)
+        rewards.choose("proceed")
+        boundaries = [(rewards.obs, {"obs": _combat_frame(40, 82, []), "info": _lifecycle(
+            active=False, entered=0, settled=0)})]
+        job = full.RunJob(index=0, seed=1, run_id="run-000", research_seed=1)
+
+        def play(reason, panel, **keys):
+            run = ScriptedRun(boundaries, (terminal(**keys), reason))
+            context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="fake", mapping=None,
+                                       priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake", panel=panel)
+            with patch.object(full, "_resources", return_value=(FakeBridge(), FakeView(), heuristic, FakePlayer(), 6)):
+                return full.play_run(run, job, context)["run"]
+        row = play("heart_victory", "selection-256", ruby=1, sapphire=1, emerald=1)
+        self.assertEqual((row["heart_victory"], row["act3_cleared"], row["keys"], row["victory"]),
+                         (True, True, [True, True, True], True))
+        row = play("act3_no_keys", "selection-256", ruby=1)
+        self.assertEqual((row["heart_victory"], row["act3_cleared"], row["keys"], row["victory"]),
+                         (False, True, [True, False, False], False))
+        legacy = play("act3_no_keys", "r1-64")
+        self.assertEqual((legacy["victory"], legacy["heart_victory"]), (True, False))
+        row = play("death", "final-512")
+        self.assertEqual((row["act3_cleared"], row["victory"]), (True, False))  # act_reached 4 from the observation
+
+    def test_heuristic_still_skips_keys(self):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        boundary = Boundary("rewards")
+        boundary.choose("emerald")
+        proceed = boundary.choose("proceed")
+        rules, fallbacks = Counter(), Counter()
+        self.assertEqual(full.noncombat_move(heuristic, boundary.obs, boundary.legal, RoomFlags(), rules, fallbacks),
+                         proceed)
+        self.assertEqual(full.NoncombatSpec().kind, "heuristic")
+        self.assertIs(full.noncombat_player(full.PlayContext(
+            player_kind="checkpoint", teacher=None, checkpoint=None, mapping=None, priority_path="p",
+            gym_revision="r"), heuristic), heuristic)
+
+    def test_characters_only_on_smoke_panel(self):
+        # CommandLineTests patches run_chunk; here the parser alone is exercised through main.
+        for panel in ("r1-64", "selection-256", "final-512"):
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                full.main(["--combat-player", "student:/abs/train", "--runs", "0:1", "--seed", "1", "--character",
+                           "silent", "--panel", panel, "--output", "artifacts/development/neural-combat/full-run/zz"])
+            self.assertIn("only on --panel smoke", stderr.getvalue())
 
 
 class StudentResolveTests(unittest.TestCase):

@@ -372,6 +372,11 @@ retired. Same sign test and bootstrap as R2. **Verdict: FAIL.** v2 ranks higher 
 (p 0.010); mean floor difference -0.57, 95% interval [-1.13, 0.0]. Censoring 0 in both arms. Per the plan, nothing
 was tuned and the user was asked.
 
+Each arm ran 256 runs in 32 chunks at parallel 8 on a 32-CPU host, with 0 GPU-seconds.
+Chunk reports give total CPU-s (CPU-s/run) of 5489 (21.44) for baseline v1 on v1.2.8, 5262 (20.55) for
+candidate v2 (seed 20261129), 5144 (20.09) for seed check v1 s20261201, 5510 (21.52) for seed check v1 s20261202,
+5516 (21.54) for seed check v2 s20261201, and 5436 (21.23) for seed check v2 s20261202.
+
 ### Seed check
 
 The user chose a seed check first. The rule was stated before any run: retrain v1-style (`3d7d5e3`, `expert-v1`) and

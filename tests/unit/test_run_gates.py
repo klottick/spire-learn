@@ -1,4 +1,4 @@
-"""Gate R2 and R3 logic on synthetic chunk directories using the real runs.jsonl/summary.json field names."""
+"""Paired gates on synthetic chunks with full-run row and provenance fields."""
 
 from __future__ import annotations
 
@@ -33,8 +33,8 @@ def summary(noncombat="noncombat-heuristic-v1", **over) -> dict:
 
 
 def write_arm(root: Path, name: str, floors, chunks: int = 4, noncombat="noncombat-heuristic-v1",
-              heart=lambda i: False, capped=lambda i: False, drop=None, **over) -> list[str]:
-    per = rg.PANEL_RUNS // chunks
+              heart=lambda i: False, capped=lambda i: False, drop=None, runs=256, **over) -> list[str]:
+    per = runs // chunks
     dirs = []
     for c in range(chunks):
         d = root / f"{name}-{c}"
@@ -250,9 +250,117 @@ class PairGateTest(GateTestCase):
                    "run_cap": 100000, "rules_epoch": "epoch", "config_sha256": "config", **over}
         return write_arm(self.root, name, floors, **options)
 
-    def run_pair(self, a, b, name="pair"):
+    def run_pair(self, a, b, name="pair", gate=None):
         out = self.root / f"{name}.json"
-        return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out))
+        return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out),
+                            *(("--gate", gate) if gate else ()))
+
+    def stage2_arm(self, name, floors=lambda i: 20, round_index=0, **over):
+        return self.pair_arm(
+            name, floors, noncombat={"kind": "stage2", "policy": f"/{name}", "sample": False},
+            stage2={"policy_summary_sha256": name, "architecture": "s2",
+                    "round": round_index, "sample": False,
+                    "research_seed": over.get("seed", 2026120101),
+                    "mechanical_set_sha256": "mechanical"},
+            **over,
+        )
+
+    def test_stage2_gate_declares_rule_difference(self):
+        stage1 = {"policy_summary_sha256": "baseline", "path_rules_sha256": "paths",
+                  "act_elites_sha256": "elites", "probe": {"fights_per_elite": 8}}
+        b = self.pair_arm("b", stage1=stage1)
+        a = self.stage2_arm("a")
+        self.assertEqual(self.run_pair(a, b, gate="R4")[0], 0)
+        doc = json.loads((self.root / "pair.json").read_text())
+        self.assertEqual(doc["provenance"]["stage1"], {"a": None, "b": stage1})
+        self.assertEqual(doc["provenance"]["stage2"]["a"]["policy_summary_sha256"], "a")
+        bad = self.stage2_arm("bad", turn_cap=501)
+        code, error = self.run_pair(bad, b, "bad", gate="R4")
+        self.assertEqual(code, 2)
+        self.assertIn("turn_cap", error)
+        path = Path(a[0]) / "summary.json"
+        data = json.loads(path.read_text())
+        data["provenance"]["stage2"]["mechanical_set_sha256"] = "different"
+        path.write_text(json.dumps(data))
+        code, error = self.run_pair(a, b, "mixed", gate="R4")
+        self.assertEqual(code, 2)
+        self.assertIn("first chunk", error)
+
+    def test_stage2_round_rejects_if_either_pair_loses(self):
+        a = self.stage2_arm("a", round_index=1)
+        good = self.stage2_arm("good")
+        bad = self.stage2_arm("bad", lambda i: 21)
+        stopped = self.stage2_arm("stopped", capped=lambda i: i < 3)
+        for n, (candidate, previous, round0, expected, verdicts) in enumerate((
+            (a, good, good, 0, ("PASS", "PASS")),
+            (a, bad, good, 5, ("FAIL", "PASS")),
+            (a, good, bad, 5, ("PASS", "FAIL")),
+            (stopped, bad, good, 6, ("STOP", "STOP")),
+            (a, bad, [str(self.root / "missing")], 2, None),
+        )):
+            with self.subTest(expected=expected, verdicts=verdicts):
+                out = self.root / f"round-{n}.json"
+                code, error = self.run_cli("stage2-round", "--candidate", *candidate,
+                                           "--previous", *previous, "--round0", *round0,
+                                           "--out", str(out))
+                self.assertEqual(code, expected, error)
+                if verdicts is None:
+                    self.assertFalse(out.exists())
+                else:
+                    doc = json.loads(out.read_text())
+                    self.assertIs(doc["accepted"], expected == 0)
+                    self.assertEqual(tuple(doc["pairs"][key]["verdict"] for key in
+                                           ("previous", "round0")), verdicts)
+
+    def test_s2_final_requires_final_panel(self):
+        b = self.pair_arm("b", stage1={"policy_summary_sha256": "baseline"})
+        a = self.stage2_arm("a")
+        self.assertEqual(self.run_pair(a, b, gate="S2-FINAL")[0], 2)
+        options = {"runs": 512, "partition": "final", "seed": 2026120301,
+                   "panel": {"identity": "final-pid", "name": "final-512"}}
+        b = self.pair_arm("final-b", stage1={"policy_summary_sha256": "baseline"}, **options)
+        a = self.stage2_arm("final-a", lambda i: 19, **options)
+        self.assertEqual(self.run_pair(a, b, "final", gate="S2-FINAL")[0], 0)
+        doc = json.loads((self.root / "final.json").read_text())
+        self.assertEqual((doc["lower"], doc["n"]), (512, 512))
+        self.assertLess(doc["p"], 0.05)
+        self.assertIs(doc["report_only"], True)
+        wrong_options = {**options, "seed": 2026120101}
+        wrong_a = self.stage2_arm("wrong-a", **wrong_options)
+        wrong_b = self.pair_arm("wrong-b", stage1={"policy_summary_sha256": "baseline"}, **wrong_options)
+        code, error = self.run_pair(wrong_a, wrong_b, "wrong-seed", gate="S2-FINAL")
+        self.assertEqual(code, 2)
+        self.assertIn("2026120301", error)
+        stopped = self.stage2_arm("final-stop", capped=lambda i: i < 3, **options)
+        self.assertEqual(self.run_pair(stopped, b, "stop", gate="S2-FINAL")[0], 6)
+
+    def test_r3_default_unchanged(self):
+        # Expected values captured from the base on these same synthetic arms.
+        a = self.pair_arm("reg-a", lambda i: 19, stage1={"policy_summary_sha256": "candidate"})
+        b = self.pair_arm("reg-b", stage1={"policy_summary_sha256": "baseline"})
+        self.assertEqual(self.run_pair(a, b), (5, ""))
+        doc = json.loads((self.root / "pair.json").read_text())
+        identity = {
+            "character": "ironclad", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
+            "combat_player": "student", "config_sha256": "config", "fight_cap": 10000,
+            "gym_build_dirty": False, "gym_revision": "rev", "learner_dirty": False,
+            "panel_identity": "pid", "panel_name": "selection-256", "partition": "selection",
+            "research_seed": 2026120101, "rules_epoch": "epoch", "run_cap": 100000, "turn_cap": 500,
+        }
+        clean = {**identity, "learner_revision": "a" * 40}
+        spec = {"kind": "stage1", "policy": "/p", "arm": "full", "keys": "on"}
+        self.assertEqual(doc, {
+            "a_minus_b_censored": 0, "alpha": 0.05,
+            "bootstrap": {"resamples": 10000, "seed": 20261129}, "censor_stop_margin": 3,
+            "censoring": {key: {"by_reason": {}, "total": 0} for key in ("a", "b")},
+            "gate": "R3", "higher": 0, "lower": 256, "mean_floor_diff": -1.0,
+            "mean_floor_diff_ci95": [-1.0, -1.0], "n": 256, "p": 1.727233711018889e-77,
+            "provenance": {**identity, "identities": {"a": clean, "b": clean},
+                           "noncombat_player": {"a": spec, "b": spec},
+                           "stage1": {"a": {"policy_summary_sha256": "candidate"},
+                                      "b": {"policy_summary_sha256": "baseline"}}},
+            "rank_key": ["floors_reached", "heart_victory"], "ties": 0, "verdict": "FAIL",
+        })
 
     def test_pair_refuses_missing_identity_key(self):
         a, b = self.pair_arm("a"), self.pair_arm("b")

@@ -330,11 +330,12 @@ training seeds per family, consistent with training-seed variance. Same limits a
   only if the derivation reproduces every logged act 1 to 3 hallway and elite fight (at least 5 compared); bosses
   are then an independent holdout. Verified runs: Ironclad 344 of 675, Silent 364 of 626, Defect 374 of 659, Watcher
   310 of 435; none from 2024 on. Unverified runs get no derived boss.
-- **Shared counters.** Neow's Lament, Omamori and Girya, whose live and log values were checked for parity.
+- **Shared counters.** Live values were checked against the convention table. Omamori had 218 checks, Girya 23,
+  and Neow's Lament 18 in one probe run. The validation did not include a log rebuild of the same run.
   Ancient Tea Set, Maw Bank, N'loth's Hungry Face and Lizard Tail are excluded because the log cannot pin their
   value or known-ness at the live state.
 - **Pickup-delta correction.** The log's card-reward state now subtracts the known max HP, HP and gold effects of
-  relics gained on the same floor, which the live state does not yet show.
+  relics gained on the same floor, which the live state does not yet show. Live pickup-delta evidence is a single check.
   Use the Ruling AD sweep and the Lament probe as the evidence of record for counters and pickups
   in place of the default native run.
 - **Count scalars and architecture.** Relic-count and potion-count scalars, in the new `run-policy-arch-v3` (arch-2

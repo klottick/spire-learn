@@ -1,0 +1,1818 @@
+{
+ "schema": "spire-learn-event-map-v1",
+ "provenance": {
+  "gym_source": "spire-lab (read-only); paths are relative to the checkout root",
+  "descriptor": "gym-1.2.5 standard-run-731fca0 (event vocabulary)",
+  "ascension_values": "A15+ prices and amounts (the expert logs are all A20)"
+ },
+ "events": {
+  "Accursed Blacksmith": {
+   "gym_event": "accursed_blacksmith",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:8",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "forge",
+      "unstated_requires": "needs an upgradable card"
+     },
+     {
+      "option": 1,
+      "label": "rummage"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Forge": {
+     "stage": 0,
+     "option": 0
+    },
+    "Rummage": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Addict": {
+   "gym_event": "addict",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:10",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "offer gold",
+      "requires": {
+       "gold": 85
+      }
+     },
+     {
+      "option": 1,
+      "label": "rob"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Obtained Relic": {
+     "stage": 0,
+     "option": 0
+    },
+    "Stole Relic": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Back to Basics": {
+   "gym_event": "ancient_writing",
+   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "ancient_elegance",
+      "label": "elegance"
+     },
+     {
+      "choice_kind": "ancient_simplicity",
+      "label": "simplicity"
+     }
+    ]
+   },
+   "choices": {
+    "Elegance": {
+     "stage": 0,
+     "choice_kind": "ancient_elegance"
+    },
+    "Simplicity": {
+     "stage": 0,
+     "choice_kind": "ancient_simplicity"
+    }
+   }
+  },
+  "Beggar": {
+   "gym_event": "beggar",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:114",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "pay for purge",
+      "requires": {
+       "gold": 75
+      }
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Gave Gold": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Big Fish": {
+   "gym_event": "big_fish",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:10",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "banana"
+     },
+     {
+      "option": 1,
+      "label": "donut"
+     },
+     {
+      "option": 2,
+      "label": "box"
+     }
+    ]
+   },
+   "choices": {
+    "Banana": {
+     "stage": 0,
+     "option": 0
+    },
+    "Donut": {
+     "stage": 0,
+     "option": 1
+    },
+    "Box": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Bonfire Elementals": {
+   "gym_event": "bonfire_spirits",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:25",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "offer"
+     }
+    ]
+   },
+   "choices": {
+    "Offered Basic": {
+     "stage": 0,
+     "option": 0
+    },
+    "Offered Common": {
+     "stage": 0,
+     "option": 0
+    },
+    "Offered Uncommon": {
+     "stage": 0,
+     "option": 0
+    },
+    "Offered Rare": {
+     "stage": 0,
+     "option": 0
+    },
+    "Offered Special": {
+     "stage": 0,
+     "option": 0
+    },
+    "Offered Curse": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "Colosseum": {
+   "gym_event": "colosseum",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:242",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "fight slavers"
+     }
+    ],
+    "1": [
+     {
+      "option": 0,
+      "label": "escape"
+     },
+     {
+      "option": 1,
+      "label": "fight nobs"
+     }
+    ]
+   },
+   "choices": {
+    "Fight": {
+     "stage": 0,
+     "option": 0
+    },
+    "Fought Nobs": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "Cursed Tome": {
+   "gym_event": "cursed_tome",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:135",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "read"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "1": [
+     {
+      "option": 0,
+      "label": "continue"
+     }
+    ],
+    "2": [
+     {
+      "option": 0,
+      "label": "continue"
+     }
+    ],
+    "3": [
+     {
+      "option": 0,
+      "label": "continue"
+     }
+    ],
+    "4": [
+     {
+      "option": 0,
+      "label": "take"
+     },
+     {
+      "option": 1,
+      "label": "stop"
+     }
+    ]
+   },
+   "choices": {
+    "Obtained Book": {
+     "stage": 0,
+     "option": 0
+    },
+    "Stopped": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   },
+   "note": "Obtained Book and Stopped record the whole read, so both map to the first decision (read, stage 0 option 0)."
+  },
+  "Dead Adventurer": {
+   "gym_event": "dead_adventurer",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:30",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "search"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "1": [
+     {
+      "option": 0,
+      "label": "search"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "2": [
+     {
+      "option": 0,
+      "label": "search"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "3": [
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Searched '0' times": {
+     "stage": 0,
+     "option": 1
+    },
+    "Searched '1' times": {
+     "stage": 0,
+     "option": 0
+    },
+    "Searched '2' times": {
+     "stage": 0,
+     "option": 0
+    },
+    "Searched '3' times": {
+     "stage": 0,
+     "option": 0
+    }
+   },
+   "note": "Searched N times is an outcome string: N=0 is taken as leaving at once, N>=1 as the first search."
+  },
+  "Designer": {
+   "gym_event": "designer",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:249",
+   "stages": {
+    "0": {
+     "options": [
+      {
+       "option": 0,
+       "label": "adjust: upgrade one",
+       "requires": {
+        "gold": 50
+       }
+      },
+      {
+       "option": 1,
+       "label": "adjust: upgrade two random",
+       "requires": {
+        "gold": 50
+       }
+      },
+      {
+       "option": 2,
+       "label": "clean up: remove one",
+       "requires": {
+        "gold": 75
+       }
+      },
+      {
+       "option": 3,
+       "label": "clean up: transform two",
+       "requires": {
+        "gold": 75
+       }
+      },
+      {
+       "option": 4,
+       "label": "full service",
+       "requires": {
+        "gold": 110
+       }
+      },
+      {
+       "option": 5,
+       "label": "punch"
+      }
+     ],
+     "exclusive": [
+      [
+       0,
+       1
+      ],
+      [
+       2,
+       3
+      ]
+     ]
+    }
+   },
+   "choices": {
+    "Upgrade": {
+     "stage": 0,
+     "option": 0
+    },
+    "Upgraded Two": {
+     "stage": 0,
+     "option": 1
+    },
+    "Single Remove": {
+     "stage": 0,
+     "option": 2
+    },
+    "Transformed Cards": {
+     "stage": 0,
+     "option": 3
+    },
+    "Upgrade and Remove": {
+     "stage": 0,
+     "option": 4
+    },
+    "Punched": {
+     "stage": 0,
+     "option": 5
+    }
+   },
+   "note": "Each run offers one of options 0/1 and one of 2/3 (hidden draws); pass the logged option as chosen to options()."
+  },
+  "Drug Dealer": {
+   "gym_event": "drug_dealer",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:170",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "J.A.X."
+     },
+     {
+      "option": 1,
+      "label": "transform two"
+     },
+     {
+      "option": 2,
+      "label": "mutagenic strength"
+     }
+    ]
+   },
+   "choices": {
+    "Obtain J.A.X.": {
+     "stage": 0,
+     "option": 0
+    },
+    "Became Test Subject": {
+     "stage": 0,
+     "option": 1
+    },
+    "Inject Mutagens": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Duplicator": {
+   "gym_event": "duplicator",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:289",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "duplicate"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Copied": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "FaceTrader": {
+   "gym_event": "face_trader",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:61",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "touch"
+     },
+     {
+      "option": 1,
+      "label": "trade"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Touch": {
+     "stage": 0,
+     "option": 0
+    },
+    "Trade": {
+     "stage": 0,
+     "option": 1
+    },
+    "Leave": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Falling": {
+   "gym_event": "falling",
+   "source": "crates/spire-core/src/run/rooms/events/act3.rs:16",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "falling_lose",
+      "label": "lose a card",
+      "unstated_requires": "one row stands for up to three, one per card type with a card in the deck"
+     }
+    ]
+   },
+   "choices": {
+    "Removed Attack": {
+     "stage": 0,
+     "choice_kind": "falling_lose"
+    },
+    "Removed Skill": {
+     "stage": 0,
+     "choice_kind": "falling_lose"
+    },
+    "Removed Power": {
+     "stage": 0,
+     "choice_kind": "falling_lose"
+    }
+   },
+   "note": "The Gym may publish up to three falling_lose rows (Skill, Power, Attack) or only leave when no card qualifies; the table keeps one falling_lose row, and the log cannot say which card type was offered."
+  },
+  "Forgotten Altar": {
+   "gym_event": "forgotten_altar",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:187",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "give golden idol",
+      "requires": {
+       "relic": "golden_idol"
+      }
+     },
+     {
+      "option": 1,
+      "label": "shed blood"
+     },
+     {
+      "option": 2,
+      "label": "smash altar"
+     }
+    ]
+   },
+   "choices": {
+    "Gave Idol": {
+     "stage": 0,
+     "option": 0
+    },
+    "Shed Blood": {
+     "stage": 0,
+     "option": 1
+    },
+    "Smashed Altar": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Fountain of Cleansing": {
+   "gym_event": "fountain_of_cleansing",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:89",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "drink"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Removed Curses": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Ghosts": {
+   "gym_event": "ghosts",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:31",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "accept"
+     },
+     {
+      "option": 1,
+      "label": "refuse"
+     }
+    ]
+   },
+   "choices": {
+    "Became a Ghost": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Golden Idol": {
+   "gym_event": "golden_idol",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:81",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "take"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "1": [
+     {
+      "option": 0,
+      "label": "injury"
+     },
+     {
+      "option": 1,
+      "label": "damage"
+     },
+     {
+      "option": 2,
+      "label": "lose max hp"
+     }
+    ]
+   },
+   "choices": {
+    "Lose Max HP": {
+     "stage": 0,
+     "option": 0
+    },
+    "Take Damage": {
+     "stage": 0,
+     "option": 0
+    },
+    "Take Wound": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Golden Shrine": {
+   "gym_event": "golden_shrine",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:128",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "pray"
+     },
+     {
+      "option": 1,
+      "label": "desecrate"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Pray": {
+     "stage": 0,
+     "option": 0
+    },
+    "Desecrate": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Golden Wing": {
+   "gym_event": "wing_statue",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:240",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "pray (purge)"
+     },
+     {
+      "option": 1,
+      "label": "destroy (gold)",
+      "unstated_requires": "needs an attack with 10 or more damage"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Card Removal": {
+     "stage": 0,
+     "option": 0
+    },
+    "Gained Gold": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Knowing Skull": {
+   "gym_event": "knowing_skull",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:303",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "potion"
+     },
+     {
+      "option": 1,
+      "label": "gold"
+     },
+     {
+      "option": 2,
+      "label": "card"
+     },
+     {
+      "option": 3,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "": {
+     "stage": 0,
+     "option": 3
+    },
+    "GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD GOLD POTION GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD GOLD POTION POTION ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD GOLD POTION GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "GOLD POTION GOLD GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 1
+    },
+    "POTION ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION GOLD ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION GOLD GOLD ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION POTION ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION POTION GOLD GOLD GOLD ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION POTION POTION ": {
+     "stage": 0,
+     "option": 0
+    },
+    "POTION POTION POTION GOLD GOLD ": {
+     "stage": 0,
+     "option": 0
+    }
+   },
+   "note": "The log string lists every use in order; the first token is taken as the first decision (POTION 0, GOLD 1, CARD 2) and an empty string as leave."
+  },
+  "Lab": {
+   "gym_event": "lab",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:117",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "continue"
+     }
+    ]
+   },
+   "choices": {
+    "Got Potions": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "Liars Game": {
+   "gym_event": "ssssserpent",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:225",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "agree"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "AGREE": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Living Wall": {
+   "gym_event": "living_wall",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:131",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "forget"
+     },
+     {
+      "option": 1,
+      "label": "change"
+     },
+     {
+      "option": 2,
+      "label": "grow",
+      "unstated_requires": "needs an upgradable card"
+     }
+    ]
+   },
+   "choices": {
+    "Forget": {
+     "stage": 0,
+     "option": 0
+    },
+    "Change": {
+     "stage": 0,
+     "option": 1
+    },
+    "Grow": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Masked Bandits": {
+   "gym_event": "masked_bandits",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:259",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "pay"
+     },
+     {
+      "option": 1,
+      "label": "fight"
+     }
+    ]
+   },
+   "choices": {
+    "Fought Bandits": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Match and Keep!": {
+   "gym_event": "match_and_keep",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:151",
+   "stages": {
+    "0": []
+   },
+   "choices": {},
+   "note": "Every stage is a card board (event_card rows) with no first-stage decision for the reader; no option table and no choices."
+  },
+  "MindBloom": {
+   "gym_event": "mind_bloom",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act3.rs:15",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "i am war"
+     },
+     {
+      "option": 1,
+      "label": "i am awake"
+     },
+     {
+      "option": 2,
+      "label": "i am rich or healthy"
+     }
+    ]
+   },
+   "choices": {
+    "Fight": {
+     "stage": 0,
+     "option": 0
+    },
+    "Upgrade": {
+     "stage": 0,
+     "option": 1
+    },
+    "Gold": {
+     "stage": 0,
+     "option": 2
+    },
+    "Heal": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Mushrooms": {
+   "gym_event": "mushrooms",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:109",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "fight"
+     },
+     {
+      "option": 1,
+      "label": "eat"
+     }
+    ]
+   },
+   "choices": {
+    "Fought Mushrooms": {
+     "stage": 0,
+     "option": 0
+    },
+    "Healed and dodged fight": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Mysterious Sphere": {
+   "gym_event": "mysterious_sphere",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act3.rs:57",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "fight"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Fight": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "N'loth": {
+   "gym_event": "nloth",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:331",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "event_relic",
+      "label": "trade first offered relic"
+     },
+     {
+      "choice_kind": "event_relic",
+      "label": "trade second offered relic"
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    },
+    "Traded Relic": {
+     "stage": 0,
+     "choice_kind": "event_relic"
+    }
+   }
+  },
+  "Nest": {
+   "gym_event": "nest",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:97",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "smash and grab"
+     },
+     {
+      "option": 1,
+      "label": "stay in line"
+     }
+    ]
+   },
+   "choices": {
+    "Stole From Cult": {
+     "stage": 0,
+     "option": 0
+    },
+    "Joined the Cult": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Purifier": {
+   "gym_event": "purifier",
+   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "shrine_remove",
+      "label": "purge"
+     },
+     {
+      "choice_kind": "leave",
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Purged": {
+     "stage": 0,
+     "choice_kind": "shrine_remove"
+    }
+   }
+  },
+  "Scrap Ooze": {
+   "gym_event": "scrap_ooze",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:159",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "1": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "2": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "3": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "4": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "5": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "6": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "7": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ],
+    "8": [
+     {
+      "option": 0,
+      "label": "reach"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Success": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "SecretPortal": {
+   "gym_event": "secret_portal",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:226",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "enter"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Took Portal": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "SensoryStone": {
+   "gym_event": "sensory_stone",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act3.rs:73",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "one memory"
+     },
+     {
+      "option": 1,
+      "label": "two memories"
+     },
+     {
+      "option": 2,
+      "label": "three memories"
+     }
+    ]
+   },
+   "choices": {
+    "Memory 1": {
+     "stage": 0,
+     "option": 0
+    },
+    "Memory 2": {
+     "stage": 0,
+     "option": 1
+    },
+    "Memory 3": {
+     "stage": 0,
+     "option": 2
+    }
+   },
+   "note": "Memory N is read as the Nth option (N-1 cards beyond the first, with the 5 and 10 HP costs); the log string is an outcome, not a menu position."
+  },
+  "Shining Light": {
+   "gym_event": "shining_light",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:182",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "enter",
+      "unstated_requires": "needs an upgradable card"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Entered Light": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "The Cleric": {
+   "gym_event": "cleric",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:200",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "heal",
+      "requires": {
+       "gold": 35
+      }
+     },
+     {
+      "option": 1,
+      "label": "purify",
+      "requires": {
+       "gold": 75
+      }
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Healed": {
+     "stage": 0,
+     "option": 0
+    },
+    "Card Removal": {
+     "stage": 0,
+     "option": 1
+    },
+    "Leave": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "The Joust": {
+   "gym_event": "joust",
+   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "joust_murderer",
+      "label": "bet on murderer",
+      "requires": {
+       "gold": 50
+      }
+     },
+     {
+      "choice_kind": "joust_owner",
+      "label": "bet on owner",
+      "requires": {
+       "gold": 50
+      }
+     }
+    ]
+   },
+   "choices": {
+    "Bet on Murderer": {
+     "stage": 0,
+     "choice_kind": "joust_murderer"
+    },
+    "Bet on Owner": {
+     "stage": 0,
+     "choice_kind": "joust_owner"
+    }
+   }
+  },
+  "The Library": {
+   "gym_event": "library",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:214",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "read"
+     },
+     {
+      "option": 1,
+      "label": "sleep"
+     }
+    ]
+   },
+   "choices": {
+    "Read": {
+     "stage": 0,
+     "option": 0
+    },
+    "Heal": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "The Mausoleum": {
+   "gym_event": "mausoleum",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:77",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "open"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Opened": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "The Moai Head": {
+   "gym_event": "moai_head",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act3.rs:38",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "jump inside"
+     },
+     {
+      "option": 1,
+      "label": "trade idol",
+      "requires": {
+       "relic": "golden_idol"
+      }
+     },
+     {
+      "option": 2,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Heal": {
+     "stage": 0,
+     "option": 0
+    },
+    "Gave Idol": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "The Woman in Blue": {
+   "gym_event": "woman_in_blue",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:205",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "buy one",
+      "requires": {
+       "gold": 20
+      }
+     },
+     {
+      "option": 1,
+      "label": "buy two",
+      "requires": {
+       "gold": 30
+      }
+     },
+     {
+      "option": 2,
+      "label": "buy three",
+      "requires": {
+       "gold": 40
+      }
+     },
+     {
+      "option": 3,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Bought 0 Potions": {
+     "stage": 0,
+     "option": 3
+    },
+    "Bought 1 Potion": {
+     "stage": 0,
+     "option": 0
+    },
+    "Bought 2 Potions": {
+     "stage": 0,
+     "option": 1
+    },
+    "Bought 3 Potions": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "Tomb of Lord Red Mask": {
+   "gym_event": "tomb_of_lord_red_mask",
+   "source": "crates/spire-core/src/run/rooms/events/act3.rs:26",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "tomb_gold",
+      "label": "wear mask",
+      "requires": {
+       "relic": "red_mask"
+      }
+     },
+     {
+      "choice_kind": "tomb_offer_gold",
+      "label": "offer gold",
+      "requires": {
+       "relic": "!red_mask"
+      }
+     },
+     {
+      "choice_kind": "leave",
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Wore Mask": {
+     "stage": 0,
+     "choice_kind": "tomb_gold"
+    },
+    "Paid": {
+     "stage": 0,
+     "choice_kind": "tomb_offer_gold"
+    },
+    "Ignored": {
+     "stage": 0,
+     "choice_kind": "leave"
+    }
+   },
+   "note": "Wore Mask is read as tomb_gold and Paid as tomb_offer_gold from the game metric names; they depend on whether the player held the Red Mask."
+  },
+  "Transmorgrifier": {
+   "gym_event": "transmogrifier",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:227",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "transform"
+     },
+     {
+      "option": 1,
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Transformed": {
+     "stage": 0,
+     "option": 0
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  },
+  "Upgrade Shrine": {
+   "gym_event": "upgrade_shrine",
+   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "shrine_upgrade",
+      "label": "upgrade"
+     },
+     {
+      "choice_kind": "leave",
+      "label": "leave"
+     }
+    ]
+   },
+   "choices": {
+    "Upgraded": {
+     "stage": 0,
+     "choice_kind": "shrine_upgrade"
+    }
+   }
+  },
+  "Vampires": {
+   "gym_event": "vampires",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act2.rs:53",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "accept"
+     },
+     {
+      "option": 1,
+      "label": "give blood vial",
+      "requires": {
+       "relic": "blood_vial"
+      }
+     },
+     {
+      "option": 2,
+      "label": "refuse"
+     }
+    ]
+   },
+   "choices": {
+    "Became a vampire": {
+     "stage": 0,
+     "option": 0
+    },
+    "Became a vampire (Vial)": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "WeMeetAgain": {
+   "gym_event": "we_meet_again",
+   "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:171",
+   "stages": {
+    "0": [
+     {
+      "choice_kind": "event_potion",
+      "label": "give potion",
+      "unstated_requires": "needs a held potion"
+     },
+     {
+      "option": 1,
+      "label": "give gold",
+      "requires": {
+       "gold": 50
+      }
+     },
+     {
+      "choice_kind": "event_card",
+      "label": "give card",
+      "unstated_requires": "needs a non-basic, non-curse card"
+     },
+     {
+      "option": 3,
+      "label": "attack"
+     }
+    ]
+   },
+   "choices": {
+    "Paid Gold": {
+     "stage": 0,
+     "option": 1
+    },
+    "Ignored": {
+     "stage": 0,
+     "option": 3
+    },
+    "Gave Potion": {
+     "stage": 0,
+     "choice_kind": "event_potion"
+    },
+    "Gave Card": {
+     "stage": 0,
+     "choice_kind": "event_card"
+    }
+   },
+   "note": "The gold row is published only when a captured value is positive, which needs 50 gold or more; the offered amount is hidden. The potion and card rows are offered only with a held potion or an eligible card."
+  },
+  "Wheel of Change": {
+   "gym_event": "wheel_of_change",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:244",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "spin"
+     }
+    ]
+   },
+   "choices": {
+    "Damaged": {
+     "stage": 0,
+     "option": 0
+    },
+    "Relic": {
+     "stage": 0,
+     "option": 0
+    },
+    "Gold": {
+     "stage": 0,
+     "option": 0
+    },
+    "Full Heal": {
+     "stage": 0,
+     "option": 0
+    },
+    "Card Removal": {
+     "stage": 0,
+     "option": 0
+    },
+    "Cursed": {
+     "stage": 0,
+     "option": 0
+    }
+   }
+  },
+  "Winding Halls": {
+   "gym_event": "winding_halls",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act3.rs:92",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "embrace madness"
+     },
+     {
+      "option": 1,
+      "label": "rest"
+     },
+     {
+      "option": 2,
+      "label": "max hp"
+     }
+    ]
+   },
+   "choices": {
+    "Embrace Madness": {
+     "stage": 0,
+     "option": 0
+    },
+    "Writhe": {
+     "stage": 0,
+     "option": 1
+    },
+    "Max HP": {
+     "stage": 0,
+     "option": 2
+    }
+   }
+  },
+  "World of Goop": {
+   "gym_event": "world_of_goop",
+   "source": "crates/spire-core/src/run/rooms/standard/events/act1.rs:279",
+   "stages": {
+    "0": [
+     {
+      "option": 0,
+      "label": "gather gold"
+     },
+     {
+      "option": 1,
+      "label": "leave gold"
+     }
+    ]
+   },
+   "choices": {
+    "Gather Gold": {
+     "stage": 0,
+     "option": 0
+    },
+    "Left Gold": {
+     "stage": 0,
+     "option": 1
+    }
+   }
+  }
+ }
+}

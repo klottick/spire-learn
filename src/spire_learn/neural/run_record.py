@@ -21,6 +21,10 @@ MAP_COLUMNS = ("floor", "x", "y", "kind", "burning", "visited", "revealed")
 # Events whose handlers publish no event_stage/event_option; their options are named by choice kind.
 ACCEPTED_HANDLER_EVENTS = frozenset(
     {"upgrade_shrine", "purifier", "ancient_writing", "joust", "falling", "tomb_of_lord_red_mask"})
+# Events whose first stage publishes some rows as item rows (We Meet Again's potion and card, N'loth's relics).
+# Those rows carry no stage/option the reader keeps, so they are named by choice kind, like the accepted handlers.
+ITEM_ROW_EVENTS = frozenset({"we_meet_again", "nloth"})
+ITEM_ROW_CHOICES = frozenset({"event_potion", "event_card", "event_relic"})
 REST_ACTIONS = frozenset({"rest", "smith", "lift", "toke", "dig"})
 # Choice kinds an accepted-handler event offers at its first decision (spire-lab m8_support/mod.rs:73-78
 # prefers one of these and falls back to ``leave`` when none is offered) and those that only follow it.
@@ -214,6 +218,8 @@ class RunObservationReader:
         if event in ACCEPTED_HANDLER_EVENTS:
             choices = {item["choice"] for item in actions}
             return bool(choices & FIRST_STAGE_CHOICES) and not choices & LATER_STAGE_CHOICES
+        if event in ITEM_ROW_EVENTS and {item["choice"] for item in actions} & ITEM_ROW_CHOICES:
+            return True
         stages = [self._cell(observation, "offers", item["row"], "event_stage")
                   for item in actions if item["choice"] == "event_option"]
         return bool(stages) and all(stage == 0 for stage in stages)
@@ -295,6 +301,8 @@ class RunObservationReader:
             if choice not in FIRST_STAGE_CHOICES and choice != "leave":
                 return None
             return Option("event_option", f"{event}:{choice}", extra=(-1,))
+        if decision == "event" and event in ITEM_ROW_EVENTS and choice in ITEM_ROW_CHOICES:
+            return Option("event_option", f"{event}:{choice}", extra=(-1,))
         if choice == "card":
             card = self._name("card", self._cell(observation, "offers", row, "card_kind"))
             return Option("card", card, self._cell(observation, "offers", row, "upgrades") or 0)
@@ -312,6 +320,6 @@ class RunObservationReader:
 
 
 __all__ = [
-    "ACCEPTED_HANDLER_EVENTS", "MAP_COLUMNS", "OPTION_KINDS", "Option", "RunObservationReader", "RunRecordError",
+    "ACCEPTED_HANDLER_EVENTS", "ITEM_ROW_CHOICES", "ITEM_ROW_EVENTS", "MAP_COLUMNS", "OPTION_KINDS", "Option", "RunObservationReader", "RunRecordError",
     "RunStateRecord", "STRONG_TYPES",
 ]

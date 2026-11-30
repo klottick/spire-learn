@@ -259,6 +259,37 @@ class FightEndStateTests(unittest.TestCase):
         self.assertEqual(run.actions[:2], [0, 0])
 
 
+class DecisionCapTests(unittest.TestCase):
+    """The private test-only cap (Ruling T3): a capped run is censored as run_cap, never a death or victory."""
+
+    def _play(self, cap):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        rewards = Boundary("rewards", floor=2)
+        rewards.choose("proceed")
+        boundary = (rewards.obs, {"obs": _combat_frame(40, 82, []),
+                                  "info": _lifecycle(active=False, entered=0, settled=0)})
+        run = ScriptedRun([boundary, boundary, boundary], (Boundary("map", floor=2).obs, "death"))
+        context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="fake", mapping=None,
+                                   priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake")
+        job = full.RunJob(index=0, seed=1, run_id="run-00", research_seed=1)
+        with patch.object(full, "_resources", return_value=(FakeBridge(), FakeView(), heuristic, FakePlayer(), 6)), \
+                patch.object(full, "_TEST_DECISION_CAP", cap):
+            return full.play_run(run, job, context)["run"]
+
+    def test_default_is_unchanged(self):
+        self.assertIsNone(full._TEST_DECISION_CAP)
+        row = self._play(None)
+        self.assertEqual((row["terminal_reason"], row["censored"], row["decisions"]), ("death", False, 3))
+
+    def test_cap_censors_as_run_cap(self):
+        row = self._play(2)
+        self.assertEqual((row["terminal_reason"], row["censored"], row["censor_reason"], row["decisions"]),
+                         (None, True, "run_cap", 2))
+        self.assertIsNone(row["death"])
+        self.assertFalse(row["heart_victory"])
+        self.assertEqual(set(row), set(self._play(None)))
+
+
 class CommandLineTests(unittest.TestCase):
     TEACHER = ("--combat-player", "teacher:current-v2", "--teachers",
                "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json", "--seed", "1")

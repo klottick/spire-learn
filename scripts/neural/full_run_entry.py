@@ -86,6 +86,7 @@ TURN_CAP = 500
 FIGHT_CAP = 1024
 RUN_CAP = 10_000
 CHUNK_RUNS = 8
+_TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision cap, censored as run_cap; never set by the CLI
 
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
@@ -552,7 +553,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         legal = [index for index, flag in enumerate(observation["action_mask"]) if flag]
         if not legal:
             raise RunFault(f"{job.run_id} has a live boundary without a legal action at decision {decisions}")
-        if decisions == RUN_CAP:
+        if decisions == (RUN_CAP if _TEST_DECISION_CAP is None else _TEST_DECISION_CAP):
             censor = "run_cap"
             if fight is not None:
                 finish_fight(lifecycle, combat["obs"], "run_cap")

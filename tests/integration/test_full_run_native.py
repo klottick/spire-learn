@@ -6,6 +6,8 @@
 - The curse list of the committed priority file matches the Gym's card metadata.
 - A two-run smoke (``--smoke``: ordinals past the panel, never panel runs) with teacher ``current-v2``,
   and a one-run smoke with a fixture checkpoint player, write complete, consistent outputs.
+- Stage-1 (Task 10): the log vocabularies are in the live Run descriptor; an 8-run Ironclad ``--panel smoke`` with the
+  S1 student and the trained policy exercises policy, path rules and probe; one capped run per other character.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -16,8 +18,10 @@ import json
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 TEACHERS = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json"
@@ -295,6 +299,192 @@ class SmokeTests(unittest.TestCase):
                          full.label.checkpoint_sha256(train / "checkpoint-best")["sha256"])
         self.assertEqual(provenance["student"]["checkpoint"], str(train / "checkpoint-best"))
         self.assertEqual(len(provenance["student"]["training_summary_sha256"]), 64)
+
+
+S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"
+POLICY = "artifacts/development/neural-combat/run-decisions/policy-ironclad-v1/train"
+ALIASES = ROOT / "configs/neural/standard/name-aliases.json"
+EVENT_MAP = ROOT / "configs/neural/run-decisions/event-map.json"
+STAGE1_RUNS = 8
+OTHER_CHARACTER_DECISION_CAP = 2_000
+KEY_NAMES = ("ruby", "sapphire", "emerald")
+
+
+def _require_inputs(case, *relative):
+    """Inside the container a missing S1 or policy input is a failure, never a skip (Ruling 15)."""
+    for path in relative:
+        case.assertTrue((ROOT / path).is_dir(), f"missing native input {path} under {ROOT} (Ruling 15: not a skip)")
+        case.assertTrue((ROOT / path / "summary.json").is_file(), f"{path} has no summary.json")
+
+
+def _read_jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+class VocabularyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.np, cls.full = _modules()
+
+    def test_log_ids_in_run_vocabularies(self):
+        """Every alias target and event-map ID the log path can emit is a name in the live Run descriptor."""
+        from spire_lab.gymnasium import RunEnv
+        from spire_learn.neural.standard_names import load_aliases
+
+        env = RunEnv("ironclad", 20, profile="standard", partition="selection")
+        try:
+            vocab = {name: set(values) for name, values in env.observation_spec()["vocabularies"].items()}
+        finally:
+            env.close()
+        aliases = load_aliases(ALIASES)
+        raw = json.loads(ALIASES.read_text(encoding="utf-8"))
+        document = json.loads(EVENT_MAP.read_text(encoding="utf-8"))
+        wanted = {
+            "card": set(aliases.card_ids) | set(raw["cards"].values()),
+            "relic": {target for pairs in raw["relics"].values() for target in pairs.values()},
+            "potion": {target for pairs in raw["potions"].values() for target in pairs.values()},
+            "event": {entry["gym_event"] for entry in document["events"].values()},
+            "choice": set(),
+        }
+        for entry in document["events"].values():
+            for rows in entry["stages"].values():
+                wanted["choice"] |= {row["choice_kind"] for row in rows if "choice_kind" in row}
+            for target in entry.get("choices", {}).values():
+                if isinstance(target, dict) and "choice_kind" in target:
+                    wanted["choice"].add(target["choice_kind"])
+        missing = {name: sorted(ids - vocab.get(name, set())) for name, ids in wanted.items()}
+        print(json.dumps({"vocab_check": {name: len(ids) for name, ids in wanted.items()},
+                          "missing": {name: ids for name, ids in missing.items() if ids}}, sort_keys=True))
+        self.assertEqual({name: ids for name, ids in missing.items() if ids}, {})
+        for name, ids in wanted.items():
+            self.assertTrue(ids, f"no {name} IDs were checked")
+
+
+class Stage1SmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.np, cls.full = _modules()
+        cls.parent = Path(tempfile.mkdtemp(prefix="full-run-stage1-", dir=_output_parent()))
+
+    def _check_rows(self, output, runs, character, combat_player, noncombat):
+        full = self.full
+        rows = _read_jsonl(output / "runs.jsonl")
+        fights = _read_jsonl(output / "fights.jsonl")
+        summary = json.loads((output / "summary.json").read_text())
+        report = json.loads((output / "report.json").read_text())
+        self.assertEqual([row["index"] for row in rows], list(range(runs)))
+        self.assertEqual(len(fights), sum(row["fights"] for row in rows))
+        self.assertEqual(len(report["timings"]), runs)
+        for row in rows:
+            self.assertEqual(row["seed"], full.run_seed(row["index"], panel="smoke", character=character))
+            self.assertTrue(row["censored"] or row["terminal_reason"] in ("death", "act3_no_keys", "heart_victory",
+                                                                          "empty_deck"), row["terminal_reason"])
+            self.assertGreaterEqual(row["floors_reached"], 1)
+            self.assertIn(row["act_reached"], (1, 2, 3, 4))
+            self.assertEqual(row["decisions"], row["combat_decisions"] + row["noncombat_decisions"])
+            self.assertEqual(sum(row["roots"].values()), row["combat_decisions"])
+            self.assertEqual(row["fallback_total"], sum(row["fallbacks"].values()))
+            self.assertEqual(len(row["keys"]), 3)
+            if row["terminal_reason"] == "death":
+                self.assertEqual(row["death"]["floor"], row["floors_reached"])
+            if row["act_reached"] == 4:
+                self.assertTrue(row["act3_cleared"])
+                self.assertNotEqual(row["terminal_reason"], "act3_no_keys")
+        for fight in fights:
+            self.assertIn(fight["outcome"], ("victory", "death", "escaped", "censored"))
+            for key in ("case_id", "steps", "hp_start", "max_hp_start", "potions_start", "potion_hp_spent",
+                        "end_state", "cpu_seconds", "wall_seconds"):
+                self.assertIn(key, fight)
+        provenance = summary["provenance"]
+        self.assertEqual(provenance["combat_player"], combat_player)
+        self.assertFalse(provenance["smoke"])
+        self.assertEqual(provenance["panel"]["name"], "smoke")
+        self.assertEqual(provenance["character"], character)
+        self.assertEqual(provenance["noncombat_player"], noncombat)
+        self.assertEqual(summary["aggregates"]["runs"], runs)
+        return rows, summary
+
+    def test_stage1_smoke_ironclad(self):
+        full = self.full
+        _require_inputs(self, S1_STUDENT, POLICY)
+        output = self.parent / "stage1-ironclad"
+        policy = str(ROOT / POLICY)
+        argv = ["--panel", "smoke", "--character", "ironclad", "--combat-player", f"student:{ROOT / S1_STUDENT}",
+                "--noncombat-player", f"stage1:{policy}", "--runs", f"0:{STAGE1_RUNS}", "--seed", "2026113002",
+                "--parallel", str(STAGE1_RUNS), "--output", str(output)]
+        self.assertEqual(full.main(argv), 0)
+        rows, summary = self._check_rows(output, STAGE1_RUNS, "ironclad", "student",
+                                         {"kind": "stage1", "policy": policy, "arm": "full", "keys": "on"})
+        for row in rows:
+            self.assertEqual(set(row["roots"]) - {"policy"}, set(), "a student run never searches or refuses a root")
+            self.assertIn("stage1", row)
+        policy_rows = _read_jsonl(output / "policy_decisions.jsonl")
+        by_run = {row["run_id"]: row for row in rows}
+
+        # Non-vacuous floor: the policy, the path rules and the probe were all actually exercised.
+        card_rewards = sum(1 for row in policy_rows if row["type"] == "card_reward" and row["rule"].startswith("policy:"))
+        path_rules = sum(1 for row in policy_rows if row["type"] == "map" and row["rule"].startswith("map:path-rules-v1"))
+        probe_calls = sum(row["stage1"]["probe_calls"] for row in rows)
+        self.assertGreater(card_rewards, 0, "no policy card_reward decision")
+        self.assertGreater(path_rules, 0, "no map:path-rules-v1 decision")
+        self.assertGreater(probe_calls, 0, "no elite-readiness probe call")
+
+        # Key actions: what the outputs record. Each chosen key option must be a listed option (so it was a legal
+        # action) and its flag must be set at the run's end (flags only ever turn on within a run).
+        chosen_keys = {name: 0 for name in KEY_NAMES}
+        for decision in policy_rows:
+            self.assertTrue(0 <= decision["chosen"] < len(decision["options"]))
+            option = decision["options"][decision["chosen"]]
+            if option["kind"] != "key":
+                continue
+            self.assertIn(option["ident"], KEY_NAMES)
+            self.assertIn(option["ident"], [o["ident"] for o in decision["options"] if o["kind"] == "key"])
+            chosen_keys[option["ident"]] += 1
+            run_keys = by_run[decision["run"]]["keys"]
+            self.assertTrue(run_keys[KEY_NAMES.index(option["ident"])],
+                            f"{decision['run']} chose the {option['ident']} key but its flag is not set at the end")
+        # The recorded override counts agree with the chosen key rows that came from an override.
+        overrides = {name: sum(row["stage1"]["key_overrides"].get(name, 0) for row in rows) for name in KEY_NAMES}
+        for name in KEY_NAMES:
+            self.assertLessEqual(overrides[name], chosen_keys[name], name)
+
+        evidence = {
+            "schema": "spire-learn-stage1-smoke-evidence-v1", "runs": STAGE1_RUNS,
+            "ruby_taken": sum(row["keys"][0] for row in rows), "sapphire_taken": sum(row["keys"][1] for row in rows),
+            "emerald_taken": sum(row["keys"][2] for row in rows),
+            "act4_entered": sum(row["act_reached"] == 4 for row in rows),
+            "key_options_chosen": chosen_keys, "key_overrides": overrides,
+            "card_reward_policy_decisions": card_rewards, "path_rules_map_decisions": path_rules,
+            "probe_calls": probe_calls,
+            "depth": [{"run_id": row["run_id"], "act_reached": row["act_reached"],
+                       "floors_reached": row["floors_reached"], "terminal_reason": row["terminal_reason"],
+                       "censored": row["censored"], "keys": row["keys"]} for row in rows]}
+        text = json.dumps(evidence, indent=1, sort_keys=True) + "\n"
+        (self.parent / "stage1-smoke-evidence.json").write_text(text, encoding="utf-8")
+        print(text, file=sys.stderr)
+        print(json.dumps({"stage1_smoke": evidence}, sort_keys=True))
+
+    def test_other_characters_one_smoke_run(self):
+        full = self.full
+        results = {}
+        for character in ("silent", "defect", "watcher"):
+            output = self.parent / f"other-{character}"
+            argv = ["--panel", "smoke", "--character", character, "--combat-player", "teacher:current-v2",
+                    "--teachers", str(TEACHERS), "--runs", "0:1", "--seed", "2026113003", "--output", str(output)]
+            with patch.object(full, "_TEST_DECISION_CAP", OTHER_CHARACTER_DECISION_CAP):  # in-process: parallel 1
+                self.assertEqual(full.main(argv), 0)
+            rows, _ = self._check_rows(output, 1, character, "teacher:current-v2", "noncombat-heuristic-v1")
+            row = rows[0]
+            if row["censored"]:  # capped, not lost
+                self.assertEqual(row["censor_reason"], "run_cap")
+                self.assertEqual(row["decisions"], OTHER_CHARACTER_DECISION_CAP)
+                self.assertIsNone(row["death"])
+            self.assertLessEqual(row["decisions"], OTHER_CHARACTER_DECISION_CAP)
+            results[character] = {"terminal_reason": row["terminal_reason"], "capped": row["censored"],
+                                  "decisions": row["decisions"], "floors_reached": row["floors_reached"],
+                                  "act_reached": row["act_reached"]}
+        (self.parent / "other-characters.json").write_text(json.dumps(results, indent=1, sort_keys=True) + "\n")
+        print(json.dumps({"other_characters": results}, sort_keys=True))
 
 
 if __name__ == "__main__":

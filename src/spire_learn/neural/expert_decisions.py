@@ -18,11 +18,16 @@ State conventions (``record_at``; the deck, relics and their counters are always
 - Keys held at F: ruby from an earlier RECALL, sapphire from an earlier ``blue_key_relic_skipped_log``
   floor, emerald from an earlier ``green_key_taken_log`` floor. Potion slots: 2 at A11+ (3 below), plus
   2 with Potion Belt held, padded with None.
+- ``relic_counters``: run_states' reconstruction in the Gym's counter convention (entering F, or as left by F's
+  fight for ``card_reward``). A counter the log does not pin is left out and the row is tagged
+  ``relic_counter_unknown:<relic>`` (also for every held relic whose counter no run file records, such as Pen
+  Nib); a bottle whose card the log does not pin is tagged ``bottle_card_unknown:<relic>``. Neither drops.
 
 Options (chosen is an index into them):
 
-- ``card_reward``: ``not_picked`` cards, the picked card, skip, then Singing Bowl when it is held (or was
-  the logged pick, which proves it was held). Tagged ``fit:out_of_pool`` when a card's Gym color is
+- ``card_reward``: ``not_picked`` cards, the picked card, skip, then Singing Bowl when it is held entering F
+  or in ``relics_obtained`` on F (a pure function of state and offer; a bowl pick without either drops
+  ``card_reward_option_unavailable``). Tagged ``fit:out_of_pool`` when a card's Gym color is
   neither the character's nor colorless (curses and statuses exempt): kept, counted.
 - ``boss_relic``: ``not_picked`` relics, the picked relic, skip.
 - ``campfire``: ``campfire_options``. ``smith_target``: ``upgradable_cards``.
@@ -33,7 +38,7 @@ Options (chosen is an index into them):
 - Weak rows have the single logged option: ``neow`` ``Option("neow", "<bonus>:<cost>")``, ``shop_buy``
   ``shop_card``/``shop_relic``/``shop_potion``, ``shop_purge`` ``Option("purge", card, upgrades)``.
 
-Drop reasons added here: ``event_unmapped:<event>``, ``event_option_unavailable:<event>``,
+Drop reasons added here: ``card_reward_option_unavailable``, ``event_unmapped:<event>``, ``event_option_unavailable:<event>``,
 ``campfire_option_unavailable``, ``smith_target_unavailable``, ``unmapped_item:<name>`` and, for a boss
 relic whose chest floor is missing from ``path_per_floor``, ``hp_unrecorded``.
 """
@@ -46,6 +51,7 @@ from pathlib import Path
 from typing import Mapping
 
 from spire_learn.neural import run_states as rs
+from spire_learn.neural.entry_resources import load_entry_resources
 from spire_learn.neural.event_map import EventMap
 from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
 from spire_learn.neural.run_states import Drop, RunHistory, as_int
@@ -60,8 +66,10 @@ OUT_OF_POOL = "fit:out_of_pool"
 UNCONDITIONED = "event_options_unconditioned"
 # Logged campfire keys; RECALL is the ruby key option.
 CAMPFIRE_ACTIONS = {"REST": "rest", "SMITH": "smith", "LIFT": "lift", "PURGE": "toke", "DIG": "dig"}
-# run_states tags a record keeps; relic_counter_defaulted is about counters, which the record lacks.
+# run_states tags a record keeps (exact, or by prefix). relic_counter_defaulted is replaced by one
+# relic_counter_unknown:<relic> tag per held relic whose counter no run file records.
 RECORD_TAGS = ("misc_defaulted", "potions_assumed_empty")
+RECORD_TAG_PREFIXES = ("relic_counter_unknown:", "bottle_card_unknown:")
 SKIP = Option("skip", "skip")
 SINGING_BOWL = Option("singing_bowl", "singing_bowl")
 RUBY = Option("key", "ruby")
@@ -121,6 +129,12 @@ def keys_at(run: dict, floor: int) -> tuple[bool, bool, bool]:
     return ruby, sapphire, emerald
 
 
+@functools.lru_cache(maxsize=1)
+def unrecorded_counter_relics() -> frozenset[str]:
+    """Relics with a Gym counter (entry-resource descriptor) that no run file records."""
+    return frozenset(load_entry_resources().defaulted_counter_relics(rs.RECORDED_COUNTER_RELICS))
+
+
 def _slots(run: dict, relics: tuple[str, ...]) -> int:
     return (2 if as_int(run.get("ascension_level", 0)) >= 11 else 3) + 2 * ("potion_belt" in relics)
 
@@ -163,8 +177,10 @@ def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | No
         character=state.character, ascension=as_int(run.get("ascension_level", 0)), act=state.act, floor=floor,
         hp=state.hp, max_hp=state.max_hp, gold=state.gold,
         deck=tuple(sorted((row["card"], row["upgrades"], row["misc"]) for row in state.deck)), relics=relics,
-        potions=potions, keys=keys_at(run, floor))
-    return record, tuple(tag for tag in state.tags if tag in RECORD_TAGS), dict(state.relic_counters)
+        potions=potions, keys=keys_at(run, floor), relic_counters=tuple(sorted(state.relic_counters.items())))
+    tags = [tag for tag in state.tags if tag in RECORD_TAGS or tag.startswith(RECORD_TAG_PREFIXES)]
+    tags += [f"relic_counter_unknown:{relic}" for relic in relics if relic in unrecorded_counter_relics()]
+    return record, tuple(dict.fromkeys(tags)), dict(state.relic_counters)
 
 
 def record_at(run: dict, floor: int, names: NameAliases, history: RunHistory | None, *,
@@ -297,6 +313,9 @@ def decisions(run: dict, names: NameAliases, event_map: EventMap, *,
             built[key] = _rebuild(run, floor, names, history, key[1])
         return built[key]
 
+    def gained_relics(floor: int) -> set[str]:
+        return {names.relic(row["key"]) for row in run.get("relics_obtained") or [] if rs._floor(row) == floor}
+
     def drop(kind: str, floor: int, reason: Drop) -> None:
         drops.append(DecisionDrop(reason.reason, reason.detail, kind, floor))
 
@@ -326,8 +345,11 @@ def decisions(run: dict, names: NameAliases, event_map: EventMap, *,
             continue
         chosen = len(offered) if took_card else len(options) if picked == "SKIP" else len(options) + 1
         options.append(SKIP)
-        if "singing_bowl" in record.relics or picked == "Singing Bowl":
+        if "singing_bowl" in record.relics or "singing_bowl" in gained_relics(floor):
             options.append(SINGING_BOWL)
+        elif picked == "Singing Bowl":
+            drop("card_reward", floor, Drop("card_reward_option_unavailable", "Singing Bowl neither held nor gained here"))
+            continue
         fit = (OUT_OF_POOL,) if any(o.kind == "card" and out_of_pool(o.ident, character, table) for o in options) else ()
         emit("card_reward", floor, record, tags, options, chosen, fit)
 

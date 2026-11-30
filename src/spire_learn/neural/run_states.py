@@ -47,7 +47,9 @@ about a relic's state, and they are used.
 ``state_at(run, fight, names)`` rebuilds the run's whole history on every call;
 pass ``history=run_history(run, names)`` to share it across one run's fights.
 ``_state_entering`` is ``state_at``'s body for any floor, fight or not (``expert_decisions``
-uses it with ``run_history(..., floors=<every decision floor>)``).
+uses it with ``run_history(..., floors=<every decision floor>)``). Without a fight, an unrecorded
+counter or bottle card does not drop: it is tagged ``relic_counter_unknown:<relic>`` or
+``bottle_card_unknown:<relic>`` and left out.
 """
 from __future__ import annotations
 
@@ -1134,16 +1136,20 @@ def _potions_before(run: dict, floor: int, names: NameAliases, sources: dict[str
         else:
             available = held + made.get(at, []) + gained.get(at, [])
             later = []
+        if at == floor and after:
+            # Kept apart so a use on this floor takes a potion gained here first: the potions held on
+            # entry (or made here) that are left are those not gained on the floor.
+            kept, fresh = held + made.get(at, []), list(gained.get(at, []) if at not in fights else [])
+            for potion in out:
+                if potion in fresh:
+                    fresh.remove(potion)
+                elif potion in kept:
+                    kept.remove(potion)
+            entering = kept
         for potion in out:
             if potion not in available:
                 return None
             available.remove(potion)
-        if at == floor and after:
-            entering = list(available)
-            if at not in fights:
-                for potion in gained.get(at, []):
-                    if potion in entering:
-                        entering.remove(potion)
         held = available + later
         if len(held) > slots(at):
             return None
@@ -1226,8 +1232,12 @@ def _neows_lament(run: dict, floor: int) -> int:
 
 
 def _relic_counters(run: dict, floor: int, held: list[str], sources: dict[str, int],
-                    names: NameAliases, negations: tuple[int, ...]) -> dict[str, int] | Drop:
+                    names: NameAliases, negations: tuple[int, ...],
+                    unknown: list[str] | None = None) -> dict[str, int] | Drop:
     """Gym relic counters entering ``floor``, from what the run records.
+
+    ``unknown``: instead of dropping on a counter the run does not record, leave that relic's
+    counter out and append its Gym id (decision states; ``state_at`` passes None and drops).
 
     Set: Neow's Lament (combats left), Omamori (charges left), Girya (lifts from
     campfire_choices), Ancient Tea Set (1 when armed by a rest site since the
@@ -1257,6 +1267,9 @@ def _relic_counters(run: dict, floor: int, held: list[str], sources: dict[str, i
             healed = _relic_stat_int(run, relic)
             first = min((f for f in fights if f > start), default=_LAST_FLOOR)
             if healed is None or (healed and floor > first):
+                if unknown is not None:
+                    unknown.append(names.relic(relic))
+                    continue
                 return Drop('relic_counter_unrecorded', f'Lizard Tail fired (relic_stats {healed!r} HP) on an unrecorded floor')
         elif relic == 'Omamori':
             put(relic, 2 - sum(1 for at in negations if at < floor))
@@ -1274,6 +1287,9 @@ def _relic_counters(run: dict, floor: int, held: list[str], sources: dict[str, i
                       if s == 'T' and start < i + 1 < min(floor, _loss_floor(run, relic))]
             if chests:
                 if not any(at in _opened_chest_evidence(run) for at in chests):
+                    if unknown is not None:
+                        unknown.append(names.relic(relic))
+                        continue
                     return Drop('relic_counter_unrecorded', "N'loth's Hungry Face: chest opening not recorded")
                 put(relic, 1)
     return counters
@@ -1317,11 +1333,13 @@ def _act(run: dict, floor: int) -> int:
 
 
 def _resources_after(run: dict, floor: int) -> tuple[int, int, int] | None:
-    """(HP, max HP, gold) at the end of ``floor``; None when the run does not record that floor."""
+    """(HP, max HP, gold) at the end of ``floor``; None when the run does not record that floor or ends on it at 0 HP."""
     if not 1 <= floor <= len(run['current_hp_per_floor']):
         return None
     hp = as_int(run['current_hp_per_floor'][floor - 1])
     max_hp = as_int(run['max_hp_per_floor'][floor - 1])
+    if hp == 0:
+        return None  # died on the floor: there is no state after it
     if not 0 < hp <= max_hp:
         raise ValueError(f'invalid HP after floor {floor}')
     return hp, max_hp, as_int(run['gold_per_floor'][floor - 1])
@@ -1394,12 +1412,24 @@ def _state_entering(run: dict, floor: int, names: NameAliases, history: RunHisto
         if relic is None:
             return Drop(f'unmapped_relic:{name}', name)
         relics.append(relic)
-    counters = _relic_counters(run, at, relic_names, sources, names, deck_history.omamori_negations)
+    unknown_counters: list[str] | None = None if fight is not None else []
+    # After a fight on ``at`` the counters are those that fight left: as entering the next floor.
+    counter_floor = at + 1 if after_fight else at
+    counters = _relic_counters(run, counter_floor, relic_names, sources, names, deck_history.omamori_negations,
+                               unknown_counters)
     if isinstance(counters, Drop):
         return counters
     if any(relic in defaulted_counters for relic in relics):
         tags.append('relic_counter_defaulted')
+    tags += [f'relic_counter_unknown:{relic}' for relic in unknown_counters or ()]
     hp, max_hp, gold = resources
+    if after_fight and 'MawBank' in relic_names:
+        # The end-of-floor gold already holds Maw Bank's gold; only its spent counter is wanted.
+        maw = _maw_bank(run, counter_floor, sources)
+        if maw is None:
+            tags.append(f"relic_counter_unknown:{names.relic('MawBank')}")
+        elif maw[1]:
+            counters[names.relic('MawBank')] = 1
     if not after_fight and ('MawBank' in relic_names or ('MawBank' in sources and sources['MawBank'] < at)):
         maw = _maw_bank(run, at, sources)
         if maw is None:
@@ -1416,6 +1446,9 @@ def _state_entering(run: dict, floor: int, names: NameAliases, history: RunHisto
         # relic_stats names the bottled card without upgrades; it must be one exact deck row.
         rows = {(r['card'], r['upgrades'], r['misc']) for r in deck if mapped and r['card'] == mapped[0]}
         if len(rows) != 1:
+            if fight is None:
+                tags.append(f'bottle_card_unknown:{names.relic(bottle)}')  # decision states hold no bottle contents
+                continue
             return Drop('bottle_card_missing', f'{bottle}: {card_name!r} matches {len(rows)} deck rows')
         card, upgrades, misc = rows.pop()
         bottled[names.relic(bottle)] = {'card': card, 'upgrades': upgrades, 'misc': misc}

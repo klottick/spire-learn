@@ -122,7 +122,7 @@ class CardRewardTest(unittest.TestCase):
         run["card_choices"][3]["not_picked"] = ["Inflame", "Flex", "Clash"]
         run["master_deck"].remove("Inflame")
         self.assertNotIn(BOWL, _row(run, "card_reward", 1).options)
-        self.assertNotIn(BOWL, _row(run, "card_reward", 2).options)  # obtained on floor 2: a reward there
+        self.assertIn(BOWL, _row(run, "card_reward", 2).options)  # obtained on floor 2: available at its card reward
         f4 = _row(run, "card_reward", 4)
         self.assertEqual(f4.options, (_card("cleave"), _card("thunderclap"), _card("shrug_it_off"), SKIP, BOWL))
         self.assertEqual(f4.chosen, 2)
@@ -407,6 +407,90 @@ class WeakRowsAndJsonTest(unittest.TestCase):
             data = json.loads(json.dumps(row.to_json()))
             self.assertEqual(ed.DecisionRow.from_json(data), row)
         self.assertEqual(_row(run, "card_reward", 7).state.potions, ("strength_potion", "fire_potion", None, None))
+
+
+class FixRoundOneTest(unittest.TestCase):
+    """Relic counters in the record, tags instead of drops for unlogged counters and bottles, and review fixes."""
+
+    def test_record_carries_reconstructed_relic_counters(self):
+        run = _base()
+        _add_relic(run, "Girya", 2)
+        _add_relic(run, "Ancient Tea Set", 2)
+        run["relics"].insert(1, "NeowsBlessing")
+        run["neow_bonus_log"]["relicsObtained"] = ["NeowsBlessing"]
+        run["campfire_choices"][1] = {"floor": 11, "key": "LIFT", "data": "1"}
+        run["master_deck"][run["master_deck"].index("Shrug It Off+1")] = "Shrug It Off"
+        f5 = _row(run, "campfire", 5)  # entering 5: four fights done, so Neow's Lament is spent
+        self.assertEqual(f5.state.relic_counters, (("girya", 0), ("neows_lament", -2)))
+        # Entering floor 11 the tea set is not armed: the floor-5 rest armed it for the floor-7 fight.
+        self.assertEqual(_row(run, "campfire", 11).state.relic_counters, (("girya", 0), ("neows_lament", -2)))
+        # After the floor-1 fight its first charge is used; entering floor 1 all three remain.
+        self.assertEqual(_row(run, "card_reward", 1).state.relic_counters, (("neows_lament", 2),))
+        self.assertEqual(ed.record_at(run, 1, NAMES, None, after_fight=False).relic_counters,
+                         (("neows_lament", 3),))
+        # A card reward after a fight that followed a rest: the tea set fired in that fight.
+        self.assertEqual(_row(run, "card_reward", 7).state.relic_counters, (("girya", 0), ("neows_lament", -2)))
+        self.assertEqual(ed.record_at(run, 7, NAMES, None, after_fight=False).relic_counters,
+                         (("ancient_tea_set", 1), ("girya", 0), ("neows_lament", -2)))
+        self.assertEqual(_row(run, "card_reward", 1).tags, ())
+
+    def test_unlogged_counter_is_tagged_not_dropped(self):
+        run = _base()
+        _add_relic(run, "Lizard Tail", 2)
+        run["relic_stats"] = {"Lizard Tail": 37}  # fired on an unrecorded floor
+        f7 = _row(run, "card_reward", 7)
+        self.assertIn("relic_counter_unknown:lizard_tail", f7.tags)
+        self.assertIn("lizard_tail", f7.state.relics)
+        self.assertNotIn("lizard_tail", dict(f7.state.relic_counters))
+        self.assertEqual([d.reason for d in _drops(run)], [])
+        self.assertNotIn("relic_counter_unknown:lizard_tail", _row(run, "card_reward", 2).tags)  # not yet held
+        fight = next(f for f in rs.fight_floors(run) if f.floor == 7)
+        self.assertEqual(rs.state_at(run, fight, NAMES).reason, "relic_counter_unrecorded")  # fight path unchanged
+
+    def test_counters_the_log_never_records_are_tagged_unknown(self):
+        run = _base()
+        _add_relic(run, "Pen Nib", 2)
+        f4 = _row(run, "card_reward", 4)
+        self.assertEqual((f4.state.relic_counters, f4.tags), ((), ("relic_counter_unknown:pen_nib",)))
+
+    def test_missing_bottle_card_is_tagged_not_dropped(self):
+        run = _base()
+        _add_relic(run, "Bottled Flame", 8)  # relic_stats does not name the card
+        f9 = _row(run, "card_reward", 9)
+        self.assertEqual(f9.tags, ("bottle_card_unknown:bottled_flame",))
+        self.assertIn("bottled_flame", f9.state.relics)
+        fight = next(f for f in rs.fight_floors(run) if f.floor == 9)
+        self.assertEqual(rs.state_at(run, fight, NAMES).reason, "bottle_card_missing")
+
+    def test_singing_bowl_gained_on_the_floor_is_offered_whatever_the_pick(self):
+        run = _base()
+        _add_relic(run, "Singing Bowl", 4)  # a floor-4 reward: available at that card reward
+        f4 = _row(run, "card_reward", 4)
+        self.assertEqual(f4.options[-1], BOWL)
+        self.assertEqual(f4.options[f4.chosen], _card("shrug_it_off"))
+        self.assertNotIn("singing_bowl", f4.state.relics)
+        # A Singing Bowl pick with no bowl held or gained there is a drop.
+        run = _base()
+        run["card_choices"][3]["picked"] = "Singing Bowl"
+        run["card_choices"][3]["not_picked"] = ["Inflame", "Flex", "Clash"]
+        run["master_deck"].remove("Inflame")
+        self.assertEqual([(d.reason, d.floor) for d in _drops(run, "card_reward")],
+                         [("card_reward_option_unavailable", 7)])
+
+    def test_zero_hp_at_the_end_of_a_floor_is_hp_unrecorded(self):
+        run = _base()
+        run["card_choices"].append({"floor": 12, "picked": "SKIP", "not_picked": ["Flex"]})
+        self.assertEqual([d.reason for d in _drops(run, "card_reward", 12)], ["hp_unrecorded"])
+        run["current_hp_per_floor"][11] = -1
+        with self.assertRaises(ValueError):
+            _decide(run)
+
+    def test_used_gained_potion_keeps_the_held_duplicate(self):
+        run = _base()  # floor 3 (an event): a Block Potion held on entry, another gained there and used there
+        run["event_choices"][0]["potions_obtained"] = ["Block Potion"]
+        run["potion_use_per_floor"][2] = ["Block Potion"]
+        run["card_choices"].insert(2, {"floor": 3, "picked": "SKIP", "not_picked": ["Flex"]})
+        self.assertEqual(_row(run, "card_reward", 3).state.potions, ("block_potion", None))
 
 
 if __name__ == "__main__":

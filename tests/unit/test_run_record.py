@@ -161,6 +161,15 @@ class RunRecordTests(unittest.TestCase):
         b.obs["relics_known"][1][1] = 1
         b.obs["relics_known"][0][1] = 0
         self.assertEqual(self.reader.relic_counters(b.obs), {"pen_nib": 7})
+        self.assertEqual(self.reader.record(b.obs).relic_counters, (("pen_nib", 7),))
+        b.obs["relics_known"][0][1] = 1
+        self.assertEqual(self.reader.record(b.obs).relic_counters, (("burning_blood", 0), ("pen_nib", 7)))
+
+    def test_record_json_without_relic_counters_loads(self):
+        data = self.reader.record(base().obs).to_json()
+        self.assertIn("relic_counters", data)
+        del data["relic_counters"]
+        self.assertEqual(RunStateRecord.from_json(data).relic_counters, ())
 
     def test_options_card_reward(self):
         b = base("card_reward")
@@ -234,6 +243,7 @@ class RunRecordTests(unittest.TestCase):
 
     def test_json_round_trip(self):
         record = self.reader.record(base().obs)
+        self.assertTrue(record.relic_counters)
         self.assertEqual(RunStateRecord.from_json(json.loads(json.dumps(record.to_json()))), record)
         option = Option("event_option", "x:y", 1, (-1, 2))
         self.assertEqual(Option.from_json(json.loads(json.dumps(option.to_json()))), option)

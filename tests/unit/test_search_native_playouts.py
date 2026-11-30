@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from spire_learn.neural import search_teacher as teacher
 from spire_learn.neural import search_view
-from spire_learn.neural.gym_contracts import GYM_V1_2_4_CONTRACT, GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT
+from spire_learn.neural.gym_contracts import GYM_V1_2_4_CONTRACT, GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT, GYM_V1_2_8_CONTRACT
 from spire_learn.neural.scenario_support import content_sha256
 from spire_learn.neural.search_one_move import (
     PLAYOUT_EXCLUDE_VERBS, PLAYOUT_RULE_ID, TIERED_PLAYOUT_RULE_ID, ActionStat, PlayoutOutcome, one_move_values,
@@ -683,7 +683,7 @@ class NativeV2Tests(unittest.TestCase):
 
 class LiveContractHelperTests(unittest.TestCase):
     def test_helper_reads_the_live_build_revision(self):
-        for contract in (GYM_V1_2_4_CONTRACT, GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT):
+        for contract in (GYM_V1_2_4_CONTRACT, GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT, GYM_V1_2_8_CONTRACT):
             gym = SimpleNamespace(_native=SimpleNamespace(build_info=lambda: {"revision": contract.source_revision}))
             with patch.dict(sys.modules, {"spire_lab": gym}):
                 # The uncached function: a process reads its one live Gym once.

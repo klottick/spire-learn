@@ -318,12 +318,31 @@ GYM_V1_2_7_CONTRACT = replace(
         "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
     ),
 )
+# The Standard Run publishes the Act 1 map and boss at Neow. Rules and descriptor identities
+# stay in the gym-1.2.4 epoch.
+GYM_V1_2_8_CONTRACT = replace(
+    GYM_V1_2_7_CONTRACT,
+    source_revision="6062571f6023f14ba64276776e4a65f5967a0189",
+    runtime_revisions=("6062571f6023f14ba64276776e4a65f5967a0189",),
+    build=BuildIdentity(
+        "6062571f6023f14ba64276776e4a65f5967a0189",
+        "41ff234f1d0ead8bdf14a110acd0aa175b5d8ae7a0622d6e0d5dacb91c6a840a",
+        "932fb8cb9076243bb4ba8f9b76cd50a4d82b0d3deb9a85b0734aca86c344e879",
+        "release",
+        ("spire-python/extension",),
+    ),
+    standard_stream_smoke_tests=(
+        "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_8",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+    ),
+)
 CONTRACTS_BY_REVISION: dict[str, GymContract] = {
     revision: contract
     for contract in (
         LEGACY_CONTRACT, CURRENT_CONTRACT, GYM_V1_CONTRACT, GYM_8726D467_CONTRACT,
         GYM_V1_1_0_CONTRACT, GYM_V1_1_1_CONTRACT, GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT,
-        GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT,
+        GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT, GYM_V1_2_8_CONTRACT,
     )
     for revision in contract.runtime_revisions
 }

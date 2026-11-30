@@ -30,7 +30,8 @@ from tests.unit.test_teacher_audit import Fixture, run_main
 
 
 GYM_1_2_6 = "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1"  # the later drop-in, same epoch
-GYM_1_2_7 = "07445ce7173f1367cf0d292540870e2f0ff33c67"  # the latest drop-in, same epoch
+GYM_1_2_7 = "07445ce7173f1367cf0d292540870e2f0ff33c67"  # a later drop-in, same epoch
+GYM_1_2_8 = "6062571f6023f14ba64276776e4a65f5967a0189"  # a later drop-in, same epoch
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"
 SOURCE_DIGEST = "19854fcccf6bd09ceef036297d4a6ecf9d068d9bbc37968a38de07482f2ce117"
@@ -233,7 +234,7 @@ class GymV125Tests(unittest.TestCase):
     def test_tiered_playouts_flag_only_from_v1_2_5(self):
         self.assertTrue(GYM_V1_2_5_CONTRACT.tiered_playouts)
         for contract in supported_contracts():
-            self.assertIs(contract.tiered_playouts, contract.source_revision in (REVISION, GYM_1_2_6, GYM_1_2_7),
+            self.assertIs(contract.tiered_playouts, contract.source_revision in (REVISION, GYM_1_2_6, GYM_1_2_7, GYM_1_2_8),
                           contract.source_revision)
 
     def test_entry_records_live_revision(self):

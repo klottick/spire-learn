@@ -275,7 +275,7 @@ class OtherStrongTypesTest(unittest.TestCase):
         row = _row(run, "event", 3)
         self.assertEqual(row.options, (Option("event_option", "upgrade_shrine:shrine_upgrade", extra=(-1,)),
                                        Option("event_option", "upgrade_shrine:leave", extra=(-1,))))
-        self.assertEqual((row.chosen, row.tags), (0, ()))
+        self.assertEqual((row.chosen, row.tags), (0, ("event_options_unconditioned",)))  # shrine_upgrade needs an upgradable card
         self.assertEqual((row.state.floor, row.state.hp, row.state.gold), (3, 66, 230))  # entering floor 3
         run["event_choices"][0]["player_choice"] = "Danced"
         self.assertEqual([(d.reason, d.type, d.floor) for d in _drops(run, "event")],

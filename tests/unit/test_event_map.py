@@ -156,6 +156,27 @@ class EventMapTests(unittest.TestCase):
         self.assertEqual(len(options), 3)
         self.assertFalse(approximate)
 
+    def test_audit_fixes(self):
+        # Colosseum: stage 0 is one forced Slavers row, the logged choice is the stage-1 decision.
+        self.assertEqual(self.event_map.lookup("Colosseum", "Fight"), ("colosseum", 1, 0))
+        self.assertEqual(self.event_map.lookup("Colosseum", "Fought Nobs"), ("colosseum", 1, 1))
+        self.assertEqual([o.extra for o in self.opts("colosseum", 1, record())], [(1, 0), (1, 1)])
+        # Deck-dependent rows are approximate.
+        for event, stage in (("designer", 0), ("upgrade_shrine", 0)):
+            self.assertTrue(self.event_map.options(event, stage, record(gold=200))[1], event)
+        options, approximate = self.event_map.options("designer", 0, record(gold=200), chosen=4)
+        self.assertEqual([o.extra[1] for o in options], [0, 2, 4, 5])
+        self.assertTrue(approximate)
+        self.assertFalse(self.event_map.options("beggar", 0, record())[1])
+
+    def test_sources_point_at_their_own_event_rows(self):
+        expected = {"Back to Basics": "events.rs:9", "The Joust": "events.rs:10", "Upgrade Shrine": "events.rs:11",
+                    "Purifier": "events.rs:12", "Golden Shrine": "events/shrines.rs:8",
+                    "Match and Keep!": "events/shrines.rs:31", "Transmorgrifier": "events/shrines.rs:107",
+                    "Wheel of Change": "events/shrines.rs:124"}
+        for name, suffix in expected.items():
+            self.assertTrue(self.raw["events"][name]["source"].endswith(suffix), name)
+
     def test_exclusive_groups_validated(self):
         def payload(groups):
             return {"schema": "spire-learn-event-map-v1", "events": {"E": {

@@ -285,7 +285,7 @@ class LoadAndShortcutTests(unittest.TestCase):
     def test_config_hash_pinned(self):
         self.assertEqual(hashlib.sha256(CONFIG.read_bytes()).hexdigest(), PATH_RULES_SHA256)
         PathRules.load(CONFIG)
-        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             copy = Path(directory) / "path-rules-v1.json"
             data = json.loads(CONFIG.read_text())
             data["rest_heal"] = 0.5

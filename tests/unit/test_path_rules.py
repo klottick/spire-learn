@@ -23,8 +23,8 @@ def node(row, kind, *, burning=0, visited=0, resolved=None):
 
 
 def build(kinds, edges, extra=None):
-    extra = extra or {}
     """kinds: {row: kind}; the boss is the node of kind boss."""
+    extra = extra or {}
     nodes = [node(row, kind, **extra.get(row, {})) for row, kind in sorted(kinds.items())]
     return nodes, edges
 
@@ -166,14 +166,17 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(choose(kinds, edges, extra=extra)[0].action, 0)
 
     def test_unvisited_resolved_room_is_ignored(self):
-        kinds, edges = two_chains(["monster"], ["shop"])
+        kinds, edges = two_chains(["monster"] * 4, ["monster", "monster", "monster", "event"])
+        kinds[100] = "question"
+        kinds[101] = "question"
         nodes, edges = build(kinds, edges)
-        scores = []
-        for hidden in ("elite", "rest"):
-            for n in nodes:
-                n["resolved_room"] = hidden  # visited == 0 on every node
-            scores.append(rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe()))
-        self.assertEqual(scores[0], scores[1])
+        base = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe())
+        self.assertEqual(base.action, 1)  # hard-pool penalty before any fire
+        for n in nodes:
+            if n["row"] in (100, 101):
+                n["resolved_room"] = "rest"  # unvisited: reading it would mark the first fire as passed
+        again = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe())
+        self.assertEqual(again, base)
 
     def test_hp_floor_drops_path(self):
         kinds, edges = two_chains(["monster"], ["shop"])
@@ -282,9 +285,7 @@ class LoadAndShortcutTests(unittest.TestCase):
     def test_config_hash_pinned(self):
         self.assertEqual(hashlib.sha256(CONFIG.read_bytes()).hexdigest(), PATH_RULES_SHA256)
         PathRules.load(CONFIG)
-        scratch = Path.home() / "scratch/spire-learn"
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
             copy = Path(directory) / "path-rules-v1.json"
             data = json.loads(CONFIG.read_text())
             data["rest_heal"] = 0.5

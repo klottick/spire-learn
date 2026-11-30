@@ -438,9 +438,9 @@ class StandardTurnCapGateTests(unittest.TestCase):
 
         for flag, module in (("--distill-native", "tests.integration.test_distill_label_native"),
                              ("--policy-player", "tests.neural.test_policy_player"),
+                             ("--compact-bridge", "tests.neural.test_compact_bridge"),
                              ("--full-run-native", "tests.integration.test_full_run_native"),
                              ("--elite-probe", "tests.integration.test_elite_probe_native")):
-                             ("--full-run-native", "tests.integration.test_full_run_native")):
             with self.subTest(flag=flag), patch.dict(os.environ, {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
                  patch.object(unittest.defaultTestLoader, "loadTestsFromName", return_value=_Suite(1)) as load:
                 self.assertEqual(entry.main([flag]), 0)

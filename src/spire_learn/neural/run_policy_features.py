@@ -34,7 +34,8 @@ UPGRADE_BUCKETS = 6
 DECK_SCALE = 40
 RELIC_SCALE = 30
 POTION_SCALE = 5
-VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v2"
+V3_POLICY_VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v2"
+VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v3"
 SPLITS = ("train", "selection", "final")
 # See configs/neural/run-decisions/counter-conventions.json.
 _COUNTER_SCALES = {"neows_lament": 3, "omamori": 2, "girya": 3}
@@ -43,13 +44,25 @@ SCALAR_WIDTH = ACTS + 4 + 3 + 2 * len(SHARED_COUNTERS) + 3  # act, resources, ke
 
 
 class FeatureVocab:
+    schema = VOCAB_SCHEMA
     kinds = OPTION_KINDS
     types = ALL_TYPES
     extra_features = EXTRA_FEATURES
 
-    def __init__(self, names: Sequence[str], bosses: Sequence[str] = (BOSS_UNKNOWN,)):
+    def __init__(self, names: Sequence[str], bosses: Sequence[str] = (BOSS_UNKNOWN,), *,
+                 kinds: Sequence[str] | None = None, types: Sequence[str] | None = None):
         self.names = tuple(names)
         self.bosses = tuple(bosses)
+        self.kinds = tuple(self.kinds if kinds is None else kinds)
+        self.types = tuple(self.types if types is None else types)
+        for entries in (self.names, self.bosses, self.kinds, self.types):
+            if any(not isinstance(entry, str) for entry in entries) or len(set(entries)) != len(entries):
+                raise ValueError("vocabulary tables must contain unique strings")
+        for entries, prefix in ((self.kinds, V3_OPTION_KINDS), (self.types, V3_TYPES)):
+            if entries[:len(prefix)] != prefix:
+                raise ValueError("vocabulary kinds and types must preserve the v3 prefix")
+            if self.schema == V3_POLICY_VOCAB_SCHEMA and entries != prefix:
+                raise ValueError("vocabulary does not match the frozen v3 kinds or types")
         self._boss_ids = {boss: FIRST_ID + index for index, boss in enumerate(self.bosses)}
         self._name_ids = {name: FIRST_ID + index for index, name in enumerate(self.names)}
         self._kind_ids = {kind: FIRST_ID + index for index, kind in enumerate(self.kinds)}
@@ -88,23 +101,43 @@ class FeatureVocab:
         return self._type_ids.get(decision_type, UNKNOWN_ID)
 
     def to_json(self) -> dict:
-        return {"schema": VOCAB_SCHEMA, "names": list(self.names), "kinds": list(self.kinds),
+        return {"schema": self.schema, "names": list(self.names), "kinds": list(self.kinds),
                 "types": list(self.types), "bosses": list(self.bosses)}
 
     @classmethod
     def from_json(cls, data: dict) -> "FeatureVocab":
-        if (data.get("schema") != VOCAB_SCHEMA or tuple(data.get("kinds", ())) != cls.kinds
-                or tuple(data.get("types", ())) != cls.types):
-            raise ValueError("vocabulary does not match this code's schema, kinds or types")
-        return cls(data["names"], data["bosses"])
+        schema = data.get("schema")
+        if schema == V3_POLICY_VOCAB_SCHEMA:
+            vocab_class = V3FeatureVocab
+        elif schema == VOCAB_SCHEMA:
+            vocab_class = FeatureVocab
+        else:
+            raise ValueError("unrecognized run-policy vocabulary schema")
+        kinds, types = data.get("kinds", ()), data.get("types", ())
+        if not isinstance(kinds, list) or not isinstance(types, list):
+            raise ValueError("vocabulary JSON requires kind and type lists")
+        return vocab_class(data["names"], data["bosses"], kinds=kinds, types=types)
 
 
 class V3FeatureVocab(FeatureVocab):
     """Vocabulary and feature shape for the existing Stage 1 model."""
 
+    schema = V3_POLICY_VOCAB_SCHEMA
     kinds = V3_OPTION_KINDS
     types = V3_TYPES
     extra_features = V3_EXTRA_FEATURES
+
+
+def extend_vocab(v3: FeatureVocab, names: Iterable[str], kinds: Iterable[str],
+                 types: Iterable[str]) -> FeatureVocab:
+    """Append new vocabulary entries, keeping all source IDs and the boss table."""
+    if not isinstance(v3, V3FeatureVocab):
+        raise ValueError("vocabulary extension requires a v3 policy vocabulary")
+    return FeatureVocab(
+        tuple(dict.fromkeys((*v3.names, *names))), v3.bosses,
+        kinds=tuple(dict.fromkeys((*v3.kinds, *kinds))),
+        types=tuple(dict.fromkeys((*v3.types, *types))),
+    )
 
 
 def _scalars(state: RunStateRecord) -> list[float]:

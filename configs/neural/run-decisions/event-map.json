@@ -39,7 +39,8 @@
      "stage": 0,
      "option": 2
     }
-   }
+   },
+   "note": "Rows marked unstated_requires depend on a deck condition the schema cannot state."
   },
   "Addict": {
    "gym_event": "addict",
@@ -76,7 +77,7 @@
   },
   "Back to Basics": {
    "gym_event": "ancient_writing",
-   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "source": "crates/spire-core/src/run/rooms/events.rs:9",
    "stages": {
     "0": [
      {
@@ -224,14 +225,15 @@
    },
    "choices": {
     "Fight": {
-     "stage": 0,
+     "stage": 1,
      "option": 0
     },
     "Fought Nobs": {
-     "stage": 0,
-     "option": 0
+     "stage": 1,
+     "option": 1
     }
-   }
+   },
+   "note": "Stage 0 is one forced row (the Slavers fight). A logged Fight is that fight followed by Escape (stage 1 option 0) and Fought Nobs is stage 1 option 1, so both map to the stage-1 decision. The live reader treats only stage 0 as a first decision, so these rows are second-stage decisions."
   },
   "Cursed Tome": {
    "gym_event": "cursed_tome",
@@ -364,35 +366,40 @@
        "label": "adjust: upgrade one",
        "requires": {
         "gold": 50
-       }
+       },
+       "unstated_requires": "needs an upgradable card"
       },
       {
        "option": 1,
        "label": "adjust: upgrade two random",
        "requires": {
         "gold": 50
-       }
+       },
+       "unstated_requires": "needs an upgradable card"
       },
       {
        "option": 2,
        "label": "clean up: remove one",
        "requires": {
         "gold": 75
-       }
+       },
+       "unstated_requires": "needs at least 1 unbottled card"
       },
       {
        "option": 3,
        "label": "clean up: transform two",
        "requires": {
         "gold": 75
-       }
+       },
+       "unstated_requires": "needs at least 2 unbottled cards"
       },
       {
        "option": 4,
        "label": "full service",
        "requires": {
         "gold": 110
-       }
+       },
+       "unstated_requires": "needs at least 1 unbottled card"
       },
       {
        "option": 5,
@@ -531,7 +538,7 @@
   },
   "Falling": {
    "gym_event": "falling",
-   "source": "crates/spire-core/src/run/rooms/events/act3.rs:16",
+   "source": "crates/spire-core/src/run/rooms/events/act3.rs:17",
    "stages": {
     "0": [
      {
@@ -692,11 +699,12 @@
      "stage": 0,
      "option": 1
     }
-   }
+   },
+   "note": "Lose Max HP, Take Damage and Take Wound are stage-1 trap choices after taking the idol; each maps to the first decision (take, stage 0 option 0)."
   },
   "Golden Shrine": {
    "gym_event": "golden_shrine",
-   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:128",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:8",
    "stages": {
     "0": [
      {
@@ -761,7 +769,8 @@
      "stage": 0,
      "option": 2
     }
-   }
+   },
+   "note": "Rows marked unstated_requires depend on a deck condition the schema cannot state."
   },
   "Knowing Skull": {
    "gym_event": "knowing_skull",
@@ -939,7 +948,8 @@
      "stage": 0,
      "option": 2
     }
-   }
+   },
+   "note": "Rows marked unstated_requires depend on a deck condition the schema cannot state."
   },
   "Masked Bandits": {
    "gym_event": "masked_bandits",
@@ -965,7 +975,7 @@
   },
   "Match and Keep!": {
    "gym_event": "match_and_keep",
-   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:151",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:31",
    "stages": {
     "0": []
    },
@@ -1090,7 +1100,8 @@
      "stage": 0,
      "choice_kind": "event_relic"
     }
-   }
+   },
+   "note": "The Gym publishes two event_relic rows; the option carries no relic id, so the log cannot say which was traded."
   },
   "Nest": {
    "gym_event": "nest",
@@ -1240,7 +1251,8 @@
      "stage": 0,
      "option": 0
     }
-   }
+   },
+   "note": "Success follows one or more Reaches; it maps to the first Reach (stage 0 option 0). Fled is unmapped because it can follow zero or more Reaches."
   },
   "SecretPortal": {
    "gym_event": "secret_portal",
@@ -1328,7 +1340,8 @@
      "stage": 0,
      "option": 1
     }
-   }
+   },
+   "note": "Rows marked unstated_requires depend on a deck condition the schema cannot state."
   },
   "The Cleric": {
    "gym_event": "cleric",
@@ -1372,7 +1385,7 @@
   },
   "The Joust": {
    "gym_event": "joust",
-   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "source": "crates/spire-core/src/run/rooms/events.rs:10",
    "stages": {
     "0": [
      {
@@ -1426,7 +1439,8 @@
      "stage": 0,
      "option": 1
     }
-   }
+   },
+   "note": "Stage 1 is a generated 20-card board (event_card rows) and is not listed."
   },
   "The Mausoleum": {
    "gym_event": "mausoleum",
@@ -1585,7 +1599,7 @@
   },
   "Transmorgrifier": {
    "gym_event": "transmogrifier",
-   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:227",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:107",
    "stages": {
     "0": [
      {
@@ -1611,12 +1625,13 @@
   },
   "Upgrade Shrine": {
    "gym_event": "upgrade_shrine",
-   "source": "crates/spire-core/src/run/rooms/events.rs:12",
+   "source": "crates/spire-core/src/run/rooms/events.rs:11",
    "stages": {
     "0": [
      {
       "choice_kind": "shrine_upgrade",
-      "label": "upgrade"
+      "label": "upgrade",
+      "unstated_requires": "needs an upgradable card"
      },
      {
       "choice_kind": "leave",
@@ -1629,7 +1644,8 @@
      "stage": 0,
      "choice_kind": "shrine_upgrade"
     }
-   }
+   },
+   "note": "shrine_upgrade needs an upgradable card (unstated)."
   },
   "Vampires": {
    "gym_event": "vampires",
@@ -1718,7 +1734,7 @@
   },
   "Wheel of Change": {
    "gym_event": "wheel_of_change",
-   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:244",
+   "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:124",
    "stages": {
     "0": [
      {
@@ -1752,7 +1768,8 @@
      "stage": 0,
      "option": 0
     }
-   }
+   },
+   "note": "Every logged outcome is the result of the single Spin decision (stage 0 option 0); the forced stage-1 confirmation is not listed."
   },
   "Winding Halls": {
    "gym_event": "winding_halls",

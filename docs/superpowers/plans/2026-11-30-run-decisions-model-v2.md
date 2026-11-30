@@ -19,6 +19,9 @@ Gym provide. Retrain it, then gate the new stage-1 player against the current on
 **Tech Stack:** Python 3.12 (stdlib, plus torch and numpy in the runtime container only), Spire Gym v1.2.7 (`07445ce`,
 epoch `gym-1.2.4`), and the runtime container (`scripts/neural/runtime_container.py`). Training is CPU only.
 
+**Amendment (2026-11-30, Tech Stack and R3 baseline).** Ruling AE adopted Gym v1.2.8 as Task 3b.
+The R3 baseline was replayed at learner `3d7d5e3` on gym-1.2.8, replacing `c76aa34` on gym-1.2.7.
+
 **Spec:** `docs/superpowers/specs/2026-11-29-run-decisions-design.md` (stage 1, "Shared state features", "Panels and
 measurement"). This plan builds on the stage 0–1 results in `docs/neural-run-decisions-stage1.md`. Stage 2 gets its
 own plan, as the spec requires ("Each stage is its own implementation plan"). That plan is written after this one;

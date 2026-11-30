@@ -819,3 +819,22 @@ installed.
 The generated outputs are under `artifacts/development/neural-combat/gym-v1.0.0/`
 (`qualification/`, `qualification-failed-1/`, `qualification-failed-2/` and
 `debug/`), which Git ignores.
+
+## Drop-in v1.2.8
+
+Spire Gym v1.2.8 (`6062571f6023f14ba64276776e4a65f5967a0189`) joins the
+`gym-1.2.4` rules epoch. The v1.2.7 and v1.2.8 delivery packets agree on all
+descriptor fingerprints and rules IDs. The v1.2.8 templates and runtime profile
+are in [configs/neural/gym-1.2.8](../configs/neural/gym-1.2.8/). They use a
+release-specific wheel, native extension and build identity.
+
+Standard Run now constructs the Act 1 map before Neow. At Neow and its
+floor-0 follow-ups, Gym publishes the act boss, map nodes, map edges and zero
+Winged Greaves moves. The current node stays unknown until the first map move.
+Act transitions still hide the boss until the next map is available. Learn's
+floor-0 log rows use the logged Act 1 boss, then an injected boss source, then
+`boss_unknown`.
+
+The public search refusal set still contains 25 classes. Learn's native
+floor-0 parity and cross-release determinism checks are pending controller
+verification.

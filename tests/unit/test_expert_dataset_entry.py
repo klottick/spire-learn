@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -19,7 +18,13 @@ EVENTS = ROOT / "configs/neural/run-decisions/event-map.json"
 
 
 def _base(timestamp: int = 1000000001) -> dict:
+    """The fixture run with floor 11 made act 1's boss chest, so every strong type has a row."""
     run = json.loads(BASE.read_text())
+    run["path_per_floor"][10] = None
+    run["campfire_choices"] = run["campfire_choices"][:1]
+    run["master_deck"][run["master_deck"].index("Shrug It Off+1")] = "Shrug It Off"
+    run["boss_relics"] = [{"picked": "Black Star", "not_picked": ["Sozu", "Runic Dome"]}]
+    run["relics"].append("Black Star")
     run["timestamp"] = timestamp
     return run
 
@@ -37,9 +42,9 @@ class EntryTest(unittest.TestCase):
         self.raw.mkdir()
         self.out = self.tmp / "out"
 
-    def _run(self, *extra_raw: Path, output: Path | None = None) -> int:
+    def _run(self, *extra_raw: Path, output: Path | None = None, raw_dirs: tuple = ()) -> int:
         args = []
-        for raw in (self.raw, *extra_raw):
+        for raw in raw_dirs or (self.raw, *extra_raw):
             args += ["--raw", str(raw)]
         args += ["--aliases", str(ALIASES), "--event-map", str(EVENTS), "--output", str(output or self.out)]
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -82,8 +87,10 @@ class EntryTest(unittest.TestCase):
         run = _base()
         run["master_deck"].append("Carnage")  # deck_unrecoverable: a rebuild loss, not a matching one
         _write(self.raw, run)
-        self.assertEqual(self._run(), 0)
-        cell = self._coverage()["characters"]["ironclad"]["card_reward"]
+        self.assertEqual(self._run(), 3)  # the cells are undefined, but no share is below the bar
+        cov = self._coverage()
+        self.assertEqual(cov["failures"], [])
+        cell = cov["characters"]["ironclad"]["card_reward"]
         self.assertEqual(cell["rows"], 0)
         self.assertEqual(cell["rebuild_share"], 0.0)
         self.assertEqual((cell["matching_drops"], cell["matching_share"]), (0, None))  # undefined, not gated
@@ -119,7 +126,6 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(bias["dropped"]["mean_floor_reached"], 30.0)
         self.assertEqual(set(bias["dropped"]["acts"]), {"1", "2", "3", "4"})
         self.assertEqual(sum(bias["dropped"]["acts"].values()), bias["dropped"]["n"])
-        self.assertEqual(bias["dropped"]["acts"]["1"], bias["dropped"]["n"])
 
     def test_fit_and_tag_counts(self):
         run = _base()
@@ -154,11 +160,72 @@ class EntryTest(unittest.TestCase):
         _write(other, _base())
         self.assertEqual(self._run(other), 0)
         self.assertEqual(self._coverage()["runs"], 1)
-        differing = _base()
-        differing["floor_reached"] = 13
-        (other / "1000000001.json").write_text(json.dumps(differing))
-        with self.assertRaises(ValueError):
-            self._run(other, output=self.tmp / "out2")
+
+    def test_conflicting_copies_excluded_in_either_order(self):
+        for low_first in (True, False):
+            with self.subTest(low_first=low_first):
+                a, b = self.tmp / f"a{low_first}", self.tmp / f"b{low_first}"
+                a.mkdir(), b.mkdir()
+                a20, low = _base(), _base()
+                low["ascension_level"] = 15
+                first, second = (low, a20) if low_first else (a20, low)
+                _write(a, first)
+                _write(b, second)
+                out = self.tmp / f"out{low_first}"
+                self.assertEqual(self._run(output=out, raw_dirs=(a, b)), 3)
+                cov = json.loads((out / "coverage.json").read_text())
+                self.assertEqual(cov["runs"], 0)
+                self.assertEqual([(m["stage"], m["error"]) for m in cov["malformed"]], [("dedup", "ValueError")] * 2)
+
+    def test_malformed_inputs_recorded_and_skipped(self):
+        _write(self.raw, _base())
+        (self.raw / "bad-json.json").write_text("{not json")
+        (self.raw / "bad-utf8.json").write_bytes(b"\xff\xfe")
+        (self.raw / "list.json").write_text("[1]")
+        (self.raw / "no-ts.json").write_text(json.dumps({"ascension_level": 20, "floor_reached": 3}))
+        null_asc = _base(1000000007)
+        null_asc["ascension_level"] = None
+        _write(self.raw, null_asc)
+        broken = _base(1000000008)
+        broken["path_per_floor"] = None  # decisions() raises for this run only
+        _write(self.raw, broken)
+        self.assertEqual(self._run(), 3)
+        cov = self._coverage()
+        self.assertEqual(cov["runs"], 2)
+        stages = sorted((Path(m["path"]).name, m["stage"]) for m in cov["malformed"])
+        self.assertIn(("1000000008.json", "decisions"), stages)
+        self.assertEqual(sum(m["stage"] == "parse" for m in cov["malformed"]), 5)
+        self.assertTrue(all(len(m["message"]) <= 200 and set(m) == {"path", "stage", "error", "message"}
+                            for m in cov["malformed"]))
+        self.assertGreater(cov["characters"]["ironclad"]["card_reward"]["rows"], 0)
+
+    def test_coverage_written_on_abort(self):
+        _write(self.raw, _base())
+        original = entry.ed.decisions
+        entry.ed.decisions = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            with self.assertRaises(RuntimeError):
+                self._run()
+        finally:
+            entry.ed.decisions = original
+        self.assertIn("RuntimeError", self._coverage()["aborted"])
+
+    def test_undefined_cell_exits_3(self):
+        run = _base()
+        run["master_deck"].append("Carnage")  # every ironclad card_reward drops for a rebuild reason
+        _write(self.raw, run)
+        self.assertEqual(self._run(), 3)
+        cov = self._coverage()
+        self.assertIn(["ironclad", "card_reward"], cov["undefined_cells"])
+        self.assertIsNone(cov["characters"]["ironclad"]["card_reward"]["matching_share"])
+
+    def test_code_revision_without_git(self):
+        original = entry.subprocess.run
+        entry.subprocess.run = lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("git"))
+        try:
+            self.assertEqual(entry._code_revision(), {"head": None, "dirty": None})
+        finally:
+            entry.subprocess.run = original
 
 
 if __name__ == "__main__":

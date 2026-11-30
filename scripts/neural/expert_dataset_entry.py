@@ -68,28 +68,53 @@ def _sha(path: Path) -> str:
 def _code_revision() -> dict:
     def git(*args: str) -> str:
         return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout
-    return {"head": git("rev-parse", "HEAD").strip(), "dirty": bool(git("status", "--porcelain").strip())}
+    try:
+        return {"head": git("rev-parse", "HEAD").strip(), "dirty": bool(git("status", "--porcelain").strip())}
+    except (OSError, subprocess.CalledProcessError):
+        return {"head": None, "dirty": None}
 
 
-def collect(dirs: Iterable[Path]) -> tuple[list[tuple[int, Path]], dict[str, str], int]:
-    """([(run_id, path)] of A20 runs in id order, {path: sha256} of every file read, non-A20 run count)."""
-    seen: dict[int, tuple[str, Path]] = {}
-    skipped: set[int] = set()
+def _malformed(path: object, stage: str, error: BaseException) -> dict:
+    return {"path": str(path), "stage": stage, "error": type(error).__name__, "message": str(error)[:200]}
+
+
+def collect(dirs: Iterable[Path]) -> tuple[list[tuple[int, Path, dict]], dict[str, str], int, list[dict]]:
+    """(A20 runs as (run_id, path, run) in id order, {path: sha256} of every readable file, non-A20 run count,
+    malformed records).
+
+    Each file is read once. Files are grouped by run_id before the A20 filter: byte-identical copies count
+    once; differing bytes for one run_id make a ``dedup`` conflict (all copies recorded, the run excluded)
+    whatever their ascension or order.
+    """
+    groups: dict[int, list[tuple[str, Path, dict]]] = {}
     hashes: dict[str, str] = {}
+    malformed: list[dict] = []
     for directory in dirs:
         for path in sorted(Path(directory).glob("*.json")):
-            data = path.read_bytes()
-            digest = hashlib.sha256(data).hexdigest()
-            hashes[str(path)] = digest
-            run = json.loads(data)
-            run_id = rs.as_int(run["timestamp"])
-            if run_id in seen and seen[run_id][0] != digest:
-                raise ValueError(f"run {run_id} differs between {seen[run_id][1]} and {path}")
-            if rs.as_int(run.get("ascension_level", 0)) != ASCENSION:
-                skipped.add(run_id)
+            try:
+                data = path.read_bytes()
+                hashes[str(path)] = hashlib.sha256(data).hexdigest()
+                run = json.loads(data)
+                if not isinstance(run, dict):
+                    raise TypeError("run root is not an object")
+                run_id = rs.as_int(run["timestamp"])
+                rs.as_int(run["ascension_level"])
+                rs.as_int(run["floor_reached"])
+            except (OSError, ValueError, KeyError, TypeError) as error:  # ValueError covers bad JSON and UTF-8
+                malformed.append(_malformed(path, "parse", error))
                 continue
-            seen.setdefault(run_id, (digest, path))
-    return [(run_id, item[1]) for run_id, item in sorted(seen.items())], hashes, len(skipped)
+            groups.setdefault(run_id, []).append((hashes[str(path)], path, run))
+    runs: list[tuple[int, Path, dict]] = []
+    skipped = 0
+    for run_id, copies in sorted(groups.items()):
+        if len({digest for digest, _, _ in copies}) > 1:
+            malformed += [_malformed(path, "dedup", ValueError(f"run {run_id} has differing copies"))
+                          for _, path, _ in copies]
+        elif rs.as_int(copies[0][2]["ascension_level"]) != ASCENSION:
+            skipped += 1
+        else:
+            runs.append((run_id, copies[0][1], copies[0][2]))
+    return runs, hashes, skipped, malformed
 
 
 class _Group:
@@ -142,8 +167,8 @@ def build(raw_dirs: Sequence[Path], aliases: Path, event_map: Path, output: Path
         raise SystemExit(f"refusing to write into existing output {output}")
     names = load_aliases(aliases)
     events = EventMap.load(event_map)
-    runs, hashes, skipped = collect(raw_dirs)
     cells: dict[str, dict[str, _Cell]] = {}
+    state: dict = {"runs": [], "hashes": {}, "skipped": 0, "malformed": []}
     output.mkdir(parents=True)
     handles = {}
 
@@ -152,48 +177,73 @@ def build(raw_dirs: Sequence[Path], aliases: Path, event_map: Path, output: Path
             handles[name] = (output / name).open("w", encoding="utf-8")
         handles[name].write(json.dumps(row.to_json(), sort_keys=True, separators=(",", ":")) + "\n")
 
+    def emit(aborted: str | None) -> list[str]:
+        shares = {(character, kind): cell.to_json(True)["matching_share"]
+                  for character, by_type in cells.items() for kind, cell in by_type.items() if kind in STRONG_TYPES}
+        failures = share_failures(shares)
+        undefined = [[character, kind] for character in sorted(cells) for kind in STRONG_TYPES
+                     if kind not in cells[character] or cells[character][kind].rows == 0]
+        coverage = {
+            "schema": SCHEMA, "accept_share": ACCEPT_SHARE, "runs": len(state["runs"]),
+            "skipped_non_a20": state["skipped"],
+            "matching_reasons": {"exact": list(MATCHING_REASONS), "prefixes": list(MATCHING_PREFIXES)},
+            "failures": [list(cell) for cell in failures], "undefined_cells": undefined,
+            "malformed": state["malformed"],
+            "characters": {character: {kind: cell.to_json(kind in STRONG_TYPES) for kind, cell in sorted(by_type.items())}
+                           for character, by_type in sorted(cells.items())},
+            "inputs": dict(sorted(state["hashes"].items())),
+            "aliases_sha256": _sha(aliases), "event_map_sha256": _sha(event_map),
+            "card_metadata_sha256": _sha(ed.CARD_METADATA), "code": _code_revision(),
+        }
+        if aborted is not None:
+            coverage["aborted"] = aborted
+        (output / "coverage.json").write_text(json.dumps(coverage, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        for character, kind in failures:
+            print(f"stage-0 acceptance: {character} {kind} matching share {shares[(character, kind)]:.4f} < {ACCEPT_SHARE}",
+                  file=sys.stderr)
+        for character, kind in undefined:
+            print(f"stage-0 acceptance: {character} {kind} has no rows (undefined)", file=sys.stderr)
+        if state["malformed"]:
+            print(f"stage-0 acceptance: {len(state['malformed'])} malformed input(s)", file=sys.stderr)
+        return failures or undefined or state["malformed"]
+
     try:
-        for _run_id, path in runs:
-            run = json.loads(path.read_bytes())
-            strong, weak, drops = ed.decisions(run, names, events)
-            character = rs._character(run)
-            by_type = cells.setdefault(character, {})
-            victory, reached = bool(run.get("victory")), rs.as_int(run["floor_reached"])
-            for rows, suffix in ((strong, ""), (weak, "-weak")):
-                for row in rows:
-                    cell = by_type.setdefault(row.type, _Cell())
-                    cell.rows += 1
-                    for tag in row.tags:
-                        (cell.fit if tag.startswith("fit:") else cell.tags)[tag] += 1
-                    if row.type in STRONG_TYPES:
-                        cell.kept.add(row.run_victory, row.run_floor_reached, row.state.act)
-                    write(f"{character}{suffix}.jsonl", row)
-            for drop in drops:
-                cell = by_type.setdefault(drop.type, _Cell())
-                cell.drops[drop.reason] += 1
-                if drop.type in STRONG_TYPES and not is_matching_reason(drop.reason):
-                    cell.dropped.add(victory, reached, rs._act(run, max(drop.floor, 1)))
+        try:
+            runs, state["hashes"], state["skipped"], state["malformed"] = collect(raw_dirs)
+            state["runs"] = runs
+            for _run_id, path, run in runs:
+                try:
+                    strong, weak, drops = ed.decisions(run, names, events)
+                    character = rs._character(run)
+                    victory, reached = bool(run.get("victory")), rs.as_int(run["floor_reached"])
+                    acts = [rs._act(run, max(drop.floor, 1)) for drop in drops]
+                except (ValueError, KeyError, TypeError, IndexError) as error:
+                    state["malformed"].append(_malformed(path, "decisions", error))
+                    continue
+                by_type = cells.setdefault(character, {})
+                for rows, suffix in ((strong, ""), (weak, "-weak")):
+                    for row in rows:
+                        cell = by_type.setdefault(row.type, _Cell())
+                        cell.rows += 1
+                        for tag in row.tags:
+                            (cell.fit if tag.startswith("fit:") else cell.tags)[tag] += 1
+                        if row.type in STRONG_TYPES:
+                            cell.kept.add(row.run_victory, row.run_floor_reached, row.state.act)
+                        write(f"{character}{suffix}.jsonl", row)
+                for drop, act in zip(drops, acts):
+                    cell = by_type.setdefault(drop.type, _Cell())
+                    cell.drops[drop.reason] += 1
+                    if drop.type in STRONG_TYPES and not is_matching_reason(drop.reason):
+                        cell.dropped.add(victory, reached, act)
+        except BaseException as error:
+            for handle in handles.values():
+                handle.close()
+            emit(f"{type(error).__name__}: {str(error)[:200]}")
+            raise
     finally:
         for handle in handles.values():
             handle.close()
-    shares = {(character, kind): cell.to_json(True)["matching_share"]
-              for character, by_type in cells.items() for kind, cell in by_type.items() if kind in STRONG_TYPES}
-    failures = share_failures(shares)
-    coverage = {
-        "schema": SCHEMA, "accept_share": ACCEPT_SHARE, "runs": len(runs), "skipped_non_a20": skipped,
-        "matching_reasons": {"exact": list(MATCHING_REASONS), "prefixes": list(MATCHING_PREFIXES)},
-        "failures": [list(cell) for cell in failures],
-        "characters": {character: {kind: cell.to_json(kind in STRONG_TYPES) for kind, cell in sorted(by_type.items())}
-                       for character, by_type in sorted(cells.items())},
-        "inputs": dict(sorted(hashes.items())),
-        "aliases_sha256": _sha(aliases), "event_map_sha256": _sha(event_map), "card_metadata_sha256": _sha(ed.CARD_METADATA),
-        "code": _code_revision(),
-    }
-    (output / "coverage.json").write_text(json.dumps(coverage, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    for character, kind in failures:
-        print(f"stage-0 acceptance: {character} {kind} matching share {shares[(character, kind)]:.4f} < {ACCEPT_SHARE}",
-              file=sys.stderr)
-    return EXIT_ACCEPTANCE if failures else 0
+    return EXIT_ACCEPTANCE if emit(None) else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -8,6 +8,10 @@
   and a one-run smoke with a fixture checkpoint player, write complete, consistent outputs.
 - Stage-1 (Task 10): the log vocabularies are in the live Run descriptor; an 8-run Ironclad ``--panel smoke`` with the
   S1 student and the trained policy exercises policy, path rules and probe; one capped run per other character.
+- Stage-1 state parity (final review I3, Ruling X): a few in-process stage-1 runs traced at every non-combat boundary;
+  at each ``card_reward`` and ``boss_relic`` the reader's record matches the log convention built from the run's own
+  public history (``test_live_reader_native.ParityTrace``, relics included), every strong option is one the log
+  path emits, and no live relic counter other than Neow's Lament reaches the policy features.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -492,6 +496,71 @@ class Stage1SmokeTests(unittest.TestCase):
                                   "act_reached": row["act_reached"]}
         (self.parent / "other-characters.json").write_text(json.dumps(results, indent=1, sort_keys=True) + "\n")
         print(json.dumps({"other_characters": results}, sort_keys=True))
+
+
+PARITY_RUNS = (8, 4)  # smoke-panel indices 8-11: disjoint from the 8-run smoke above
+
+
+class Stage1ParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.np, cls.full = _modules()
+        cls.parent = Path(tempfile.mkdtemp(prefix="full-run-stage1-parity-", dir=_output_parent()))
+
+    def test_stage1_state_parity_with_the_log_convention(self):
+        """In-process (``--parallel 1``) so the boundary hook sees every move of every run."""
+        full = self.full
+        _require_inputs(self, S1_STUDENT, POLICY)
+        from spire_learn.neural.run_record import STRONG_TYPES
+        from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
+
+        sets = log_emittable_sets("ironclad")
+        traces, players, not_emittable = {}, [], []
+        original = full.noncombat_move
+
+        def traced(heuristic, observation, legal, flags, rules, fallbacks, player=None):
+            reader = getattr(player, "reader", None)
+            if reader is not None:
+                decision = reader.decision_type(observation, legal)
+                if decision in STRONG_TYPES:
+                    for _, option in reader.options(observation, legal):
+                        reason = log_emittable(decision, option, sets)
+                        if reason is not None:
+                            not_emittable.append({"decision": decision, "option": option.to_json(),
+                                                  "reason": reason})
+            action = original(heuristic, observation, legal, flags, rules, fallbacks, player)
+            if reader is not None:
+                if id(player) not in traces:
+                    players.append(player)  # a fresh Stage1Player per run; kept alive so ids stay distinct
+                    traces[id(player)] = ParityTrace(f"stage1-parity-{len(traces)}", relics_at_card_reward=True)
+                traces[id(player)].add(reader, observation, legal, action)
+            return action
+
+        output = self.parent / "stage1-parity"
+        first, count = PARITY_RUNS
+        argv = ["--panel", "smoke", "--character", "ironclad", "--combat-player", f"student:{ROOT / S1_STUDENT}",
+                "--noncombat-player", f"stage1:{ROOT / POLICY}", "--runs", f"{first}:{count}", "--seed",
+                "2026113004", "--parallel", "1", "--output", str(output)]
+        with patch.object(full, "noncombat_move", traced):
+            self.assertEqual(full.main(argv), 0)
+        self.assertEqual(len(traces), count)
+        for trace in traces.values():
+            trace.check()
+        failures = [failure for trace in traces.values() for failure in trace.failures]
+        summary = json.loads((output / "summary.json").read_text())
+        evidence = {"schema": "spire-learn-stage1-parity-evidence-v1", "runs": list(PARITY_RUNS),
+                    "card_reward_first": summary["aggregates"]["stage1"]["card_reward_first"],
+                    "keys_off_only_option": summary["aggregates"]["stage1"]["keys_off_only_option"],
+                    "parity": {trace.run_id: trace.evidence() for trace in traces.values()},
+                    "not_emittable": not_emittable}
+        text = json.dumps(evidence, indent=1, sort_keys=True) + "\n"
+        (self.parent / "stage1-parity-evidence.json").write_text(text, encoding="utf-8")
+        print(json.dumps({"stage1_parity": {name: trace["checked"] for name, trace in evidence["parity"].items()},
+                          "card_reward_first": evidence["card_reward_first"]}, sort_keys=True))
+        self.assertEqual(not_emittable, [], f"{len(not_emittable)} live strong options the log never emits")
+        self.assertEqual(failures, [], f"{len(failures)} stage-1 state parity failures")
+        self.assertGreater(sum(trace.checked["card_reward"] for trace in traces.values()), 0,
+                           "no card reward was checked for state parity")
 
 
 if __name__ == "__main__":

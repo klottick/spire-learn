@@ -326,7 +326,7 @@ variance. Same limits as above: simulator only, Ironclad A20, `selection-256`, a
   public map. Gym v1.2.8 (Bead spire-i9n) publishes the map and boss at the Neow screen, so Neow rows carry the
   Act 1 boss; `boss_hidden` remains only at live act transitions and is encoded as `boss_unknown`.
 - **Seed derivation.** It reproduces 3,406 of 3,406 logged act bosses in verified runs. Logs from about October 2023
-  record a seed other than the one played (derived encounters match only at chance), so a run is verified only if
+  appear to record a seed other than the one played (derived encounters match only at chance), so a run is verified only if
   the derivation reproduces every logged act 1 to 3 hallway and elite fight (at least 5 compared); bosses are
   then an independent holdout. Verified runs: Ironclad 344 of 675, Silent 364 of 626, Defect 374 of 659, Watcher
   310 of 435; none from 2024 on. Unverified runs get no derived boss.
@@ -334,8 +334,9 @@ variance. Same limits as above: simulator only, Ironclad A20, `selection-256`, a
   Ancient Tea Set, Maw Bank, N'loth's Hungry Face and Lizard Tail are excluded because the log cannot pin their
   value or known-ness at the live state.
 - **Pickup-delta correction.** The log's card-reward state now subtracts the known max HP, HP and gold effects of
-  relics gained on the same floor, which the live state does not yet show. Plus relic-count and potion-count
-  scalars, in the new `run-policy-arch-v3` (arch-2 artifacts are refused as retired).
+  relics gained on the same floor, which the live state does not yet show.
+- **Count scalars and architecture.** Relic-count and potion-count scalars, in the new `run-policy-arch-v3` (arch-2
+  artifacts are refused as retired).
 
 ### Dataset and training
 
@@ -391,7 +392,7 @@ Every arm: faults 0, fallbacks 0, Act 3 clears 0, Act 4 and Heart 0. Keys are he
 Family test: v2 higher on 72 runs, lower on 91, tied on 93 (p 0.158); mean difference -0.15 [-0.46, +0.17]. That is
 not significantly worse, so the rule adopts v2 seed 20261201 (highest v2 mean, 15.30) as the stage-1 baseline. As an
 informational pair, that seed against the original v1 baseline is 54 / 54 / 148 (p 1). Single-seed means span about
-0.6 floors (14.76 to 15.37) in both families, so R3's failure is attributed to training-seed variance, not to a
+0.5 to 0.6 floors (v1 14.76 to 15.37, v2 14.79 to 15.30), so R3's failure is attributed to training-seed variance, not to a
 v2 defect; this is an inference from the spread and the family test, and the seed check does not show v2 is better.
 
 The adopted seed was chosen on the selection panel, so it is a model-selection result. `final-512` was not
@@ -401,10 +402,9 @@ played. No arm reached an Act 3 clear, Act 4 or the Heart.
 
 - Simulator results only, with the RNG-001 and TIME-001 qualifications above; project seeds are not original-game
   seeds. One character, one panel, three training seeds per family.
-- The arms differ by commit as well as by model. The v1 arms ran at `3d7d5e3` and the v2 arms at `b28fad5`; the
-  comparison includes whatever else changed between them (reader, diagnostics and gate code). The ledger records
-  no change to v1's play from those commits and the v1 policy was not retrained for R3, but the comparison does not
-  isolate the model.
-- Act 1 boss entries and the entering-HP shares move with entry counts (a selection effect, as in R2) and are
-  descriptive. Rest counts per arm vary from 3 to 35 of about 740 campfires with no matching change in depth.
+- The arms differ by commit as well as by model. The v1 arms ran at `3d7d5e3` and the v2 arms at `b28fad5`. No
+  reader file changed between them; the non-model differences are diagnostics, gate and test code and the v2
+  config (`run_policy.py` and `run_policy_features.py` are the model and loader). v1 was replayed at its own
+  commit `3d7d5e3`, and `full_run_entry.py` and the stage-1 player did not change between the two commits.
+- Act 1 boss entries and entering-HP shares are descriptive. Rest counts per arm vary from 3 to 35 of about 740 campfires with no matching change in depth.
 - Derived bosses exist only for verified runs; the rest are `boss_unknown`. The data stays local; only aggregates appear here.

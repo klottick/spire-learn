@@ -1,0 +1,144 @@
+"""CPU arch-v4 checks for the gated runtime."""
+
+from collections.abc import Sequence
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.neural.run_policy_fixture_entry import FIXTURE_SCHEMA
+from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES, V3_TYPES, Option, RunStateRecord
+from tests.neural.test_run_policy import CONFIG, _torch, make_row
+
+BASELINE_SHA = "3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede"
+FIXTURE_SHA = "033a1296fd50d71bb45525ad456b1ade35fb53ea8fcab8e0f521b7f7ef0a2dc5"
+SETTINGS = {"embed": 8, "hidden": 16, "layers": 2}
+ROOT = Path(__file__).resolve().parents[2] / "artifacts/development/neural-combat/run-decisions"
+
+
+def write_policy(root, torch, model, vocab, version):
+    from spire_learn.neural.run_policy import CHECKPOINT, CONFIG as CONFIG_NAME, SUMMARY, VOCAB, sha256_file
+
+    root.mkdir()
+    (root / CONFIG_NAME).write_text(CONFIG, encoding="utf-8")
+    (root / VOCAB).write_text(json.dumps(vocab.to_json()), encoding="utf-8")
+    architecture = f"run-policy-arch-v{version}"
+    torch.save({"schema": f"spire-learn-run-policy-checkpoint-v{version}", "architecture": architecture,
+                "vocab_sizes": vocab.sizes, "settings": model.settings, "state_dict": model.state_dict()},
+               root / CHECKPOINT)
+    hashes = {"dataset_sha256": "0" * 64}
+    for label, name in (("config", CONFIG_NAME), ("vocab", VOCAB), ("checkpoint", CHECKPOINT)):
+        hashes[f"{label}_sha256"] = sha256_file(root / name)
+    summary = {"schema": f"spire-learn-run-policy-summary-v{version}", "architecture": architecture,
+               "status": "complete", "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes}
+    (root / SUMMARY).write_text(json.dumps(summary), encoding="utf-8")
+    return sha256_file(root / SUMMARY)
+
+
+class RunPolicyV4Tests(unittest.TestCase):
+    def setUp(self):
+        self.torch = _torch()
+        self.torch.set_num_threads(1)
+
+    def fixture(self):
+        from spire_learn.neural.run_policy import RunPolicy
+        from spire_learn.neural.run_policy_features import V3FeatureVocab, extend_vocab
+        from tests.neural.test_run_policy import CARDS
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name) / "v3"
+        v3 = V3FeatureVocab((*CARDS, "burning_blood", "fire_potion", "big_fish", "skip"),
+                            ("slime_boss", "boss_unknown"))
+        self.torch.manual_seed(42)
+        model = RunPolicy(v3.sizes, **SETTINGS)
+        summary_hash = write_policy(root, self.torch, model, v3, 3)
+        v4 = extend_vocab(v3, ["new_name"], OPTION_KINDS, STAGE2_TYPES)
+        return root, summary_hash, v4
+
+    def assert_close(self, left: Sequence[float], right: Sequence[float]):
+        self.assertEqual(len(left), len(right))
+        for a, b in zip(left, right):
+            self.assertAlmostEqual(a, b, delta=1e-6)
+
+    def test_transfer_preserves_v3_scores(self):
+        from spire_learn.neural.run_policy import RunPolicyPlayerModel, load_run_policy, transfer_from_v3
+
+        root, summary_hash, vocab = self.fixture()
+        model, _ = transfer_from_v3(root, summary_hash, vocab, SETTINGS)
+        source = load_run_policy(root)
+        target = RunPolicyPlayerModel(model, vocab)
+        for index in range(50):
+            row = make_row(index)
+            kind = V3_TYPES[index % len(V3_TYPES)]
+            options = row.options
+            if kind == "event":
+                options = tuple(Option("event_option", "big_fish", extra=(index % 3, choice))
+                                for choice in range(len(options)))
+            with self.subTest(index=index, kind=kind):
+                old_scores, old_value = source.scores_and_value(row.state, options, kind)
+                new_scores, new_value = target.scores_and_value(row.state, options, kind)
+                self.assert_close(new_scores, old_scores)
+                self.assert_close(new_value[:2], old_value)
+                self.assertEqual(new_value[2], 0.0)
+
+        v4_dir = root.with_name("v4")
+        write_policy(v4_dir, self.torch, model, vocab, 4)
+        self.assertEqual(load_run_policy(v4_dir).scores_and_value(row.state, options, kind),
+                         target.scores_and_value(row.state, options, kind))
+
+    def test_transfer_report_lists_new_params(self):
+        from spire_learn.neural.run_policy import load_run_policy, transfer_from_v3
+
+        root, summary_hash, vocab = self.fixture()
+        model, report = transfer_from_v3(root, summary_hash, vocab, SETTINGS)
+        old = load_run_policy(root).model.state_dict()
+        new = model.state_dict()
+        grown = {"names.weight", "kinds.weight", "types.weight", "extras.weight",
+                 "value.2.weight", "value.2.bias"}
+        self.assertEqual(set(report.expanded), grown)
+        self.assertEqual(set(report.copied), set(old) - grown)
+        for name, source in old.items():
+            target = new[name].clone()
+            prefix = tuple(slice(0, width) for width in source.shape)
+            self.assertTrue(self.torch.equal(source, target[prefix]), name)
+            target[prefix] = 0
+            self.assertEqual(self.torch.count_nonzero(target).item(), 0, name)
+
+    def test_v4_refuses_mismatched_summary_sha(self):
+        from spire_learn.neural.run_policy import RunPolicyError, transfer_from_v3
+
+        root, _, vocab = self.fixture()
+        with self.assertRaisesRegex(RunPolicyError, "summary.*SHA-256"):
+            transfer_from_v3(root, "0" * 64, vocab, SETTINGS)
+
+    def test_return_value_output_linear(self):
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
+
+        _, _, vocab = self.fixture()
+        model = RunPolicy(vocab.sizes, value_outputs=3, **SETTINGS)
+        player = RunPolicyPlayerModel(model, vocab)
+        state = make_row(0).state
+        for prediction in (-2.0, 3.0):
+            with self.torch.no_grad():
+                model.value[-1].weight.zero_()
+                model.value[-1].bias.copy_(self.torch.tensor([0.0, 0.0, prediction]))
+            self.assertEqual(player.scores_and_value(state, [], "map"), ([], [0.5, 0.5, prediction]))
+
+    def test_adopted_v3_still_loads(self):
+        from spire_learn.neural.run_policy import SUMMARY, load_run_policy, sha256_file
+
+        policy = ROOT / "seedcheck/v2-s20261201/train"
+        fixture_path = ROOT / "v3-score-fixture/fixture/fixture.json"
+        self.assertEqual(sha256_file(fixture_path), FIXTURE_SHA)
+        self.assertEqual(sha256_file(policy / SUMMARY), BASELINE_SHA)
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["schema"], FIXTURE_SCHEMA)
+        self.assertEqual(fixture["policy_summary_sha256"], BASELINE_SHA)
+        self.assertEqual(len(fixture["rows"]), 30)
+        player = load_run_policy(policy)
+        for index, row in enumerate(fixture["rows"]):
+            with self.subTest(index=index, kind=row["decision_type"]):
+                record = RunStateRecord.from_json(row["record"])
+                options = [Option.from_json(option) for option in row["options"]]
+                self.assert_close(player.scores(record, options, row["decision_type"]), row["logits"])

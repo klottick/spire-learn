@@ -18,8 +18,9 @@ import tomllib
 from typing import Any
 
 from spire_learn.neural.run_policy_features import (
-    SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
-    V3FeatureVocab as FeatureVocab, collate_v3 as collate, encode, encode_row, read_rows,
+    EXTRA_FEATURES as V4_EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
+    FeatureVocab as PolicyVocab, V3FeatureVocab as FeatureVocab,
+    collate as collate_policy, collate_v3 as collate, encode, encode_row, read_rows,
 )
 from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunStateRecord
 
@@ -28,6 +29,14 @@ SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v3"
 CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v3"
 # Retain per-part normalization and the independent scalar projection introduced in v2.
 ARCHITECTURE = "run-policy-arch-v3"
+ARCHITECTURE_V4 = "run-policy-arch-v4"
+SUMMARY_SCHEMA_V4 = "spire-learn-run-policy-summary-v4"
+CHECKPOINT_SCHEMA_V4 = "spire-learn-run-policy-checkpoint-v4"
+RETURN_SCALE = 50
+_POLICY_SCHEMAS = {
+    ARCHITECTURE: (SUMMARY_SCHEMA, CHECKPOINT_SCHEMA, 2),
+    ARCHITECTURE_V4: (SUMMARY_SCHEMA_V4, CHECKPOINT_SCHEMA_V4, 3),
+}
 _RETIRED_SCHEMAS = {
     "spire-learn-run-policy-summary-v1", "spire-learn-run-policy-checkpoint-v1",
     "spire-learn-run-policy-summary-v2", "spire-learn-run-policy-checkpoint-v2",
@@ -96,16 +105,23 @@ def _module_class():
     from torch import nn
 
     class RunPolicy(nn.Module):
-        def __init__(self, vocab_sizes: Mapping[str, int], *, embed: int = 64, hidden: int = 256, layers: int = 2):
+        def __init__(self, vocab_sizes: Mapping[str, int], *, embed: int, hidden: int, layers: int,
+                     value_outputs: int):
             super().__init__()
+            if value_outputs not in (2, 3):
+                raise RunPolicyError("value_outputs must be 2 (v3) or 3 (v4)")
+            self.value_outputs = value_outputs
             self.settings = {"embed": embed, "hidden": hidden, "layers": layers}
+            if value_outputs == 3:
+                self.settings["value_outputs"] = value_outputs
             self.vocab_sizes = dict(vocab_sizes)
             self.names = nn.Embedding(vocab_sizes["names"], embed, padding_idx=1)
             self.upgrades = nn.Embedding(UPGRADE_BUCKETS, embed)
             self.kinds = nn.Embedding(vocab_sizes["kinds"], embed, padding_idx=1)
             self.types = nn.Embedding(vocab_sizes["types"], embed)
             self.bosses = nn.Embedding(vocab_sizes["bosses"], embed, padding_idx=1)
-            self.extras = nn.Linear(EXTRA_FEATURES, embed)
+            extra_features = EXTRA_FEATURES if value_outputs == 2 else V4_EXTRA_FEATURES
+            self.extras = nn.Linear(extra_features, embed)
             state_width = 5 * embed
             self.deck_norm, self.relic_norm, self.potion_norm, self.boss_norm = (
                 nn.LayerNorm(embed) for _ in range(4)
@@ -117,7 +133,7 @@ def _module_class():
                 blocks += [nn.Linear(width, hidden), nn.ReLU()]
                 width = hidden
             self.score = nn.Sequential(*blocks, nn.Linear(width, 1))
-            self.value = nn.Sequential(nn.Linear(state_width, hidden), nn.ReLU(), nn.Linear(hidden, 2))
+            self.value = nn.Sequential(nn.Linear(state_width, hidden), nn.ReLU(), nn.Linear(hidden, value_outputs))
 
         def _pool(self, ids, mask, upgrades=None, *, mean: bool):
             vectors = self.names(ids)
@@ -134,7 +150,7 @@ def _module_class():
             return torch.cat([deck, relics, potions, boss, self.scalar_proj(batch["scalars"])], dim=-1)
 
         def forward(self, batch):
-            """(option logits [B, max_options] with padded options at -inf, value [B, 2] = floors/57, P(win))."""
+            """Masked option logits and floor/57, P(win), and (v4) return-to-go / RETURN_SCALE."""
             state = self.encode_state(batch)
             option = (self.kinds(batch["option_kinds"]) + self.names(batch["option_ids"])
                       + self.upgrades(batch["option_up"]) + self.extras(batch["option_extra"]))
@@ -142,14 +158,18 @@ def _module_class():
             context = torch.cat([state, self.types(batch["type_ids"])], dim=-1)
             joined = torch.cat([context.unsqueeze(1).expand(-1, count, -1), option], dim=-1)
             logits = self.score(joined).squeeze(-1).masked_fill(batch["option_mask"] <= 0, float("-inf"))
-            return logits, torch.sigmoid(self.value(state))
+            value = self.value(state)
+            if self.value_outputs == 2:
+                return logits, torch.sigmoid(value)
+            return logits, torch.cat((torch.sigmoid(value[:, :2]), value[:, 2:]), dim=-1)
 
     return RunPolicy
 
 
-def RunPolicy(vocab_sizes: Mapping[str, int], *, embed: int = 64, hidden: int = 256, layers: int = 2):
+def RunPolicy(vocab_sizes: Mapping[str, int], *, embed: int = 64, hidden: int = 256, layers: int = 2,
+              value_outputs: int = 2):
     """Build the scorer (the class is created on first use so that importing needs no torch)."""
-    return _module_class()(vocab_sizes, embed=embed, hidden=hidden, layers=layers)
+    return _module_class()(vocab_sizes, embed=embed, hidden=hidden, layers=layers, value_outputs=value_outputs)
 
 
 def losses(model, batch: Mapping[str, Any], *, value_weight: float):
@@ -271,34 +291,57 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
 class RunPolicyPlayerModel:
     """A loaded scorer: ``scores`` returns one finite float per option (higher is preferred)."""
 
-    def __init__(self, model, vocab: FeatureVocab):
+    def __init__(self, model, vocab: PolicyVocab):
         self.model = model.eval()
         self.vocab = vocab
 
     def scores(self, record: RunStateRecord, options: Sequence[Option], decision_type: str) -> list[float]:
-        import torch
-
         if not options:
             return []
+        logits, _ = self._predict(record, options, decision_type)
+        return logits
+
+    def scores_and_value(self, record: RunStateRecord, options: Sequence[Option],
+                         decision_type: str) -> tuple[list[float], list[float]]:
+        """Return one logit per option and the state value outputs in head order."""
+        logits, value = self._predict(record, options, decision_type)
+        if not all(map(math.isfinite, value)):
+            raise RunPolicyError("the scorer produced a non-finite value")
+        return logits, value
+
+    def _predict(self, record: RunStateRecord, options: Sequence[Option],
+                 decision_type: str) -> tuple[list[float], list[float]]:
+        import torch
+
+        batch = collate_policy([encode(self.vocab, record, options, decision_type)],
+                               extra_features=self.vocab.extra_features)
         with torch.no_grad():
-            logits, _ = self.model(to_tensors(collate([encode(self.vocab, record, options, decision_type)])))
-        scores = [float(value) for value in logits[0, :len(options)].tolist()]
-        if not all(math.isfinite(score) for score in scores):
+            logits, value = self.model(to_tensors(batch))
+        scores = logits[0, :len(options)].tolist()
+        if not all(map(math.isfinite, scores)):
             raise RunPolicyError("the scorer produced a non-finite score")
-        return scores
+        return scores, value[0].tolist()
 
 
 def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
-    """Load the chosen checkpoint after checking the config, vocab and checkpoint hashes against ``summary.json``."""
+    """Load the chosen checkpoint after checking the config, vocab and checkpoint hashes against the summary."""
+    directory = Path(directory)
+    summary = json.loads((directory / SUMMARY).read_bytes())
+    return _load_run_policy(directory, summary)
+
+
+def _load_run_policy(directory: Path, summary: dict) -> RunPolicyPlayerModel:
     import torch
 
-    directory = Path(directory)
-    summary = json.loads((directory / SUMMARY).read_text(encoding="utf-8"))
+    architecture = summary.get("architecture")
     if summary.get("schema") in _RETIRED_SCHEMAS or (
-            "architecture" in summary and summary["architecture"] != ARCHITECTURE):
+            "architecture" in summary and architecture not in _POLICY_SCHEMAS):
         raise RunPolicyError(f"summary.json is from a retired run-policy architecture ({summary.get('schema')}); "
-                             f"this code needs {ARCHITECTURE}: retrain")
-    if summary.get("schema") != SUMMARY_SCHEMA or summary.get("architecture") != ARCHITECTURE or summary.get("status") != "complete":
+                             f"this code needs {ARCHITECTURE} or {ARCHITECTURE_V4}: retrain")
+    if architecture not in _POLICY_SCHEMAS:
+        raise RunPolicyError("summary.json lacks a supported run-policy architecture")
+    summary_schema, checkpoint_schema, value_outputs = _POLICY_SCHEMAS[architecture]
+    if summary.get("schema") != summary_schema or summary.get("status") != "complete":
         raise RunPolicyError("summary.json is not a complete run-policy summary")
     hashes, chosen = summary.get("hashes"), summary.get("chosen")
     if not isinstance(hashes, dict) or not isinstance(chosen, dict):
@@ -315,12 +358,78 @@ def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
             raise RunPolicyError(f"{label} hash does not match summary.json")
     load_run_policy_config(directory / CONFIG)  # the recorded config must still be a CPU config
     torch.set_num_threads(1)
-    vocab = FeatureVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
+    vocab = PolicyVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
+    if isinstance(vocab, FeatureVocab) != (architecture == ARCHITECTURE):
+        raise RunPolicyError("vocabulary schema disagrees with the run-policy architecture")
     payload = torch.load(directory / name, map_location="cpu", weights_only=True)
-    if payload.get("schema") in _RETIRED_SCHEMAS or payload.get("architecture") != ARCHITECTURE:
-        raise RunPolicyError(f"checkpoint is from a retired run-policy architecture; this code needs {ARCHITECTURE}: retrain")
-    if payload.get("schema") != CHECKPOINT_SCHEMA or payload["vocab_sizes"] != vocab.sizes:
-        raise RunPolicyError("checkpoint schema or vocabulary sizes disagree")
-    model = RunPolicy(payload["vocab_sizes"], **payload["settings"])
+    if payload.get("schema") in _RETIRED_SCHEMAS or payload.get("architecture") not in _POLICY_SCHEMAS:
+        raise RunPolicyError(f"checkpoint is from a retired run-policy architecture; "
+                             f"this code needs {ARCHITECTURE} or {ARCHITECTURE_V4}: retrain")
+    if (payload["architecture"] != architecture or payload.get("schema") != checkpoint_schema
+            or payload.get("vocab_sizes") != vocab.sizes):
+        raise RunPolicyError("checkpoint schema, architecture or vocabulary sizes disagree")
+    settings = dict(payload["settings"])
+    if settings.pop("value_outputs", value_outputs) != value_outputs:
+        raise RunPolicyError("checkpoint value outputs disagree with its architecture")
+    model = RunPolicy(vocab.sizes, **settings, value_outputs=value_outputs)
     model.load_state_dict(payload["state_dict"])
     return RunPolicyPlayerModel(model, vocab)
+
+
+@dataclass(frozen=True)
+class TransferReport:
+    source_summary_sha256: str
+    copied: tuple[str, ...]
+    expanded: tuple[str, ...]
+
+
+def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: PolicyVocab,
+                     settings: Mapping[str, Any]) -> tuple[Any, TransferReport]:
+    """Copy a pinned v3 checkpoint into v4, zeroing the added parameter regions."""
+    directory = Path(v3_dir)
+    summary_bytes = (directory / SUMMARY).read_bytes()
+    summary_hash = hashlib.sha256(summary_bytes).hexdigest()
+    if summary_hash != expected_summary_sha256:
+        raise RunPolicyError("v3 summary.json SHA-256 does not match the expected SHA-256")
+    summary = json.loads(summary_bytes)
+    if summary.get("architecture") != ARCHITECTURE:
+        raise RunPolicyError("transfer requires an arch-v3 source summary")
+    source = _load_run_policy(directory, summary)
+
+    if vocab.extra_features != V4_EXTRA_FEATURES:
+        raise RunPolicyError("transfer requires a v4 policy vocabulary")
+    for table in ("names", "kinds", "types", "bosses"):
+        old_entries, new_entries = getattr(source.vocab, table), getattr(vocab, table)
+        if new_entries[:len(old_entries)] != old_entries:
+            raise RunPolicyError(f"transfer vocabulary must preserve v3 {table} IDs")
+
+    model_settings = dict(settings)
+    if model_settings.pop("value_outputs", 3) != 3:
+        raise RunPolicyError("transfer requires three value outputs")
+    model = RunPolicy(vocab.sizes, **model_settings, value_outputs=3)
+    if any(model.settings[key] != value for key, value in source.model.settings.items()):
+        raise RunPolicyError("transfer must preserve the v3 embedding width, hidden width and layer count")
+
+    old_state = source.model.state_dict()
+    new_state = model.state_dict()
+    if old_state.keys() != new_state.keys():
+        raise RunPolicyError("transfer parameter names disagree")
+    growth_axes = {
+        "names.weight": 0, "kinds.weight": 0, "types.weight": 0, "bosses.weight": 0,
+        "extras.weight": 1, "value.2.weight": 0, "value.2.bias": 0,
+    }
+    copied, expanded = [], []
+    for name, target in new_state.items():
+        original = old_state[name]
+        if original.shape == target.shape:
+            target.copy_(original)
+            copied.append(name)
+            continue
+        axis = growth_axes.get(name)
+        if (axis is None or original.ndim != target.ndim or original.shape[axis] >= target.shape[axis]
+                or any(a != b for i, (a, b) in enumerate(zip(original.shape, target.shape)) if i != axis)):
+            raise RunPolicyError(f"unexpected parameter shape change during transfer: {name}")
+        target.zero_()
+        target.narrow(axis, 0, original.shape[axis]).copy_(original)
+        expanded.append(name)
+    return model, TransferReport(summary_hash, tuple(copied), tuple(expanded))

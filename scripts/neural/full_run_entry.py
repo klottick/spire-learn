@@ -11,7 +11,8 @@ indices on ordinals past the panel (never a panel run) for harness checks.
 ``--panel`` picks the run set: ``r1-64`` (default, legacy and unchanged), ``selection-256``, ``final-512`` or
 ``smoke`` (see ``PANELS``; ordinals ``base + CHAR_BLOCK(character) + i``). ``--character`` other than ironclad runs
 only on ``--panel smoke``. ``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
-player (stage1 parses and is recorded, but fails fast at chunk start until it exists). New panels set ``victory`` to
+player (stage1 needs a fast combat player; it adds a ``stage1`` block to each run row and ``policy_decisions.jsonl``
+to the chunk). New panels set ``victory`` to
 ``heart_victory``; every run row also has ``heart_victory``, ``act3_cleared`` and ``keys``.
 
 Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: combat boundaries
@@ -43,7 +44,8 @@ Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex 
 
 Outputs: ``runs.jsonl`` (one deterministic row per run), ``fights.jsonl`` (the teacher entry's fight
 rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall time per run, host) and
-``summary.json`` (aggregates and provenance; written last).
+``summary.json`` (aggregates and provenance; written last). ``stage1`` chunks also write ``policy_decisions.jsonl``
+(run id, decision index, type, options, scores, chosen position, rule: public data only, no seeds).
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ import argparse
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
+import contextlib
 from dataclasses import dataclass
 import json
 import multiprocessing
@@ -91,6 +94,11 @@ CHARACTER = "ironclad"
 ASCENSION = 20
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/full-run")
 PRIORITY_PATH = Path("configs/neural/full-run/ironclad-priority-v1.json")
+PATH_RULES_PATH = Path("configs/neural/run-decisions/path-rules-v1.json")
+ACT_ELITES_PATH = Path("configs/neural/run-decisions/act-elites.json")
+# Stage-1 elite probe: fights per elite (non-burning) and the research seed its fights derive from (Ruling S3).
+PROBE_FIGHTS = 2
+PROBE_RESEARCH_SEED = 2026113010
 # The pre-registered priority list for gate R1; any other file is refused unless --smoke.
 PRIORITY_SHA256 = "9dd28b208c16e6fb05daced54ca264d287c9437c95d8aad4500e861448f36548"
 VICTORY_TERMINALS = ("act3_no_keys", "heart_victory")
@@ -233,11 +241,25 @@ def victory_terminals(panel: str) -> list[str]:
     return list(VICTORY_TERMINALS) if panel == LEGACY_PANEL else ["heart_victory"]
 
 
-def noncombat_player(context, heuristic):
-    """The player the run's non-combat boundaries go to. ``stage1`` is Task 9's; until then it is an error."""
-    if context.noncombat.kind == "heuristic":
+def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordinal: int = 0):
+    """The player the run's non-combat boundaries go to: the heuristic, or a fresh stage-1 player for this run.
+
+    The stage-1 elite probe plays its fights with ``combat_player``, the run's own (deterministic) combat player.
+    """
+    spec = context.noncombat
+    if spec.kind == "heuristic":
         return heuristic
-    raise ValueError("the stage1 non-combat player is not implemented yet; use --noncombat-player heuristic")
+    if combat_player is None:
+        raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
+    from spire_learn.neural.elite_probe import EliteProbe
+    from spire_learn.neural.stage1_player import Stage1Player
+
+    reader, scorer, rules, act_elites, burning_types = _stage1_resources(context, env)
+    probe = None
+    if spec.arm == "full":
+        probe = EliteProbe(lambda: combat_player, act_elites, fights_per_elite=PROBE_FIGHTS,
+                           research_seed=PROBE_RESEARCH_SEED, burning_types=burning_types)
+    return Stage1Player(reader, heuristic, scorer, rules, probe, arm=spec.arm, keys=spec.keys, run_ordinal=ordinal)
 
 
 def parse_player(text: str) -> tuple[str, str]:
@@ -292,6 +314,7 @@ class RunJob:
     seed: int
     run_id: str
     research_seed: int  # the call's --seed
+    ordinal: int | None = None  # the run's panel ordinal (an experiment index, not a game seed); stage-1 probe seeds
 
 
 @dataclass(frozen=True)
@@ -359,6 +382,24 @@ def _resources(context: PlayContext, env):
                                       expected_identity=standard_ff_identity(label.MIXED_MODEL_CONFIG, context.mapping),
                                       deterministic=True)
         _CACHE[key] = (bridge, View(compact), heuristic, player, label._turn_column(compact))
+    return _CACHE[key]
+
+
+def _stage1_resources(context: PlayContext, env):
+    """(reader, scorer, path rules or None, act elites, burning types), built once per process; torch loads here."""
+    spec = context.noncombat
+    key = ("stage1", spec.policy, spec.arm, context.panel == "smoke")
+    if key not in _CACHE:
+        from spire_learn.neural.elite_probe import load_act_elites
+        from spire_learn.neural.path_rules import PathRules
+        from spire_learn.neural.run_policy import load_run_policy
+        from spire_learn.neural.run_record import RunObservationReader
+
+        act_elites, burning_types = load_act_elites(_ROOT / ACT_ELITES_PATH)
+        rules = (PathRules.load(_ROOT / PATH_RULES_PATH, smoke=context.panel == "smoke")
+                 if spec.arm == "full" else None)
+        _CACHE[key] = (RunObservationReader(env.observation_spec()), load_run_policy(Path(spec.policy)), rules,
+                       act_elites, burning_types)
     return _CACHE[key]
 
 
@@ -447,7 +488,10 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
 
     wall_start, cpu_start = perf_counter(), process_time()
     bridge, view, heuristic, player, turn_column = _resources(context, env)
-    noncombat = noncombat_player(context, heuristic)
+    noncombat = noncombat_player(context, heuristic, env=env, combat_player=player,
+                                 ordinal=job.index if job.ordinal is None else job.ordinal)
+    stage1 = noncombat if context.noncombat.kind == "stage1" else None
+    policy_rows = []
     search = RunSearchRoot(env)
     rng = random.Random(label.derive_seed(job.research_seed, "run", job.index))
     flags = RoomFlags()
@@ -554,6 +598,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             if fight is not None:
                 finish_fight(lifecycle, combat["obs"])
             action = noncombat_move(heuristic, observation, legal, flags, rules, fallbacks, noncombat)
+            if stage1 is not None and stage1.last is not None:
+                policy_rows.append({"run": job.run_id, "decision": decisions, **stage1.last})
         observation, _, terminated, truncated, info = env.step(action)
         decisions += 1
         if truncated:
@@ -593,7 +639,11 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     }
     timing = {"index": job.index, "run_id": job.run_id, "cpu_seconds": process_time() - cpu_start,
               "wall_seconds": perf_counter() - wall_start, "decisions": decisions}
-    return {"run": run, "fights": fights, "timing": timing}
+    result = {"run": run, "fights": fights, "timing": timing}
+    if stage1 is not None:
+        run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
+        result["policy_decisions"] = policy_rows
+    return result
 
 
 def _play_job(item):
@@ -664,7 +714,7 @@ def _aggregate(runs: list[dict]) -> dict:
                       "fights": run["fights"], "refused_roots": run["refused_roots"],
                       "branch_refusals": run["branch_refusals"], "fallbacks": run["fallback_total"],
                       "potions_used": run["potions_used"]})
-    return {
+    aggregates = {
         "runs": count, "victories": sum(run["victory"] for run in runs),
         "deaths": sum(run["terminal_reason"] == "death" for run in runs),
         "censored": dict(Counter(run["censor_reason"] for run in runs if run["censored"])),
@@ -677,6 +727,28 @@ def _aggregate(runs: list[dict]) -> dict:
         "refusal_classes": dict(sum((Counter(run["refusal_classes"]) for run in runs), Counter())),
         "fallback_rules": dict(sum((Counter(run["fallbacks"]) for run in runs), Counter())),
     }
+    stage1 = [run["stage1"] for run in runs if "stage1" in run]
+    if stage1:
+        aggregates["stage1"] = {
+            **{name: sum(row[name] for row in stage1) for name in
+               ("key_decisions", "key_disagreements", "keys_off_forced", "probe_calls", "probe_cpu_seconds")},
+            **{name: dict(sum((Counter(row[name]) for row in stage1), Counter()))
+               for name in ("delegated", "key_overrides")}}
+    return aggregates
+
+
+def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
+    """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe."""
+    full_arm = spec.arm == "full"
+    return {
+        "policy_summary_sha256": label._file_sha256(Path(spec.policy) / "summary.json"),
+        "path_rules_sha256": label._file_sha256(_ROOT / PATH_RULES_PATH) if full_arm else None,
+        "path_rules_smoke": panel == "smoke" if full_arm else None,
+        "act_elites_sha256": label._file_sha256(_ROOT / ACT_ELITES_PATH) if full_arm else None,
+        "probe": {"fights_per_elite": PROBE_FIGHTS, "research_seed": PROBE_RESEARCH_SEED} if full_arm else None,
+        "probe_player": "the run's own combat player",
+        "bottled_cards": "not published live; probe entries leave bottles unlinked (Ruling S2)",
+    }
 
 
 def run_chunk(args, output: Path) -> dict:
@@ -684,11 +756,8 @@ def run_chunk(args, output: Path) -> dict:
     kind, value = args.combat_player
     panel, character, noncombat = args.panel, args.character, args.noncombat_player
     relaxed = args.smoke or panel == "smoke"  # smoke runs admit another priority list and any character
-    if noncombat.kind == "stage1":
-        if kind == "teacher":
-            raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
-        # Task 9 supplies the player; fail before any run is played and never fall back to the heuristic.
-        raise ValueError("the stage1 non-combat player is not implemented yet; use --noncombat-player heuristic")
+    if noncombat.kind == "stage1" and kind == "teacher":
+        raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     if character != CHARACTER and panel != "smoke":
         raise ValueError("characters other than ironclad run only on --panel smoke")
     teacher = teacher_sha = calibrated = None
@@ -713,7 +782,8 @@ def run_chunk(args, output: Path) -> dict:
     if not args.smoke and first + count > panel_size(panel):
         raise ValueError(f"--runs must lie inside the {panel_size(panel)}-run panel")
     jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke, panel=panel, character=character),
-                   run_id=run_id(index, smoke=args.smoke, panel=panel), research_seed=args.seed)
+                   run_id=run_id(index, smoke=args.smoke, panel=panel), research_seed=args.seed,
+                   ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character))
             for index in range(first, first + count)]
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
                                                                   student["checkpoint"] if student else str(value)),
@@ -734,6 +804,7 @@ def run_chunk(args, output: Path) -> dict:
                                                   "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
+        **({"stage1": _stage1_provenance(noncombat, panel)} if noncombat.kind == "stage1" else {}),
         "priority": {"id": priority.id, "path": str(args.priority.relative_to(_ROOT)) if args.priority.is_relative_to(_ROOT)
                      else str(args.priority), "sha256": priority.sha256},
         "panel": None if args.smoke else {"identity": panel_identity(panel, character), "size": panel_size(panel),
@@ -755,14 +826,19 @@ def run_chunk(args, output: Path) -> dict:
 
     output.mkdir(parents=True)
     runs, timings = [], []
-    with (output / "runs.jsonl").open("x", encoding="utf-8") as run_stream, \
-            (output / "fights.jsonl").open("x", encoding="utf-8") as fight_stream:
+    with contextlib.ExitStack() as stack:
+        run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
+        fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
+        policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
+                         if noncombat.kind == "stage1" else None)
         for result in _results([(job, context) for job in jobs], args.parallel):
             runs.append(result["run"])
             timings.append(result["timing"])
             run_stream.write(json.dumps(result["run"], sort_keys=True, allow_nan=False) + "\n")
             for row in result["fights"]:
                 fight_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+            for row in result.get("policy_decisions", ()) if policy_stream else ():
+                policy_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
     label._write_json_atomic(output / "report.json", {
         "schema": "spire-learn-full-run-report-v1", "parallel": args.parallel, "host": platform.node(),
         "cpu_count": os.cpu_count(), "run_wall_seconds": perf_counter() - wall_start,

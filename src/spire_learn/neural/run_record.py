@@ -213,6 +213,14 @@ class RunObservationReader:
             actions.append({"index": int(index), "verb": verb, "group": group, "row": row, "choice": choice})
         return actions
 
+    def map_moves(self, observation, legal: Sequence[int]) -> list[tuple[int, int]]:
+        """``(action index, target map row)`` for each legal map move, in action order."""
+        moves = []
+        for item in self._actions(observation, sorted(int(index) for index in legal)):
+            if item["verb"] == "move" and item["group"] == "map_nodes" and item["row"] >= 0:
+                moves.append((item["index"], item["row"]))
+        return moves
+
     def _event(self, observation) -> str | None:
         return self._name("event", self._scalar(observation, "context", "event_kind"))
 

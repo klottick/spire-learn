@@ -125,6 +125,8 @@ def _masks(sequences: list[list], width: int) -> list[list[float]]:
 
 def collate(encodings: Sequence[dict]) -> dict:
     """Pad to the batch maximum (at least one slot); padded options are masked with 0.0."""
+    if not encodings:
+        raise ValueError("cannot collate an empty batch")
     batch: dict[str, Any] = {}
     for name, mask_name, fill in (("deck_ids", "deck_mask", PAD_ID), ("relic_ids", "relic_mask", PAD_ID),
                                   ("potion_ids", "potion_mask", PAD_ID)):

@@ -124,6 +124,10 @@ class EncodeTests(unittest.TestCase):
         self.assertGreaterEqual(len(batch["potion_ids"][1]), 1)
         self.assertEqual(len(batch["deck_ids"][0]), len(batch["deck_ids"][1]))
 
+    def test_collate_empty_batch_is_a_clear_error(self):
+        with self.assertRaisesRegex(ValueError, "empty batch"):
+            collate([])
+
     def test_collate_without_targets(self):
         vocab = FeatureVocab.build([row()])
         batch = collate([encode(vocab, state(), [Option("card", "anger")], "card_reward")])

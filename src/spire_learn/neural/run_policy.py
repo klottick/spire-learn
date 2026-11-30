@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import shutil
 import tomllib
@@ -21,6 +22,7 @@ from spire_learn.neural.run_policy_features import (
 )
 from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v1"
 CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v1"
 SUMMARY, VOCAB, CONFIG, CHECKPOINT = "summary.json", "vocab.json", "config.toml", "checkpoint-best.pt"
@@ -148,19 +150,24 @@ def losses(model, batch: Mapping[str, Any], *, value_weight: float):
     return policy + value_weight * value_loss, policy, value_loss
 
 
-def evaluate(model, encodings: Sequence[dict], types: Sequence[str], *, batch_size: int = 512) -> dict:
-    """Top-1 agreement and NLL per decision type and overall."""
+def prepare_eval(encodings: Sequence[dict], types: Sequence[str], *, batch_size: int = 512) -> list:
+    """Collate an evaluation set into tensor batches once: a list of (tensors, decision types)."""
+    return [(to_tensors(collate(encodings[start:start + batch_size])), list(types[start:start + batch_size]))
+            for start in range(0, len(encodings), batch_size)]
+
+
+def evaluate(model, batches: Sequence) -> dict:
+    """Top-1 agreement and NLL per decision type and overall, over ``prepare_eval`` batches."""
     import torch
 
     model.eval()
     totals = {name: [0, 0.0, 0] for name in (*STRONG_TYPES, "all")}
     with torch.no_grad():
-        for start in range(0, len(encodings), batch_size):
-            part = to_tensors(collate(encodings[start:start + batch_size]))
+        for part, kinds in batches:
             logits, _ = model(part)
             nll = -torch.log_softmax(logits, dim=-1).gather(1, part["chosen"].unsqueeze(1)).squeeze(1)
             hit = (logits.argmax(dim=-1) == part["chosen"]).tolist()
-            for kind, loss, correct in zip(types[start:start + batch_size], nll.tolist(), hit):
+            for kind, loss, correct in zip(kinds, nll.tolist(), hit):
                 for key in (kind, "all"):
                     totals[key][0] += 1
                     totals[key][1] += loss
@@ -193,8 +200,7 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
         raise RunPolicyError("the dataset needs train and selection rows")
     vocab = FeatureVocab.build(train)
     train_enc = [encode_row(vocab, row) for row in train]
-    sel_enc = [encode_row(vocab, row) for row in selection]
-    sel_types = [row.type for row in selection]
+    sel_batches = prepare_eval([encode_row(vocab, row) for row in selection], [row.type for row in selection])
 
     torch.set_num_threads(config.threads)
     torch.manual_seed(config.seed)
@@ -214,8 +220,10 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
             optimizer.zero_grad()
             total.backward()
             optimizer.step()
-            running += float(total) * len(order[start:start + config.batch])
-        metrics = evaluate(model, sel_enc, sel_types)
+            running += total.item() * len(order[start:start + config.batch])
+        metrics = evaluate(model, sel_batches)
+        if not math.isfinite(metrics["all"]["nll"]):
+            raise RunPolicyError(f"selection NLL is not finite at epoch {epoch}")
         history.append({"epoch": epoch, "train_loss": running / len(order), "selection_nll": metrics["all"]["nll"],
                         "selection_top1": metrics["all"]["top1"]})
         if metrics["all"]["nll"] < best["nll"]:
@@ -259,7 +267,10 @@ class RunPolicyPlayerModel:
             return []
         with torch.no_grad():
             logits, _ = self.model(to_tensors(collate([encode(self.vocab, record, options, decision_type)])))
-        return [float(value) for value in logits[0, :len(options)].tolist()]
+        scores = [float(value) for value in logits[0, :len(options)].tolist()]
+        if not all(math.isfinite(score) for score in scores):
+            raise RunPolicyError("the scorer produced a non-finite score")
+        return scores
 
 
 def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
@@ -270,16 +281,19 @@ def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
     summary = json.loads((directory / SUMMARY).read_text(encoding="utf-8"))
     if summary.get("schema") != SUMMARY_SCHEMA or summary.get("status") != "complete":
         raise RunPolicyError("summary.json is not a complete run-policy summary")
-    hashes = summary["hashes"]
-    name = summary["chosen"]["checkpoint"]
-    if Path(name).name != name:
+    hashes, chosen = summary.get("hashes"), summary.get("chosen")
+    if not isinstance(hashes, dict) or not isinstance(chosen, dict):
+        raise RunPolicyError("summary.json lacks hashes or chosen")
+    name = chosen.get("checkpoint")
+    if not isinstance(name, str) or not name or Path(name).name != name:
         raise RunPolicyError("chosen checkpoint must be a file name inside the directory")
+    for key in ("dataset_sha256", "config_sha256", "vocab_sha256", "checkpoint_sha256"):
+        if not (isinstance(hashes.get(key), str) and _SHA256.fullmatch(hashes[key])):
+            raise RunPolicyError(f"summary.json {key} must be a 64-hex sha256")
     for label, file, key in (("config", CONFIG, "config_sha256"), ("vocab", VOCAB, "vocab_sha256"),
                              ("checkpoint", name, "checkpoint_sha256")):
         if sha256_file(directory / file) != hashes[key]:
             raise RunPolicyError(f"{label} hash does not match summary.json")
-    if "dataset_sha256" not in hashes:
-        raise RunPolicyError("summary.json records no dataset hash")
     load_run_policy_config(directory / CONFIG)  # the recorded config must still be a CPU config
     torch.set_num_threads(1)
     vocab = FeatureVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))

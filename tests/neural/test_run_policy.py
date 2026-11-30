@@ -6,6 +6,7 @@ numpy and torch are imported lazily so host discovery skips cleanly.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import random
 import tempfile
@@ -106,7 +107,7 @@ class RunPolicyTests(unittest.TestCase):
         options = [Option("card", "never_seen"), Option("brand_new_kind", "x", 3, (1, 2, 3, 4, 5)), Option("skip", "skip")]
         scores = player.scores(state, options, "unheard_of_type")
         self.assertEqual(len(scores), 3)
-        self.assertTrue(all(isinstance(s, float) and abs(s) < 1e6 for s in scores))
+        self.assertTrue(all(isinstance(s, float) and math.isfinite(s) for s in scores))
         self.assertEqual(player.scores(state, [], "card_reward"), [])
 
     def test_overfit_tiny_dataset(self):
@@ -158,6 +159,57 @@ class RunPolicyTests(unittest.TestCase):
                     load_run_policy(output)
                 path.write_bytes(original)
             load_run_policy(output)
+
+    def test_non_finite_score_raises(self):
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyError, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy_features import FeatureVocab
+
+        vocab = FeatureVocab.build([make_row(0)])
+        model = RunPolicy(vocab.sizes, embed=8, hidden=16)
+        with self.torch.no_grad():
+            model.score[-1].bias.fill_(float("nan"))
+        with self.assertRaises(RunPolicyError):
+            RunPolicyPlayerModel(model, vocab).scores(make_row(0).state, make_row(0).options, "card_reward")
+
+    def test_load_refuses_tampered_summary(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = train_fixture(Path(directory))
+            path = output / "summary.json"
+            original = path.read_text()
+
+            def tampered(edit):
+                data = json.loads(original)
+                edit(data)
+                path.write_text(json.dumps(data))
+                with self.assertRaises(RunPolicyError):
+                    load_run_policy(output)
+
+            tampered(lambda d: d["chosen"].pop("checkpoint"))
+            tampered(lambda d: d.pop("chosen"))
+            tampered(lambda d: d["hashes"].update(dataset_sha256=""))
+            tampered(lambda d: d["hashes"].pop("vocab_sha256"))
+            tampered(lambda d: d["hashes"].update(config_sha256="xyz"))
+            tampered(lambda d: d.update(schema="wrong"))
+            path.write_text(original)
+            load_run_policy(output)
+
+    def test_non_finite_selection_nll_names_the_epoch(self):
+        from unittest import mock
+
+        from spire_learn.neural import run_policy
+        from spire_learn.neural.run_policy import RunPolicyError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.toml").write_text(CONFIG)
+            write_dataset(root / "rows.jsonl", [make_row(i) for i in range(8)]
+                          + [make_row(100 + i, "selection") for i in range(4)])
+            nan = {"all": {"nll": float("nan"), "top1": 0.0}}
+            with mock.patch.object(run_policy, "evaluate", return_value=nan), \
+                    self.assertRaisesRegex(RunPolicyError, "epoch 1"):
+                run_policy.train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
 
     def test_refuses_cuda_device(self):
         from spire_learn.neural.run_policy import RunPolicyError, load_run_policy_config

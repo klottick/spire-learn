@@ -195,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--distill-native": "tests.integration.test_distill_label_native",
         "--policy-player": "tests.neural.test_policy_player",
         "--compact-bridge": "tests.neural.test_compact_bridge",
+        "--stage2-native": "tests.integration.test_stage2_native",
         "--full-run-native": "tests.integration.test_full_run_native",
         "--elite-probe": "tests.integration.test_elite_probe_native",
         "--distill-train": "tests.neural.test_distill_train",

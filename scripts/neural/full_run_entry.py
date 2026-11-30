@@ -13,12 +13,12 @@ indices on ordinals past the panel (never a panel run) for harness checks.
 and uses up to
 ``TRAIN_CHUNK_RUNS`` runs per call. Other panels use up to ``CHUNK_RUNS``.
 ``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
-player (stage1 needs a fast combat player and a panel other than ``r1-64``; it adds a ``stage1`` block to each run
-row and ``policy_decisions.jsonl`` to the chunk). New panels set ``victory`` to
+player. Stage 1 requires a fast combat player and a panel other than r1-64.
+Stage 2 uses stage2:<abs dir>,sha=<summary sha>[,sample=on]. New panels set ``victory`` to
 ``heart_victory``; every run row also has ``heart_victory``, ``act3_cleared`` and ``keys``.
 
 Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: combat boundaries
-(events' combats too) go to ``--combat-player``, the rest to ``noncombat-heuristic-v1``.
+(events' combats too) go to ``--combat-player``, the rest to the selected non-combat player.
 
 - ``teacher:<name>`` loads ``<name>`` from ``--teachers`` with ``allow_uncalibrated=True`` (recorded)
   and plays each move through ``search_teacher_entry._decision``, the search being
@@ -46,7 +46,7 @@ Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex 
 
 Outputs: ``runs.jsonl`` (one deterministic row per run), ``fights.jsonl`` (the teacher entry's fight
 rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall time per run, host) and
-``summary.json`` (aggregates and provenance; written last). Stage-1 and train chunks also write
+``summary.json`` (aggregates and provenance; written last). Stage 1, Stage 2 and train chunks also write
 ``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
 """
 
@@ -58,12 +58,14 @@ from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 import contextlib
 from dataclasses import dataclass
+import hashlib
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import platform
 import random
+import re
 import sys
 from typing import Protocol
 from time import perf_counter, process_time
@@ -229,10 +231,14 @@ class NoncombatSpec:
     policy: str | None = None
     arm: str = "full"
     keys: bool = True
+    summary_sha256: str | None = None
+    sample: bool = False
 
     def describe(self) -> dict | str:
         if self.kind == "heuristic":
             return HEURISTIC_ID
+        if self.kind == "stage2":
+            return {"kind": "stage2", "policy": self.policy, "sample": self.sample}
         return {"kind": "stage1", "policy": self.policy, "arm": self.arm, "keys": "on" if self.keys else "off"}
 
 
@@ -240,8 +246,16 @@ def parse_noncombat_player(text: str) -> NoncombatSpec:
     if text == "heuristic":
         return NoncombatSpec()
     kind, sep, rest = text.partition(":")
+    if kind == "stage2" and sep:
+        directory, *options = rest.split(",")
+        if (not Path(directory).is_absolute() or len(options) not in (1, 2)
+                or not re.fullmatch(r"sha=[0-9a-f]{64}", options[0])
+                or (len(options) == 2 and options[1] != "sample=on")):
+            raise argparse.ArgumentTypeError("use stage2:<absolute policy dir>,sha=<summary sha>[,sample=on]")
+        return NoncombatSpec("stage2", directory, summary_sha256=options[0][4:], sample=len(options) == 2)
     if kind != "stage1" or not sep:
-        raise argparse.ArgumentTypeError("must be heuristic or stage1:<absolute policy dir>[,arm=..][,keys=..]")
+        raise argparse.ArgumentTypeError(
+            "must be heuristic, stage1:<absolute policy dir> or stage2:<absolute policy dir>,sha=<summary sha>")
     directory, *options = rest.split(",")
     if not directory or not Path(directory).is_absolute():
         raise argparse.ArgumentTypeError("stage1:<dir> needs an absolute policy directory")
@@ -270,14 +284,21 @@ def victory_terminals(panel: str) -> list[str]:
     return list(VICTORY_TERMINALS) if panel == LEGACY_PANEL else ["heart_victory"]
 
 
-def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordinal: int = 0):
-    """The player the run's non-combat boundaries go to: the heuristic, or a fresh stage-1 player for this run.
-
-    The stage-1 elite probe plays its fights with ``combat_player``, the run's own (deterministic) combat player.
+def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordinal: int = 0,
+                     research_seed: int = 0, run_index: int = 0):
+    """Build the non-combat player. The stage-1 elite probe plays its fights with ``combat_player``, the run's own (deterministic) combat player.
     """
     spec = context.noncombat
     if spec.kind == "heuristic":
         return heuristic
+    if spec.kind == "stage2":
+        from spire_learn.neural.run_record import RunObservationReader
+        from spire_learn.neural.stage2_player import Stage2Player
+
+        player = Stage2Player(Path(spec.policy), expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
+                              research_seed=research_seed, round=context.round_index or 0, run_index=run_index)
+        player.reader = RunObservationReader(env.observation_spec())
+        return player
     if combat_player is None:
         raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     from spire_learn.neural.elite_probe import EliteProbe
@@ -524,10 +545,12 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     wall_start, cpu_start = perf_counter(), process_time()
     bridge, view, heuristic, player, turn_column = _resources(context, env)
     noncombat = noncombat_player(context, heuristic, env=env, combat_player=player,
-                                 ordinal=job.index if job.ordinal is None else job.ordinal)
+                                 ordinal=job.index if job.ordinal is None else job.ordinal,
+                                 research_seed=job.research_seed, run_index=job.index)
     stage1 = noncombat if context.noncombat.kind == "stage1" else None
+    stage2 = noncombat if context.noncombat.kind == "stage2" else None
     heuristic_reader = None
-    if context.panel == STAGE2_TRAIN_PANEL and stage1 is None:
+    if context.panel == STAGE2_TRAIN_PANEL and context.noncombat.kind == "heuristic":
         from spire_learn.neural.run_record import RunObservationReader
 
         heuristic_reader = RunObservationReader(env.observation_spec())
@@ -642,8 +665,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             row = None
             if heuristic_reader is None:
                 action = noncombat_move(heuristic, observation, legal, flags, rules, fallbacks, noncombat)
-                if stage1 is not None:
-                    row = stage1.last
+                if stage1 is not None or stage2 is not None:
+                    row = noncombat.last
             else:
                 choice = heuristic.choose(observation, legal, flags)
                 _count_noncombat_choice(heuristic, observation, flags, rules, fallbacks, choice)
@@ -656,10 +679,10 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                            "scores": None, "chosen": actions.index(action), "rule": choice.rule,
                            "record": heuristic_reader.record(observation).to_json()}
             if row is not None:
-                policy_rows.append({"run": job.run_id, "decision": decisions, **row,
+                policy_rows.append({"run": job.run_id, "decision": decisions,
                                     "return_before": episode_return, "partition": panel_partition(context.panel),
                                     "round": context.round_index, "policy_summary_sha256": context.policy_summary_sha256,
-                                    "logp": None, "sampled": False})
+                                    "logp": None, "sampled": False, **row})
         observation, reward, terminated, truncated, info = env.step(action)
         episode_return += float(reward)
         events = info.get("reward_events")
@@ -717,7 +740,12 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     if stage1 is not None:
         run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
         run["stage1"]["policy_summary_sha256"] = context.policy_summary_sha256
-    if stage1 is not None or heuristic_reader is not None:
+        run["clone_unrouted"] = getattr(stage1, "clone_unrouted", 0)
+    if stage2 is not None:
+        run["mechanical"] = sum(count for rule, count in rules.items() if rule.startswith("mechanical:"))
+        run["rule_played"] = sum(count for rule, count in rules.items()
+                                 if not rule.startswith(("policy:", "mechanical:")))
+    if stage1 is not None or stage2 is not None or heuristic_reader is not None:
         result["policy_decisions"] = policy_rows
     return result
 
@@ -831,6 +859,17 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
     }
 
 
+def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_seed: int) -> dict:
+    from spire_learn.neural.run_record import MECHANICAL
+    from spire_learn.neural.stage2_player import stage2_summary
+
+    summary = stage2_summary(Path(spec.policy), spec.summary_sha256)
+    mechanical = json.dumps(sorted(MECHANICAL), separators=(",", ":")).encode()
+    return {"policy_summary_sha256": spec.summary_sha256, "architecture": summary["architecture"],
+            "round": round_index or 0, "sample": spec.sample, "research_seed": research_seed,
+            "mechanical_set_sha256": hashlib.sha256(mechanical).hexdigest()}
+
+
 def _validate_panel_request(panel, character, round_index, smoke, runs, seed):
     first, count = runs
     limit = TRAIN_CHUNK_RUNS if panel == STAGE2_TRAIN_PANEL else CHUNK_RUNS
@@ -883,13 +922,16 @@ def run_chunk(args, output: Path) -> dict:
                    ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index))
             for index in range(first, first + count)]
     stage1_provenance = _stage1_provenance(noncombat, panel) if noncombat.kind == "stage1" else None
+    stage2_provenance = _stage2_provenance(noncombat, round_index, args.seed) if noncombat.kind == "stage2" else None
+    policy_provenance = stage1_provenance or stage2_provenance
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
                                                                   student["checkpoint"] if student else str(value)),
                           mapping=mapping if kind == "checkpoint" else None,
                           priority_path=str(args.priority), gym_revision=live_revision,
                           student_template=str(STUDENT_TEMPLATE) if student else None,
-                          character=character, noncombat=noncombat, panel=panel, round_index=round_index,
-                          policy_summary_sha256=stage1_provenance["policy_summary_sha256"] if stage1_provenance else None)
+                          character=character, noncombat=noncombat, panel=panel,
+                          round_index=stage2_provenance["round"] if stage2_provenance else round_index,
+                          policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None)
     panel_provenance = None
     if not args.smoke:
         settings = panel_settings(panel, character, round_index=round_index)
@@ -911,6 +953,7 @@ def run_chunk(args, output: Path) -> dict:
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
         **({"stage1": stage1_provenance} if stage1_provenance else {}),
+        **({"stage2": stage2_provenance} if stage2_provenance else {}),
         "priority": {"id": priority.id, "path": str(args.priority.relative_to(_ROOT)) if args.priority.is_relative_to(_ROOT)
                      else str(args.priority), "sha256": priority.sha256},
         "panel": panel_provenance,
@@ -934,7 +977,7 @@ def run_chunk(args, output: Path) -> dict:
         run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
         fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
         policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
-                         if noncombat.kind == "stage1" or panel == STAGE2_TRAIN_PANEL else None)
+                         if noncombat.kind in ("stage1", "stage2") or panel == STAGE2_TRAIN_PANEL else None)
         for result in _results([(job, context) for job in jobs], args.parallel):
             runs.append(result["run"])
             timings.append(result["timing"])
@@ -966,7 +1009,8 @@ def main(argv=None):
                         help="r1-64 (legacy, default), selection-256, final-512, smoke or stage2-train")
     parser.add_argument("--round", type=int, help="training round (0..63, required for stage2-train)")
     parser.add_argument("--noncombat-player", type=parse_noncombat_player, default=NoncombatSpec(),
-                        help="heuristic (default) or stage1:<absolute policy dir>[,arm=full|card-only][,keys=on|off]")
+                        help="heuristic (default), stage1:<abs dir>[,arm=..][,keys=..], "
+                             "or stage2:<abs dir>,sha=<summary sha>[,sample=on]")
     parser.add_argument("--seed", type=int, required=True, help="research seed base")
     parser.add_argument("--priority", type=Path, default=PRIORITY_PATH)
     parser.add_argument("--output", type=Path, required=True, help=f"a fresh directory under {OUTPUT_ROOT}/")

@@ -36,7 +36,8 @@ GYM_1_2_0 = "4d198064b3b568b6f0d08d6e3937d236fbc48e9b"
 GYM_1_2_4 = "673eb8f220023b0c95401bbf96bec814a359457b"
 GYM_1_2_5 = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"  # a drop-in in the gym-1.2.4 rules epoch
 GYM_1_2_6 = "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1"  # a drop-in in the gym-1.2.4 rules epoch
-EPOCH_1_2_4 = (GYM_1_2_4, GYM_1_2_5, GYM_1_2_6)
+GYM_1_2_7 = "07445ce7173f1367cf0d292540870e2f0ff33c67"  # a drop-in in the gym-1.2.4 rules epoch
+EPOCH_1_2_4 = (GYM_1_2_4, GYM_1_2_5, GYM_1_2_6, GYM_1_2_7)
 DENSE = "5d8147e13ded030c7faa501a8202eb2588915c2e1330b30cac5b06afc9f9916e"
 COMPACT = "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"
 COMPACT_PLAY = "fbfade07003bd64ad6071243ec3a52e23413c88c5758ca702a515945935439ae"
@@ -483,8 +484,9 @@ def _cases_manifest(directory: Path, entries: list[dict]) -> Path:
 
 TABLE_1_2_0 = ARTIFACTS / "run-states/run-states-gym-1.2.0.json"
 TABLE_1_2_4 = ARTIFACTS / "run-states/run-states-gym-1.2.4.json"
-# The live runtime's revision -> its table; the v1.2.5 and v1.2.6 drop-ins play the gym-1.2.4 table.
-TABLES = {GYM_1_2_0: TABLE_1_2_0, GYM_1_2_4: TABLE_1_2_4, GYM_1_2_5: TABLE_1_2_4, GYM_1_2_6: TABLE_1_2_4}
+# The live runtime's revision -> its table; the v1.2.5, v1.2.6 and v1.2.7 drop-ins play the gym-1.2.4 table.
+TABLES = {GYM_1_2_0: TABLE_1_2_0, GYM_1_2_4: TABLE_1_2_4, GYM_1_2_5: TABLE_1_2_4, GYM_1_2_6: TABLE_1_2_4,
+          GYM_1_2_7: TABLE_1_2_4}
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 
 
@@ -549,7 +551,7 @@ class GatedCompactTests(unittest.TestCase):
         from spire_lab import _native
         self.revision = _native.build_info().get("revision")
         if self.revision not in (GYM_1_2_0, *EPOCH_1_2_4):
-            self.skipTest("the compact view needs the Gym v1.2.0, v1.2.4, v1.2.5 or v1.2.6 runtime")
+            self.skipTest("the compact view needs the Gym v1.2.0, v1.2.4, v1.2.5, v1.2.6 or v1.2.7 runtime")
         self._tmp = tempfile.TemporaryDirectory(dir=WORK)
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)

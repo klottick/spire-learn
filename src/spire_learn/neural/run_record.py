@@ -14,14 +14,26 @@ it in place of ``skip``) is ``Option("skip", "skip")``, the pass the log path em
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-OPTION_KINDS = (
+from spire_learn.neural.map_features import subtree_summary
+from spire_learn.neural.noncombat_heuristic import POTION_VERBS
+
+V3_OPTION_KINDS = (
     "card", "skip", "singing_bowl", "relic", "potion", "rest_action", "event_option", "neow", "shop_card",
     "shop_relic", "shop_potion", "purge", "leave", "key", "map_node", "deck_card",
 )
-STRONG_TYPES = ("card_reward", "boss_relic", "campfire", "smith_target", "event", "sapphire")
+V3_TYPES = ("card_reward", "boss_relic", "campfire", "smith_target", "event", "sapphire")
+# Stage 1 callers still use the v3 type set for routing and dataset selection.
+STRONG_TYPES = V3_TYPES
+OPTION_KINDS = V3_OPTION_KINDS + ("confirm", "cancel")
+STAGE2_TYPES = ("map", "shop", "neow", "deck_select", "potion_reward", "emerald_reward")
+CLONE_TYPES = STAGE2_TYPES + ("event", "campfire", "sapphire")
+MECHANICAL = frozenset({
+    "single", "gold", "open_card_reward", "card_before_relic", "relic", "open_chest", "proceed",
+    "act4_continue", "confirm_boss_relic_skip",
+})
 # The log path's act boss when neither the log nor a boss source names it (never produced by live play).
 BOSS_UNKNOWN = "boss_unknown"
 # The live act boss while the Gym publishes no map (the Neow screen, act transitions): map_boss is not known.
@@ -46,10 +58,48 @@ BOSS_RELIC_CHOICES = frozenset({"relic", "skip"})
 CAMPFIRE_CHOICES = REST_ACTIONS | {"recall"}
 KEY_CHOICES = {"recall": "ruby", "sapphire": "sapphire", "emerald": "emerald"}
 SELECTION_VERBS = ("select", "confirm", "cancel")
+REWARD_ROOMS = frozenset({"rewards", "treasure", "boss_treasure", "boss_relic_child"})
+REWARD_CHOICES = frozenset({"gold", "card_reward", "relic", "sapphire", "emerald", "open_chest",
+                            "potion", "proceed", "leave"})
+SHOP_KINDS = {"card": "shop_card", "relic": "shop_relic", "potion": "shop_potion",
+              "purge": "purge", "leave": "leave"}
+SELECTION_FAMILIES = {
+    **dict.fromkeys(("ancient_elegance", "campfire_toke", "empty_cage", "event_remove", "neow_remove",
+                     "shop_purge", "shrine_remove"), "remove"),
+    **dict.fromkeys(("event_upgrade", "neow_upgrade", "shrine_upgrade", "smith"), "upgrade"),
+    **dict.fromkeys(("event_transform", "neow_transform"), "transform"),
+    "event_duplicate": "duplicate",
+}
+OPERATIONS = ("remove", "upgrade", "transform", "duplicate", "other")
+NEOW_BONUSES = {
+    "three_cards": "THREE_CARDS", "random_rare": "ONE_RANDOM_RARE_CARD", "remove_one": "REMOVE_CARD",
+    "upgrade_one": "UPGRADE_CARD", "transform_one": "TRANSFORM_CARD",
+    "three_uncommon_colorless": "RANDOM_COLORLESS", "three_potions": "THREE_SMALL_POTIONS",
+    "common_relic": "RANDOM_COMMON_RELIC", "max_hp": "TEN_PERCENT_HP_BONUS", "lament": "THREE_ENEMY_KILL",
+    "gold": "HUNDRED_GOLD", "rare_colorless": "RANDOM_COLORLESS_2", "rare_relic": "ONE_RARE_RELIC",
+    "three_rare_cards": "THREE_RARE_CARDS", "transform_two": "TRANSFORM_TWO_CARDS", "remove_two": "REMOVE_TWO",
+    "gold250": "TWO_FIFTY_GOLD", "max_hp_twice": "TWENTY_PERCENT_HP_BONUS", "boss_swap": "BOSS_RELIC",
+}
+NEOW_COSTS = {"none": "NONE", "max_hp_loss": "TEN_PERCENT_HP_LOSS", "no_gold": "NO_GOLD",
+              "random_curse": "CURSE", "current_hp_loss": "PERCENT_DAMAGE"}
 
 
 class RunRecordError(ValueError):
     """The observation lacks a field the record requires."""
+
+
+class Stage2Error(RunRecordError):
+    """A noncombat boundary cannot be represented by the Stage 2 reader."""
+
+
+@dataclass(frozen=True)
+class Mechanical:
+    name: str
+    action: int | None = field(default=None, compare=False)
+
+    def __post_init__(self):
+        if self.name not in MECHANICAL:
+            raise Stage2Error(f"unknown mechanical action {self.name!r}")
 
 
 @dataclass(frozen=True)
@@ -58,14 +108,20 @@ class Option:
     ident: str
     upgrades: int = 0
     extra: tuple[int, ...] = ()
+    extra2: tuple[float, ...] = ()
+    action: int | None = None  # Decision-local index used only for live dispatch.
 
     def to_json(self) -> dict:
-        return {"kind": self.kind, "ident": self.ident, "upgrades": self.upgrades, "extra": list(self.extra)}
+        data = {"kind": self.kind, "ident": self.ident, "upgrades": self.upgrades, "extra": list(self.extra)}
+        if self.extra2:
+            data["extra2"] = list(self.extra2)
+        return data
 
     @classmethod
     def from_json(cls, data: Mapping) -> "Option":
         return cls(kind=data["kind"], ident=data["ident"], upgrades=int(data.get("upgrades", 0)),
-                   extra=tuple(int(value) for value in data.get("extra", ())))
+                   extra=tuple(int(value) for value in data.get("extra", ())),
+                   extra2=tuple(float(value) for value in data.get("extra2", ())))
 
 
 @dataclass(frozen=True)
@@ -107,6 +163,13 @@ class RunStateRecord:
             relic_counters=tuple((str(relic), int(value)) for relic, value in data.get("relic_counters", ())),
             boss=str(data.get("boss", BOSS_UNKNOWN)),
         )
+
+
+@dataclass(frozen=True)
+class Decision:
+    type: str
+    record: RunStateRecord
+    options: tuple[Option, ...]
 
 
 class RunObservationReader:
@@ -273,7 +336,7 @@ class RunObservationReader:
                   for item in actions if item["choice"] == "event_option"]
         return bool(stages) and all(stage == 0 for stage in stages)
 
-    def _smith_candidate(self, observation, item: dict) -> bool:
+    def _deck_candidate(self, observation, item: dict) -> bool:
         """A legal ``select`` of an eligible, not yet selected permanent-card row."""
         row = item["row"]
         if item["verb"] != "select" or item["group"] != "selection" or row < 0:
@@ -287,13 +350,236 @@ class RunObservationReader:
         card_row = self._cell(observation, "selection", row, "source_row")
         return card_row is not None and card_row >= 0
 
+    def decision(self, observation, legal: Sequence[int]) -> Decision | Mechanical:
+        """Classify a live noncombat boundary using the Gym's legal action indices."""
+        indices = sorted(int(index) for index in legal)
+        if len(indices) != len(set(indices)):
+            raise Stage2Error("duplicate legal action index")
+        actions = self._actions(observation, indices)
+        ordinary = [item for item in actions if item["verb"] not in POTION_VERBS]
+        room = self._room(observation)
+        try:
+            return self._decision(observation, room, ordinary, actions)
+        except Stage2Error:
+            raise
+        except RunRecordError as error:
+            raise Stage2Error(str(error)) from error
+
+    def _decision(self, observation, room, ordinary, actions) -> Decision | Mechanical:
+        if any(item["verb"] in SELECTION_VERBS for item in ordinary):
+            return self._deck_selection(observation, room, ordinary)
+
+        choices = {}
+        for item in ordinary:
+            if item["choice"] is not None:
+                choices.setdefault(item["choice"], item)
+        if room in REWARD_ROOMS and ordinary and all(item["choice"] in REWARD_CHOICES for item in ordinary):
+            return self._reward_decision(observation, ordinary, actions, choices)
+        if room == "proceed_without_relic" and "confirm_skip" in choices:
+            return Mechanical("confirm_boss_relic_skip", choices["confirm_skip"]["index"])
+        if room == "act3_ending" and "act3_continue" in choices:
+            item = choices["act3_continue"]
+            stage = self._cell(observation, "offers", item["row"], "amount")
+            if stage == 4 and all(self._scalar(observation, "context", key) for key in ("ruby", "sapphire", "emerald")):
+                return Mechanical("act4_continue", item["index"])
+
+        if room == "map" and any(item["verb"] == "move" for item in ordinary):
+            return self._map_decision(observation, ordinary)
+        if room == "shop" and choices.keys() & SHOP_KINDS.keys():
+            return self._typed(observation, "shop", ordinary, self._shop_option)
+        if room == "neow" and choices.keys() & {"neow_blessing", "neow_max_hp", "neow_lament"}:
+            return self._typed(observation, "neow", ordinary, self._neow_option)
+        if room == "event" and choices:
+            event = self._known_name("event", self._scalar(observation, "context", "event_kind"), "event room")
+            return self._typed(observation, "event", ordinary,
+                               lambda obs, item: self._stage2_event_option(obs, item, event))
+        if room == "campfire" and choices.keys() & CAMPFIRE_CHOICES:
+            return self._stage2_existing(observation, "campfire", ordinary, CAMPFIRE_CHOICES)
+        if room == "boss_relic_choice" and choices.keys() & BOSS_RELIC_CHOICES:
+            return self._stage2_existing(observation, "boss_relic", ordinary, BOSS_RELIC_CHOICES)
+        if room == "card_reward" and choices.keys() & (CARD_REWARD_CHOICES | {"leave"}):
+            return self._stage2_existing(observation, "card_reward", ordinary, CARD_REWARD_CHOICES | {"leave"})
+        if len(ordinary) == 1:
+            return Mechanical("single", ordinary[0]["index"])
+        raise Stage2Error(f"unclassified {room!r} boundary with legal actions {actions!r}")
+
+    def _typed(self, observation, kind, actions, option_for) -> Decision:
+        options = []
+        for item in actions:
+            option = option_for(observation, item)
+            if option is None:
+                raise Stage2Error(f"unclassified {kind} action {item!r}")
+            options.append(replace(option, action=item["index"]))
+        return Decision(kind, self.record(observation), tuple(options))
+
+    def _stage2_existing(self, observation, decision, actions, allowed) -> Decision:
+        return self._typed(observation, decision, actions,
+                           lambda obs, item: self._option(obs, item, decision, None)
+                           if item["choice"] in allowed else None)
+
+    def _reward_decision(self, observation, ordinary, actions, choices) -> Decision | Mechanical:
+        if "gold" in choices:
+            return Mechanical("gold", choices["gold"]["index"])
+        if "card_reward" in choices:
+            name = ("card_before_relic" if choices.keys() & {"relic", "sapphire", "emerald"}
+                    else "open_card_reward")
+            return Mechanical(name, choices["card_reward"]["index"])
+
+        # Neow's potion child publishes Leave as the action that closes its reward screen.
+        exit_action = choices.get("proceed") or choices.get("leave")
+        if "sapphire" in choices:
+            options = [item for item in ordinary if item["choice"] in {"relic", "sapphire"} or item is exit_action]
+            return self._typed(observation, "sapphire", options,
+                               lambda obs, item: Option("skip", "skip") if item is exit_action
+                               else self._option(obs, item, "sapphire", None))
+        if "relic" in choices:
+            return Mechanical("relic", choices["relic"]["index"])
+        if "emerald" in choices:
+            if exit_action is None:
+                raise Stage2Error("emerald reward has no legal exit")
+            options = [item for item in ordinary if item["choice"] == "emerald" or item is exit_action]
+            return self._typed(observation, "emerald_reward", options,
+                               lambda obs, item: Option("skip", "skip") if item is exit_action
+                               else Option("key", "emerald"))
+        if "open_chest" in choices:
+            return Mechanical("open_chest", choices["open_chest"]["index"])
+
+        free_slots = sum(bool(known[0]) and not occupied
+                         for known, occupied in zip(observation["potions_known"], observation["potions_occupied"]))
+        potions = [item for item in ordinary if item["choice"] == "potion"]
+        discards = []
+        if not free_slots and not potions:
+            discards = [item for item in actions if item["verb"] == "discard_potion" and item["group"] == "potions"]
+            if discards and not self._pending_potion(observation):
+                discards = []
+        if potions or discards:
+            if exit_action is None:
+                raise Stage2Error("potion reward has no legal exit")
+            reward_actions = sorted([*potions, *discards, exit_action], key=lambda item: item["index"])
+            return self._typed(observation, "potion_reward", reward_actions,
+                               lambda obs, item: self._potion_reward_option(obs, item, exit_action, free_slots))
+        if exit_action is not None:
+            return Mechanical("proceed", exit_action["index"])
+        raise Stage2Error(f"unclassified rewards boundary with legal actions {actions!r}")
+
+    def _pending_potion(self, observation) -> bool:
+        for row, occupied in enumerate(observation["offers_occupied"]):
+            if not occupied:
+                continue
+            choice = self._name("choice", self._cell(observation, "offers", row, "choice_kind"))
+            status = self._name("choice_status", self._cell(observation, "offers", row, "status"))
+            if choice == "potion" and status == "disabled":
+                return True
+        return False
+
+    def _potion_reward_option(self, observation, item, exit_action, free_slots) -> Option:
+        extra = (free_slots / 5,)
+        if item is exit_action:
+            return Option("skip", "skip", extra2=extra)
+        if item["verb"] == "discard_potion":
+            potion = self._known_name("potion", self._cell(observation, "potions", item["row"], "potion_kind"),
+                                      "discarded potion")
+            return Option("potion", f"discard:{potion}", extra2=extra)
+        return replace(self._offer_option(observation, item["row"], "potion", "potion"), extra2=extra)
+
+    def _map_decision(self, observation, actions) -> Decision:
+        nodes = self.map_nodes(observation)
+        by_row = {node["row"]: node for node in nodes}
+        edges = self.map_edges(observation)
+
+        def option_for(_observation, item):
+            if item["verb"] != "move" or item["group"] != "map_nodes":
+                return None
+            row = item["row"]
+            node = by_row.get(row)
+            if node is None or node["kind"] in (None, "padding") or node["x"] is None:
+                raise Stage2Error(f"map action has no published target node at row {row}")
+            return Option("map_node", node["kind"], extra2=(node["x"] / 6, *subtree_summary(nodes, edges, row)))
+
+        return self._typed(observation, "map", actions, option_for)
+
+    def _offer_option(self, observation, row, family, kind) -> Option:
+        name = self._known_name(family, self._cell(observation, "offers", row, f"{family}_kind"), f"offer row {row}")
+        upgrades = (self._cell(observation, "offers", row, "upgrades") or 0) if family == "card" else 0
+        return Option(kind, name, upgrades)
+
+    def _shop_option(self, observation, item) -> Option | None:
+        choice = item["choice"]
+        if choice not in SHOP_KINDS:
+            return None
+        if choice == "leave":
+            return Option("leave", "leave")
+        row = item["row"]
+        price = self._cell(observation, "offers", row, "price")
+        if price is None:
+            raise Stage2Error(f"shop offer row {row} has no price")
+        gold = self._required(observation, "player", "gold")
+        extra = (price / 300, price / gold if gold else 0.0)
+        option = Option("purge", "purge") if choice == "purge" else self._offer_option(
+            observation, row, choice, SHOP_KINDS[choice])
+        return replace(option, extra2=extra)
+
+    def _neow_option(self, observation, item) -> Option | None:
+        choice, row = item["choice"], item["row"]
+        if choice == "neow_blessing":
+            reward = self._name("neow_reward", self._cell(observation, "offers", row, "neow_reward"))
+            drawback = self._name("neow_drawback", self._cell(observation, "offers", row, "neow_drawback"))
+        elif choice in {"neow_lament", "neow_max_hp"}:
+            reward, drawback = choice.removeprefix("neow_"), "none"
+        else:
+            return None
+        if reward not in NEOW_BONUSES or drawback not in NEOW_COSTS:
+            raise Stage2Error(f"unknown Neow blessing reward={reward!r} drawback={drawback!r}")
+        return Option("neow", f"{NEOW_BONUSES[reward]}:{NEOW_COSTS[drawback]}")
+
+    def _deck_selection(self, observation, room, actions) -> Decision:
+        operation = self._known_name("selection_operation",
+                                     self._scalar(observation, "selection_counts", "operation"), "deck selection")
+        smith = room == "campfire" and operation == "smith"
+        extra = ()
+        if not smith:
+            family = SELECTION_FAMILIES.get(operation, "other")
+            required = self._required(observation, "selection_counts", "required")
+            selected = self._required(observation, "selection_counts", "selected_count")
+            extra = (*(float(family == name) for name in OPERATIONS), max(0, required - selected) / 3)
+
+        def option_for(obs, item):
+            verb = item["verb"]
+            if verb in {"confirm", "cancel"}:
+                return Option(verb, verb, extra2=extra)
+            if not self._deck_candidate(obs, item):
+                return None
+            card_row = self._cell(obs, "selection", item["row"], "source_row")
+            card = self._known_name("card", self._cell(obs, "permanent_cards", card_row, "card_kind"), "deck target")
+            upgrades = self._cell(obs, "permanent_cards", card_row, "upgrades") or 0
+            return Option("deck_card", card, upgrades, extra2=extra)
+
+        return self._typed(observation, "smith_target" if smith else "deck_select", actions, option_for)
+
+    def _stage2_event_option(self, observation, item, event) -> Option | None:
+        choice, row = item["choice"], item["row"]
+        if choice is None:
+            return None
+        stage = self._cell(observation, "offers", row, "event_stage")
+        index = self._cell(observation, "offers", row, "event_option")
+        if choice == "event_option":
+            if stage is None or index is None:
+                raise Stage2Error(f"{event} event_option row {row} has no published stage or option")
+            return Option("event_option", event if stage == 0 else f"{event}:{index}",
+                          extra=(stage, index), extra2=(stage / 4,))
+        # The Joust handler uses named screens rather than event_stage cells.
+        stage = stage if stage is not None else {"joust_continue": 1, "joust_result": 2}.get(choice, 0)
+        legacy = self._option(observation, item, "event", event)
+        return Option("event_option", f"{event}:{choice}",
+                      extra=legacy.extra if legacy is not None else (), extra2=(stage / 4,))
+
     def decision_type(self, observation, legal: Sequence[int]) -> str | None:
         actions = self._actions(observation, sorted(int(index) for index in legal))
         if any(item["verb"] in SELECTION_VERBS for item in actions):
             operation = self._name("selection_operation", self._scalar(observation, "selection_counts", "operation"))
             if operation != "smith":
                 return None
-            return "smith_target" if any(self._smith_candidate(observation, item) for item in actions) else None
+            return "smith_target" if any(self._deck_candidate(observation, item) for item in actions) else None
         room = self._room(observation)
         choices = {item["choice"] for item in actions}
         if room == "map":
@@ -335,7 +621,7 @@ class RunObservationReader:
             cell = lambda name: self._cell(observation, "map_nodes", row, name)  # noqa: E731
             return Option("map_node", self._name("map_kind", cell("kind")), extra=(cell("x"), cell("y"), cell("burning")))
         if decision == "smith_target":
-            if not self._smith_candidate(observation, item):
+            if not self._deck_candidate(observation, item):
                 return None
             card_row = self._cell(observation, "selection", row, "source_row")
             card = self._known_name("card", self._cell(observation, "permanent_cards", card_row, "card_kind"),
@@ -378,6 +664,7 @@ class RunObservationReader:
 
 
 __all__ = [
-    "ACCEPTED_HANDLER_EVENTS", "ITEM_ROW_CHOICES", "ITEM_ROW_EVENTS", "MAP_COLUMNS", "OPTION_KINDS", "Option", "RunObservationReader", "RunRecordError",
-    "RunStateRecord", "STRONG_TYPES",
+    "ACCEPTED_HANDLER_EVENTS", "CLONE_TYPES", "Decision", "ITEM_ROW_CHOICES", "ITEM_ROW_EVENTS", "MAP_COLUMNS",
+    "MECHANICAL", "Mechanical", "OPTION_KINDS", "Option", "RunObservationReader", "RunRecordError", "RunStateRecord",
+    "STAGE2_TYPES", "STRONG_TYPES", "Stage2Error", "V3_OPTION_KINDS", "V3_TYPES",
 ]

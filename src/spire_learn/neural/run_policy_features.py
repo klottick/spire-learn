@@ -17,7 +17,7 @@ from typing import Any
 
 from spire_learn.neural.expert_decisions import DecisionRow
 from spire_learn.neural.run_record import (
-    BOSS_HIDDEN, BOSS_UNKNOWN, OPTION_KINDS, STRONG_TYPES, Option, RunStateRecord,
+    BOSS_HIDDEN, BOSS_UNKNOWN, OPTION_KINDS, STAGE2_TYPES, V3_OPTION_KINDS, V3_TYPES, Option, RunStateRecord,
 )
 
 UNKNOWN_ID = 0
@@ -26,7 +26,10 @@ FIRST_ID = 2
 FLOOR_SCALE = 57
 ACTS = 4
 EXTRA_WIDTH = 3          # the log's widest extra tuple has 2 entries
-EXTRA_FEATURES = 2 * EXTRA_WIDTH
+V3_EXTRA_FEATURES = 6
+STAGE2_EXTRA_WIDTH = 16
+EXTRA_FEATURES = V3_EXTRA_FEATURES + STAGE2_EXTRA_WIDTH
+STRONG_TYPES = V3_TYPES + STAGE2_TYPES
 UPGRADE_BUCKETS = 6
 DECK_SCALE = 40
 RELIC_SCALE = 30
@@ -40,13 +43,17 @@ SCALAR_WIDTH = ACTS + 4 + 3 + 2 * len(SHARED_COUNTERS) + 3  # act, resources, ke
 
 
 class FeatureVocab:
+    kinds = OPTION_KINDS
+    types = STRONG_TYPES
+    extra_features = EXTRA_FEATURES
+
     def __init__(self, names: Sequence[str], bosses: Sequence[str] = (BOSS_UNKNOWN,)):
         self.names = tuple(names)
         self.bosses = tuple(bosses)
         self._boss_ids = {boss: FIRST_ID + index for index, boss in enumerate(self.bosses)}
         self._name_ids = {name: FIRST_ID + index for index, name in enumerate(self.names)}
-        self._kind_ids = {kind: FIRST_ID + index for index, kind in enumerate(OPTION_KINDS)}
-        self._type_ids = {kind: FIRST_ID + index for index, kind in enumerate(STRONG_TYPES)}
+        self._kind_ids = {kind: FIRST_ID + index for index, kind in enumerate(self.kinds)}
+        self._type_ids = {kind: FIRST_ID + index for index, kind in enumerate(self.types)}
 
     @classmethod
     def build(cls, rows: Iterable[DecisionRow]) -> "FeatureVocab":
@@ -81,15 +88,23 @@ class FeatureVocab:
         return self._type_ids.get(decision_type, UNKNOWN_ID)
 
     def to_json(self) -> dict:
-        return {"schema": VOCAB_SCHEMA, "names": list(self.names), "kinds": list(OPTION_KINDS),
-                "types": list(STRONG_TYPES), "bosses": list(self.bosses)}
+        return {"schema": VOCAB_SCHEMA, "names": list(self.names), "kinds": list(self.kinds),
+                "types": list(self.types), "bosses": list(self.bosses)}
 
     @classmethod
     def from_json(cls, data: dict) -> "FeatureVocab":
-        if (data.get("schema") != VOCAB_SCHEMA or tuple(data.get("kinds", ())) != OPTION_KINDS
-                or tuple(data.get("types", ())) != STRONG_TYPES):
+        if (data.get("schema") != VOCAB_SCHEMA or tuple(data.get("kinds", ())) != cls.kinds
+                or tuple(data.get("types", ())) != cls.types):
             raise ValueError("vocabulary does not match this code's schema, kinds or types")
         return cls(data["names"], data["bosses"])
+
+
+class V3FeatureVocab(FeatureVocab):
+    """Vocabulary and feature shape for the existing Stage 1 model."""
+
+    kinds = V3_OPTION_KINDS
+    types = V3_TYPES
+    extra_features = V3_EXTRA_FEATURES
 
 
 def _scalars(state: RunStateRecord) -> list[float]:
@@ -110,6 +125,12 @@ def _extra(option: Option) -> list[float]:
             *([1.0] * len(values)), *([0.0] * (EXTRA_WIDTH - len(values)))]
 
 
+def _option_extra(option: Option, width: int) -> list[float]:
+    stage2_width = width - V3_EXTRA_FEATURES
+    stage2 = list(option.extra2[:stage2_width])
+    return [*_extra(option), *stage2, *([0.0] * (stage2_width - len(stage2)))]
+
+
 def encode(vocab: FeatureVocab, state: RunStateRecord, options: Sequence[Option], decision_type: str) -> dict:
     """One decision as lists of ints and floats; unknown names, kinds and types map to ``UNKNOWN_ID``."""
     return {
@@ -123,7 +144,7 @@ def encode(vocab: FeatureVocab, state: RunStateRecord, options: Sequence[Option]
         "option_kinds": [vocab.kind_id(option.kind) for option in options],
         "option_ids": [vocab.name_id(option.ident) for option in options],
         "option_up": [min(max(option.upgrades, 0), UPGRADE_BUCKETS - 1) for option in options],
-        "option_extra": [_extra(option) for option in options],
+        "option_extra": [_option_extra(option, vocab.extra_features) for option in options],
     }
 
 
@@ -142,7 +163,7 @@ def _masks(sequences: list[list], width: int) -> list[list[float]]:
     return [[1.0] * len(sequence) + [0.0] * (width - len(sequence)) for sequence in sequences]
 
 
-def collate(encodings: Sequence[dict]) -> dict:
+def collate(encodings: Sequence[dict], *, extra_features: int = EXTRA_FEATURES) -> dict:
     """Pad to the batch maximum (at least one slot); padded options are masked with 0.0."""
     if not encodings:
         raise ValueError("cannot collate an empty batch")
@@ -158,7 +179,7 @@ def collate(encodings: Sequence[dict]) -> dict:
     options = max(1, *(len(e["option_ids"]) for e in encodings))
     for name, fill in (("option_kinds", PAD_ID), ("option_ids", PAD_ID), ("option_up", 0)):
         batch[name] = _pad([list(e[name]) for e in encodings], options, fill)
-    batch["option_extra"] = _pad([list(e["option_extra"]) for e in encodings], options, [0.0] * EXTRA_FEATURES)
+    batch["option_extra"] = _pad([list(e["option_extra"]) for e in encodings], options, [0.0] * extra_features)
     batch["option_mask"] = _masks([list(e["option_ids"]) for e in encodings], options)
     batch["scalars"] = [list(e["scalars"]) for e in encodings]
     batch["boss_ids"] = [e["boss_id"] for e in encodings]
@@ -167,6 +188,10 @@ def collate(encodings: Sequence[dict]) -> dict:
         if all(target in e for e in encodings):
             batch[target] = [e[target] for e in encodings]
     return batch
+
+
+def collate_v3(encodings: Sequence[dict]) -> dict:
+    return collate(encodings, extra_features=V3_EXTRA_FEATURES)
 
 
 def read_rows(path: Path) -> list[DecisionRow]:
@@ -180,7 +205,7 @@ def read_rows(path: Path) -> list[DecisionRow]:
             split = data.get("split")
             if split not in SPLITS:
                 raise ValueError(f"line {number}: unknown split {split!r}")
-            if split == "final" or data.get("type") not in STRONG_TYPES:
+            if split == "final" or data.get("type") not in V3_TYPES:
                 continue
             rows.append(DecisionRow.from_json(data))
     return rows

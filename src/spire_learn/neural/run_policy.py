@@ -18,7 +18,8 @@ import tomllib
 from typing import Any
 
 from spire_learn.neural.run_policy_features import (
-    EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, FeatureVocab, collate, encode, encode_row, read_rows,
+    SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
+    V3FeatureVocab as FeatureVocab, collate_v3 as collate, encode, encode_row, read_rows,
 )
 from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunStateRecord
 

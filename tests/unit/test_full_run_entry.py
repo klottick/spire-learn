@@ -19,7 +19,7 @@ from scripts.neural import full_run_entry as full
 from spire_learn.neural import search_view
 from spire_learn.neural.config import model_config_hash
 from spire_learn.neural.cases import environment_seed_for
-from spire_learn.neural.noncombat_heuristic import CardPriority, NoncombatHeuristic, RoomFlags
+from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural.standard_stream import PANEL_SEED_OFFSET
 from tests.unit.test_noncombat_heuristic import DESCRIPTOR, Boundary
 
@@ -392,16 +392,22 @@ class HarnessPanelTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                 full.parse_noncombat_player(bad)
 
-    def test_stage1_fails_fast_before_any_run(self):
-        args = argparse.Namespace(combat_player=("checkpoint", "/x"), panel="smoke", character="silent",
+    def test_stage1_with_teacher_fails_fast_before_any_run(self):
+        args = argparse.Namespace(combat_player=("teacher", "t"), panel="smoke", character="silent",
                                   noncombat_player=full.parse_noncombat_player("stage1:/abs/policy"),
                                   smoke=False, runs=(0, 1))
         with patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
                 patch.object(full, "_results", side_effect=AssertionError("run played")), \
-                self.assertRaisesRegex(ValueError, "not implemented"):
+                self.assertRaisesRegex(ValueError, "fast combat player"):
             full.run_chunk(args, Path("/nonexistent/never-created"))
-        args.combat_player = ("teacher", "t")
-        with self.assertRaisesRegex(ValueError, "fast combat player"):
+
+    def test_stage1_is_no_longer_refused_at_chunk_start(self):
+        args = argparse.Namespace(combat_player=("checkpoint", "/x"), panel="smoke", character="silent",
+                                  noncombat_player=full.parse_noncombat_player("stage1:/abs/policy"),
+                                  smoke=False, runs=(0, 1))
+        with patch.object(full.label, "checkpoint_sha256", return_value="sha"), \
+                patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                self.assertRaisesRegex(AssertionError, "gym reached"):
             full.run_chunk(args, Path("/nonexistent/never-created"))
 
     def test_resources_key_includes_character_and_noncombat(self):
@@ -508,6 +514,98 @@ class HarnessPanelTests(unittest.TestCase):
                 full.main(["--combat-player", "student:/abs/train", "--runs", "0:1", "--seed", "1", "--character",
                            "silent", "--panel", panel, "--output", "artifacts/development/neural-combat/full-run/zz"])
             self.assertIn("only on --panel smoke", stderr.getvalue())
+
+
+class FakeStage1:
+    """A stage-1 player stand-in: plays the first legal action and records one policy decision per call."""
+
+    def __init__(self):
+        self.last = None
+
+    def choose(self, observation, legal, flags):
+        self.last = {"type": "card_reward", "options": [{"kind": "skip", "ident": "skip", "upgrades": 0, "extra": []}],
+                     "scores": [0.5], "chosen": 0, "rule": "policy:card_reward"}
+        return Choice(legal[0], "policy:card_reward", scores=(0.5,))
+
+    def summary(self):
+        return {"delegated": {"delegated:rewards:gold": 2}, "key_overrides": {"ruby": 1}, "key_decisions": 1,
+                "key_disagreements": 1, "keys_off_forced": 0, "probe_calls": 3, "probe_cpu_seconds": 1.5}
+
+
+class Stage1HarnessTests(unittest.TestCase):
+    def _play(self, noncombat):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        rewards = Boundary("rewards", floor=2)
+        rewards.choose("proceed")
+        boundaries = [(rewards.obs, {"obs": _combat_frame(40, 82, []), "info": _lifecycle(
+            active=False, entered=0, settled=0)})]
+        job = full.RunJob(index=3, seed=987654321, run_id="run-003", research_seed=1)
+        run = ScriptedRun(boundaries, (rewards.obs, "death"))
+        context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="fake", mapping=None,
+                                   priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake",
+                                   panel="selection-256", noncombat=noncombat)
+        patches = [patch.object(full, "_resources", return_value=(FakeBridge(), FakeView(), heuristic, FakePlayer(), 6))]
+        if noncombat.kind == "stage1":
+            patches.append(patch.object(full, "noncombat_player", return_value=FakeStage1()))
+        with contextlib.ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            return full.play_run(run, job, context)
+
+    def test_stage1_run_carries_counts_and_policy_decisions(self):
+        result = self._play(full.parse_noncombat_player("stage1:/abs/policy"))
+        row = result["run"]
+        self.assertEqual(row["stage1"]["key_overrides"], {"ruby": 1})
+        self.assertEqual((row["stage1"]["key_disagreements"], row["stage1"]["probe_calls"],
+                          row["stage1"]["probe_cpu_seconds"]), (1, 3, 1.5))
+        self.assertEqual(row["stage1"]["rule_counts"], {"policy:card_reward": 1})
+        self.assertEqual(row["heuristic_rules"], {"policy:card_reward": 1})
+        self.assertEqual(result["policy_decisions"], [{
+            "run": "run-003", "decision": 0, "type": "card_reward",
+            "options": [{"kind": "skip", "ident": "skip", "upgrades": 0, "extra": []}],
+            "scores": [0.5], "chosen": 0, "rule": "policy:card_reward"}])
+        self.assertNotIn("987654321", json.dumps(result["policy_decisions"]))
+
+    def test_heuristic_run_is_unchanged(self):
+        result = self._play(full.NoncombatSpec())
+        self.assertNotIn("stage1", result["run"])
+        self.assertNotIn("policy_decisions", result)
+
+    def test_stage1_player_built_from_resources_and_combat_player(self):
+        combat = FakePlayer()
+        sentinel = object()
+        spec = full.parse_noncombat_player("stage1:/abs/policy,keys=off")
+        context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="c", mapping=None,
+                                   priority_path="p", gym_revision="r", noncombat=spec)
+
+        class Rules:
+            pass
+
+        reader = sentinel
+        resources = (reader, "scorer", Rules(), {1: ("gremlin_nob",)}, ("strength",))
+        with patch.object(full, "_stage1_resources", return_value=resources):
+            built = full.noncombat_player(context, "heuristic", env=None, combat_player=combat, ordinal=5)
+            self.assertEqual((built.arm, built.keys, built.run_ordinal, built.scorer), ("full", False, 5, "scorer"))
+            self.assertIs(built.probe._player_factory(), combat)
+            self.assertEqual((built.probe._fights_per_elite, built.probe._research_seed),
+                             (full.PROBE_FIGHTS, full.PROBE_RESEARCH_SEED))
+            card_only = full.PlayContext(**{**context.__dict__,
+                                            "noncombat": full.parse_noncombat_player("stage1:/abs/p,arm=card-only")})
+            built = full.noncombat_player(card_only, "heuristic", env=None, combat_player=combat)
+            self.assertEqual((built.path_rules, built.probe), (None, None))
+            with self.assertRaisesRegex(ValueError, "combat player"):
+                full.noncombat_player(context, "heuristic", env=None, combat_player=None)
+
+    def test_aggregates_sum_stage1_counts(self):
+        run = {"floors_reached": 7, "victory": False, "terminal_reason": "death", "death": {"act": 1, "floor": 7},
+               "censored": False, "censor_reason": None, "decisions": 9, "combat_decisions": 5, "fights": 1,
+               "refused_roots": 0, "branch_refusals": 0, "fallback_total": 0, "potions_used": 0,
+               "refusal_classes": {}, "fallbacks": {}, "stage1": FakeStage1().summary()}
+        plain = {key: value for key, value in run.items() if key != "stage1"}
+        total = full._aggregate([run, run, plain])["stage1"]
+        self.assertEqual((total["key_decisions"], total["probe_calls"], total["probe_cpu_seconds"]), (2, 6, 3.0))
+        self.assertEqual(total["delegated"], {"delegated:rewards:gold": 4})
+        self.assertNotIn("stage1", full._aggregate([plain]))
 
 
 class StudentResolveTests(unittest.TestCase):

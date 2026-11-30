@@ -110,6 +110,8 @@ class Choice:
     action: int
     rule: str
     fallback: bool = False
+    # One score per scored option, when a learned scorer made the choice (None for rules).
+    scores: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -159,9 +161,10 @@ class RoomFlags:
         return dict(self._rooms.get(key, {"purged": False, "bought": False}))
 
     def record(self, key: tuple[int, int], choice: Choice) -> None:
-        if choice.rule in ("shop:purge", "shop:buy"):
+        rule = choice.rule.removeprefix("heuristic:")  # the stage-1 player prefixes delegated rules
+        if rule in ("shop:purge", "shop:buy"):
             flags = self._rooms.setdefault(key, {"purged": False, "bought": False})
-            flags["purged" if choice.rule == "shop:purge" else "bought"] = True
+            flags["purged" if rule == "shop:purge" else "bought"] = True
 
 
 def _rows(array) -> int:

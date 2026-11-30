@@ -156,6 +156,17 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(self.reader.current_node(b.obs), 0)
         self.assertIsNone(self.reader.current_node(base().obs))
 
+    def test_map_moves_are_action_and_target_row(self):
+        b = base()
+        for row, kind in enumerate(("monster", "elite", "shop", "rest")):
+            b.row("map_nodes", row, floor=row, x=row, y=row, kind=v("map_kind", kind), burning=0, visited=0, revealed=1)
+        other = b.action("choose", "offers", 0)  # not a move
+        to_shop, to_elite = b.action("move", "map_nodes", 2), b.action("move", "map_nodes", 1)
+        b.action("move", "player", 3)  # a move that is not a map node is not a map move
+        self.assertEqual(self.reader.map_moves(b.obs, [to_elite, to_shop, other, 4]),
+                         [(to_shop, 2), (to_elite, 1)])
+        self.assertEqual(self.reader.map_moves(b.obs, [other]), [])
+
     def test_relic_counters_only_where_known(self):
         b = base()
         b.obs["relics_known"][1][1] = 1

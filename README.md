@@ -136,6 +136,12 @@ the Standard-view baseline (two replicates, a new series not comparable with the
 M10 results) on a panel of reconstructed public-run fight states, beside a search
 reference and the player's recorded outcomes.
 
+The [run decisions stage 1 results](docs/neural-run-decisions-stage1.md) cover the
+non-combat player for full A20 Ironclad runs: expert coverage, policy agreement,
+and the R2 gate against the heuristic. Stage 1 reaches the Act 1 boss far more
+often but enters at lower HP and clears no more bosses; no run reached Act 4 or
+the Heart.
+
 The [Gym v1.2.0 Standard baselines](docs/neural-standard-baseline-gym-1.2.0.md) rerun
 the two replicates on the v1.2.0 pin with a 500-action per-turn cap, beside the
 panels, the search reference and the training-fight root availability. They are a

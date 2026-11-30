@@ -33,19 +33,21 @@ def is_pre_boss(row: DecisionRow) -> bool:
     return row.type == "campfire" and boss_floor is not None and row.floor == boss_floor - 1
 
 
-def read_selection(path: Path) -> tuple[list[DecisionRow], str]:
-    """Scan mixed JSONL and hash the original bytes of the selected strong rows."""
+def read_selection(path: Path) -> tuple[list[DecisionRow], str, str]:
+    """Return strong selection rows and the selection and full-file SHA-256 hashes."""
     rows = []
-    digest = hashlib.sha256()
+    selection_digest = hashlib.sha256()
+    file_digest = hashlib.sha256()
     with path.open("rb") as handle:
         for line in handle:
+            file_digest.update(line)
             if not line.strip():
                 continue
             raw = json.loads(line)
             if raw.get("split") == "selection" and raw.get("type") in STRONG_TYPES:
                 rows.append(DecisionRow.from_json(raw))
-                digest.update(line)
-    return rows, digest.hexdigest()
+                selection_digest.update(line)
+    return rows, selection_digest.hexdigest(), file_digest.hexdigest()
 
 
 def diagnose(model, rows) -> dict:
@@ -106,7 +108,7 @@ def diagnose(model, rows) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
-    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True, help="JSONL file or directory containing ironclad.jsonl")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -115,17 +117,23 @@ def main(argv=None) -> int:
         if args.output.exists() or args.output.is_symlink():
             raise ValueError("--output must be a new directory")
         _check_output(args.output)
-        rows, dataset_hash = read_selection(args.dataset / "ironclad.jsonl")
+        dataset = args.dataset / "ironclad.jsonl" if args.dataset.is_dir() else args.dataset
+        rows, selection_hash, file_hash = read_selection(dataset)
         if not rows:
             raise ValueError("the dataset needs strong Ironclad selection rows")
-        model = load_run_policy(args.policy)
-        result = diagnose(model, rows)
         summary = args.policy / SUMMARY
         policy_hashes = json.loads(summary.read_text(encoding="utf-8"))["hashes"]
+        training_hash = policy_hashes.get("dataset_sha256")
+        if training_hash is not None and training_hash != file_hash:
+            raise ValueError("dataset file SHA-256 does not match the policy training dataset SHA-256 "
+                             f"(file {file_hash}, policy {training_hash})")
+        result = diagnose(load_run_policy(args.policy), rows)
         result.update(
             split="selection",
             hashes={
-                "dataset_selection_sha256": dataset_hash,
+                "dataset_selection_sha256": selection_hash,
+                "dataset_file_sha256": file_hash,
+                "policy_training_dataset_sha256": training_hash,
                 "policy_summary_sha256": sha256_file(summary),
                 "policy_checkpoint_sha256": policy_hashes["checkpoint_sha256"],
                 "policy_vocab_sha256": policy_hashes["vocab_sha256"],

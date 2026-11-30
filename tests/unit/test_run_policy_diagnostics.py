@@ -1,8 +1,10 @@
 """Selection diagnostics with a dependency-free scorer."""
 from contextlib import redirect_stderr
 from dataclasses import replace
+import hashlib
 import io
 import json
+import os
 import math
 from pathlib import Path
 import tempfile
@@ -69,8 +71,55 @@ class DiagnosticsTests(unittest.TestCase):
             first = entry.read_selection(path)
             path.write_text(selected + '{"split":"final","type":"campfire"}\n'
                             + '{"split":"train","type":"campfire"}\n')
-            self.assertEqual(entry.read_selection(path), first)
+            rows, selection_hash, file_hash = entry.read_selection(path)
+            self.assertEqual((rows, selection_hash), first[:2])
+            self.assertNotEqual(file_hash, first[2])
             self.assertEqual(first[0], [campfire()])
+
+    def test_main_accepts_file_and_directory_and_records_hashes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            dataset = root / "ironclad.jsonl"
+            selected = (json.dumps(campfire().to_json()) + "\n").encode()
+            data = selected + b'{"split":"final","type":"campfire"}\n'
+            dataset.write_bytes(data)
+            full_hash = hashlib.sha256(data).hexdigest()
+            self.write_summary(root, full_hash)
+            for index, path in enumerate((dataset, root)):
+                with self.subTest(path=path):
+                    output = root / f"out-{index}"
+                    with patch("spire_learn.neural.run_policy.load_run_policy") as load:
+                        load.return_value.scores.return_value = [0, 1]
+                        status = entry.main(["--policy", directory, "--dataset", str(path),
+                                             "--output", str(output)])
+                    self.assertEqual(status, 0)
+                    report = json.loads((output / "diagnostics.json").read_text())
+                    self.assertEqual(report["hashes"]["dataset_file_sha256"], full_hash)
+                    self.assertEqual(report["hashes"]["policy_training_dataset_sha256"], full_hash)
+                    self.assertEqual(report["hashes"]["dataset_selection_sha256"],
+                                     hashlib.sha256(selected).hexdigest())
+                    self.assertEqual(report["decision_types"]["campfire"]["rows"], 1)
+
+    def test_main_refuses_training_dataset_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            (root / "ironclad.jsonl").write_text(json.dumps(campfire().to_json()) + "\n")
+            self.write_summary(root, "0" * 64)
+            output = root / "out"
+            with patch("spire_learn.neural.run_policy.load_run_policy") as load, \
+                    redirect_stderr(io.StringIO()) as errors:
+                status = entry.main(["--policy", directory, "--dataset", directory, "--output", str(output)])
+            self.assertEqual(status, 1)
+            self.assertIn("dataset file SHA-256 does not match the policy training dataset SHA-256",
+                          errors.getvalue())
+            load.assert_not_called()
+            self.assertFalse(output.exists())
+
+    @staticmethod
+    def write_summary(root, dataset_hash):
+        hashes = {f"{kind}_sha256": "1" * 64 for kind in ("checkpoint", "vocab", "config")}
+        hashes["dataset_sha256"] = dataset_hash
+        (root / "summary.json").write_text(json.dumps({"hashes": hashes}))
 
     def test_main_refuses_even_empty_existing_output_before_loading(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()) as errors:

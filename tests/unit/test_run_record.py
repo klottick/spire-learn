@@ -197,14 +197,16 @@ class RunRecordTests(unittest.TestCase):
         b.scalar("context", map_boss=v("encounter", "hexaghost"))
         self.assertEqual(self.reader.record(b.obs).boss, "hexaghost")
 
-    def test_live_boss_never_unknown(self):
-        unknown = base()
-        unknown.obs["context_known"][FIELDS["context"].index("map_boss")] = 0
-        padding = base()
-        padding.scalar("context", map_boss=v("encounter", "padding"))
-        for b in (unknown, padding):
-            with self.assertRaises(RunRecordError):
-                self.reader.record(b.obs)
+    def test_reader_boss_hidden_when_map_boss_unknown(self):
+        b = base()
+        b.obs["context_known"][FIELDS["context"].index("map_boss")] = 0
+        self.assertEqual(self.reader.record(b.obs).boss, "boss_hidden")
+
+    def test_reader_raises_on_known_but_unnamed_boss(self):
+        b = base()
+        b.scalar("context", map_boss=v("encounter", "padding"))
+        with self.assertRaises(RunRecordError):
+            self.reader.record(b.obs)
 
     def test_options_card_reward(self):
         b = base("card_reward")

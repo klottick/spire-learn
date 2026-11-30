@@ -53,7 +53,7 @@ from typing import Callable, Mapping
 from spire_learn.neural import run_states as rs
 from spire_learn.neural.entry_resources import load_entry_resources
 from spire_learn.neural.event_map import EventMap
-from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunRecordError, RunStateRecord
+from spire_learn.neural.run_record import BOSS_HIDDEN, BOSS_UNKNOWN, STRONG_TYPES, Option, RunRecordError, RunStateRecord
 from spire_learn.neural.run_states import Drop, RunHistory, as_int
 from spire_learn.neural.standard_names import NameAliases, split_card
 from spire_learn.neural.standard_stream import run_split
@@ -150,6 +150,8 @@ def act_boss(run: dict, act: int, encounter_map: Mapping[str, str]) -> str | Non
     never reached it). Act 4 is the Heart. A logged boss name the map lacks raises ``RunRecordError``."""
     if act == 4:
         return ACT4_BOSS
+    if act not in BOSS_FLOORS:
+        raise RunRecordError(f"no boss floor for act {act}")
     floor = BOSS_FLOORS[act]
     for row in run.get("damage_taken") or []:
         if rs._floor(row) == floor:
@@ -161,11 +163,17 @@ def act_boss(run: dict, act: int, encounter_map: Mapping[str, str]) -> str | Non
 
 
 def _with_boss(run: dict, record: RunStateRecord, boss_source: BossSource | None) -> RunStateRecord:
-    """``record`` with its act boss: logged, else from ``boss_source``, else ``boss_unknown``."""
-    boss = act_boss(run, record.act, _encounter_map())
+    """``record`` with its act boss: logged, else from ``boss_source``, else ``boss_unknown``. Floor 0 is
+    ``boss_hidden``: the live Neow screen has no map, so it never publishes the boss."""
+    if record.floor == 0:
+        return replace(record, boss=BOSS_HIDDEN)
+    encounters = _encounter_map()
+    boss = act_boss(run, record.act, encounters)
     if boss is None and boss_source is not None:
         boss = boss_source(run, record.act)
-    return replace(record, boss=boss or BOSS_UNKNOWN)
+        if boss is not None and boss not in encounters.values():
+            raise RunRecordError(f"boss_source named {boss!r} for act {record.act}, not a Gym encounter id")
+    return replace(record, boss=BOSS_UNKNOWN if boss is None else boss)
 
 
 def _slots(run: dict, relics: tuple[str, ...]) -> int:

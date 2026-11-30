@@ -99,7 +99,21 @@ class ActBossTest(unittest.TestCase):
         self.assertEqual(_row(run, "card_reward", 1).state.boss, "boss_unknown")
         _boss_fight(run, 16, "Slime Boss")
         self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
-        self.assertEqual(_row(run, "neow", 0).state.boss, "slime_boss")
+
+    def test_floor0_rows_use_boss_hidden(self):
+        run = _base()
+        _boss_fight(run, 16, "Slime Boss")
+        self.assertEqual(_row(run, "neow", 0).state.boss, "boss_hidden")
+        self.assertEqual(ed.record_at(run, 0, NAMES, None, after_fight=False,
+                                      boss_source=lambda run, act: "hexaghost").boss, "boss_hidden")
+        self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
+
+    def test_boss_source_validated_and_act_range(self):
+        for bad in ("", "not_an_encounter"):
+            with self.assertRaises(RunRecordError):
+                ed.record_at(_base(), 5, NAMES, None, after_fight=False, boss_source=lambda run, act: bad)
+        with self.assertRaises(RunRecordError):
+            ed.act_boss({"damage_taken": []}, 5, ENCOUNTER_MAP)
 
     def test_boss_source_used_only_when_unlogged(self):
         calls = []
@@ -191,7 +205,7 @@ class CardRewardTest(unittest.TestCase):
         run["master_deck"].append("Flex")
         starter = RunStateRecord(character="ironclad", ascension=20, act=1, floor=0, hp=68, max_hp=75, gold=99,
                                  deck=STARTER, relics=("burning_blood",), potions=(None, None),
-                                 keys=(False, False, False))
+                                 keys=(False, False, False), boss="boss_hidden")
         row = _row(run, "card_reward", 0)
         self.assertEqual(row.state, starter)
         self.assertEqual((row.options, row.chosen), ((_card("havoc"), _card("clash"), _card("flex"), SKIP), 2))

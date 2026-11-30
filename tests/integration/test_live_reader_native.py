@@ -39,7 +39,8 @@ CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 CHAR_BLOCK = {"ironclad": 0, "silent": 1, "defect": 2, "watcher": 3}
 RUNS_PER_CHARACTER = 3
 RESEARCH_SEED = 2026113001
-FLOOR0_FIELDS = ("character", "ascension", "act", "floor", "hp", "max_hp", "gold", "deck", "relics", "potions", "keys")
+FLOOR0_FIELDS = ("character", "ascension", "act", "floor", "hp", "max_hp", "gold", "deck", "relics", "potions", "keys",
+                 "boss")
 EVIDENCE = {"schema": "spire-learn-live-reader-check-v2", "characters": {}, "floor0": {}}
 # State parity (``ParityTrace``). A chosen choice kind that changes no resource (a map move has none).
 NEUTRAL_CHOICES = (None, "proceed", "skip", "open_chest", "leave", "card_reward", "potion")
@@ -323,6 +324,8 @@ class Checker:
             self.floor0.append({"run_id": self.job.run_id, "diff": diff})
             if diff:
                 self._fail(f"floor-0 record differs from the log path: {diff}")
+        if record.floor >= 1 and record.act == 1 and record.boss not in reader.vocab["encounter"][1:]:
+            self._fail(f"act boss {record.boss!r} is not a known encounter id at floor {record.floor}")
         if not 0 < record.hp <= record.max_hp:
             self._fail(f"hp {record.hp} / max_hp {record.max_hp} at floor {record.floor}")
         if not record.deck:
@@ -479,7 +482,7 @@ class LiveReaderTests(unittest.TestCase):
         """The first Run boundary (after reset) equals the log path's starter record for each character."""
         from spire_lab.gymnasium import RunEnv
         from spire_learn.neural import expert_decisions as ed
-        from spire_learn.neural.run_record import BOSS_UNKNOWN, RunObservationReader
+        from spire_learn.neural.run_record import RunObservationReader
 
         full, diffs = self.full, {}
         for character in CHARACTERS:
@@ -490,11 +493,9 @@ class LiveReaderTests(unittest.TestCase):
                 live = reader.record(observation)
             finally:
                 env.close()
-            # The act boss is public live (context.map_boss) and unknown on the log path's starter record.
-            encounters = reader.vocab["encounter"]
-            self.assertIn(ed.ACT4_BOSS, encounters)
-            self.assertIn(live.boss, encounters)
-            self.assertNotIn(live.boss, ("padding", BOSS_UNKNOWN))
+            # The Neow screen has no map: the live boss is hidden, as on the log path's floor-0 record.
+            self.assertIn(ed.ACT4_BOSS, reader.vocab["encounter"])
+            self.assertEqual(live.boss, "boss_hidden")
             expected = _expected_floor0(character)
             diffs[character] = _floor0_diff(live, expected)
             EVIDENCE["floor0"][character] = {"live": live.to_json(), "log": expected.to_json(), "diff": diffs[character]}

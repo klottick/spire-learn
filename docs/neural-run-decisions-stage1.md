@@ -247,7 +247,7 @@ The two censored heuristic runs hit the per-fight cap; no stage-1 run was censor
   covers the boss-dependent resting above.
 - **Gym v1.2.7 counters, in progress.** v1.2.7 (a drop-in in epoch `gym-1.2.4`) publishes `visible_counter` for 18
   relics, 16 of them new to the observation (Neow's Lament and Inserter were already published). The drop-in code
-  exists on its own branch and the Ruling W determinism check is running; nothing is merged yet. The user directed adopting it now, with the combat student S1 playing with the new counters directly
+  was written on its own branch and its Ruling W determinism check started on 2026-11-30; its outcome is recorded in `docs/neural-gym-v1-migration.md`, not here. The user directed adopting it now, with the combat student S1 playing with the new counters directly
   and no mask or measure-first step. The drop-in check is: descriptors, qualification and card metadata
   identical, and teacher rows identical except on roots that own one of the 18 relics (listed and counted); any
   other difference fails. Because those roots get new digests by design, R2 was run on v1.2.6 and its numbers

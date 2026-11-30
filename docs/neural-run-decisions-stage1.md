@@ -11,8 +11,7 @@ reports what stages 0 and 1 measured.
   elite probe and key rules) ranks higher than the heuristic player on 145 of 256 paired runs and lower on 70
   (41 ties), a sign-test p of 3.5e-07, with a mean difference of +2.57 floors (95% interval 1.66 to 3.46).
 - The gain is depth, not boss wins. Stage 1 enters the Act 1 boss in 165 runs against the heuristic's 101, but
-  enters at about 0.45 of its HP against 0.68, and clears it in 38 runs against 37 (Act 1 boss entries 165 and
-  101). The two arms are tied on
+  enters at about 0.45 of its HP against 0.68, and clears it in 38 runs against 37. The two arms are tied on
   clears.
 - No run in any arm reached Act 4 or the Heart; no run cleared Act 3. One stage-1 run per full arm reached Act 3.
 - A model defect found by the smoke test (an HP-blind campfire choice) was fixed before R2 (PR #119). The fixed
@@ -23,7 +22,7 @@ reports what stages 0 and 1 measured.
 | Item | Value |
 |---|---|
 | Gym | v1.2.6, revision `c5b79b9e60c41283760b7418ed26cc6b8edb2dd1`, release build, clean, in rules epoch `gym-1.2.4` |
-| Learner | gated root commit `62e7d4679a9b08afe49a554cb27e31af425ae2f8`, the R2 run manifests record a clean head at this commit; no learner change during the series. The policy summary's own revision is null because git is not available in the container |
+| Learner | gated root commit `62e7d4679a9b08afe49a554cb27e31af425ae2f8`, the R2 run manifests record a clean head at this commit; no learner change during the series. The policy summary's own revision is null because git is not available in the container (the trainer now records the runner manifest's revision instead) |
 | Combat player | S1 student (`s1-pilot` run 1), checkpoint SHA256 `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6` (compact view) |
 | Policy (arch-2) | checkpoint `4b6b47a3ba199e7b4aff05da8a6b555d3e381d139ac48a5e1645ec4bbd87f2ef`; vocab `db5dbf9ee64e564c8cc16bd01f64ecefba330069a0c6daf8179219ee8eec4cb9`; config `e98682ba547c5f20a9652e12bd94232084f332247eee315533ddbd45fead9ebb`; dataset `35d012f112eb2e64554cb78531ca42a32716c60d3ad4167be76917748bd87a2d` |
 | Policy (arch-1, retired) | checkpoint `2cb640b03e4bb9713ed2e149e6fd1f86de99d6566848b6d2a64c7cabd87af0dc`, same vocab, config and dataset |
@@ -35,8 +34,8 @@ reports what stages 0 and 1 measured.
 | Compute | CPU only, 8-way parallel, no GPU seconds |
 
 R2 has four arms on the same 256 runs: the heuristic noncombat player (`noncombat-heuristic-v1`), the full
-stage-1 player with keys on (the gated arm, "stage 1"), and two report-only arms: the full player with keys
-forced off, and a card-only player (learned card-reward head only; smith, campfire and event decisions are delegated to the heuristic; no
+stage-1 player with keys on (the gated arm, "stage 1"), and two report-only arms: the full player with key
+clicks off but key pathing still on (see "Keys off did not reach the path rules" below), and a card-only player (learned card-reward head only; smith, campfire and event decisions are delegated to the heuristic; no
 path rules or probe; keys off). Rank key is floors reached, then Heart victory. The gate is a paired sign test (alpha 0.05) with a
 10,000-resample bootstrap of the mean floor difference (seed 20261129). Censored runs stop the gate if the
 stage-1 arm has 3 or more than the heuristic; the margin was not approached.
@@ -135,13 +134,23 @@ won the Act 1 boss fight.
 |---|---|---|---|---|---|
 | Heuristic | baseline | 12.74 / 12 | | | |
 | Stage 1, full, keys on | yes | 15.31 / 16 | 145 / 70 / 41 | +2.57 [1.66, 3.46] | 3.5e-07 |
-| Stage 1, full, keys off | report only | 15.29 / 16 | 145 / 70 / 41 | +2.55 [1.64, 3.45] | 3.5e-07 |
+| Stage 1, full, key clicks off (key pathing on) | report only | 15.29 / 16 | 145 / 70 / 41 | +2.55 [1.64, 3.45] | 3.5e-07 |
 | Stage 1, card-only, keys off | report only | 13.36 / 14 | 79 / 60 / 117 | +0.61 [-0.05, 1.30] | 0.127 |
 
-**Verdict: PASS.** The gated arm passes the paired sign test and its bootstrap interval excludes zero. The keys
-make no measurable difference to depth (15.31 versus 15.29). The card-only arm shows that the learned
+**Verdict: PASS.** The gated arm passes the paired sign test and its bootstrap interval excludes zero. Taking keys
+made no measurable difference to depth (15.31 versus 15.29), but this comparison does not isolate key pathing (see
+below). The card-only arm shows that the learned
 card-reward head on its own does not move depth significantly. The full arms differ from it in path rules, the
 elite probe and the other learned heads, and the experiment did not separate their effects.
+
+**Keys off did not reach the path rules.** In R2 the keys-off flag removed the key options from the stage-1
+player's choices but was not passed to `path-rules-v1` (final review I1). That arm therefore still scored a ready
+burning elite as the Emerald combo (doubled in Act 3) and, in Act 3, still restricted paths to ones with a fire
+and a chest for keys it would never take; it entered burning elites exactly as often as the keys-on arm (14
+against 14). The arm is "key clicks off, key pathing on", so the keys-on/keys-off comparison measures only the
+cost of the key clicks, not of key-seeking paths such as the Emerald elite. The path rules now take the keys flag
+(no Emerald combo and no Act 3 key constraint with keys off); the gated keys-on arm is unaffected. A corrected
+report-only rerun of the keys-off arm (same panel and seeds) is possible and has not been run.
 
 Terminal outcomes: every stage-1 run and all but two heuristic runs ended in death. The two heuristic exceptions
 were censored by the per-fight cap (`fight_cap`). The heuristic had 2 more censored runs than stage 1; the gate
@@ -153,7 +162,7 @@ stops only if stage 1 has 3 or more censored runs than the heuristic.
 |---|---:|---:|---:|---:|
 | Heuristic | 101 | 37 | 36.6% | 0.68 |
 | Stage 1, card-only, keys off | 118 | 37 | 31.4% | 0.65 |
-| Stage 1, full, keys off | 164 | 37 | 22.6% | 0.44 |
+| Stage 1, full, key clicks off | 164 | 37 | 22.6% | 0.44 |
 | Stage 1, full, keys on | 165 | 38 | 23.0% | 0.45 |
 
 Entering HP share is current over maximum HP at the start of the boss fight, averaged over entries. Over all
@@ -206,7 +215,7 @@ overhead.
 |---|---:|---:|---:|---:|
 | Heuristic | 749 s | 2.9 s | none | none |
 | Stage 1, card-only | 729 s | 2.8 s | none | none |
-| Stage 1, full, keys off | 5,259 s | 20.5 s | 17.8 s | 8.35 |
+| Stage 1, full, key clicks off | 5,259 s | 20.5 s | 17.8 s | 8.35 |
 | Stage 1, full, keys on | 5,278 s | 20.6 s | 17.8 s | 8.36 |
 
 The elite probe is about 87% of a full-arm run and costs about 2.1 CPU seconds per call. Combat itself costs
@@ -214,13 +223,50 @@ about 1.8 to 2.0 seconds per run in every arm. These runs are shallow (mean 15 f
 run that reaches the Act 3 keys and beyond would cost more, and the spec's 20 to 40 CPU seconds per deep run
 estimate left the probe out. Stage 2 sizes its per-round budget from this number: at 20.6 CPU seconds per run,
 100,000 runs would cost about 570 core-hours on today's runs, before depth increases it. Probe results are
-cached per (deck, relics, HP bucket, act) within a run, and the probe size is a pre-registered constant.
+cached within a run per (deck, relics, potions, relic counters, bottled-card links, 5-HP bucket, act, burning
+flag), and the probe size is a pre-registered constant. R2 keyed the cache on every published counter; the key
+now holds only the counters the probe's catalog entry uses (a held relic with a counter rule and an admitted
+value). Under v1.2.7, which publishes 16 more counters, the probe CPU per run has not been re-measured and
+should be before stage 2 is sized. Probe fights are always drawn from the selection partition (a fixed part of
+the player, now recorded in the stage-1 provenance).
 
 ## Fallbacks, caps and faults
 
 Faults 0, fallbacks 0 and refused roots 0 in every arm. The delegated decisions (Neow, shops, rewards other
-than cards, first event stages) are heuristic rules by design, labelled `delegated:*`, and are not fallbacks.
+than cards, later event stages; first event stages go to the policy) are heuristic rules by design, labelled
+`delegated:*`, and are not fallbacks. In the keys-off R2 arm, chests where only the relic remained after the key
+was removed were scored and counted as `policy:sapphire` (274 decisions); they are now taken by rule
+(`keys-off-only-option`) and not counted as policy decisions.
 The two censored heuristic runs hit the per-fight cap; no stage-1 run was censored by any cap.
+
+## Live and log state conventions (final review, after R2)
+
+The policy is trained on states rebuilt from the logs (`expert_decisions`), so live play must show the card,
+boss-relic and other heads the same state. Three gaps were found after R2 and are fixed or documented here; R2
+itself ran before these fixes.
+
+- **Card-reward order (Ruling X).** The log's card-reward state on floor F holds the HP, max HP and gold at the end
+  of F, and the relics, keys and potions held entering F (those gained on F are left out). In R2 the stage-1
+  player let the heuristic take a floor's relic (and, keys on, the Emerald key) before opening the card reward,
+  so on every elite floor the card head saw a relic the training rows exclude. The stage-1 player now takes the
+  gold first and opens the card reward before any relic or key on the same screen (`reward:card-before-relic`);
+  heuristic mode is unchanged. Residual differences the live order cannot remove: a relic taken after the card
+  reward whose pickup changes HP, max HP or gold (Strawberry, Pear, Mango, Old Coin) is in the log's end-of-floor
+  values but not yet live; the card pick's own effects (Ceramic Fish's gold, Darkstone Periapt's max HP on a
+  curse) and Singing Bowl's +2 max HP are in the log's values too; a relic gained earlier on F, for example in an
+  event before its fight, is live but not in the log; a Singing Bowl gained on F is an option in the log but
+  not live; and a second card reward on one floor (Prayer Wheel) sees the first pick in its deck live but not in
+  the log. A native check (`--full-run-native`, stage-1 parity) asserts the rest and counts these residuals.
+- **Neow's card choice (floor 0).** The log uses the starter state for Neow's card choice, while live play has
+  Neow's cost (for example lost max HP or gold) already applied. This is an approximation, recorded by the live
+  checks and not corrected.
+- **Neow's `leave` (Ruling Y).** Neow's card choice offers `leave` instead of `skip`. The log path always emits
+  `skip`, so `leave` was an option the policy had never seen; in R2 it was chosen at 43 of 85 Neow card choices
+  in each stage-1 arm. The reader now maps it to the `skip` option (the same pass). It lowered every stage-1 arm
+  alike, so the R2 verdict stands.
+- **Relic counters.** The policy encodes only Neow's Lament's counter. A native check asserts that every other
+  live counter leaves the policy features unchanged. Before stage 2 adds any other counter to the encoder, its
+  live and log meanings must be checked for parity one by one.
 
 ## Caveats
 

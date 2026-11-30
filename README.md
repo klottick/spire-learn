@@ -140,7 +140,9 @@ The [run decisions stage 1 results](docs/neural-run-decisions-stage1.md) cover t
 non-combat player for full A20 Ironclad runs: expert coverage, policy agreement,
 and the R2 gate against the heuristic. Stage 1 reaches the Act 1 boss far more
 often but enters at lower HP and clears no more bosses; no run reached Act 4 or
-the Heart.
+the Heart. It also records model v2 and gate R3 (failed; a seed check found no
+significant difference across three training seeds per family, consistent with
+training-seed variance).
 
 The [Gym v1.2.0 Standard baselines](docs/neural-standard-baseline-gym-1.2.0.md) rerun
 the two replicates on the v1.2.0 pin with a 500-action per-turn cap, beside the

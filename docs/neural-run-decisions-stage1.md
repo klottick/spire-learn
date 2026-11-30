@@ -312,3 +312,100 @@ itself ran before these fixes.
   individually explained. The final panel is played once, at the end. The measured gaps (HP entering bosses,
   campfire resting, event agreement, the unweighted winning-run bias) are the first things a stage-2 round has
   to improve.
+
+## Model v2 and gate R3 (2026-11-30)
+
+Model v2 changes the policy's inputs, not its method (the same imitation, the pre-registered v1 config values). Gate R3
+asked whether it beats v1. It did not. A user-approved seed check then found no significant difference across three
+training seeds per family, consistent with training-seed variance. Same limits as above: simulator only, Ironclad A20, `selection-256`, aggregates only.
+
+### What changed in model v2
+
+- **Act boss input.** The act boss is now an input to every decision. Offline, a row's boss comes from the log if
+  recorded, else from the seed derivation for seed-verified runs, else `boss_unknown`. Live, it is read from the
+  public map. Gym v1.2.8 (Bead spire-i9n) publishes the map and boss at the Neow screen, so Neow rows carry the
+  Act 1 boss; `boss_hidden` remains only at live act transitions and is encoded as `boss_unknown`.
+- **Seed derivation.** It reproduces 3,406 of 3,406 logged act bosses in verified runs. Logs from about October 2023
+  appear to record a seed other than the one played (derived encounters match only at chance), so a run is verified
+  only if the derivation reproduces every logged act 1 to 3 hallway and elite fight (at least 5 compared); bosses
+  are then an independent holdout. Verified runs: Ironclad 344 of 675, Silent 364 of 626, Defect 374 of 659, Watcher
+  310 of 435; none from 2024 on. Unverified runs get no derived boss.
+- **Shared counters.** Neow's Lament, Omamori and Girya, whose live and log values were checked for parity.
+  Ancient Tea Set, Maw Bank, N'loth's Hungry Face and Lizard Tail are excluded because the log cannot pin their
+  value or known-ness at the live state.
+- **Pickup-delta correction.** The log's card-reward state now subtracts the known max HP, HP and gold effects of
+  relics gained on the same floor, which the live state does not yet show.
+- **Count scalars and architecture.** Relic-count and potion-count scalars, in the new `run-policy-arch-v3` (arch-2
+  artifacts are refused as retired).
+
+### Dataset and training
+
+`expert-v2` has the same 2,400 runs, 0 malformed, no undefined cells, and strong-row counts identical to `expert-v1`;
+matching and rebuild shares are unchanged. Ironclad rows have 28,413 named bosses and 423 `boss_unknown` (1.5%);
+no `boss_hidden`. The kept/dropped bias is as in v1. Selection agreement, v2 (arch-v3) against v1 (arch-2 above),
+top-1 / NLL:
+
+| Type | v1 | v2 |
+|---|---|---|
+| Campfire | 0.828 / 0.418 | 0.814 / 0.433 |
+| Card reward | 0.617 / 0.970 | 0.606 / 0.969 |
+| Event | 0.627 / 0.726 | 0.627 / 0.723 |
+| Sapphire | 0.764 / 0.544 | 0.821 / 0.499 |
+| Boss relic | 0.617 / 0.918 | 0.617 / 0.903 |
+| Smith target | 0.494 / 1.470 | 0.506 / 1.488 |
+| All | 0.645 / 0.892 | 0.640 / 0.893 |
+
+Selection diagnostics: the mean rest-minus-smith score gap is -1.43 below 20% HP (13 rows), then -2.24, -2.79, -3.53
+and -3.25 in the 20 to 40, 40 to 60, 60 to 80 and 80%+ bands. At the 159 pre-boss campfires the log rested 16 times
+and the policy predicted 6; under 40% HP (29 rows) 9 against 2. By boss the samples are small: Hexaghost under 40% HP
+(4 rows) 0 against 0, matching the logged no-rest; Guardian (6 rows) 3 against 0, Automaton (5) 2 against 0, Slime
+Boss (7) 1 against 0. The policy still under-rests. Nothing was tuned, by pre-registration.
+
+### Gate R3
+
+R3 pairs two released players at different commits (Ruling 4, as amended when Gym v1.2.8 was adopted): baseline v1
+at `3d7d5e3` and candidate v2 at `b28fad5`, both on Gym v1.2.8, `selection-256`, research seed 2026120101, S1
+combat student, stage-1 full with keys on. The baseline is a replay on v1.2.8; the earlier v1.2.7 baseline was
+retired. Same sign test and bootstrap as R2. **Verdict: FAIL.** v2 ranks higher on 38 runs, lower on 65, tied on 153
+(p 0.010); mean floor difference -0.57, 95% interval [-1.13, 0.0]. Censoring 0 in both arms. Per the plan, nothing
+was tuned and the user was asked.
+
+### Seed check
+
+The user chose a seed check first. The rule was stated before any run: retrain v1-style (`3d7d5e3`, `expert-v1`) and
+v2-style (`b28fad5`, `expert-v2`) with two more training seeds each (20261201, 20261202; configs identical except
+the seed), play each on `selection-256` at its own commit, then take the per-index mean floor of the three v2 seeds
+minus the three v1 seeds. If v2 is lower more often than higher with p < 0.05, keep v1 and R3 stands; otherwise adopt
+the v2 seed with the highest mean selection floor as the stage-1 baseline.
+
+| Arm (training seed) | Mean / median floor | Act 1 boss entries / clears | Act 2 boss entries / clears | Mean HP share at Act 1 boss | Rests / campfires | Keys R / S / E | Probe calls per run |
+|---|---|---|---|---|---|---|---|
+| v1 (20261129) | 15.37 / 16 | 167 / 39 | 3 / 1 | 0.440 | 22 / 765 | 0 / 9 / 6 | 8.38 |
+| v1 (20261201) | 14.76 / 16 | 153 / 31 | 3 / 0 | 0.459 | 3 / 729 | 0 / 4 / 3 | 8.27 |
+| v1 (20261202) | 15.20 / 16 | 165 / 40 | 3 / 0 | 0.484 | 35 / 752 | 0 / 12 / 5 | 8.45 |
+| v2 (20261129) | 14.80 / 16 | 151 / 31 | 5 / 2 | 0.431 | 7 / 730 | 3 / 11 / 7 | 8.30 |
+| v2 (20261201) | 15.30 / 16 | 166 / 40 | 6 / 1 | 0.403 | 6 / 757 | 0 / 4 / 2 | 8.42 |
+| v2 (20261202) | 14.79 / 16 | 149 / 41 | 3 / 0 | 0.435 | 5 / 725 | 0 / 16 / 7 | 8.32 |
+
+Every arm: faults 0, fallbacks 0, Act 3 clears 0, Act 4 and Heart 0. Keys are held at the end of the run.
+
+Family test: v2 higher on 72 runs, lower on 91, tied on 93 (p 0.158); mean difference -0.15 [-0.46, +0.17]. That is
+not significantly worse, so the rule adopts v2 seed 20261201 (highest v2 mean, 15.30) as the stage-1 baseline. As an
+informational pair, that seed against the original v1 baseline is 54 / 54 / 148 (p 1). Single-seed means span about
+0.5 to 0.6 floors (v1 14.76 to 15.37, v2 14.79 to 15.30), so R3's failure is consistent with training-seed variance
+rather than a v2 defect; this is an inference from the spread and the family test, and the seed check does not show
+v2 is better.
+
+The adopted seed was chosen on the selection panel, so it is a model-selection result. `final-512` was not
+played. No arm reached an Act 3 clear, Act 4 or the Heart.
+
+### Qualifications
+
+- Simulator results only, with the RNG-001 and TIME-001 qualifications above; project seeds are not original-game
+  seeds. One character, one panel, three training seeds per family.
+- The arms differ by commit as well as by model. The v1 arms ran at `3d7d5e3` and the v2 arms at `b28fad5`. No
+  reader file changed between them; the non-model differences are diagnostics, gate and test code and the v2
+  config (`run_policy.py` and `run_policy_features.py` are the model and loader). v1 was replayed at its own
+  commit `3d7d5e3`, and `full_run_entry.py` and the stage-1 player did not change between the two commits.
+- Act 1 boss entries and entering-HP shares are descriptive. Rest counts per arm vary from 3 to 35 of about 740 campfires with no matching change in depth.
+- Derived bosses exist only for verified runs; the rest are `boss_unknown`. The data stays local; only aggregates appear here.

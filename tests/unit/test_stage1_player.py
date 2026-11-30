@@ -51,13 +51,14 @@ class StubRules:
     """Path rules that record ``choose_map`` and answer the real ``key_override``."""
 
     def __init__(self, move_index=0):
-        self.real, self.move_index, self.maps = PathRules.load(CONFIG), move_index, []
+        self.real, self.move_index, self.maps, self.keys = PathRules.load(CONFIG), move_index, [], []
 
     def key_override(self, record, decision_type, options):
         return self.real.key_override(record, decision_type, options)
 
-    def choose_map(self, record, nodes, edges, moves, readiness):
+    def choose_map(self, record, nodes, edges, moves, readiness, *, keys):
         self.maps.append((nodes, edges, moves, readiness(False)))
+        self.keys.append(keys)
         return Choice(moves[self.move_index][0], "map:path-rules-v1")
 
 
@@ -192,16 +193,40 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(pl.summary()["key_decisions"], 0)
 
     def test_keys_off_never_takes_keys(self):
-        for build, favoured in ((campfire, "ruby"), (treasure, "sapphire")):
-            b = build()
-            scorer = FakeScorer({favoured: 9.0})
-            pl = player(scorer=scorer, keys=False)
-            choice = pl.choose(b.obs, legal(b), RoomFlags())
-            self.assertNotIn(choice.action, (2,) if build is campfire else (1,))
-            self.assertTrue(all(option.kind != "key" for option in scorer.calls[0][1]))
-            self.assertEqual(len(choice.scores), len(scorer.calls[0][1]))
-            self.assertTrue(choice.rule.startswith("policy:"))
-            self.assertEqual(pl.summary()["key_decisions"], 0)
+        b = campfire()
+        scorer = FakeScorer({"ruby": 9.0})
+        pl = player(scorer=scorer, keys=False)
+        choice = pl.choose(b.obs, legal(b), RoomFlags())
+        self.assertNotEqual(choice.action, 2)
+        self.assertTrue(all(option.kind != "key" for option in scorer.calls[0][1]))
+        self.assertEqual(len(choice.scores), len(scorer.calls[0][1]))
+        self.assertEqual(choice.rule, "policy:campfire")
+        self.assertEqual(pl.summary()["key_decisions"], 0)
+        t = treasure()
+        scorer = FakeScorer({"sapphire": 9.0})
+        pl = player(scorer=scorer, keys=False)
+        choice = pl.choose(t.obs, legal(t), RoomFlags())
+        self.assertEqual(choice.action, 0)  # the relic
+        self.assertEqual(pl.summary()["key_decisions"], 0)
+
+    def test_keys_off_single_remaining_option_is_not_a_policy_decision(self):
+        """Minor 8: a chest with keys off leaves only the relic; it is taken by rule, never scored."""
+        t = treasure()
+        scorer = FakeScorer({"vajra": 1.0})
+        pl = player(scorer=scorer, keys=False)
+        choice = pl.choose(t.obs, legal(t), RoomFlags())
+        self.assertEqual((choice.action, choice.rule, choice.scores, choice.fallback),
+                         (0, "keys-off-only-option", None, False))
+        self.assertEqual(scorer.calls, [])
+        self.assertEqual(pl.last["rule"], "keys-off-only-option")
+        self.assertIsNone(pl.last["scores"])
+        self.assertEqual(pl.summary()["keys_off_only_option"], 1)
+        self.assertEqual(pl.summary()["keys_off_forced"], 0)
+        # Keys on, the same chest is still scored (Act 2: no override).
+        early = treasure(act=2)
+        on = player(scorer=FakeScorer({"vajra": 1.0}))
+        self.assertEqual(on.choose(early.obs, legal(early), RoomFlags()).rule, "policy:sapphire")
+        self.assertEqual(on.summary()["keys_off_only_option"], 0)
 
     def test_keys_off_forced_when_only_key_legal(self):
         b = base("campfire")
@@ -227,6 +252,72 @@ class KeyTests(unittest.TestCase):
         off = player(heuristic=off_heuristic, keys=False).choose(b.obs, legal(b), RoomFlags())
         self.assertEqual((off.action, off.rule), (0, "heuristic:rewards:gold"))
         self.assertEqual(len(off_heuristic.calls), 1)
+
+
+def rewards(*choices):
+    b = base("rewards")
+    for row, choice in enumerate(choices):
+        values = {"relic_kind": v("relic", "vajra")} if choice == "relic" else {}
+        b.offer(row, choice, **values)
+    return b
+
+
+class RewardOrderTests(unittest.TestCase):
+    """Ruling X: the card reward is opened before a relic or key on the same screen, after the gold."""
+
+    def test_gold_first_through_the_heuristic(self):
+        b = rewards("gold", "relic", "card_reward")
+        heuristic = FakeHeuristic(Choice(0, "rewards:gold"))
+        choice = player(heuristic=heuristic).choose(b.obs, legal(b), RoomFlags())
+        self.assertEqual((choice.action, choice.rule), (0, "heuristic:rewards:gold"))
+        self.assertEqual(len(heuristic.calls), 1)
+
+    def test_card_reward_opened_before_the_relic(self):
+        b = rewards("relic", "card_reward", "potion", "proceed")
+        heuristic = FakeHeuristic(Choice(0, "rewards:relic"))
+        pl = player(heuristic=heuristic)
+        choice = pl.choose(b.obs, legal(b), RoomFlags())
+        self.assertEqual((choice.action, choice.rule, choice.fallback), (1, "reward:card-before-relic", False))
+        self.assertEqual(heuristic.calls, [])
+        self.assertIsNone(pl.last)
+        self.assertEqual(pl.summary()["card_reward_first"], 1)
+        # With the card reward resolved the relic goes back to the heuristic.
+        after = rewards("relic", "potion", "proceed")
+        self.assertEqual(pl.choose(after.obs, legal(after), RoomFlags()).rule, "heuristic:rewards:relic")
+
+    def test_card_reward_before_the_emerald_key(self):
+        b = rewards("card_reward", "emerald", "proceed")
+        pl = player()
+        choice = pl.choose(b.obs, legal(b), RoomFlags())
+        self.assertEqual((choice.action, choice.rule), (0, "reward:card-before-relic"))
+        self.assertEqual(pl.summary()["key_overrides"], {})
+        with_gold = rewards("gold", "card_reward", "emerald")
+        heuristic = FakeHeuristic(Choice(0, "rewards:gold"))
+        self.assertEqual(player(heuristic=heuristic).choose(with_gold.obs, legal(with_gold), RoomFlags()).rule,
+                         "heuristic:rewards:gold")
+        after = rewards("emerald", "proceed")
+        self.assertEqual(player().choose(after.obs, legal(after), RoomFlags()).rule, "key:emerald-reward")
+
+    def test_card_reward_without_relic_or_key_is_the_heuristics(self):
+        for b in (rewards("card_reward", "potion", "proceed"), rewards("card_reward", "proceed")):
+            heuristic = FakeHeuristic(Choice(0, "rewards:card_reward"))
+            pl = player(heuristic=heuristic)
+            self.assertEqual(pl.choose(b.obs, legal(b), RoomFlags()).rule, "heuristic:rewards:card_reward")
+            self.assertEqual(pl.summary()["card_reward_first"], 0)
+
+    def test_card_only_arm_and_keys_off_also_open_the_card_first(self):
+        b = rewards("relic", "card_reward")
+        for kwargs in ({"arm": "card-only"}, {"keys": False}):
+            heuristic = FakeHeuristic(Choice(0, "rewards:relic"))
+            choice = player(heuristic=heuristic, **kwargs).choose(b.obs, legal(b), RoomFlags())
+            self.assertEqual((choice.action, choice.rule), (1, "reward:card-before-relic"), kwargs)
+            self.assertEqual(heuristic.calls, [])
+
+    def test_only_reward_screens_are_reordered(self):
+        t = base("treasure")
+        t.offer(0, "relic", relic_kind=v("relic", "vajra")), t.offer(1, "card_reward")
+        heuristic = FakeHeuristic(Choice(0, "rewards:relic"))
+        self.assertEqual(player(heuristic=heuristic).choose(t.obs, [0, 1], RoomFlags()).rule, "heuristic:rewards:relic")
 
 
 class RoutingTests(unittest.TestCase):
@@ -342,12 +433,18 @@ class MapTests(unittest.TestCase):
 
     def test_illegal_map_action_is_a_stage1_error(self):
         class Illegal(StubRules):
-            def choose_map(self, record, nodes, edges, moves, readiness):
+            def choose_map(self, record, nodes, edges, moves, readiness, *, keys):
                 return Choice(99, "map:path-rules-v1")
 
         b = map_boundary()
         with self.assertRaisesRegex(Stage1Error, "illegal map move 99"):
             player(rules=Illegal()).choose(b.obs, legal(b), RoomFlags())
+
+    def test_map_passes_the_keys_flag_to_path_rules(self):
+        for keys in (True, False):
+            rules = StubRules()
+            player(rules=rules, keys=keys).choose(map_boundary().obs, legal(map_boundary()), RoomFlags())
+            self.assertEqual(rules.keys, [keys])
 
     def test_card_only_map_goes_to_the_heuristic(self):
         b = map_boundary()

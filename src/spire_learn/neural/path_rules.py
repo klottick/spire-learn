@@ -6,6 +6,11 @@ Elite readiness comes from an injected ``readiness(burning) -> (ready, ProbeResu
 probe); this module never runs a fight. ``ProbeResult.mean_hp_loss`` is an absolute HP count (the mean of
 ``hp_start - hp_end`` over the probe fights), so it feeds the HP walk directly.
 
+Keys: ``choose_map(..., keys=)`` says whether the player takes keys. With keys off there is no Emerald combo for
+a burning elite and no Act 3 fire/chest constraint, and a fire is usable only when it is worth something. With
+keys on and the Ruby key missing, any fire is usable for the elite/fire combo (Ruling P1: Recall), even when
+Coffee Dripper and Fusion Hammer make its value 0.
+
 Unknown map kinds and too many paths are faults (``PathRulesError``), never silent zeros.
 """
 
@@ -110,7 +115,7 @@ class PathRules:
     # --- map choice ---------------------------------------------------------------------------
 
     def choose_map(self, record: RunStateRecord, nodes: list[dict], edges: list[tuple[int, int]],
-                   moves: list[tuple[int, int]], readiness: Readiness) -> Choice:
+                   moves: list[tuple[int, int]], readiness: Readiness, *, keys: bool) -> Choice:
         if not moves:
             raise PathRulesError("no legal map moves")
         if len(moves) == 1 or record.act >= 4:
@@ -121,10 +126,11 @@ class PathRules:
                                 max_paths=self.config["max_paths"])
         probe = _Probe(readiness)
         context = self._context(record, nodes)
-        scored = [(path, self.score_path(record, [self._room(by_row, row) for row in path], probe, context))
+        scored = [(path, self.score_path(record, [self._room(by_row, row) for row in path], probe, context,
+                                         keys=keys))
                   for path in paths]
         feasible = [item for item in scored if item[1].hp_ok] or scored
-        eligible, dropped = self._key_eligible(record, feasible)
+        eligible, dropped = self._key_eligible(record, feasible, keys=keys)
         best: dict[int, float] = {}
         for path, result in eligible:
             best[path[0]] = max(best.get(path[0], float("-inf")), round(result.score, 9))
@@ -137,8 +143,8 @@ class PathRules:
             raise PathRulesError(f"unknown map kind {kind!r} at row {row}")
         return ("event" if kind == "question" else kind), bool(by_row[row]["burning"])
 
-    def _key_eligible(self, record: RunStateRecord, scored: list) -> tuple[list, bool]:
-        if record.act < self.config["keys"]["ruby_sapphire_act"]:
+    def _key_eligible(self, record: RunStateRecord, scored: list, *, keys: bool) -> tuple[list, bool]:
+        if not keys or record.act < self.config["keys"]["ruby_sapphire_act"]:
             return scored, False
         need_fire, need_chest = not record.keys[0], not record.keys[1]
         if not (need_fire or need_chest):
@@ -162,10 +168,11 @@ class PathRules:
         return value
 
     def score_path(self, record: RunStateRecord, rooms: list[tuple[str, bool]], probe: "_Probe",
-                   context: dict) -> PathScore:
+                   context: dict, *, keys: bool) -> PathScore:
         fire = self.fire_value(record)
         score = sum(self._room_value(record, kind, fire) for kind, _ in rooms)
-        score += self._elite_terms(record, rooms, probe, fire > 0)
+        fire_usable = fire > 0 or (keys and not record.keys[0])  # Ruling P1: any fire serves Recall
+        score += self._elite_terms(record, rooms, probe, fire_usable, keys=keys)
         score += self._hard_pool_terms(record, rooms, context)
         return PathScore(score, self._hp_ok(record, rooms, probe),
                          any(kind == "rest" for kind, _ in rooms), any(kind == "treasure" for kind, _ in rooms))
@@ -178,7 +185,8 @@ class PathRules:
             return fire
         return 0.0 if kind in ("elite", "boss") else self.values[kind]
 
-    def _elite_terms(self, record: RunStateRecord, rooms: list, probe: "_Probe", fire_usable: bool) -> float:
+    def _elite_terms(self, record: RunStateRecord, rooms: list, probe: "_Probe", fire_usable: bool, *,
+                     keys: bool) -> float:
         total = 0.0
         last = len(rooms)
         elites = [i for i, (kind, _) in enumerate(rooms) if kind == "elite"]
@@ -187,7 +195,7 @@ class PathRules:
             ready, _ = probe.get(burning)
             if not ready:
                 total += self.values["elite_unready"]
-            elif burning and not record.keys[2]:
+            elif keys and burning and not record.keys[2]:
                 doubled = record.act >= self.config["keys"]["emerald_prefer_act"]
                 total += self.values["elite_combo"] * (2 if doubled else 1)
             else:

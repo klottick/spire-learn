@@ -152,7 +152,7 @@ class ParityTrace:
         self.run_id, self.relics_at_card_reward = run_id, relics_at_card_reward
         self.steps: list[dict] = []
         self.failures: list[str] = []
-        self.checked, self.residuals = Counter(), Counter()
+        self.checked, self.residuals = Counter(relic_pickup=0, shared_counter=0), Counter()
         self.counter_relics: Counter = Counter()
         self.shared_counter_checks: Counter = Counter()
         self.floor0: list[dict] = []
@@ -186,6 +186,7 @@ class ParityTrace:
         for relic in SHARED_COUNTERS:
             if relic not in record.relics:
                 continue
+            self.checked["shared_counter"] += 1
             self.shared_counter_checks[relic] += 1
             convention = COUNTER_CONVENTIONS[relic]
             allowed = convention["gym_values"]
@@ -193,7 +194,7 @@ class ParityTrace:
             expected = allowed
             if relic == "neows_lament" and completed_fights is not None:
                 expected = [allowed[min(completed_fights, len(allowed) - 1)]]
-            elif prior is None and previous is not None:
+            elif prior is None:
                 expected = [convention["gym_initial"]]
             elif prior in allowed and relic == "girya":
                 expected = [min(max(allowed), prior + (previous["choice"] == "lift"))]
@@ -250,8 +251,10 @@ class ParityTrace:
         self.checked["card_reward"] += 1
         if any(step["decision"] == "card_reward" for step in self.steps[first:index]):
             self.residuals["after_card_reward:relic_other:additional_reward"] += 1
-        for k in range(index, last):
-            self._reward_resources(self.steps[k], self.steps[k + 1]["record"])
+        else:
+            # The first card reward already covers later actions on this floor.
+            for k in range(index, last):
+                self._reward_resources(self.steps[k], self.steps[k + 1]["record"])
         entry = self.steps[first - 1]["record"]
         if live.keys != entry.keys:
             self._fail(f"floor {live.floor}: keys {live.keys} at the card reward, {entry.keys} entering the floor")
@@ -267,23 +270,23 @@ class ParityTrace:
                        f"({sorted(set(live.relics) - set(entry.relics))})")
 
     def _reward_resources(self, step, after) -> None:
-        from spire_learn.neural.expert_decisions import _pickup_delta_with_relics, pickup_delta
+        from spire_learn.neural.expert_decisions import (
+            PICKUPS_BEFORE_CARD_REWARD, _pickup_delta_with_relics, _pickup_has_variable_hp, pickup_delta,
+        )
 
         before, source, relic = step["record"], step["choice"], step["relic"]
         actual = {field: getattr(after, field) - getattr(before, field) for field in RESOURCE_FIELDS}
         changed = [field for field, value in actual.items() if value]
-        if source == "relic" and relic is not None:
-            if any(pickup_delta(relic).values()):
-                expected = _pickup_delta_with_relics(relic, before.relics)
-                variable_hp = (
-                    relic == "lees_waffle" and "mark_of_bloom" not in before.relics
-                    or relic == "old_coin" and expected["gold"] and "bloody_idol" in before.relics
-                )
-                fixed = [field for field in RESOURCE_FIELDS if field != "hp" or not variable_hp]
-                mismatches = [field for field in fixed if actual[field] != expected[field]]
-                if mismatches:
-                    self.residuals[f"after_card_reward:relic_pickup:{'+'.join(mismatches)}"] += 1
-                changed = [field for field in changed if field not in fixed]
+        if (source == "relic" and relic is not None and relic not in PICKUPS_BEFORE_CARD_REWARD
+                and any(pickup_delta(relic).values())):
+            self.checked["relic_pickup"] += 1
+            expected = _pickup_delta_with_relics(relic, before.relics)
+            variable_hp = _pickup_has_variable_hp(relic, before.relics)
+            fixed = [field for field in RESOURCE_FIELDS if field != "hp" or not variable_hp]
+            mismatches = [field for field in fixed if actual[field] != expected[field]]
+            if mismatches:
+                self.residuals[f"after_card_reward:relic_pickup:{'+'.join(mismatches)}"] += 1
+            changed = [field for field in changed if field not in fixed]
         if not changed:
             return
         if source in {"relic", "card", "singing_bowl"}:

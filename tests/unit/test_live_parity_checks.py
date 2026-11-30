@@ -6,9 +6,11 @@ and are reused by the stage-1 parity run in ``tests.integration.test_full_run_na
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
+from tests.integration.test_full_run_native import _parity_runs
 from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
 from tests.unit.test_run_record import DESCRIPTOR, base, v
 
@@ -79,8 +81,34 @@ class ParityTraceTests(unittest.TestCase):
             with self.subTest(delta=delta):
                 steps = elite_floor(["gold", "card", "relic"], relic_hp=delta, relic="strawberry")
                 trace = play(ParityTrace("r", relics_at_card_reward=True), steps)
+                self.assertEqual(trace.checked["relic_pickup"], 1)
                 self.assertEqual(trace.residuals["after_card_reward:relic_pickup:hp+max_hp"], expected)
                 self.assertEqual(trace.residuals["after_card_reward:relic_other:hp+max_hp"], 0)
+
+    def test_multiple_card_rewards_count_one_check_per_pickup(self):
+        steps = elite_floor(["gold", "card", "relic"], relic="strawberry")
+        second_reward = (*boundary("card_reward", 1, gold=125, offers=("card", "skip")), 1)
+        steps.insert(4, second_reward)
+        trace = play(ParityTrace("r", relics_at_card_reward=True), steps)
+        self.assertEqual((trace.checked["card_reward"], trace.checked["relic_pickup"]), (2, 1))
+        self.assertEqual(trace.residuals["after_card_reward:relic_other:additional_reward"], 1)
+
+    def test_variable_hp_and_already_applied_equip_are_other_residuals(self):
+        obs, _ = boundary("rewards", 1)
+        record = READER.record(obs)
+        cases = (
+            ("lees_waffle", (), {"hp": 87, "max_hp": 87}, 1, "hp"),
+            ("old_coin", ("bloody_idol",), {"hp": 65, "gold": 400}, 1, "hp"),
+            ("tiny_house", (), {"hp": 65, "max_hp": 85}, 0, "hp+max_hp"),
+        )
+        for relic, held, resources, checked, other in cases:
+            with self.subTest(relic=relic):
+                trace = ParityTrace("r", relics_at_card_reward=True)
+                before = replace(record, relics=held)
+                trace._reward_resources({"record": before, "choice": "relic", "relic": relic},
+                                        replace(before, **resources))
+                self.assertEqual(trace.checked["relic_pickup"], checked)
+                self.assertEqual(dict(trace.residuals), {f"after_card_reward:relic_other:{other}": 1})
 
     def test_gold_after_the_card_reward_fails(self):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["card", "gold", "relic"]))
@@ -137,6 +165,33 @@ class ParityTraceTests(unittest.TestCase):
         self.assertEqual(trace.shared_counter_checks["neows_lament"], 6)
         self.assertEqual(len(trace.failures), 1)
         self.assertIn("neows_lament counter 0, expected one of [-2]", trace.failures[0])
+
+    def test_first_shared_counter_must_match_initial_or_post_fight_value(self):
+        cases = (
+            ("omamori", 2, None, True), ("omamori", 1, None, False),
+            ("girya", 0, None, True), ("girya", 1, None, False),
+            ("neows_lament", 3, None, True), ("neows_lament", 2, None, False),
+            ("neows_lament", 2, 1, True), ("neows_lament", 3, 1, False),
+        )
+        for relic, value, completed, valid in cases:
+            with self.subTest(relic=relic, value=value, completed=completed):
+                trace = ParityTrace("r", relics_at_card_reward=True)
+                obs, legal = boundary("map", completed or 0, move=True)
+                obs["relics_occupied"][2] = 1
+                obs["relics"][2] = [v("relic", relic), value]
+                obs["relics_known"][2] = [1, 1]
+                trace.add(READER, obs, legal, legal[0], completed_fights=completed)
+                self.assertEqual(trace.checked["shared_counter"], 1)
+                self.assertEqual(trace.shared_counter_checks[relic], 1)
+                self.assertEqual(not trace.failures, valid)
+
+    def test_parity_smoke_range_override(self):
+        self.assertEqual(_parity_runs(None, 64), (8, 4))
+        self.assertEqual(_parity_runs("0:64", 64), (0, 64))
+        self.assertEqual(_parity_runs("63:1", 64), (63, 1))
+        for invalid in ("", "8", "-1:4", "8:0", "63:2", "1:2:3"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "SPIRE_LEARN_PARITY_RUNS"):
+                _parity_runs(invalid, 64)
 
     def test_counter_parity_on_strong_boundaries(self):
         trace = play(ParityTrace("r", relics_at_card_reward=True), elite_floor(["gold", "card", "relic"]))

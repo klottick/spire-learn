@@ -10,9 +10,10 @@ state cannot be rebuilt, or whose logged choice cannot be mapped, is a ``Decisio
 State conventions (``record_at``; the deck, relics and their counters are always those entering the floor):
 
 - ``card_reward`` on floor F >= 1: HP, max HP and gold at the end of F (per-floor entry F - 1),
-  less fixed reward-relic pickup deltas, and the
-  potions held after F's uses and discards without those gained on F; relics, keys and potions gained on
-  F are not in. Floor 0 (Neow's card choice) and weak ``neow`` use the starter state.
+  less fixed reward-relic pickup deltas. Rows with an unrecoverable pickup heal carry
+  ``reward_pickup_hp_bounded``. The record uses the potions held after F's uses and discards,
+  excluding those gained on F along with newly gained relics and keys. Floor 0 (Neow's card choice)
+  and weak ``neow`` use the starter state.
 - ``boss_relic`` i: entering boss chest floor i + 1 (17, 34). ``campfire``, ``smith_target``, ``event``,
   ``sapphire``, ``shop_buy`` and ``shop_purge``: entering the floor. Several decisions on one floor share
   its state.
@@ -62,6 +63,9 @@ from spire_learn.neural.standard_stream import run_split
 CARD_METADATA = Path(__file__).resolve().parents[3] / "configs/neural/standard/card-metadata-gym-1.2.4.json"
 PICKUP_DELTAS = Path(__file__).resolve().parents[3] / "configs/neural/run-decisions/pickup-deltas.json"
 RESOURCE_FIELDS = ("max_hp", "hp", "gold")
+# Gym applies Tiny House's max-HP gain before opening its own child reward screen.
+PICKUPS_BEFORE_CARD_REWARD = frozenset({"tiny_house"})
+REWARD_PICKUP_HP_BOUNDED = "reward_pickup_hp_bounded"
 WEAK_TYPES = ("neow", "shop_buy", "shop_purge")
 CHARACTER_COLORS = {"ironclad": "red", "silent": "green", "defect": "blue", "watcher": "purple"}
 POOL_EXEMPT = frozenset({"curse", "status"})
@@ -222,7 +226,16 @@ def _pickup_delta_with_relics(relic: str, held: tuple[str, ...]) -> dict[str, in
     return delta
 
 
-def _undo_reward_pickups(record: RunStateRecord, run: dict, names: NameAliases) -> RunStateRecord | Drop:
+def _pickup_has_variable_hp(relic: str, held: tuple[str, ...]) -> bool:
+    return "mark_of_bloom" not in held and (
+        relic == "lees_waffle"
+        or (relic == "old_coin" and "bloody_idol" in held and "ectoplasm" not in held)
+    )
+
+
+def _undo_reward_pickups(
+    record: RunStateRecord, run: dict, names: NameAliases,
+) -> tuple[RunStateRecord, tuple[str, ...]] | Drop:
     earlier = {relic for row in run.get("event_choices") or [] if rs._floor(row) == record.floor
                for relic in row.get("relics_obtained") or []}
     earlier.update(name for name, floor in zip(run.get("items_purchased") or [], run.get("item_purchase_floors") or [])
@@ -230,22 +243,23 @@ def _undo_reward_pickups(record: RunStateRecord, run: dict, names: NameAliases) 
     earlier_ids = {names.relic(name) for name in earlier} - {None}
     rewards = {names.relic(row["key"]) for row in run.get("relics_obtained") or [] if rs._floor(row) == record.floor}
     # Tiny House opens its own reward screen after equip, even when listed in relics_obtained.
-    rewards -= earlier_ids | {"tiny_house", None}
+    rewards -= earlier_ids | PICKUPS_BEFORE_CARD_REWARD | {None}
     if not rewards:
-        return record
+        return record, ()
     held = record.relics + tuple(earlier_ids)
     resources = {field: getattr(record, field) for field in RESOURCE_FIELDS}
-    unbounded_heal = "lees_waffle" in rewards and "mark_of_bloom" not in held
+    bounded_hp = any(_pickup_has_variable_hp(relic, held) for relic in rewards)
     for relic in rewards:
         delta = _pickup_delta_with_relics(relic, held)
         for field, amount in delta.items():
             resources[field] -= amount
-    if unbounded_heal:
-        # The log can only bound the HP before Waffle's full heal by the old ceiling.
+    if bounded_hp:
+        # The floor-end HP can only give an upper bound before the variable heal.
         resources["hp"] = min(resources["hp"], resources["max_hp"])
     if not 0 < resources["hp"] <= resources["max_hp"] or resources["gold"] < 0:
         return Drop("reward_pickup_resources_invalid", f"floor {record.floor}: {resources}")
-    return replace(record, **resources)
+    tags = (REWARD_PICKUP_HP_BOUNDED,) if bounded_hp else ()
+    return replace(record, **resources), tags
 
 
 def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | None,
@@ -268,12 +282,15 @@ def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | No
         hp=state.hp, max_hp=state.max_hp, gold=state.gold,
         deck=tuple(sorted((row["card"], row["upgrades"], row["misc"]) for row in state.deck)), relics=relics,
         potions=potions, keys=keys_at(run, floor), relic_counters=tuple(sorted(state.relic_counters.items())))
+    pickup_tags = ()
     if after_fight:
-        record = _undo_reward_pickups(record, run, names)
-        if isinstance(record, Drop):
-            return record
+        adjusted = _undo_reward_pickups(record, run, names)
+        if isinstance(adjusted, Drop):
+            return adjusted
+        record, pickup_tags = adjusted
     record = _with_boss(run, record, boss_source)
     tags = [tag for tag in state.tags if tag in RECORD_TAGS or tag.startswith(RECORD_TAG_PREFIXES)]
+    tags.extend(pickup_tags)
     tags += [f"relic_counter_unknown:{relic}" for relic in relics if relic in unrecorded_counter_relics()]
     return record, tuple(dict.fromkeys(tags)), dict(state.relic_counters)
 

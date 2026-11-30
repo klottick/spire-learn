@@ -36,6 +36,6 @@
     "hp": 5,
     "gold": 0,
     "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/structural.rs:173-186,240",
-    "note": "The card and gold are separate offers opened after this pickup."
+    "note": "The card and gold are separate offers opened after this pickup. Card-reward parity excludes this already-applied equip."
   }
 }

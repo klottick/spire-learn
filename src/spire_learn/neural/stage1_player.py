@@ -113,7 +113,8 @@ class Stage1Player:
             for action, option in self.reader.options(observation, legal):
                 if option.kind == "key" and option.ident == "emerald":
                     self.key_overrides["emerald"] += 1
-                    return self._done("emerald_reward", [option], None, 0, RULE_EMERALD, [action])
+                    record = self.reader.record(observation)
+                    return self._done(record, "emerald_reward", [option], None, 0, RULE_EMERALD, [action])
         return self._delegate(observation, legal, flags)
 
     def _map(self, observation, legal) -> Choice:
@@ -136,7 +137,7 @@ class Stage1Player:
         actions = [action for action, _ in pairs]
         if choice.action not in actions:
             raise Stage1Error(f"path rules chose illegal map move {choice.action}; legal map moves {actions}")
-        return self._done("map", [option for _, option in pairs], None, actions.index(choice.action), choice.rule,
+        return self._done(record, "map", [option for _, option in pairs], None, actions.index(choice.action), choice.rule,
                           actions)
 
     def _strong(self, observation, legal, decision) -> Choice:
@@ -149,11 +150,11 @@ class Stage1Player:
             if not kept:  # only keys are legal: take the lowest one and say so
                 action, option = min(pairs, key=lambda pair: pair[0])
                 self.keys_off_forced += 1
-                return self._done(decision, [option for _, option in pairs], None,
+                return self._done(record, decision, [option for _, option in pairs], None,
                                   [a for a, _ in pairs].index(action), RULE_FORCED, [a for a, _ in pairs])
             if len(kept) == 1 and len(kept) < len(pairs):  # only the key options were alternatives
                 self.keys_off_only_option += 1
-                return self._done(decision, [kept[0][1]], None, 0, RULE_ONLY_OPTION, [kept[0][0]])
+                return self._done(record, decision, [kept[0][1]], None, 0, RULE_ONLY_OPTION, [kept[0][0]])
             pairs = kept
         actions, options = [a for a, _ in pairs], [option for _, option in pairs]
         scores = self._scores(record, options, decision)
@@ -162,11 +163,11 @@ class Stage1Player:
         if self.keys and self.path_rules is not None and decision in KEY_DECISIONS:
             override = self.path_rules.key_override(record, decision, options)
         if override is None:
-            return self._done(decision, options, scores, best, f"policy:{decision}", actions)
+            return self._done(record, decision, options, scores, best, f"policy:{decision}", actions)
         self.key_decisions += 1
         self.key_disagreements += best != override
         self.key_overrides[options[override].ident] += 1
-        return self._done(decision, options, scores, override, f"key-override:{decision}", actions)
+        return self._done(record, decision, options, scores, override, f"key-override:{decision}", actions)
 
     # --- helpers ----------------------------------------------------------------------------
 
@@ -180,8 +181,8 @@ class Stage1Player:
             raise Stage1Error(f"the scorer returned {len(scores)} scores for {len(options)} options")
         return scores
 
-    def _done(self, decision, options, scores, position, rule, actions) -> Choice:
-        self.last = {"type": decision, "options": [option.to_json() for option in options],
+    def _done(self, record, decision, options, scores, position, rule, actions) -> Choice:
+        self.last = {"type": decision, "record": record.to_json(), "options": [option.to_json() for option in options],
                      "scores": None if scores is None else list(scores), "chosen": position, "rule": rule}
         return Choice(actions[position], rule, scores=scores)
 

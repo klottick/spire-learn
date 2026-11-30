@@ -216,8 +216,8 @@ class ScriptedRun:
         self.at += 1
         if self.at == len(self.boundaries):
             self.at -= 1
-            return self.terminal[0], 0.0, True, False, {"terminal_reason": self.terminal[1]}
-        return self.boundaries[self.at][0], 0.0, False, False, {}
+            return self.terminal[0], 0.0, True, False, {"terminal_reason": self.terminal[1], "reward_events": []}
+        return self.boundaries[self.at][0], 0.0, False, False, {"reward_events": []}
 
 
 class FightEndStateTests(unittest.TestCase):
@@ -609,7 +609,7 @@ class Stage1HarnessTests(unittest.TestCase):
         run = ScriptedRun(boundaries, (rewards.obs, "death"))
         context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="fake", mapping=None,
                                    priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake",
-                                   panel="selection-256", noncombat=noncombat)
+                                   panel="selection-256", noncombat=noncombat, policy_summary_sha256="test-sha")
         patches = [patch.object(full, "_resources", return_value=(FakeBridge(), FakeView(), heuristic, FakePlayer(), 6))]
         if noncombat.kind == "stage1":
             patches.append(patch.object(full, "noncombat_player", return_value=FakeStage1()))
@@ -625,11 +625,14 @@ class Stage1HarnessTests(unittest.TestCase):
         self.assertEqual((row["stage1"]["key_disagreements"], row["stage1"]["probe_calls"],
                           row["stage1"]["probe_cpu_seconds"]), (1, 3, 1.5))
         self.assertEqual(row["stage1"]["rule_counts"], {"policy:card_reward": 1})
+        self.assertEqual(row["stage1"]["policy_summary_sha256"], "test-sha")
         self.assertEqual(row["heuristic_rules"], {"policy:card_reward": 1})
         self.assertEqual(result["policy_decisions"], [{
             "run": "run-003", "decision": 0, "type": "card_reward",
             "options": [{"kind": "skip", "ident": "skip", "upgrades": 0, "extra": []}],
-            "scores": [0.5], "chosen": 0, "rule": "policy:card_reward"}])
+            "scores": [0.5], "chosen": 0, "rule": "policy:card_reward",
+            "return_before": 0.0, "partition": "selection", "round": None,
+            "policy_summary_sha256": "test-sha", "logp": None, "sampled": False}])
         self.assertNotIn("987654321", json.dumps(result["policy_decisions"]))
 
     def test_heuristic_run_is_unchanged(self):

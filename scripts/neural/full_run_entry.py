@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Play whole Ironclad A20 Standard runs with a combat player and noncombat-heuristic-v1 (gate R1 input).
+"""Play whole Ironclad A20 Standard runs with separate combat and non-combat players.
 
 The run panel is ``RUN_PANEL_SIZE`` selection-partition runs with environment seeds
 ``environment_seed_for("selection", replica=0, ordinal=RUN_PANEL_SEED_OFFSET + i)``, experienced
 creation and a full Neow; its identity is the sha256 of the seed list, the partition and the
-settings. One call plays ``--runs FIRST:COUNT`` (at most ``CHUNK_RUNS`` runs) into a fresh
+settings. One call plays ``--runs FIRST:COUNT`` into a fresh
 ``--output`` under ``artifacts/development/neural-combat/full-run/``. ``--smoke`` plays the same
 indices on ordinals past the panel (never a panel run) for harness checks.
 
-``--panel`` picks the run set: ``r1-64`` (default, legacy and unchanged), ``selection-256``, ``final-512`` or
-``smoke`` (see ``PANELS``; ordinals ``base + CHAR_BLOCK(character) + i``). ``--character`` other than ironclad runs
-only on ``--panel smoke``. ``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
+``--panel`` picks ``r1-64`` (default), ``selection-256``, ``final-512``, ``smoke`` or ``stage2-train``.
+``smoke`` and ``stage2-train`` support all four characters. The train panel requires ``--round 0..63``
+and uses up to
+``TRAIN_CHUNK_RUNS`` runs per call. Other panels use up to ``CHUNK_RUNS``.
+``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
 player (stage1 needs a fast combat player and a panel other than ``r1-64``; it adds a ``stage1`` block to each run
 row and ``policy_decisions.jsonl`` to the chunk). New panels set ``victory`` to
 ``heart_victory``; every run row also has ``heart_victory``, ``act3_cleared`` and ``keys``.
@@ -44,8 +46,8 @@ Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex 
 
 Outputs: ``runs.jsonl`` (one deterministic row per run), ``fights.jsonl`` (the teacher entry's fight
 rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall time per run, host) and
-``summary.json`` (aggregates and provenance; written last). ``stage1`` chunks also write ``policy_decisions.jsonl``
-(run id, decision index, type, options, scores, chosen position, rule: public data only, no seeds).
+``summary.json`` (aggregates and provenance; written last). Stage-1 and train chunks also write
+``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
 """
 
 from __future__ import annotations
@@ -86,6 +88,12 @@ TURN_CAP = 500
 FIGHT_CAP = 1024
 RUN_CAP = 10_000
 CHUNK_RUNS = 8
+TRAIN_CHUNK_RUNS = 256
+STAGE2_TRAIN_REPLICA = 200
+S2_TRAIN_SEED = 2026120201
+STAGE2_TRAIN_PANEL = "stage2-train"
+STAGE2_TRAIN_ROUNDS = 64
+STAGE2_TRAIN_ROUND_SIZE = 2 ** 16
 _TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision cap, censored as run_cap; never set by the CLI
 
 SCHEMA = "spire-learn-full-run-v1"
@@ -118,6 +126,7 @@ PANELS = {
     "selection-256": ("selection", 2 ** 34, 256),
     "final-512": ("final", 2 ** 34, 512),
     "smoke": ("selection", 2 ** 35, 64),
+    STAGE2_TRAIN_PANEL: ("train", 0, STAGE2_TRAIN_ROUND_SIZE),
 }
 CHAR_BLOCK_SIZE = 2 ** 22
 HEART_FIELDS = ("ruby", "sapphire", "emerald")
@@ -152,8 +161,17 @@ def panel_partition(panel: str) -> str:
     return PANELS[panel][0]
 
 
-def run_ordinal(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER) -> int:
+def run_ordinal(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER,
+                round_index: int | None = None) -> int:
     """``smoke`` is the legacy ``--smoke`` (r1-64 only); new panels are named by ``panel``."""
+    if panel == STAGE2_TRAIN_PANEL:
+        if smoke or type(round_index) is not int or not 0 <= round_index < STAGE2_TRAIN_ROUNDS:
+            raise ValueError("stage2-train requires --round in 0..63 and does not support --smoke")
+        if type(index) is not int or not 0 <= index < STAGE2_TRAIN_ROUND_SIZE:
+            raise ValueError(f"index {index} is outside the {panel} panel")
+        return char_block(character) + round_index * STAGE2_TRAIN_ROUND_SIZE + index
+    if round_index is not None:
+        raise ValueError("--round is only valid on stage2-train")
     if panel == LEGACY_PANEL:
         if character != CHARACTER:
             raise ValueError("the legacy r1-64 panel is Ironclad only")
@@ -166,28 +184,35 @@ def run_ordinal(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, c
     return base + char_block(character) + index
 
 
-def run_seed(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER) -> int:
-    return environment_seed_for(panel_partition(panel), replica=0,
-                                ordinal=run_ordinal(index, smoke=smoke, panel=panel, character=character))
+def run_seed(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL, character: str = CHARACTER,
+             round_index: int | None = None) -> int:
+    replica = STAGE2_TRAIN_REPLICA if panel == STAGE2_TRAIN_PANEL else 0
+    return environment_seed_for(panel_partition(panel), replica=replica,
+                                ordinal=run_ordinal(index, smoke=smoke, panel=panel, character=character, round_index=round_index))
 
 
-def panel_seeds(panel: str = LEGACY_PANEL, character: str = CHARACTER) -> list[int]:
-    return [run_seed(index, panel=panel, character=character) for index in range(panel_size(panel))]
+def stage2_train_seed(character: str, round_index: int, index: int) -> int:
+    return run_seed(index, panel=STAGE2_TRAIN_PANEL, character=character, round_index=round_index)
 
 
-def panel_settings(panel: str = LEGACY_PANEL, character: str = CHARACTER) -> dict:
-    if panel == LEGACY_PANEL:
+def panel_seeds(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> list[int]:
+    return [run_seed(index, panel=panel, character=character, round_index=round_index) for index in range(panel_size(panel))]
+
+
+def panel_settings(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> dict:
+    if panel == LEGACY_PANEL and round_index is None:
         return PANEL_SETTINGS
-    _, base, size = PANELS[panel]
+    offset = run_ordinal(0, panel=panel, character=character, round_index=round_index)
+    replica = STAGE2_TRAIN_REPLICA if panel == STAGE2_TRAIN_PANEL else 0
     return {**{k: v for k, v in PANEL_SETTINGS.items() if k not in ("keys", "panel_size", "seed_offset", "seed_rule")},
-            "character": character, "panel": panel, "panel_size": size, "seed_offset": base + char_block(character),
-            "seed_rule": f"environment_seed_for('{panel_partition(panel)}', replica=0, ordinal=seed_offset + index)"}
+            "character": character, "panel": panel, "panel_size": panel_size(panel), "seed_offset": offset,
+            "seed_rule": f"environment_seed_for('{panel_partition(panel)}', replica={replica}, ordinal=seed_offset + index)"}
 
 
-def panel_identity(panel: str = LEGACY_PANEL, character: str = CHARACTER) -> str:
+def panel_identity(panel: str = LEGACY_PANEL, character: str = CHARACTER, *, round_index: int | None = None) -> str:
     """sha256 of the run panel's seed list, partition and settings (character included)."""
-    return content_sha256({"seeds": panel_seeds(panel, character), "partition": panel_partition(panel),
-                           "settings": panel_settings(panel, character)})
+    return content_sha256({"seeds": panel_seeds(panel, character, round_index=round_index), "partition": panel_partition(panel),
+                           "settings": panel_settings(panel, character, round_index=round_index)})
 
 
 def run_id(index: int, *, smoke: bool = False, panel: str = LEGACY_PANEL) -> str:
@@ -307,8 +332,8 @@ def resolve_student(directory: str, template: Path = STUDENT_TEMPLATE) -> dict:
 
 def _runs(text: str) -> tuple[int, int]:
     first, sep, count = text.partition(":")
-    if not sep or not first.isdigit() or not count.isdigit() or not 1 <= int(count) <= CHUNK_RUNS:
-        raise argparse.ArgumentTypeError(f"must be FIRST:COUNT with 1 <= COUNT <= {CHUNK_RUNS}")
+    if not sep or not first.isdigit() or not count.isdigit() or not 1 <= int(count) <= TRAIN_CHUNK_RUNS:
+        raise argparse.ArgumentTypeError(f"must be FIRST:COUNT with 1 <= COUNT <= {TRAIN_CHUNK_RUNS}")
     return int(first), int(count)
 
 
@@ -335,6 +360,8 @@ class PlayContext:
     character: str = CHARACTER
     noncombat: NoncombatSpec = NoncombatSpec()
     panel: str = LEGACY_PANEL
+    round_index: int | None = None
+    policy_summary_sha256: str | None = None
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -478,11 +505,15 @@ def noncombat_move(heuristic, observation, legal, flags: RoomFlags, rules: Count
     """The non-combat player's move (``player``, default the heuristic, which also reads the room key);
     every rule is tallied and every fallback counted."""
     choice = (heuristic if player is None else player).choose(observation, legal, flags)
+    _count_noncombat_choice(heuristic, observation, flags, rules, fallbacks, choice)
+    return choice.action
+
+
+def _count_noncombat_choice(heuristic, observation, flags, rules, fallbacks, choice):
     flags.record(heuristic.room_key(observation), choice)
     rules[choice.rule] += 1
     if choice.fallback:
         fallbacks[choice.rule] += 1
-    return choice.action
 
 
 def play_run(env, job: RunJob, context: PlayContext) -> dict:
@@ -495,7 +526,14 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     noncombat = noncombat_player(context, heuristic, env=env, combat_player=player,
                                  ordinal=job.index if job.ordinal is None else job.ordinal)
     stage1 = noncombat if context.noncombat.kind == "stage1" else None
+    heuristic_reader = None
+    if context.panel == STAGE2_TRAIN_PANEL and stage1 is None:
+        from spire_learn.neural.run_record import RunObservationReader
+
+        heuristic_reader = RunObservationReader(env.observation_spec())
     policy_rows = []
+    episode_return = 0.0
+    reward_events = Counter()
     search = RunSearchRoot(env)
     rng = random.Random(label.derive_seed(job.research_seed, "run", job.index))
     flags = RoomFlags()
@@ -601,10 +639,39 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         else:
             if fight is not None:
                 finish_fight(lifecycle, combat["obs"])
-            action = noncombat_move(heuristic, observation, legal, flags, rules, fallbacks, noncombat)
-            if stage1 is not None and stage1.last is not None:
-                policy_rows.append({"run": job.run_id, "decision": decisions, **stage1.last})
-        observation, _, terminated, truncated, info = env.step(action)
+            row = None
+            if heuristic_reader is None:
+                action = noncombat_move(heuristic, observation, legal, flags, rules, fallbacks, noncombat)
+                if stage1 is not None:
+                    row = stage1.last
+            else:
+                choice = heuristic.choose(observation, legal, flags)
+                _count_noncombat_choice(heuristic, observation, flags, rules, fallbacks, choice)
+                action = choice.action
+                pairs = heuristic_reader.options(observation, legal)
+                actions = [index for index, _ in pairs]
+                if action in actions:
+                    row = {"type": heuristic_reader.decision_type(observation, legal),
+                           "options": [option.to_json() for _, option in pairs],
+                           "scores": None, "chosen": actions.index(action), "rule": choice.rule,
+                           "record": heuristic_reader.record(observation).to_json()}
+            if row is not None:
+                policy_rows.append({"run": job.run_id, "decision": decisions, **row,
+                                    "return_before": episode_return, "partition": panel_partition(context.panel),
+                                    "round": context.round_index, "policy_summary_sha256": context.policy_summary_sha256,
+                                    "logp": None, "sampled": False})
+        observation, reward, terminated, truncated, info = env.step(action)
+        episode_return += float(reward)
+        events = info.get("reward_events")
+        if events is None:
+            raise RunFault(f"{job.run_id}: missing reward_events at decision {decisions}")
+        for event in events:
+            try:
+                reward_events[event["kind"]] += float(event["amount"])
+            except KeyError as error:
+                raise RunFault(
+                    f"{job.run_id}: reward_events item missing kind or amount at decision {decisions}"
+                ) from error
         decisions += 1
         if truncated:
             raise RunFault(f"{job.run_id}: a Standard Run step reported truncation")
@@ -616,6 +683,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                 combat = env.combat_view()
                 finish_fight(parse_lifecycle(combat["info"], view=STANDARD_COMBAT_V1), combat["obs"])
             break
+    event_total = sum(reward_events.values())
+    if not abs(event_total - episode_return) <= 1e-9:
+        raise RunFault(f"{job.run_id}: reward_events total {event_total} differs from episode_return {episode_return}")
     if terminal_reason is not None and terminal_reason not in ("death", "empty_deck", *VICTORY_TERMINALS):
         raise RunFault(f"{job.run_id} ended with an unknown terminal reason {terminal_reason!r}")
     died = terminal_reason == "death"
@@ -639,13 +709,15 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         "fights": len(fights), "fight_outcomes": dict(Counter(row["outcome"] for row in fights)),
         "roots": dict(roots), "refused_roots": roots["refused"], "refusal_classes": dict(refusals),
         "branch_refusals": branch_refusals, "fallbacks": dict(fallbacks), "fallback_total": sum(fallbacks.values()),
-        "heuristic_rules": dict(rules),
+        "heuristic_rules": dict(rules), "episode_return": episode_return, "reward_events": dict(reward_events),
     }
     timing = {"index": job.index, "run_id": job.run_id, "cpu_seconds": process_time() - cpu_start,
               "wall_seconds": perf_counter() - wall_start, "decisions": decisions}
     result = {"run": run, "fights": fights, "timing": timing}
     if stage1 is not None:
         run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
+        run["stage1"]["policy_summary_sha256"] = context.policy_summary_sha256
+    if stage1 is not None or heuristic_reader is not None:
         result["policy_decisions"] = policy_rows
     return result
 
@@ -759,6 +831,21 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
     }
 
 
+def _validate_panel_request(panel, character, round_index, smoke, runs, seed):
+    first, count = runs
+    limit = TRAIN_CHUNK_RUNS if panel == STAGE2_TRAIN_PANEL else CHUNK_RUNS
+    if not 1 <= count <= limit:
+        raise ValueError(f"--runs must be FIRST:COUNT with 1 <= COUNT <= {limit}")
+    if character != CHARACTER and panel not in ("smoke", STAGE2_TRAIN_PANEL):
+        raise ValueError("characters other than ironclad run only on --panel smoke or stage2-train")
+    size = panel_size(panel)
+    if first < 0 or (not smoke and first + count > size):
+        raise ValueError(f"--runs must lie inside the {size}-run panel (indices 0..{size - 1}) unless --smoke")
+    run_ordinal(first, smoke=smoke, panel=panel, character=character, round_index=round_index)
+    if panel == STAGE2_TRAIN_PANEL and seed != S2_TRAIN_SEED:
+        raise ValueError(f"stage2-train requires --seed {S2_TRAIN_SEED}")
+
+
 def run_chunk(args, output: Path) -> dict:
     wall_start = perf_counter()
     if _TEST_DECISION_CAP is not None and args.parallel > 1:
@@ -770,8 +857,8 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     if noncombat.kind == "stage1" and panel == LEGACY_PANEL:
         raise ValueError(STAGE1_LEGACY_REFUSAL)
-    if character != CHARACTER and panel != "smoke":
-        raise ValueError("characters other than ironclad run only on --panel smoke")
+    round_index = getattr(args, "round", None)
+    _validate_panel_request(panel, character, round_index, args.smoke, args.runs, getattr(args, "seed", None))
     teacher = teacher_sha = calibrated = None
     checkpoint = student = None
     model_config = label.MIXED_MODEL_CONFIG
@@ -791,18 +878,25 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError("--priority is not the pre-registered priority list (only --smoke may use another)")
 
     first, count = args.runs
-    if not args.smoke and first + count > panel_size(panel):
-        raise ValueError(f"--runs must lie inside the {panel_size(panel)}-run panel")
-    jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke, panel=panel, character=character),
+    jobs = [RunJob(index=index, seed=run_seed(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index),
                    run_id=run_id(index, smoke=args.smoke, panel=panel), research_seed=args.seed,
-                   ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character))
+                   ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index))
             for index in range(first, first + count)]
+    stage1_provenance = _stage1_provenance(noncombat, panel) if noncombat.kind == "stage1" else None
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
                                                                   student["checkpoint"] if student else str(value)),
                           mapping=mapping if kind == "checkpoint" else None,
                           priority_path=str(args.priority), gym_revision=live_revision,
                           student_template=str(STUDENT_TEMPLATE) if student else None,
-                          character=character, noncombat=noncombat, panel=panel)
+                          character=character, noncombat=noncombat, panel=panel, round_index=round_index,
+                          policy_summary_sha256=stage1_provenance["policy_summary_sha256"] if stage1_provenance else None)
+    panel_provenance = None
+    if not args.smoke:
+        settings = panel_settings(panel, character, round_index=round_index)
+        panel_provenance = {"identity": panel_identity(panel, character, round_index=round_index), "size": panel_size(panel),
+                            "seed_offset": settings["seed_offset"], "settings": settings, "name": panel}
+        if panel == STAGE2_TRAIN_PANEL:
+            panel_provenance.update(partition="train", round=round_index, replica=STAGE2_TRAIN_REPLICA)
     compact = compact_descriptor()
     provenance = {
         "schema": SCHEMA, "gym_revision": live_revision, "gym_build": gym_build, "rules_epoch": live.rules_epoch,
@@ -816,12 +910,10 @@ def run_chunk(args, output: Path) -> dict:
                                                   "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
-        **({"stage1": _stage1_provenance(noncombat, panel)} if noncombat.kind == "stage1" else {}),
+        **({"stage1": stage1_provenance} if stage1_provenance else {}),
         "priority": {"id": priority.id, "path": str(args.priority.relative_to(_ROOT)) if args.priority.is_relative_to(_ROOT)
                      else str(args.priority), "sha256": priority.sha256},
-        "panel": None if args.smoke else {"identity": panel_identity(panel, character), "size": panel_size(panel),
-                                          "seed_offset": panel_settings(panel, character)["seed_offset"],
-                                          "settings": panel_settings(panel, character), "name": panel},
+        "panel": panel_provenance,
         "smoke": args.smoke, "partition": panel_partition(panel), "runs": [first, count],
         "run_seeds": [job.seed for job in jobs], "seed": args.seed,
         "research_seed_rule": "decision d of run i: H(seed, i, d); teacher Random: H(seed, 'run', i)",
@@ -842,7 +934,7 @@ def run_chunk(args, output: Path) -> dict:
         run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
         fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
         policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
-                         if noncombat.kind == "stage1" else None)
+                         if noncombat.kind == "stage1" or panel == STAGE2_TRAIN_PANEL else None)
         for result in _results([(job, context) for job in jobs], args.parallel):
             runs.append(result["run"])
             timings.append(result["timing"])
@@ -866,12 +958,13 @@ def main(argv=None):
                         help="teacher:<name> (from --teachers), checkpoint:<directory> or student:<absolute distill_train output directory>")
     parser.add_argument("--teachers", type=Path, help="teacher configs for teacher:<name>")
     parser.add_argument("--runs", type=_runs, required=True, metavar="FIRST:COUNT",
-                        help=f"panel indices to play (at most {CHUNK_RUNS} per call)")
+                        help=f"panel indices to play (up to {TRAIN_CHUNK_RUNS} for stage2-train, {CHUNK_RUNS} otherwise)")
     parser.add_argument("--smoke", action="store_true", help="play the indices on ordinals past the panel")
     parser.add_argument("--character", choices=CHARACTERS, default=CHARACTER,
-                        help="ironclad only, except on --panel smoke (Ironclad priority list)")
+                        help="ironclad only, except on smoke and stage2-train (Ironclad priority list)")
     parser.add_argument("--panel", choices=tuple(PANELS), default=LEGACY_PANEL,
-                        help="r1-64 (legacy, default), selection-256, final-512 or smoke")
+                        help="r1-64 (legacy, default), selection-256, final-512, smoke or stage2-train")
+    parser.add_argument("--round", type=int, help="training round (0..63, required for stage2-train)")
     parser.add_argument("--noncombat-player", type=parse_noncombat_player, default=NoncombatSpec(),
                         help="heuristic (default) or stage1:<absolute policy dir>[,arm=full|card-only][,keys=on|off]")
     parser.add_argument("--seed", type=int, required=True, help="research seed base")
@@ -902,17 +995,15 @@ def main(argv=None):
         parser.error(f"--parallel must be at most {CHUNK_RUNS}")
     if args.smoke and args.panel != LEGACY_PANEL:
         parser.error("--smoke is the legacy r1-64 smoke; use --panel smoke alone")
-    if args.character != CHARACTER and args.panel != "smoke":
-        parser.error("characters other than ironclad run only on --panel smoke")
     if args.noncombat_player.kind == "stage1" and kind == "teacher":
         parser.error("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     if args.noncombat_player.kind == "stage1" and args.panel == LEGACY_PANEL:
         parser.error(STAGE1_LEGACY_REFUSAL)
     relaxed = args.smoke or args.panel == "smoke"
-    size = panel_size(args.panel)
-    first, count = args.runs
-    if not args.smoke and first + count > size:
-        parser.error(f"--runs must lie inside the {size}-run panel (indices 0..{size - 1}) unless --smoke")
+    try:
+        _validate_panel_request(args.panel, args.character, args.round, args.smoke, args.runs, args.seed)
+    except ValueError as error:
+        parser.error(str(error))
     args.priority = (_ROOT / args.priority).resolve()
     try:
         priority_sha256 = label._file_sha256(args.priority)

@@ -46,6 +46,8 @@ about a relic's state, and they are used.
 
 ``state_at(run, fight, names)`` rebuilds the run's whole history on every call;
 pass ``history=run_history(run, names)`` to share it across one run's fights.
+``_state_entering`` is ``state_at``'s body for any floor, fight or not (``expert_decisions``
+uses it with ``run_history(..., floors=<every decision floor>)``).
 """
 from __future__ import annotations
 
@@ -825,11 +827,13 @@ def _check_effect(master: list[str], changes: list[Change], effect: _Effect, car
     return None
 
 
-def _deck_history(run: dict, sources: dict[str, int], names: NameAliases) -> _DeckHistory:
+def _deck_history(run: dict, sources: dict[str, int], names: NameAliases,
+                  floors: Iterable[int] | None = None) -> _DeckHistory:
+    """The run's deck history; ``ambiguous_floors`` covers ``floors`` (default: every fight floor)."""
     accounts = _omamori(run, sources, _recorded_changes(run, sources))
     if isinstance(accounts, str):
         return _DeckHistory([], (accounts,), ())
-    histories = [_account_history(run, sources, account, names) for account in accounts]
+    histories = [_account_history(run, sources, account, names, floors) for account in accounts]
     valid = [h for h in histories if not h.unexplained]
     if len({(tuple(h.changes), h.windows, h.omamori_negations) for h in valid}) > 1:
         return _DeckHistory([], ('Omamori: several accounts of its negations fit the run',), ())
@@ -841,7 +845,8 @@ def _card_type(names: NameAliases, card: str) -> str | None:
     return None if mapped is None else names.card_type(mapped[0])
 
 
-def _account_history(run: dict, sources: dict[str, int], account: _Negations, names: NameAliases) -> _DeckHistory:
+def _account_history(run: dict, sources: dict[str, int], account: _Negations, names: NameAliases,
+                     floors: Iterable[int] | None = None) -> _DeckHistory:
     master = [str(c) for c in run['master_deck']]
     changes, negations = account.changes, account.floors
     for relic, kind in TYPED_UPGRADES.items():
@@ -933,8 +938,9 @@ def _account_history(run: dict, sources: dict[str, int], account: _Negations, na
     # between their removal floors.
     windows += [(first, last, ('upgraded copy',)) for first, last in spans]
     logged = account.changes + inferred  # restores at their logged levels, before upgrade fixes
-    fights = sorted({_floor(row) for row in run.get('damage_taken') or []})
-    ambiguous = _upgrade_ambiguity(master, changes, logged, names, fights)
+    if floors is None:
+        floors = (_floor(row) for row in run.get('damage_taken') or [])
+    ambiguous = _upgrade_ambiguity(master, changes, logged, names, sorted(set(floors)))
     return _DeckHistory(changes, (), tuple(windows), tuple(negations), ambiguous)
 
 
@@ -943,7 +949,8 @@ _SEARCH_LIMIT = 20000  # explored nodes per card before giving up (then every fi
 
 def _upgrade_ambiguity(master: list[str], changes: list[Change], logged: list[Change], names: NameAliases,
                        fights: list[int]) -> frozenset[int]:
-    """Fight floors whose deck depends on which copy of a card took which upgrade.
+    """Floors (``fights``: the fight floors, or every decision floor) whose deck depends on which copy
+    of a card took which upgrade.
 
     The replay settles each upgrade on one copy (the most upgraded, then a removed
     copy whose logged name may hide upgrades). Another copy can often take it
@@ -1072,8 +1079,12 @@ def _per_floor(run: dict, key: str) -> list[list]:
     return value if isinstance(value, list) else []
 
 
-def _potions_before(run: dict, floor: int, names: NameAliases, sources: dict[str, int]) -> list[str] | None:
+def _potions_before(run: dict, floor: int, names: NameAliases, sources: dict[str, int],
+                    after: bool = False) -> list[str] | None:
     """Potion names held entering ``floor``, or None when the logs cannot say exactly.
+
+    ``after``: instead, the potions held once ``floor``'s uses and discards are done, without the
+    potions gained on it (its rewards, purchases or event potions).
 
     Each floor is replayed as: the inventory entering it (checked against the
     slots), then on a fight floor the fight (uses and discards may only take
@@ -1113,7 +1124,7 @@ def _potions_before(run: dict, floor: int, names: NameAliases, sources: dict[str
     for at in range(1, max(len(uses), floor) + 1):
         if len(held) > slots(at - 1):
             return None
-        if at == floor:
+        if at == floor and not after:
             entering = list(held)
         out = list(uses[at - 1] if at - 1 < len(uses) else []) + list(
             discards[at - 1] if at - 1 < len(discards) else [])
@@ -1127,6 +1138,12 @@ def _potions_before(run: dict, floor: int, names: NameAliases, sources: dict[str
             if potion not in available:
                 return None
             available.remove(potion)
+        if at == floor and after:
+            entering = list(available)
+            if at not in fights:
+                for potion in gained.get(at, []):
+                    if potion in entering:
+                        entering.remove(potion)
         held = available + later
         if len(held) > slots(at):
             return None
@@ -1271,9 +1288,14 @@ class RunHistory:
     deck: _DeckHistory | None
 
 
-def run_history(run: dict, names: NameAliases) -> RunHistory:
+def run_history(run: dict, names: NameAliases, floors: Iterable[int] | None = None) -> RunHistory:
+    """``floors``: the floors whose upgrade ambiguity is checked; by default every fight floor.
+
+    A history for other floors (``expert_decisions`` passes every decision floor) gives the same
+    states on the fight floors it covers: each floor's check depends on that floor alone.
+    """
     sources, unknown = _relic_floors(run)
-    return RunHistory(sources, unknown, None if unknown else _deck_history(run, sources, names))
+    return RunHistory(sources, unknown, None if unknown else _deck_history(run, sources, names, floors))
 
 
 def state_at(run: dict, fight: FightFloor, names: NameAliases,
@@ -1287,17 +1309,50 @@ def state_at(run: dict, fight: FightFloor, names: NameAliases,
     ``history`` is ``run_history(run, names)``; pass it to rebuild many fights of one run
     without recomputing it. It must come from this same, unmodified run.
     """
-    at = fight.floor
+    return _state_entering(run, fight.floor, names, history, fight=fight, defaulted_counters=defaulted_counters)
+
+
+def _act(run: dict, floor: int) -> int:
+    return 1 + sum(1 for s in run['path_per_floor'][:floor - 1] if s is None)
+
+
+def _resources_after(run: dict, floor: int) -> tuple[int, int, int] | None:
+    """(HP, max HP, gold) at the end of ``floor``; None when the run does not record that floor."""
+    if not 1 <= floor <= len(run['current_hp_per_floor']):
+        return None
+    hp = as_int(run['current_hp_per_floor'][floor - 1])
+    max_hp = as_int(run['max_hp_per_floor'][floor - 1])
+    if not 0 < hp <= max_hp:
+        raise ValueError(f'invalid HP after floor {floor}')
+    return hp, max_hp, as_int(run['gold_per_floor'][floor - 1])
+
+
+def _state_entering(run: dict, floor: int, names: NameAliases, history: RunHistory | None, *,
+                    fight: FightFloor | None, defaulted_counters: Collection[str] = DEFAULTED_COUNTER_RELICS,
+                    after_fight: bool = False) -> FightState | Drop:
+    """The state entering ``floor`` (``fight``'s floor when given), or why it cannot be rebuilt exactly.
+
+    With ``fight`` it is ``state_at``. Without one (a decision floor, for ``expert_decisions``) the
+    fight-only checks are skipped and the state carries ``room_kind=''``, ``enemies=''`` and
+    ``won=False``. ``after_fight`` (only without ``fight``): HP, max HP and gold are those at the
+    end of ``floor``, which already include Maw Bank's gold for it (so Maw Bank is not applied
+    and sets no counter), and the potions are those held after ``floor``'s uses and discards,
+    without the potions gained on it. Deck, relics and relic counters stay those entering ``floor``.
+    """
+    if after_fight and fight is not None:
+        raise ValueError('after_fight is only for states without a fight')
+    at = floor
     character = _character(run)
-    if fight.won is None:
-        return Drop('outcome_unrecorded', f'run ended on floor {at} without naming this fight as the killer')
-    if fight.order:
-        # HP is recorded at floor ends, not between two fights on one floor (Colosseum).
-        return Drop('hp_unrecorded', f'floor {at} fight {fight.order}')
-    resources = _resources_entering(run, at, character)
+    if fight is not None:
+        if fight.won is None:
+            return Drop('outcome_unrecorded', f'run ended on floor {at} without naming this fight as the killer')
+        if fight.order:
+            # HP is recorded at floor ends, not between two fights on one floor (Colosseum).
+            return Drop('hp_unrecorded', f'floor {at} fight {fight.order}')
+    resources = _resources_after(run, at) if after_fight else _resources_entering(run, at, character)
     if resources is None:
         return Drop('hp_unrecorded', f'floor {at}')
-    if fight.room_kind == 'event':
+    if fight is not None and fight.room_kind == 'event':
         event = _event_fight_reordered(run, at)
         if event is not None:
             return Drop('event_fight_reordered', event)
@@ -1345,7 +1400,7 @@ def state_at(run: dict, fight: FightFloor, names: NameAliases,
     if any(relic in defaulted_counters for relic in relics):
         tags.append('relic_counter_defaulted')
     hp, max_hp, gold = resources
-    if 'MawBank' in relic_names or ('MawBank' in sources and sources['MawBank'] < at):
+    if not after_fight and ('MawBank' in relic_names or ('MawBank' in sources and sources['MawBank'] < at)):
         maw = _maw_bank(run, at, sources)
         if maw is None:
             return Drop('gold_unrecorded', 'Maw Bank floor-entry gold')
@@ -1364,7 +1419,7 @@ def state_at(run: dict, fight: FightFloor, names: NameAliases,
             return Drop('bottle_card_missing', f'{bottle}: {card_name!r} matches {len(rows)} deck rows')
         card, upgrades, misc = rows.pop()
         bottled[names.relic(bottle)] = {'card': card, 'upgrades': upgrades, 'misc': misc}
-    potion_names = _potions_before(run, at, names, sources)
+    potion_names = _potions_before(run, at, names, sources, after=after_fight)
     potions = []
     if potion_names is None:
         tags.append('potions_assumed_empty')
@@ -1375,6 +1430,12 @@ def state_at(run: dict, fight: FightFloor, names: NameAliases,
                 return Drop(f'unmapped_potion:{name}', str(name))
             potions.append(potion)
     key_floor = run.get('green_key_taken_log')
+    if fight is None:
+        return FightState(
+            run_id=str(as_int(run['timestamp'])), character=character, floor=at, act=_act(run, at),
+            room_kind='', enemies='', deck=deck, relics=relics, relic_counters=counters,
+            bottled_cards=bottled, potions=potions, hp=hp, max_hp=max_hp, gold=gold, burning=False,
+            won=False, tags=tags)
     burning = fight.room_kind == 'elite' and key_floor is not None and as_int(key_floor) == at
     return FightState(
         run_id=str(as_int(run['timestamp'])), character=character, floor=at, act=fight.act,

@@ -150,6 +150,56 @@ class ReadyTests(unittest.TestCase):
         elite.ready(record(act=2), burning=False, decision_seed=1)
         self.assertEqual(len(runner.calls), 5)
 
+    def test_only_admitted_counters_key_the_cache(self):
+        """Minor 3: a counter the catalog entry would not use (unheld, no counter rule, or a value it does not
+        admit) does not change the cache key; an admitted one does."""
+        runner = FakeRunner()
+        elite = probe(runner)
+        held = record(relics=("burning_blood", "pen_nib"))
+        elite.ready(held, burning=False, relic_counters={"pen_nib": 1}, decision_seed=1)
+        for counters in ({"pen_nib": 1, "orrery": 3}, {"pen_nib": 1, "burning_blood": 4},
+                         {"pen_nib": 1, "nunchaku": 5}):
+            elite.ready(held, burning=False, relic_counters=counters, decision_seed=2)
+        self.assertEqual(len(runner.calls), 1)
+        elite.ready(held, burning=False, relic_counters={"pen_nib": 99}, decision_seed=3)  # not admitted
+        elite.ready(held, burning=False, relic_counters={"pen_nib": 98}, decision_seed=4)  # nor this
+        elite.ready(held, burning=False, relic_counters={}, decision_seed=5)  # both are the Gym default
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(runner.calls[1][0][0]["relic_counters"], {})
+        elite.ready(held, burning=False, relic_counters={"pen_nib": 2}, decision_seed=6)
+        self.assertEqual(len(runner.calls), 3)
+
+    def test_cache_key_is_what_the_entry_uses(self):
+        """Every cache hit plays the entry a fresh probe would have built (same plans but the seeds)."""
+        held = record(relics=("burning_blood", "pen_nib"))
+        cached = FakeRunner()
+        elite = probe(cached)
+        elite.ready(held, burning=False, relic_counters={"pen_nib": 3, "orrery": 1}, decision_seed=1)
+        fresh = FakeRunner()
+        probe(fresh).ready(held, burning=False, relic_counters={"pen_nib": 3}, decision_seed=1)
+        self.assertEqual([entry for entry, _ in cached.calls[0]], [entry for entry, _ in fresh.calls[0]])
+
+    def test_missing_required_counter_raises_before_the_cache(self):
+        elite = probe(FakeRunner())
+        with self.assertRaises(ValueError):
+            elite.ready(record(relics=("burning_blood", "neows_lament")), burning=False, relic_counters={},
+                        decision_seed=1)
+
+    def test_plain_seeds_follow_decision_and_research_seeds(self):
+        acts, _ = load_act_elites(ELITES)
+        seeds = {}
+        for label, research, decision in (("base", 7, 1), ("decision", 7, 2), ("research", 8, 1)):
+            runner = FakeRunner()
+            EliteProbe(lambda: object(), acts, fights_per_elite=2, research_seed=research,
+                       fight_runner=runner).ready(record(), burning=False, decision_seed=decision)
+            seeds[label] = [seed for _, seed in runner.calls[0]]
+            self.assertEqual(len(set(seeds[label])), 6, label)
+        self.assertTrue(set(seeds["base"]).isdisjoint(seeds["decision"]))
+        self.assertTrue(set(seeds["base"]).isdisjoint(seeds["research"]))
+        again = FakeRunner()
+        probe(again).ready(record(), burning=False, decision_seed=1)
+        self.assertEqual([seed for _, seed in again.calls[0]], seeds["base"])
+
     def test_burning_seeds_distinct_and_follow_seeds(self):
         runner = FakeRunner()
         probe(runner).ready(record(), burning=True, decision_seed=1)

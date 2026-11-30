@@ -438,6 +438,34 @@ class HarnessPanelTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "fast combat player"):
             full.run_chunk(args, Path("/nonexistent/never-created"))
 
+    def test_stage1_refused_on_the_legacy_panel(self):
+        """Minor 6: r1-64 records keys "skipped" and counts act3_no_keys as victory, so stage1 is refused there."""
+        for smoke in (False, True):
+            args = argparse.Namespace(combat_player=("checkpoint", "/x"), panel="r1-64", character="ironclad",
+                                      noncombat_player=full.parse_noncombat_player("stage1:/abs/policy"),
+                                      smoke=smoke, runs=(0, 1))
+            with patch.object(full.label, "checkpoint_sha256", side_effect=AssertionError("checkpoint read")), \
+                    patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                    self.assertRaisesRegex(ValueError, "r1-64"):
+                full.run_chunk(args, Path("/nonexistent/never-created"))
+        for extra in ((), ("--smoke",), ("--panel", "r1-64")):
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                full.main(["--combat-player", "student:/abs/train", "--runs", "0:1", "--seed", "1",
+                           "--noncombat-player", "stage1:/abs/policy", *extra,
+                           "--output", "artifacts/development/neural-combat/full-run/zz"])
+            self.assertIn("not on the legacy r1-64 panel", stderr.getvalue())
+
+    def test_stage1_provenance_records_the_probe_partition(self):
+        from spire_learn.neural.elite_probe import PROBE_PARTITION
+
+        self.assertEqual(PROBE_PARTITION, "selection")
+        with patch.object(full.label, "_file_sha256", return_value="sha"):
+            full_arm = full._stage1_provenance(full.parse_noncombat_player("stage1:/abs/p"), "selection-256")
+            card = full._stage1_provenance(full.parse_noncombat_player("stage1:/abs/p,arm=card-only"), "final-512")
+        self.assertEqual(full_arm["probe"], {"fights_per_elite": full.PROBE_FIGHTS,
+                                             "research_seed": full.PROBE_RESEARCH_SEED, "partition": "selection"})
+        self.assertIsNone(card["probe"])
+
     def test_stage1_is_no_longer_refused_at_chunk_start(self):
         args = argparse.Namespace(combat_player=("checkpoint", "/x"), panel="smoke", character="silent",
                                   noncombat_player=full.parse_noncombat_player("stage1:/abs/policy"),
@@ -566,7 +594,8 @@ class FakeStage1:
 
     def summary(self):
         return {"delegated": {"delegated:rewards:gold": 2}, "key_overrides": {"ruby": 1}, "key_decisions": 1,
-                "key_disagreements": 1, "keys_off_forced": 0, "probe_calls": 3, "probe_cpu_seconds": 1.5}
+                "key_disagreements": 1, "keys_off_forced": 0, "keys_off_only_option": 2, "card_reward_first": 1,
+                "probe_calls": 3, "probe_cpu_seconds": 1.5}
 
 
 class Stage1HarnessTests(unittest.TestCase):
@@ -641,6 +670,7 @@ class Stage1HarnessTests(unittest.TestCase):
         plain = {key: value for key, value in run.items() if key != "stage1"}
         total = full._aggregate([run, run, plain])["stage1"]
         self.assertEqual((total["key_decisions"], total["probe_calls"], total["probe_cpu_seconds"]), (2, 6, 3.0))
+        self.assertEqual((total["keys_off_only_option"], total["card_reward_first"]), (4, 2))
         self.assertEqual(total["delegated"], {"delegated:rewards:gold": 4})
         self.assertNotIn("stage1", full._aggregate([plain]))
 

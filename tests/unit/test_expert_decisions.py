@@ -560,5 +560,24 @@ class FixRoundOneTest(unittest.TestCase):
         self.assertEqual(_row(run, "card_reward", 3).state.potions, ("block_potion", None))
 
 
+class PickupDeltaTest(unittest.TestCase):
+    def test_pickup_deltas_applied_only_for_same_floor_relics_at_card_reward(self):
+        run = _base()
+        _add_relic(run, "Strawberry", 4)
+        _add_relic(run, "Old Coin", 4)
+        _add_relic(run, "Ceramic Fish", 4)
+        _add_relic(run, "Mango", 2)
+        _add_relic(run, "Pear", 4)
+        run["event_choices"].append({"floor": 4, "event_name": "Big Fish", "relics_obtained": ["Pear"]})
+        run["gold_per_floor"][3] = 560
+
+        row = _row(run, "card_reward", 4)
+        self.assertEqual((row.state.hp, row.state.max_hp, row.state.gold), (43, 68, 260))
+        self.assertIn("mango", row.state.relics)
+        entering = ed.record_at(run, 5, NAMES, None, after_fight=False)
+        self.assertEqual((entering.hp, entering.max_hp, entering.gold), (50, 75, 560))
+        self.assertEqual(ed.pickup_delta("ceramic_fish"), {"max_hp": 0, "hp": 0, "gold": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

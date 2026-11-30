@@ -1,0 +1,41 @@
+{
+  "strawberry": {
+    "max_hp": 7,
+    "hp": 7,
+    "gold": 0,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relics.rs:214-238"
+  },
+  "pear": {
+    "max_hp": 10,
+    "hp": 10,
+    "gold": 0,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relics.rs:214-238"
+  },
+  "mango": {
+    "max_hp": 14,
+    "hp": 14,
+    "gold": 0,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relics.rs:214-238"
+  },
+  "old_coin": {
+    "max_hp": 0,
+    "hp": 0,
+    "gold": 300,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:224",
+    "note": "Ectoplasm blocks the gold. Bloody Idol healing depends on HP before pickup."
+  },
+  "lees_waffle": {
+    "max_hp": 7,
+    "hp": 0,
+    "gold": 0,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/run.rs:225-230",
+    "note": "Pickup heals to the new max unless Mark of the Bloom blocks healing. The amount of HP healed cannot be inverted from the floor-end log."
+  },
+  "tiny_house": {
+    "max_hp": 5,
+    "hp": 5,
+    "gold": 0,
+    "gym_source": "spire-lab@v1.2.7:crates/spire-core/src/items/relic_effects/structural.rs:173-186,240",
+    "note": "The card and gold are separate offers opened after this pickup."
+  }
+}

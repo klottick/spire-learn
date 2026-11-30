@@ -9,7 +9,8 @@ state cannot be rebuilt, or whose logged choice cannot be mapped, is a ``Decisio
 
 State conventions (``record_at``; the deck, relics and their counters are always those entering the floor):
 
-- ``card_reward`` on floor F >= 1: HP, max HP and gold at the end of F (per-floor entry F - 1), and the
+- ``card_reward`` on floor F >= 1: HP, max HP and gold at the end of F (per-floor entry F - 1),
+  less fixed reward-relic pickup deltas, and the
   potions held after F's uses and discards without those gained on F; relics, keys and potions gained on
   F are not in. Floor 0 (Neow's card choice) and weak ``neow`` use the starter state.
 - ``boss_relic`` i: entering boss chest floor i + 1 (17, 34). ``campfire``, ``smith_target``, ``event``,
@@ -40,7 +41,7 @@ Options (chosen is an index into them):
 
 Drop reasons added here: ``card_reward_option_unavailable``, ``event_unmapped:<event>``, ``event_option_unavailable:<event>``,
 ``campfire_option_unavailable``, ``smith_target_unavailable``, ``unmapped_item:<name>`` and, for a boss
-relic whose chest floor is missing from ``path_per_floor``, ``hp_unrecorded``.
+relic whose chest floor is missing from ``path_per_floor``, ``hp_unrecorded``, ``reward_pickup_resources_invalid``.
 """
 from __future__ import annotations
 
@@ -59,6 +60,8 @@ from spire_learn.neural.standard_names import NameAliases, split_card
 from spire_learn.neural.standard_stream import run_split
 
 CARD_METADATA = Path(__file__).resolve().parents[3] / "configs/neural/standard/card-metadata-gym-1.2.4.json"
+PICKUP_DELTAS = Path(__file__).resolve().parents[3] / "configs/neural/run-decisions/pickup-deltas.json"
+RESOURCE_FIELDS = ("max_hp", "hp", "gold")
 WEAK_TYPES = ("neow", "shop_buy", "shop_purge")
 CHARACTER_COLORS = {"ironclad": "red", "silent": "green", "defect": "blue", "watcher": "purple"}
 POOL_EXEMPT = frozenset({"curse", "status"})
@@ -199,6 +202,52 @@ def _starter(run: dict, names: NameAliases) -> RunStateRecord | Drop:
         keys=(False, False, False))
 
 
+@functools.cache
+def _pickup_deltas() -> dict:
+    return json.loads(PICKUP_DELTAS.read_text(encoding="utf-8"))
+
+
+def pickup_delta(relic: str) -> dict[str, int]:
+    """Fixed, unmodified HP, max HP and gold added immediately on pickup."""
+    row = _pickup_deltas().get(relic, {})
+    return {field: row.get(field, 0) for field in RESOURCE_FIELDS}
+
+
+def _pickup_delta_with_relics(relic: str, held: tuple[str, ...]) -> dict[str, int]:
+    delta = pickup_delta(relic)
+    if "mark_of_bloom" in held:
+        delta["hp"] = 0
+    if "ectoplasm" in held:
+        delta["gold"] = 0
+    return delta
+
+
+def _undo_reward_pickups(record: RunStateRecord, run: dict, names: NameAliases) -> RunStateRecord | Drop:
+    earlier = {relic for row in run.get("event_choices") or [] if rs._floor(row) == record.floor
+               for relic in row.get("relics_obtained") or []}
+    earlier.update(name for name, floor in zip(run.get("items_purchased") or [], run.get("item_purchase_floors") or [])
+                   if as_int(floor) == record.floor)
+    earlier_ids = {names.relic(name) for name in earlier} - {None}
+    rewards = {names.relic(row["key"]) for row in run.get("relics_obtained") or [] if rs._floor(row) == record.floor}
+    # Tiny House opens its own reward screen after equip, even when listed in relics_obtained.
+    rewards -= earlier_ids | {"tiny_house", None}
+    if not rewards:
+        return record
+    held = record.relics + tuple(earlier_ids)
+    resources = {field: getattr(record, field) for field in RESOURCE_FIELDS}
+    unbounded_heal = "lees_waffle" in rewards and "mark_of_bloom" not in held
+    for relic in rewards:
+        delta = _pickup_delta_with_relics(relic, held)
+        for field, amount in delta.items():
+            resources[field] -= amount
+    if unbounded_heal:
+        # The log can only bound the HP before Waffle's full heal by the old ceiling.
+        resources["hp"] = min(resources["hp"], resources["max_hp"])
+    if not 0 < resources["hp"] <= resources["max_hp"] or resources["gold"] < 0:
+        return Drop("reward_pickup_resources_invalid", f"floor {record.floor}: {resources}")
+    return replace(record, **resources)
+
+
 def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | None,
              after_fight: bool, boss_source: BossSource | None = None) -> tuple[RunStateRecord, tuple[str, ...], dict[str, int]] | Drop:
     """(record, record tags, relic counters entering ``floor``), or why the state cannot be rebuilt."""
@@ -219,6 +268,10 @@ def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | No
         hp=state.hp, max_hp=state.max_hp, gold=state.gold,
         deck=tuple(sorted((row["card"], row["upgrades"], row["misc"]) for row in state.deck)), relics=relics,
         potions=potions, keys=keys_at(run, floor), relic_counters=tuple(sorted(state.relic_counters.items())))
+    if after_fight:
+        record = _undo_reward_pickups(record, run, names)
+        if isinstance(record, Drop):
+            return record
     record = _with_boss(run, record, boss_source)
     tags = [tag for tag in state.tags if tag in RECORD_TAGS or tag.startswith(RECORD_TAG_PREFIXES)]
     tags += [f"relic_counter_unknown:{relic}" for relic in relics if relic in unrecorded_counter_relics()]

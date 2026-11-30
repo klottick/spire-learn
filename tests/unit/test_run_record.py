@@ -10,7 +10,7 @@ from spire_learn.neural.run_record import OPTION_KINDS, Option, RunObservationRe
 
 VOCAB = {
     "card": ["padding", "bash", "defend", "strike", "pommel_strike", "anger"],
-    "relic": ["padding", "burning_blood", "vajra", "pen_nib"],
+    "relic": ["padding", "burning_blood", "vajra", "pen_nib", "strawberry", "neows_lament"],
     "potion": ["padding", "fire_potion", "block_potion"],
     "character": ["padding", "ironclad", "silent", "defect", "watcher"],
     "event": ["padding", "big_fish", "upgrade_shrine", "joust", "falling", "we_meet_again", "nloth"],

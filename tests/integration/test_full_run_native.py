@@ -11,7 +11,7 @@
 - Stage-1 state parity (final review I3, Ruling X): a few in-process stage-1 runs traced at every non-combat boundary;
   at each ``card_reward`` and ``boss_relic`` the reader's record matches the log convention built from the run's own
   public history (``test_live_reader_native.ParityTrace``, relics included), every strong option is one the log
-  path emits, and no live relic counter other than Neow's Lament reaches the policy features.
+  path emits, fixed relic pickup deltas match, and published shared counters follow their conventions.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -517,8 +517,16 @@ class Stage1ParityTests(unittest.TestCase):
         sets = log_emittable_sets("ironclad")
         traces, players, not_emittable = {}, [], []
         original = full.noncombat_move
+        resource_fields = full.fight_resource_fields
+        completed_fights = 0
+
+        def count_finished_fights(*args):
+            nonlocal completed_fights
+            completed_fights += 1
+            return resource_fields(*args)
 
         def traced(heuristic, observation, legal, flags, rules, fallbacks, player=None):
+            nonlocal completed_fights
             reader = getattr(player, "reader", None)
             if reader is not None:
                 decision = reader.decision_type(observation, legal)
@@ -531,9 +539,10 @@ class Stage1ParityTests(unittest.TestCase):
             action = original(heuristic, observation, legal, flags, rules, fallbacks, player)
             if reader is not None:
                 if id(player) not in traces:
+                    completed_fights = 0  # this player first appears at Neow, before combat
                     players.append(player)  # a fresh Stage1Player per run; kept alive so ids stay distinct
                     traces[id(player)] = ParityTrace(f"stage1-parity-{len(traces)}", relics_at_card_reward=True)
-                traces[id(player)].add(reader, observation, legal, action)
+                traces[id(player)].add(reader, observation, legal, action, completed_fights=completed_fights)
             return action
 
         output = self.parent / "stage1-parity"
@@ -541,7 +550,8 @@ class Stage1ParityTests(unittest.TestCase):
         argv = ["--panel", "smoke", "--character", "ironclad", "--combat-player", f"student:{ROOT / S1_STUDENT}",
                 "--noncombat-player", f"stage1:{ROOT / POLICY}", "--runs", f"{first}:{count}", "--seed",
                 "2026113004", "--parallel", "1", "--output", str(output)]
-        with patch.object(full, "noncombat_move", traced):
+        with (patch.object(full, "noncombat_move", traced),
+              patch.object(full, "fight_resource_fields", count_finished_fights)):
             self.assertEqual(full.main(argv), 0)
         self.assertEqual(len(traces), count)
         for trace in traces.values():
@@ -559,6 +569,10 @@ class Stage1ParityTests(unittest.TestCase):
                           "card_reward_first": evidence["card_reward_first"]}, sort_keys=True))
         self.assertEqual(not_emittable, [], f"{len(not_emittable)} live strong options the log never emits")
         self.assertEqual(failures, [], f"{len(failures)} stage-1 state parity failures")
+        pickup_residuals = {trace.run_id: {key: count for key, count in trace.residuals.items()
+                                          if key.startswith("after_card_reward:relic_pickup:")}
+                            for trace in traces.values()}
+        self.assertEqual(sum(sum(counts.values()) for counts in pickup_residuals.values()), 0, pickup_residuals)
         self.assertGreater(sum(trace.checked["card_reward"] for trace in traces.values()), 0,
                            "no card reward was checked for state parity")
 

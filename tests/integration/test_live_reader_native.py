@@ -28,6 +28,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -326,6 +327,11 @@ class ParityTrace:
                 self._fail(f"boss relic floor {live.floor}: {name} {getattr(live, name)!r} live, "
                            f"{getattr(entry, name)!r} entering the floor")
 
+    @staticmethod
+    def warn_uncovered_boss(traces) -> None:
+        if os.environ.get("SPIRE_LEARN_PARITY_RUNS") is not None and not any(trace.checked["boss"] for trace in traces):
+            print("parity coverage: family boss has 0 checks", file=sys.stderr)
+
     def evidence(self) -> dict:
         return {"checked": dict(self.checked), "residuals": dict(self.residuals),
                 "counter_relics": dict(self.counter_relics), "shared_counter_checks": dict(self.shared_counter_checks),
@@ -548,6 +554,7 @@ class LiveReaderTests(unittest.TestCase):
             full.noncombat_move = original
         for trace in checker.traces:
             trace.check()
+        ParityTrace.warn_uncovered_boss(checker.traces)
         parity_failures = [failure for trace in checker.traces for failure in trace.failures]
         EVIDENCE["characters"][character] = {
             "not_emittable": checker.not_emittable,

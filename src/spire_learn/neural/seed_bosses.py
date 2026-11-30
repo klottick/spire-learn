@@ -20,10 +20,10 @@ How the selection works (as reconstructed and validated here):
   neither a daily nor endless. Act 4 always ends at the Corrupt Heart; the A20 second act-3 boss is not
   derived.
 
-Not every logged seed is the seed played (see ``DERIVATION_VALIDATED``), so the only public boss entry point is
-``verified_boss`` (Ruling AB), the dataset's ``boss_source``: it derives a run's boss only when the run's logged
-seed reproduces every logged act 1-3 hallway and elite fight (``verify_run``), and abstains (returns None)
-otherwise or unless ``DERIVATION_VALIDATED``. ``derived_bosses`` and ``derivation`` work on a bare seed for the
+The dataset's ``boss_source``, ``verified_boss`` (Ruling AB), returns a derived boss only when
+``DERIVATION_VALIDATED`` is enabled and the seed reproduces every logged act 1-3 hallway and elite fight
+(``verify_run``). ``boss_status`` reports whether verification succeeded, failed,
+or encountered a derivation error. ``derived_bosses`` and ``derivation`` work on a bare seed for the
 validation and tests; they do not check that the seed was played.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 import functools
 import re
 import struct
-from typing import Mapping
+from typing import Literal, Mapping
 
 from spire_learn.neural import expert_decisions as ed
 from spire_learn.neural import run_states as rs
@@ -292,13 +292,26 @@ def verify_run(run: dict, character: str) -> bool:
     return character in CHARACTERS and seed_check(run).verified
 
 
-def verified_boss(run: dict, act: int) -> str | None:
-    """The dataset build's ``boss_source`` (Ruling AB): the Gym encounter id of ``act``'s derived boss when the
-    derivation is validated and ``run`` is seed-verified (``verify_run``), else None. An unknown character raises
-    ``ValueError`` (``run_states._character``). A seed the derivation cannot follow raises ``SeedDerivationError``,
-    also a ``ValueError``, which the dataset build records as a malformed run."""
+BossStatus = Literal["verified", "unverified", "abstained"]
+
+
+def _boss_result(run: dict, act: int) -> tuple[str | None, BossStatus]:
     if not DERIVATION_VALIDATED or act not in ACTS:
-        return None
-    if not verify_run(run, rs._character(run)):
-        return None
-    return ed._encounter_map()[derivation(parse_seed(run["seed_played"]))[act - 1].boss]
+        return None, "unverified"
+    try:
+        if not verify_run(run, rs._character(run)):
+            return None, "unverified"
+        boss = derivation(parse_seed(run["seed_played"]))[act - 1].boss
+    except SeedDerivationError:
+        return None, "abstained"
+    return ed._encounter_map()[boss], "verified"
+
+
+def verified_boss(run: dict, act: int) -> str | None:
+    """Return the Gym encounter id of a verified derived boss, or None when unavailable."""
+    return _boss_result(run, act)[0]
+
+
+def boss_status(run: dict, act: int) -> BossStatus:
+    """Report whether a boss was verified, unverified, or unavailable due to a derivation error."""
+    return _boss_result(run, act)[1]

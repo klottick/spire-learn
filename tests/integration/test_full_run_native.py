@@ -619,6 +619,7 @@ class Stage1ParityTests(unittest.TestCase):
         self.assertEqual(len(traces), count)
         for trace in traces.values():
             trace.check()
+        ParityTrace.warn_uncovered_boss(traces.values())
         failures = [failure for trace in traces.values() for failure in trace.failures]
         coverage = {
             "relic_pickup": sum(trace.checked["relic_pickup"] for trace in traces.values()),

@@ -366,9 +366,6 @@ class RunObservationReader:
             raise Stage2Error(str(error)) from error
 
     def _decision(self, observation, room, ordinary, actions) -> Decision | Mechanical:
-        if any(item["verb"] in SELECTION_VERBS for item in ordinary):
-            return self._deck_selection(observation, room, ordinary)
-
         choices = {}
         for item in ordinary:
             if item["choice"] is not None:
@@ -383,6 +380,10 @@ class RunObservationReader:
             if stage == 4 and all(self._scalar(observation, "context", key) for key in ("ruby", "sapphire", "emerald")):
                 return Mechanical("act4_continue", item["index"])
 
+        if len(ordinary) == 1:
+            return Mechanical("single", ordinary[0]["index"])
+        if any(item["verb"] in SELECTION_VERBS for item in ordinary):
+            return self._deck_selection(observation, room, ordinary)
         if room == "map" and any(item["verb"] == "move" for item in ordinary):
             return self._map_decision(observation, ordinary)
         if room == "shop" and choices.keys() & SHOP_KINDS.keys():
@@ -399,8 +400,6 @@ class RunObservationReader:
             return self._stage2_existing(observation, "boss_relic", ordinary, BOSS_RELIC_CHOICES)
         if room == "card_reward" and choices.keys() & (CARD_REWARD_CHOICES | {"leave"}):
             return self._stage2_existing(observation, "card_reward", ordinary, CARD_REWARD_CHOICES | {"leave"})
-        if len(ordinary) == 1:
-            return Mechanical("single", ordinary[0]["index"])
         raise Stage2Error(f"unclassified {room!r} boundary with legal actions {actions!r}")
 
     def _typed(self, observation, kind, actions, option_for) -> Decision:
@@ -424,6 +423,11 @@ class RunObservationReader:
             name = ("card_before_relic" if choices.keys() & {"relic", "sapphire", "emerald"}
                     else "open_card_reward")
             return Mechanical(name, choices["card_reward"]["index"])
+
+        # A lone reward claim is mandatory if there is no alternative. The named claims
+        # and exits retain their specific routes, including exits that can offer discards.
+        if len(ordinary) == 1 and ordinary[0]["choice"] in {"sapphire", "emerald", "potion"}:
+            return Mechanical("single", ordinary[0]["index"])
 
         # Neow's potion child publishes Leave as the action that closes its reward screen.
         exit_action = choices.get("proceed") or choices.get("leave")

@@ -139,6 +139,28 @@ class Stage2ReaderTests(unittest.TestCase):
                 self.assertEqual(result, run_record.Mechanical(name))
                 self.assertEqual(result.action, index)
 
+    def test_single_precedes_typed(self):
+        map_room = map_boundary()
+        discard = map_room.action("discard_potion", "potions", 0)
+        cases = [(map_room, [1, discard], 1)]
+        for room, choice in (
+            ("shop", "leave"), ("campfire", "rest"), ("boss_relic_choice", "skip"),
+            ("rewards", "sapphire"), ("rewards", "emerald"), ("rewards", "potion"),
+        ):
+            boundary = Boundary(room)
+            action = boundary.offer(0, choice)
+            cases.append((boundary, [action], action))
+        boundary = Boundary("campfire")
+        boundary.set("selection_counts", operation=boundary.id("selection_operation", "smith"))
+        action = boundary.pick(0, 0)
+        cases.append((boundary, [action], action))
+
+        for boundary, legal, expected in cases:
+            with self.subTest(actions=boundary.n_actions, legal=legal, room=boundary.obs["context"]):
+                result = boundary.read(legal)
+                self.assertEqual(result, run_record.Mechanical("single"))
+                self.assertEqual(result.action, expected)
+
     def test_unknown_boundary_raises(self):
         b = Boundary("padding")
         b.offer(0, "leave")
@@ -178,8 +200,9 @@ class Stage2ReaderTests(unittest.TestCase):
     def test_later_stage_event_ident(self):
         b = Boundary("event", "joust")
         b.offer(0, "joust_continue")
+        b.offer(1, "leave")
         self.assertEqual([(o.ident, o.extra, o.extra2) for o in b.read().options],
-                         [("joust:joust_continue", (), (0.25,))])
+                         [("joust:joust_continue", (), (0.25,)), ("joust:leave", (-1,), (0.0,))])
         b = Boundary("event", "big_fish")
         b.set("player", hp=20)
         for row in range(2):
@@ -196,6 +219,7 @@ class Stage2ReaderTests(unittest.TestCase):
     def test_event_stage_extra(self):
         b = Boundary("event", "big_fish")
         b.offer(0, "event_option", event_stage=0, event_option=2)
+        b.offer(1, "event_option", event_stage=0, event_option=3)
         o = b.read().options[0]
         self.assertEqual((o.ident, o.extra, o.extra2), ("big_fish", (0, 2), (0.0,)))
 
@@ -247,6 +271,7 @@ class Stage2ReaderTests(unittest.TestCase):
         new = features.encode(vocab, state, [Option("map_node", "boss", extra2=(0.25,))], "map")
         self.assertEqual(new["option_extra"][0], [0] * 6 + [0.25] + [0] * 15)
         self.assertNotEqual(new["type_id"], features.UNKNOWN_ID)
+        self.assertEqual(features.ALL_TYPES, features.V3_TYPES + run_record.STAGE2_TYPES)
         legacy = run_policy.FeatureVocab.from_json({
             "schema": features.VOCAB_SCHEMA, "names": ["big_fish"],
             "kinds": list(features.V3_OPTION_KINDS), "types": list(features.V3_TYPES),
@@ -296,16 +321,16 @@ class Stage2ReaderTests(unittest.TestCase):
             "campfire:only-other": ("campfire", offers("campfire", "lift", "dig")),
             "shop:purge": ("shop", offers("shop", "purge", "leave")),
             "shop:buy": ("shop", offers("shop", "card", "leave")),
-            "shop:leave": ("shop", offers("shop", "leave")),
-            "neow": ("neow", offers("neow", "neow_blessing")),
+            "shop:leave": ("single", offers("shop", "leave")),
+            "neow": ("single", offers("neow", "neow_blessing")),
             "boss_relic": ("boss_relic", offers("boss_relic_choice", "relic", "skip")),
             "event:first": ("event", event),
             "event:least-loss": ("event", event),
             "event:least-loss-lethal": ("event", event),
-            "selection:confirm": ("deck_select", selection("boss_relic_child", "empty_cage", "confirm")),
-            "selection:only-cancel": ("deck_select", selection("shop", "shop_purge", "cancel")),
-            "selection:remove": ("deck_select", selection("shop", "shop_purge", "select")),
-            "selection:upgrade": ("smith_target", selection("campfire", "smith", "select")),
+            "selection:confirm": ("single", selection("boss_relic_child", "empty_cage", "confirm")),
+            "selection:only-cancel": ("single", selection("shop", "shop_purge", "cancel")),
+            "selection:remove": ("single", selection("shop", "shop_purge", "select")),
+            "selection:upgrade": ("single", selection("campfire", "smith", "select")),
         }
         rewards = {
             "gold": "gold", "card_reward": "open_card_reward", "relic": "relic",
@@ -316,15 +341,15 @@ class Stage2ReaderTests(unittest.TestCase):
             choices = ("proceed",) if choice == "proceed" else (choice, "proceed")
             routes[f"rewards:{choice}"] = target, offers("rewards", *choices)
         for choice in heuristic.CARD_REWARD_PASS:
-            routes[f"card_reward:{choice}"] = "card_reward", offers("card_reward", choice)
+            routes[f"card_reward:{choice}"] = "single", offers("card_reward", choice)
         # The boss warning uses the transition fallback. HP-cost Neow offers can use the room fallback.
         fallback_routes = {
             "fallback:proceed_without_relic": ("confirm_boss_relic_skip",
                                               offers("proceed_without_relic", "confirm_skip", "cancel_skip")),
-            "fallback:neow": ("neow", offers("neow", "neow_blessing")),
+            "fallback:neow": ("single", offers("neow", "neow_blessing")),
             "fallback:rewards": ("proceed", offers("rewards", "leave")),
             "fallback:selection:select_permanent": (
-                "deck_select", selection("event", "select_permanent", "select")),
+                "single", selection("event", "select_permanent", "select")),
         }
 
         def rule_expressions(owner, function, position):
@@ -368,7 +393,7 @@ class Stage2ReaderTests(unittest.TestCase):
             path_rules.RULE_KEY_DROPPED: ("map", map_boundary()),
             stage1_player.RULE_EMERALD: ("emerald_reward", offers("rewards", "emerald", "proceed")),
             stage1_player.RULE_CARD_FIRST: ("card_before_relic", offers("rewards", "card_reward", "relic", "proceed")),
-            stage1_player.RULE_FORCED: ("campfire", offers("campfire", "recall")),
+            stage1_player.RULE_FORCED: ("single", offers("campfire", "recall")),
             stage1_player.RULE_ONLY_OPTION: ("sapphire", sapphire),
         })
         overrides = {"campfire": campfire, "sapphire": sapphire}

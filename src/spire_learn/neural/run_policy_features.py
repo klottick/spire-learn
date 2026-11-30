@@ -2,7 +2,7 @@
 
 IDs: 0 is unknown and 1 is padding; known names start at 2. The name vocabulary (cards, relics, potions
 and option idents share one table; the option kind tells them apart) is built from train rows only.
-Decision kinds and types come from the fixed ``OPTION_KINDS`` and ``STRONG_TYPES``. Encoding reads the
+Decision kinds and types come from the fixed ``OPTION_KINDS`` and ``ALL_TYPES``. Encoding reads the
 public run-state record and option list only. SHARED_COUNTERS identifies counters with matching
 log and Gym conventions. Bosses use a separate vocabulary from train rows, with a reserved
 boss_unknown entry that also represents a hidden live boss.
@@ -29,7 +29,7 @@ EXTRA_WIDTH = 3          # the log's widest extra tuple has 2 entries
 V3_EXTRA_FEATURES = 6
 STAGE2_EXTRA_WIDTH = 16
 EXTRA_FEATURES = V3_EXTRA_FEATURES + STAGE2_EXTRA_WIDTH
-STRONG_TYPES = V3_TYPES + STAGE2_TYPES
+ALL_TYPES = V3_TYPES + STAGE2_TYPES
 UPGRADE_BUCKETS = 6
 DECK_SCALE = 40
 RELIC_SCALE = 30
@@ -44,7 +44,7 @@ SCALAR_WIDTH = ACTS + 4 + 3 + 2 * len(SHARED_COUNTERS) + 3  # act, resources, ke
 
 class FeatureVocab:
     kinds = OPTION_KINDS
-    types = STRONG_TYPES
+    types = ALL_TYPES
     extra_features = EXTRA_FEATURES
 
     def __init__(self, names: Sequence[str], bosses: Sequence[str] = (BOSS_UNKNOWN,)):

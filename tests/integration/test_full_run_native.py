@@ -13,6 +13,7 @@
   public history (``test_live_reader_native.ParityTrace``, relics included), every strong option is one the log
   path emits, fixed relic pickup deltas match, and published shared counters follow their conventions.
   Set ``SPIRE_LEARN_PARITY_RUNS=FIRST:COUNT`` to sweep a different range of smoke-panel indices.
+  Set ``SPIRE_LEARN_PARITY_LAMENT=1`` to play a focused public Neow's Lament counter probe.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -514,6 +515,19 @@ def _parity_runs(override: str | None, panel_size: int) -> tuple[int, int]:
     return start, length
 
 
+def _lament_action(reader, observation, legal) -> int | None:
+    if reader._room(observation) != "neow":
+        return None
+    for action in reader._actions(observation, legal):
+        if action["choice"] == "neow_lament":
+            return action["index"]
+        if action["choice"] == "neow_blessing":
+            reward = reader._cell(observation, "offers", action["row"], "neow_reward")
+            if reader._name("neow_reward", reward) == "lament":
+                return action["index"]
+    return None
+
+
 class Stage1ParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -607,6 +621,90 @@ class Stage1ParityTests(unittest.TestCase):
         self.assertEqual(sum(sum(counts.values()) for counts in pickup_residuals.values()), 0, pickup_residuals)
         self.assertGreater(sum(trace.checked["card_reward"] for trace in traces.values()), 0,
                            "no card reward was checked for state parity")
+
+    def test_native_neows_lament_counter(self):
+        if os.environ.get("SPIRE_LEARN_PARITY_LAMENT") != "1":
+            self.skipTest("set SPIRE_LEARN_PARITY_LAMENT=1 for the focused native counter probe")
+        _require_inputs(self, S1_STUDENT, POLICY)
+        from spire_lab.gymnasium import RunEnv
+        from tests.integration.test_live_reader_native import COUNTER_CONVENTIONS, ParityTrace
+
+        full = self.full
+        _, revision, _, mapping = full._check_gym(None)
+        student = full.resolve_student(str(ROOT / S1_STUDENT))
+        context = full.PlayContext(
+            player_kind="student", teacher=None, checkpoint=str(student["checkpoint"]), mapping=mapping,
+            priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision=revision,
+            student_template=str(ROOT / full.STUDENT_TEMPLATE), panel="smoke",
+            noncombat=full.parse_noncombat_player(f"stage1:{ROOT / POLICY}"),
+        )
+        relic = "neows_lament"
+        expected = dict(enumerate(COUNTER_CONVENTIONS[relic]["gym_values"]))
+        last_fight = max(expected)
+        # Skip the default Stage 1 smoke and parity ranges (0–11).
+        attempted = range(12, min(36, full.panel_size("smoke")))
+        original_move, resource_fields = full.noncombat_move, full.fight_resource_fields
+        runs, skipped = {}, []
+
+        class EndProbe(Exception):
+            """Stop before acting on a boundary that ends this test-only probe."""
+
+        def count_finished_fights(*args):
+            nonlocal completed_fights
+            completed_fights += 1
+            return resource_fields(*args)
+
+        def probe_move(heuristic, observation, legal, flags, rules, fallbacks, player=None):
+            reader = player.reader
+            if not trace.steps:
+                action = _lament_action(reader, observation, legal)
+                if action is None:
+                    skipped.append(index)
+                    raise EndProbe
+                trace.add(reader, observation, legal, action, completed_fights=0)
+                return action
+
+            record = reader.record(observation)
+            if relic not in record.relics:
+                trace._fail(f"floor {record.floor}: Lament missing after choosing it at Neow")
+                raise EndProbe
+
+            observed[completed_fights] = dict(record.relic_counters).get(relic)
+            if completed_fights >= last_fight:
+                trace._shared_counter_values(record, completed_fights)
+                raise EndProbe
+            action = original_move(heuristic, observation, legal, flags, rules, fallbacks, player)
+            trace.add(reader, observation, legal, action, completed_fights=completed_fights)
+            return action
+
+        with (patch.object(full, "noncombat_move", probe_move),
+              patch.object(full, "fight_resource_fields", count_finished_fights)):
+            for index in attempted:
+                completed_fights, observed = 0, {}
+                trace = ParityTrace(f"lament-smoke-{index:03d}", relics_at_card_reward=True)
+                job = full.RunJob(index=index, seed=full.run_seed(index, panel="smoke"),
+                                  run_id=trace.run_id, research_seed=2026113004,
+                                  ordinal=full.run_ordinal(index, panel="smoke"))
+                env = RunEnv(full.CHARACTER, full.ASCENSION, profile="standard", partition=full.panel_partition("smoke"))
+                try:
+                    full.play_run(env, job, context)
+                except EndProbe:
+                    pass
+                finally:
+                    env.close()
+                if trace.steps:
+                    runs[index] = {"counter_by_completed_fights": observed, "parity": trace.evidence()}
+                if trace.failures or observed == expected:
+                    break
+
+        evidence = {"schema": "spire-learn-native-lament-parity-v1", "skipped_no_offer": skipped, "runs": runs}
+        (self.parent / "lament-parity-evidence.json").write_text(
+            json.dumps(evidence, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"lament_parity": evidence}, sort_keys=True))
+        self.assertTrue(runs, f"no legal Lament offer among {len(attempted)} smoke indices starting at {attempted.start}")
+        self.assertEqual(trace.failures, [], "live Neow's Lament counter parity failures")
+        self.assertEqual(observed, expected, "no Lament run showed all four counter states through three completed fights")
+        self.assertGreaterEqual(trace.shared_counter_checks[relic], 3, "too few live Lament counter comparisons")
 
 
 if __name__ == "__main__":

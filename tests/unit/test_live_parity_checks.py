@@ -10,7 +10,7 @@ from dataclasses import replace
 import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
-from tests.integration.test_full_run_native import _parity_runs
+from tests.integration.test_full_run_native import _lament_action, _parity_runs
 from tests.integration.test_live_reader_native import ParityTrace, log_emittable, log_emittable_sets
 from tests.unit.test_run_record import DESCRIPTOR, base, v
 
@@ -184,6 +184,18 @@ class ParityTraceTests(unittest.TestCase):
                 self.assertEqual(trace.checked["shared_counter"], 1)
                 self.assertEqual(trace.shared_counter_checks[relic], 1)
                 self.assertEqual(not trace.failures, valid)
+
+    def test_lament_action_reads_legal_neow_rewards(self):
+        offers = base("neow")
+        gold = offers.offer(0, "neow_blessing", neow_reward=v("neow_reward", "gold"))
+        unknown = offers.offer(1, "neow_blessing")
+        lament = offers.offer(2, "neow_blessing", neow_reward=v("neow_reward", "lament"))
+        legacy = offers.offer(3, "neow_lament")
+        self.assertEqual(_lament_action(READER, offers.obs, [gold, unknown, lament]), lament)
+        self.assertIsNone(_lament_action(READER, offers.obs, [gold, unknown]))
+        self.assertEqual(_lament_action(READER, offers.obs, [legacy]), legacy)
+        offers.scalar("context", room_kind=v("room", "map"))
+        self.assertIsNone(_lament_action(READER, offers.obs, [lament]))
 
     def test_parity_smoke_range_override(self):
         self.assertEqual(_parity_runs(None, 64), (8, 4))

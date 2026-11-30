@@ -6,7 +6,10 @@
 Writes ``<character>.jsonl`` (strong rows), ``<character>-weak.jsonl`` (weak rows) and ``coverage.json``
 into ``--output``, which must not exist. Only A20 runs count, once per ``timestamp`` (a byte-identical copy
 in another directory is kept once; two different files with one run id raise). Run files are untrusted JSON
-parsed with ``json`` only; ``seed_played`` and every other seed or RNG field are never read.
+parsed with ``json`` only. ``seed_played`` is read offline for one purpose: the boss of an act the run never
+reached is derived from it (``seed_bosses.verified_boss``, Ruling AB) only when the seed reproduces every
+logged act 1-3 hallway and elite fight; otherwise the record keeps ``boss_unknown``. No other seed or RNG field
+is read, and no seed is written to the rows or the coverage.
 
 Acceptance (Ruling K). Per (character, strong type), ``matching_share = rows / (rows + matching drops)``,
 where the matching drops are the reasons about names and options (``MATCHING_REASONS``). Exit status 3 when
@@ -32,6 +35,7 @@ if __package__ in (None, ""):
 
 from spire_learn.neural import expert_decisions as ed  # noqa: E402
 from spire_learn.neural import run_states as rs  # noqa: E402
+from spire_learn.neural import seed_bosses  # noqa: E402
 from spire_learn.neural.event_map import EventMap  # noqa: E402
 from spire_learn.neural.run_record import STRONG_TYPES  # noqa: E402
 from spire_learn.neural.standard_names import load_aliases  # noqa: E402
@@ -194,6 +198,8 @@ def build(raw_dirs: Sequence[Path], aliases: Path, event_map: Path, output: Path
             "inputs": dict(sorted(state["hashes"].items())),
             "aliases_sha256": _sha(aliases), "event_map_sha256": _sha(event_map),
             "card_metadata_sha256": _sha(ed.CARD_METADATA), "code": _code_revision(),
+            "boss_source": {"name": "seed_bosses.verified_boss", "derivation_validated": seed_bosses.DERIVATION_VALIDATED,
+                            "min_verified_fights": seed_bosses.MIN_VERIFIED_FIGHTS},
         }
         if aborted is not None:
             coverage["aborted"] = aborted
@@ -213,7 +219,7 @@ def build(raw_dirs: Sequence[Path], aliases: Path, event_map: Path, output: Path
             state["runs"] = runs
             for _run_id, path, run in runs:
                 try:
-                    strong, weak, drops = ed.decisions(run, names, events)
+                    strong, weak, drops = ed.decisions(run, names, events, boss_source=seed_bosses.verified_boss)
                     character = rs._character(run)
                     victory, reached = bool(run.get("victory")), rs.as_int(run["floor_reached"])
                     acts = [rs._act(run, max(drop.floor, 1)) for drop in drops]

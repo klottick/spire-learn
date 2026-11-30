@@ -4,7 +4,8 @@ IDs: 0 is unknown and 1 is padding; known names start at 2. The name vocabulary 
 and option idents share one table; the option kind tells them apart) is built from train rows only.
 Decision kinds and types come from the fixed ``OPTION_KINDS`` and ``STRONG_TYPES``. Encoding reads the
 public run-state record and option list only. SHARED_COUNTERS identifies counters with matching
-log and Gym conventions. The v1 encoder uses Neow's Lament.
+log and Gym conventions. Bosses use a separate vocabulary from train rows, with a reserved
+boss_unknown entry that also represents a hidden live boss.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from spire_learn.neural.expert_decisions import DecisionRow
-from spire_learn.neural.run_record import OPTION_KINDS, STRONG_TYPES, Option, RunStateRecord
+from spire_learn.neural.run_record import (
+    BOSS_HIDDEN, BOSS_UNKNOWN, OPTION_KINDS, STRONG_TYPES, Option, RunStateRecord,
+)
 
 UNKNOWN_ID = 0
 PAD_ID = 1
@@ -26,17 +29,21 @@ EXTRA_WIDTH = 3          # the log's widest extra tuple has 2 entries
 EXTRA_FEATURES = 2 * EXTRA_WIDTH
 UPGRADE_BUCKETS = 6
 DECK_SCALE = 40
-SCALAR_WIDTH = ACTS + 4 + 3 + 2 + 1  # act, floor/hp/max_hp/gold, keys, Neow's Lament (2), deck size
-VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v1"
+RELIC_SCALE = 30
+POTION_SCALE = 5
+VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v2"
 SPLITS = ("train", "selection", "final")
-COUNTER = "neows_lament"
 # See configs/neural/run-decisions/counter-conventions.json.
-SHARED_COUNTERS: tuple[str, ...] = (COUNTER, "omamori", "girya")
+_COUNTER_SCALES = {"neows_lament": 3, "omamori": 2, "girya": 3}
+SHARED_COUNTERS = tuple(_COUNTER_SCALES)
+SCALAR_WIDTH = ACTS + 4 + 3 + 2 * len(SHARED_COUNTERS) + 3  # act, resources, keys, counters, counts
 
 
 class FeatureVocab:
-    def __init__(self, names: Sequence[str]):
+    def __init__(self, names: Sequence[str], bosses: Sequence[str] = (BOSS_UNKNOWN,)):
         self.names = tuple(names)
+        self.bosses = tuple(bosses)
+        self._boss_ids = {boss: FIRST_ID + index for index, boss in enumerate(self.bosses)}
         self._name_ids = {name: FIRST_ID + index for index, name in enumerate(self.names)}
         self._kind_ids = {kind: FIRST_ID + index for index, kind in enumerate(OPTION_KINDS)}
         self._type_ids = {kind: FIRST_ID + index for index, kind in enumerate(STRONG_TYPES)}
@@ -45,22 +52,27 @@ class FeatureVocab:
     def build(cls, rows: Iterable[DecisionRow]) -> "FeatureVocab":
         """Names seen in train rows only (sorted, so row order never changes an id)."""
         names: set[str] = set()
+        bosses = {BOSS_UNKNOWN}
         for row in rows:
             if row.split != "train":
                 continue
+            bosses.add(BOSS_UNKNOWN if row.state.boss == BOSS_HIDDEN else row.state.boss)
             names.update(card for card, _, _ in row.state.deck)
             names.update(row.state.relics)
             names.update(potion for potion in row.state.potions if potion is not None)
             names.update(option.ident for option in row.options)
-        return cls(sorted(names))
+        return cls(sorted(names), sorted(bosses))
 
     @property
     def sizes(self) -> dict[str, int]:
         return {"names": FIRST_ID + len(self._name_ids), "kinds": FIRST_ID + len(self._kind_ids),
-                "types": FIRST_ID + len(self._type_ids)}
+                "types": FIRST_ID + len(self._type_ids), "bosses": FIRST_ID + len(self._boss_ids)}
 
     def name_id(self, name: str) -> int:
         return self._name_ids.get(name, UNKNOWN_ID)
+
+    def boss_id(self, boss: str) -> int:
+        return self._boss_ids.get(BOSS_UNKNOWN if boss == BOSS_HIDDEN else boss, UNKNOWN_ID)
 
     def kind_id(self, kind: str) -> int:
         return self._kind_ids.get(kind, UNKNOWN_ID)
@@ -70,24 +82,26 @@ class FeatureVocab:
 
     def to_json(self) -> dict:
         return {"schema": VOCAB_SCHEMA, "names": list(self.names), "kinds": list(OPTION_KINDS),
-                "types": list(STRONG_TYPES)}
+                "types": list(STRONG_TYPES), "bosses": list(self.bosses)}
 
     @classmethod
     def from_json(cls, data: dict) -> "FeatureVocab":
         if (data.get("schema") != VOCAB_SCHEMA or tuple(data.get("kinds", ())) != OPTION_KINDS
                 or tuple(data.get("types", ())) != STRONG_TYPES):
             raise ValueError("vocabulary does not match this code's schema, kinds or types")
-        return cls(data["names"])
+        return cls(data["names"], data["bosses"])
 
 
 def _scalars(state: RunStateRecord) -> list[float]:
     act = [1.0 if state.act == index + 1 else 0.0 for index in range(ACTS)]
     counters = dict(state.relic_counters)
-    known = COUNTER in counters
-    lament = max(0, counters[COUNTER]) / 3 if known else 0.0  # -2 means spent
+    counter_features = []
+    for relic, scale in _COUNTER_SCALES.items():
+        counter_features.extend((counters.get(relic, 0) / scale, float(relic in counters)))
     return [*act, state.floor / FLOOR_SCALE, state.hp / max(state.max_hp, 1), state.max_hp / 100,
-            state.gold / 500, *(1.0 if key else 0.0 for key in state.keys), lament, 1.0 if known else 0.0,
-            len(state.deck) / DECK_SCALE]
+            state.gold / 500, *(1.0 if key else 0.0 for key in state.keys), *counter_features,
+            len(state.deck) / DECK_SCALE, len(state.relics) / RELIC_SCALE,
+            sum(potion is not None for potion in state.potions) / POTION_SCALE]
 
 
 def _extra(option: Option) -> list[float]:
@@ -104,6 +118,7 @@ def encode(vocab: FeatureVocab, state: RunStateRecord, options: Sequence[Option]
         "relic_ids": [vocab.name_id(relic) for relic in state.relics],
         "potion_ids": [vocab.name_id(potion) for potion in state.potions if potion is not None],
         "scalars": _scalars(state),
+        "boss_id": vocab.boss_id(state.boss),
         "type_id": vocab.type_id(decision_type),
         "option_kinds": [vocab.kind_id(option.kind) for option in options],
         "option_ids": [vocab.name_id(option.ident) for option in options],
@@ -146,6 +161,7 @@ def collate(encodings: Sequence[dict]) -> dict:
     batch["option_extra"] = _pad([list(e["option_extra"]) for e in encodings], options, [0.0] * EXTRA_FEATURES)
     batch["option_mask"] = _masks([list(e["option_ids"]) for e in encodings], options)
     batch["scalars"] = [list(e["scalars"]) for e in encodings]
+    batch["boss_ids"] = [e["boss_id"] for e in encodings]
     batch["type_ids"] = [e["type_id"] for e in encodings]
     for target in ("chosen", "floors", "win"):
         if all(target in e for e in encodings):

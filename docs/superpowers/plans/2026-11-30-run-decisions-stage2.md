@@ -309,6 +309,7 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
   - `test_argmax_ties_lowest`.
   - `test_row_replay_reproduces_scores`: rebuild features from a written row's `record` and `options` → logits equal the logged `scores` within 1e-6.
   - `test_rule_played_zero` on a synthetic episode covering all types.
+  - `test_clone_unrouted_counted`: a stage-1 rule boundary that makes `decision()` raise `Stage2Error` → no clone row, `clone_unrouted == 1`, and the run continues.
 - [ ] **Step 2:** Run the unit tests. Expected: FAIL.
 - [ ] **Step 3: Implement.** The native test `test_stage2_native` plays 4 stage2-train smoke runs, round 63, `i` 0–3. It uses the Task 4 transfer of the adopted model, with `sample=on` and the gym-1.2.8 profile, and asserts:
   - `rule_played == 0` and fallbacks are 0;

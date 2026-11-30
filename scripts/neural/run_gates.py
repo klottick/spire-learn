@@ -107,7 +107,10 @@ def censored_count(rows: list[dict]) -> dict:
     return {"total": sum(reasons.values()), "by_reason": dict(sorted(reasons.items()))}
 
 
-def _identity(summary: dict) -> dict:
+PAIR_IDENTITY_FIELDS = ("turn_cap", "fight_cap", "run_cap", "rules_epoch", "config_sha256")
+
+
+def _identity(summary: dict, *, pair: bool = False) -> dict:
     """Provenance fields compared within and across arms."""
     p = summary["provenance"]
     panel = p.get("panel") or {}
@@ -120,7 +123,8 @@ def _identity(summary: dict) -> dict:
             "research_seed": p.get("seed"), "gym_revision": p.get("gym_revision"),
             "partition": p.get("partition"),
             "learner_revision": learner.get("revision"), "learner_dirty": learner.get("dirty"),
-            "gym_build_dirty": gym_build.get("dirty")}
+            "gym_build_dirty": gym_build.get("dirty"),
+            **({field: p.get(field) for field in PAIR_IDENTITY_FIELDS} if pair else {})}
 
 
 def _check_clean(identity: dict, name: str, chunk: str) -> None:
@@ -135,7 +139,7 @@ def _check_clean(identity: dict, name: str, chunk: str) -> None:
                              f"(dirty={identity['gym_build_dirty']!r})")
 
 
-def load_arm(dirs: list[str], name: str) -> dict:
+def load_arm(dirs: list[str], name: str, *, pair: bool = False) -> dict:
     """Rows and provenance for one arm's chunk directories."""
     if not dirs:
         raise GateInputError(f"arm {name} has no chunk directories")
@@ -150,7 +154,7 @@ def load_arm(dirs: list[str], name: str) -> dict:
         except ValueError as exc:
             raise GateInputError(f"arm {name}: {d}/summary.json is not valid JSON") from exc
         try:
-            chunk_identity = _identity(summary)
+            chunk_identity = _identity(summary, pair=pair)
             chunk_noncombat = summary["provenance"]["noncombat_player"]
             chunk_stage1 = summary["provenance"].get("stage1")
             lines = (root / "runs.jsonl").read_text().splitlines()
@@ -268,6 +272,10 @@ def evaluate_pair(candidate: dict, baseline: dict) -> dict:
         spec = arm["noncombat_player"]
         if not (_is_stage1(spec) and spec.get("arm") == "full" and spec.get("keys") == "on"):
             raise GateInputError(f"--{name} must record a stage1 player with arm=full, keys=on")
+    stage1 = {name: arm["stage1"] for name, arm in arms.items()}
+    for field in ("path_rules_sha256", "act_elites_sha256"):
+        if (stage1["a"] or {}).get(field) != (stage1["b"] or {}).get(field):
+            raise GateInputError(f"arm b differs from a in stage1.{field}")
     shared = check_shared(arms, seed=R3_SEED, allow_learner_revision_difference=True)
     paired = compare(candidate["rows"], baseline["rows"])
     censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
@@ -281,6 +289,7 @@ def evaluate_pair(candidate: dict, baseline: dict) -> dict:
         "censoring": censoring,
         "provenance": {
             **shared,
+            "stage1": stage1,
             "identities": {name: arm["identity"] for name, arm in arms.items()},
             "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
         },
@@ -302,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.gate == "pair":
-            result = evaluate_pair(load_arm(args.a, "a"), load_arm(args.b, "b"))
+            result = evaluate_pair(load_arm(args.a, "a", pair=True), load_arm(args.b, "b", pair=True))
             with args.out.open("x") as output:
                 output.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
         else:

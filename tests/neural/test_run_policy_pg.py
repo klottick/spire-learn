@@ -1,0 +1,115 @@
+"""Synthetic CPU checks for the gated PPO route."""
+
+import copy
+from dataclasses import replace
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.neural.run_policy_pg_entry import main
+from spire_learn.neural.run_policy import (
+    RunPolicy, RunPolicyPlayerModel, load_run_policy, save_run_policy_v4, sha256_file,
+)
+from spire_learn.neural.run_policy_features import V3FeatureVocab, extend_vocab
+from spire_learn.neural.run_policy_pg import (
+    PgConfig, RolloutRow, RolloutRows, clipped_policy_loss, exact_kl, mc_advantages, pg_update,
+)
+from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES
+from tests.neural.test_run_policy import _torch
+from tests.unit.test_run_policy_pg_rows import OPTIONS, RECORD, decision
+
+
+class PolicyGradientTests(unittest.TestCase):
+    def setUp(self):
+        self.torch = _torch()
+
+    def test_mc_advantage(self):
+        torch = self.torch
+        g, raw, normalized = mc_advantages(torch.tensor([10., 6., 1.]), torch.tensor([0.1, 0.1, 0.]))
+        torch.testing.assert_close(g, torch.tensor([.2, .12, .02]))
+        torch.testing.assert_close(raw, torch.tensor([5., 1., 1.]))
+        torch.testing.assert_close(normalized, torch.tensor([math.sqrt(2), -1 / math.sqrt(2), -1 / math.sqrt(2)]))
+
+    def test_clip_objective(self):
+        torch = self.torch
+        loss = clipped_policy_loss(torch.tensor([1.5]), torch.tensor([2.]), .2)
+        self.assertAlmostEqual(loss.item(), -2.4, places=6)
+
+    def test_kl_zero_when_equal(self):
+        torch = self.torch
+        logits = torch.tensor([[3., 0., -math.inf]], requires_grad=True)
+        mask = torch.tensor([[True, True, False]])
+        logp = logits.log_softmax(-1)
+        self.assertEqual(exact_kl(logp, logp.detach(), mask).item(), 0.)
+        ref = torch.tensor([[0., 0., -math.inf]]).log_softmax(-1)
+        exact_kl(logp, ref, mask).mean().backward()
+        self.assertGreater(logits.grad[0, 0].item(), 0.)
+        self.assertLess(logits.grad[0, 1].item(), 0.)
+        self.assertEqual(logits.grad[0, 2].item(), 0.)
+
+    def fixture(self):
+        self.torch.manual_seed(123)
+        vocab = extend_vocab(V3FeatureVocab(("skip", "emerald_key"), ("slime_boss",)),
+                             (), OPTION_KINDS, STAGE2_TYPES)
+        model = RunPolicy(vocab.sizes, embed=8, hidden=16, layers=1, value_outputs=3)
+        return RunPolicyPlayerModel(model, vocab)
+
+    def test_pg_moves_logp_up_for_positive_advantage(self):
+        torch = self.torch
+        actor = self.fixture()
+        model = actor.model
+        reference = copy.deepcopy(actor)
+        logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
+        before = torch.tensor(logits).log_softmax(-1)
+        positive = RolloutRow("r0", 5, "emerald_reward", RECORD, OPTIONS, 0, before[0].item(), 10.)
+        negative = replace(positive, run="r1", chosen=1, logp=before[1].item(), return_to_go=0.)
+        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, ())
+        weight = model.value[-1].weight[:2].detach().clone()
+        bias = model.value[-1].bias[:2].detach().clone()
+        report = pg_update(actor, reference, rows, PgConfig(threads=1, value_coef=0))
+        after, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
+        self.assertGreater(torch.tensor(after).log_softmax(-1)[0].item(), before[0].item())
+        torch.testing.assert_close(model.value[-1].weight[:2], weight, rtol=0, atol=0)
+        torch.testing.assert_close(model.value[-1].bias[:2], bias, rtol=0, atol=0)
+        self.assertEqual(len(report.epochs), 3)
+        self.assertEqual(reference.scores_and_value(RECORD, OPTIONS, "emerald_reward")[0], logits)
+
+    def test_entry_writes_loadable_v4_policy_with_lineage(self):
+        actor = self.fixture()
+        with tempfile.TemporaryDirectory(dir=os.environ.get("SPIRE_LEARN_RUNNER_OUTPUT")) as directory:
+            root = Path(directory)
+            parent, chunk, output = (root / name for name in ("parent", "chunk", "output"))
+            save_run_policy_v4(actor.model, actor.vocab, {}, parent, provenance={"round": 0}, parents={})
+            parent_sha = sha256_file(parent / "summary.json")
+            chunk.mkdir()
+            summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": 1},
+                       "provenance": {"partition": "train", "panel": {
+                           "name": "stage2-train", "partition": "train", "round": 1, "replica": 200,
+                       }, "stage2": {"round": 1, "sample": True, "policy_summary_sha256": parent_sha,
+                                     "research_seed": 2026120201}}}
+            (chunk / "summary.json").write_text(json.dumps(summary))
+            (chunk / "runs.jsonl").write_text('{"run_id": "r0", "episode_return": 10, "censored": false}\n')
+
+            logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
+            logp = self.torch.tensor(logits).log_softmax(-1)[1].item()
+            virtual = decision(policy_summary_sha256=parent_sha, logp=logp, scores=logits)
+            physical = decision(policy_summary_sha256=parent_sha, type="potion_reward", rule="policy:potion_reward",
+                                virtual=False, chosen=0, options=[OPTIONS[1].to_json()], scores=[0.0], logp=0.0)
+            raw = "".join(json.dumps(row) + "\n" for row in (virtual, physical)).encode()
+            (chunk / "policy_decisions.jsonl").write_bytes(raw)
+            config = root / "pg.toml"
+            config.write_text("threads = 1\nrollout_runs = 1\n")
+            self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
+                                   "--config", str(config), "--round", "1", "--output", str(output)]), 0)
+            saved = json.loads((output / "summary.json").read_text())
+            self.assertEqual(saved["parents"], {"parent_summary_sha256": parent_sha,
+                                               "reference_summary_sha256": parent_sha})
+            self.assertEqual(saved["hashes"]["dataset_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(saved["provenance"]["round"], 1)
+            self.assertEqual(saved["provenance"]["pg_report"]["seed"], 20261203)
+            self.assertEqual(saved["provenance"]["censored_runs"], 0)
+            self.assertEqual(load_run_policy(output).model.value_outputs, 3)

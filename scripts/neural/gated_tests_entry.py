@@ -201,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--distill-train": "tests.neural.test_distill_train",
         "--run-policy": "tests.neural.test_run_policy",
         "--run-policy-v4": "tests.neural.test_run_policy_v4",
+        "--run-policy-pg": "tests.neural.test_run_policy_pg",
         # Only the distillation value-head class: the module's other tests stay in the tensor suite.
         "--model": "tests.neural.test_model.DistillValueHeadTests",
         # The student evaluation seam's torch tests (registry build, reflex argmax, timing); no skips.

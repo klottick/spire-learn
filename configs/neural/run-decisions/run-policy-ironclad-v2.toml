@@ -1,0 +1,14 @@
+# Ironclad run-decision imitation scorer (CPU). The final split is never read.
+# --dataset artifacts/development/neural-combat/run-decisions/expert-v2/ironclad.jsonl
+seed = 20261129
+lr = 1e-3
+weight_decay = 1e-4
+batch = 256
+max_epochs = 40
+patience = 4
+value_weight = 0.1
+embed = 64
+hidden = 256
+layers = 2
+device = "cpu"
+threads = 8

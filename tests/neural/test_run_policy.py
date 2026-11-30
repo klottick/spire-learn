@@ -98,6 +98,25 @@ class RunPolicyTests(unittest.TestCase):
         self.assertEqual(float(probabilities[~mask].sum()), 0.0)
         self.assertTrue(((value >= 0) & (value <= 1)).all())
 
+    def test_diagnostics_use_player_scores(self):
+        from scripts.neural.run_policy_diagnostics_entry import diagnose
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy_features import FeatureVocab
+        from tests.unit.test_run_policy_diagnostics import campfire
+
+        row = campfire()
+        vocab = FeatureVocab.build([row])
+        model = RunPolicy(vocab.sizes, embed=4, hidden=8)
+        with self.torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+        report = diagnose(RunPolicyPlayerModel(model, vocab), [row])
+        metrics = report["decision_types"]["campfire"]
+        self.assertEqual(metrics["top1"], 1.0)  # ties pick the first legal option
+        self.assertAlmostEqual(metrics["nll"], math.log(2))
+        self.assertEqual(report["campfire_rest_smith_gap"]["<20%"]["mean_gap"], 0.0)
+        self.assertEqual(report["pre_boss_campfire_rest"]["hexaghost"]["<20%"]["predicted_rest_rate"], 0.0)
+
     def test_unknown_option_scores_finite(self):
         from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
         from spire_learn.neural.run_policy_features import FeatureVocab

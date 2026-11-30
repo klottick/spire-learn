@@ -330,11 +330,14 @@ training seeds per family, consistent with training-seed variance. Same limits a
   only if the derivation reproduces every logged act 1 to 3 hallway and elite fight (at least 5 compared); bosses
   are then an independent holdout. Verified runs: Ironclad 344 of 675, Silent 364 of 626, Defect 374 of 659, Watcher
   310 of 435; none from 2024 on. Unverified runs get no derived boss.
-- **Shared counters.** Neow's Lament, Omamori and Girya, whose live and log values were checked for parity.
+- **Shared counters.** Live values were checked against the convention table. Omamori had 218 checks, Girya 23,
+  and Neow's Lament 18 in one probe run. The validation did not include a log rebuild of the same run.
   Ancient Tea Set, Maw Bank, N'loth's Hungry Face and Lizard Tail are excluded because the log cannot pin their
   value or known-ness at the live state.
 - **Pickup-delta correction.** The log's card-reward state now subtracts the known max HP, HP and gold effects of
-  relics gained on the same floor, which the live state does not yet show.
+  relics gained on the same floor, which the live state does not yet show. Live pickup-delta evidence is a single check.
+  Use the Ruling AD sweep and the Lament probe as the evidence of record for counters and pickups
+  in place of the default native run.
 - **Count scalars and architecture.** Relic-count and potion-count scalars, in the new `run-policy-arch-v3` (arch-2
   artifacts are refused as retired).
 
@@ -370,9 +373,16 @@ retired. Same sign test and bootstrap as R2. **Verdict: FAIL.** v2 ranks higher 
 (p 0.010); mean floor difference -0.57, 95% interval [-1.13, 0.0]. Censoring 0 in both arms. Per the plan, nothing
 was tuned and the user was asked.
 
+Each arm ran 256 runs in 32 chunks at parallel 8 on a 32-CPU host, with 0 GPU-seconds.
+Chunk reports give total CPU-s (CPU-s/run) of 5489 (21.44) for baseline v1 on v1.2.8, 5262 (20.55) for
+candidate v2 (seed 20261129), 5144 (20.09) for seed check v1 s20261201, 5510 (21.52) for seed check v1 s20261202,
+5516 (21.54) for seed check v2 s20261201, and 5436 (21.23) for seed check v2 s20261202.
+
 ### Seed check
 
-The user chose a seed check first. The rule was stated before any run: retrain v1-style (`3d7d5e3`, `expert-v1`) and
+The user chose a seed check first. The rule was recorded in the local, gitignored plan ledger before any
+seed-check run and was committed only with these results. The rule was to retrain v1-style
+(`3d7d5e3`, `expert-v1`) and
 v2-style (`b28fad5`, `expert-v2`) with two more training seeds each (20261201, 20261202; configs identical except
 the seed), play each on `selection-256` at its own commit, then take the per-index mean floor of the three v2 seeds
 minus the three v1 seeds. If v2 is lower more often than higher with p < 0.05, keep v1 and R3 stands; otherwise adopt
@@ -398,6 +408,20 @@ v2 is better.
 
 The adopted seed was chosen on the selection panel, so it is a model-selection result. `final-512` was not
 played. No arm reached an Act 3 clear, Act 4 or the Heart.
+
+#### Adopted stage-1 baseline
+
+- Directory `artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train`
+- Training seed 20261201
+- Learner revision `b28fad586a949226d2bd51fbc9c8ace6044a0aac`
+- `summary.json` SHA-256 `3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede`
+- `checkpoint-best.pt` SHA-256 `38f5694f0a175ad3cdfc0c1b1f83f5bf1f2bfeb93de49398e2ef990684117f7b`
+- `config.toml` SHA-256 `bbf2d7beffd27b1b0829ac0c78660eb378777ff2d19ed885f36c95a2cc214192`
+- `vocab.json` SHA-256 `26e81b1d448972724560f6f9a4d40163a7900b30947e39e417e026d93cdc073c`
+- Dataset SHA-256 `50a4515bb04b9b9088bb50686725fb0a60e1d02771f5f5e1b62f7c0942fb516f`
+
+`policy-ironclad-v2/train` (seed 20261129) is the arm that failed R3 and was not adopted.
+Pin the adopted baseline by its `summary.json` SHA-256 so the identity survives directory changes.
 
 ### Qualifications
 

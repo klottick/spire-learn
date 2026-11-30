@@ -29,6 +29,10 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+
+from spire_learn.neural.expert_decisions import BOSS_FLOORS
+from spire_learn.neural.run_record import BOSS_HIDDEN
 
 ROOT = Path(__file__).resolve().parents[2]
 TEACHERS = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json"
@@ -157,7 +161,7 @@ class ParityTrace:
         self.run_id, self.relics_at_card_reward = run_id, relics_at_card_reward
         self.steps: list[dict] = []
         self.failures: list[str] = []
-        self.checked, self.residuals = Counter(relic_pickup=0, shared_counter=0), Counter()
+        self.checked, self.residuals = Counter(relic_pickup=0, shared_counter=0, boss=0), Counter()
         self.counter_relics: Counter = Counter()
         self.shared_counter_checks: Counter = Counter()
         self.floor0: list[dict] = []
@@ -353,17 +357,47 @@ class Checker:
         self.failures, self.mismatches, self.requires_differences = [], [], []
         self.floor0 = []
         self.env = self.reader = self.job = None
+        self.boss_encounters: dict[int, str] = {}
+        self.previous_observation = None
         self.first = True
 
     def begin(self, env, job):
         from spire_learn.neural.run_record import RunObservationReader
 
         self.env, self.job, self.first = env, job, True
+        self.boss_encounters.clear()
+        self.previous_observation = None
         self.reader = RunObservationReader(env.observation_spec())
         self.traces.append(ParityTrace(job.run_id, relics_at_card_reward=False))
 
     def _fail(self, text):
         self.failures.append(f"{self.job.run_id}: {text}")
+
+    def observe_step(self, observation):
+        previous, self.previous_observation = self.previous_observation, observation
+        if previous is None:
+            return
+        scalar = self.reader._scalar
+        act = scalar(previous, "context", "act")
+        if act not in BOSS_FLOORS or act in self.boss_encounters:
+            return
+        if scalar(previous, "context", "floor") != BOSS_FLOORS[act]:
+            return
+        if scalar(previous, "context", "combats_settled") == scalar(observation, "context", "combats_settled"):
+            return
+        # On A20 the map boss remains the first encounter even after the second boss.
+        encounter = scalar(observation, "context", "last_encounter")
+        self.boss_encounters[act] = self.reader._known_name("encounter", encounter, "last_encounter")
+
+    def _check_boss(self, record):
+        encounter = self.boss_encounters.get(record.act)
+        if encounter is None or record.boss == BOSS_HIDDEN:
+            return
+        trace = self.traces[-1]
+        trace.checked["boss"] += 1
+        if record.boss != encounter:
+            trace._fail(f"act {record.act} floor {record.floor}: boss {record.boss!r} differs from "
+                        f"the fought encounter {encounter!r}")
 
     def boundary(self, observation, legal):
         from spire_learn.neural.run_record import MAP_COLUMNS, OPTION_KINDS, STRONG_TYPES
@@ -374,6 +408,7 @@ class Checker:
         except Exception as error:  # noqa: BLE001 - recorded as a finding
             self._fail(f"record raised {type(error).__name__}: {error}")
             return
+        self._check_boss(record)
         if self.first:
             self.first = False
             diff = _floor0_diff(record, _expected_floor0(self.character, record.boss))
@@ -494,7 +529,15 @@ class LiveReaderTests(unittest.TestCase):
                 env = RunEnv(character, 20, profile="standard", partition="selection")
                 try:
                     checker.begin(env, job)
-                    result = full.play_run(env, job, context)
+                    native_step = env.step
+
+                    def step(action):
+                        result = native_step(action)
+                        checker.observe_step(result[0])
+                        return result
+
+                    with patch.object(env, "step", step):
+                        result = full.play_run(env, job, context)
                 finally:
                     env.close()
                 run = result["run"]

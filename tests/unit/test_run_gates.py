@@ -253,6 +253,28 @@ class PairGateTest(GateTestCase):
         out = self.root / f"{name}.json"
         return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out))
 
+    def test_pair_records_stage1_provenance_and_accepts_identical_arms(self):
+        stage1 = {"policy_summary_sha256": "policy", "path_rules_sha256": "paths",
+                  "act_elites_sha256": "elites"}
+        arm = self.pair_arm("identical", stage1=stage1)
+        self.assertEqual(self.run_pair(arm, arm)[0], 0)
+        result = json.loads((self.root / "pair.json").read_text())
+        self.assertEqual(result["provenance"]["stage1"], {"a": stage1, "b": stage1})
+
+    def test_pair_refuses_extended_identity_mismatches(self):
+        stage1 = {"path_rules_sha256": "paths", "act_elites_sha256": "elites"}
+        identity = {"turn_cap": 500, "fight_cap": 1024, "run_cap": 10000,
+                    "rules_epoch": "gym-1.2.4", "config_sha256": None}
+        baseline = self.pair_arm("b", stage1=stage1, **identity)
+        for key in (*stage1, *identity):
+            with self.subTest(key=key):
+                stage1_a = {**stage1, key: "changed"} if key in stage1 else stage1
+                identity_a = {**identity, key: "changed"} if key in identity else identity
+                candidate = self.pair_arm(key, stage1=stage1_a, **identity_a)
+                code, error = self.run_pair(candidate, baseline, key)
+                self.assertEqual(code, 2)
+                self.assertIn(key, error)
+
     def test_pair_accept_rule(self):
         baseline = self.pair_arm("b")
         for name, diff, count, code in (

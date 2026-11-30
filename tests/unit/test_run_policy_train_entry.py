@@ -12,6 +12,35 @@ from unittest.mock import patch
 
 from scripts.neural import distill_label_entry as label
 from scripts.neural import run_policy_train_entry as entry
+from spire_learn.neural import run_policy
+from tests.neural.test_run_policy import CONFIG, make_row
+
+
+class TrainingDatasetTests(unittest.TestCase):
+    def test_training_requires_a_named_boss(self):
+        class TrainingReached(Exception):
+            pass
+
+        for boss in (None, "slime_boss"):
+            with self.subTest(boss=boss), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config, data = root / "config.toml", root / "rows.jsonl"
+                config.write_text(CONFIG)
+                rows = [make_row(1).to_json(), make_row(2, "selection").to_json()]
+                for row in rows:
+                    row["state"].pop("boss", None)
+                    if boss is not None:
+                        row["state"]["boss"] = boss
+                data.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with patch.dict("sys.modules", {"torch": object()}), \
+                        patch.object(run_policy, "prepare_eval", side_effect=TrainingReached):
+                    if boss is None:
+                        outcome = self.assertRaisesRegex(run_policy.RunPolicyError, "pre-v2.*no boss field")
+                    else:
+                        outcome = self.assertRaises(TrainingReached)
+                    with outcome:
+                        run_policy.train_run_policy(config, data, root / "out")
+
 
 
 class LearnerStateTests(unittest.TestCase):

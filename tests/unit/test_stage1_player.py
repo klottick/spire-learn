@@ -9,9 +9,10 @@ import unittest
 from spire_learn.neural.elite_probe import ProbeResult, derive_seed
 from spire_learn.neural.noncombat_heuristic import Choice, RoomFlags
 from spire_learn.neural.path_rules import PathRules
+from spire_learn.neural.run_policy_features import FeatureVocab
 from spire_learn.neural.run_record import Option, RunObservationReader
 from spire_learn.neural.stage1_player import Stage1Error, Stage1Player
-from tests.unit.test_run_record import DESCRIPTOR, base, v
+from tests.unit.test_run_record import DESCRIPTOR, FIELDS, base, v
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs/neural/run-decisions/path-rules-v1.json"
 READER = RunObservationReader(DESCRIPTOR)
@@ -19,6 +20,8 @@ READER = RunObservationReader(DESCRIPTOR)
 
 class FakeScorer:
     """Scores an option by ``table[ident]`` (default 0.0) and records every call."""
+
+    vocab = FeatureVocab((), ("boss_unknown", "slime_boss"))
 
     def __init__(self, table=None):
         self.table, self.calls = table or {}, []
@@ -104,6 +107,22 @@ class StrongTypeTests(unittest.TestCase):
         self.assertEqual(choice.scores, (0.1, 0.9, 0.5, 0.0))
         self.assertEqual(scorer.calls[0][0], "card_reward")
         self.assertEqual(len(scorer.calls[0][1]), 4)
+
+    def test_hidden_boss_is_refused_before_scoring(self):
+        b = card_reward("bash")
+        b.obs["context_known"][FIELDS["context"].index("map_boss")] = 0
+        scorer = FakeScorer()
+        with self.assertRaisesRegex(Stage1Error, "boss_hidden.*card_reward"):
+            player(scorer=scorer).choose(b.obs, legal(b), RoomFlags())
+        self.assertEqual(scorer.calls, [])
+
+    def test_oov_boss_is_refused_before_scoring(self):
+        b = card_reward("bash")
+        b.scalar("context", map_boss=v("encounter", "hexaghost"))
+        scorer = FakeScorer()
+        with self.assertRaisesRegex(Stage1Error, "hexaghost.*card_reward"):
+            player(scorer=scorer).choose(b.obs, legal(b), RoomFlags())
+        self.assertEqual(scorer.calls, [])
 
     def test_ties_go_to_the_lowest_action_index(self):
         b = card_reward("bash", "anger")

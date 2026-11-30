@@ -33,7 +33,7 @@ from collections.abc import Sequence
 
 from spire_learn.neural.elite_probe import derive_seed
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_record import STRONG_TYPES, Option
+from spire_learn.neural.run_record import BOSS_HIDDEN, STRONG_TYPES, Option
 
 ARMS = ("full", "card-only")
 KEY_DECISIONS = ("campfire", "sapphire")
@@ -171,6 +171,8 @@ class Stage1Player:
     # --- helpers ----------------------------------------------------------------------------
 
     def _scores(self, record, options: list[Option], decision: str) -> tuple[float, ...]:
+        if record.boss == BOSS_HIDDEN or record.boss not in self.scorer.vocab.bosses:
+            raise Stage1Error(f"cannot score boss {record.boss!r} at {decision!r}")
         scores = tuple(float(score) for score in self.scorer.scores(record, options, decision))
         if not all(math.isfinite(score) for score in scores):
             raise Stage1Error("the scorer returned a non-finite score")

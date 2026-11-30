@@ -535,9 +535,17 @@ class CloneRows(list[CloneRow]):
     def __init__(self):
         super().__init__()
         self.value_rows: list[CloneRow] = []
+        self.return_censored_rows = 0
         self.dropped_single_option: Counter[str] = Counter()
         self.chunks: list[dict] = []
         self.parent_shas: set[str] = set()
+
+    def return_training_rows(self, config: Round0Config) -> list[CloneRow]:
+        return [row for row in self.value_rows if not round0_holdout(row.run, config)]
+
+    @property
+    def return_censored_runs(self) -> int:
+        return sum(chunk["censored_runs"] for chunk in self.chunks)
 
     @property
     def dataset_sha256(self) -> str:
@@ -557,17 +565,31 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
     rows = CloneRows()
     run_ids: set[str] = set()
     for directory in sorted(map(Path, chunk_dirs)):
-        paths = {name: directory / f"{name}.jsonl" for name in ("runs", "clone_decisions", "policy_decisions")}
-        chunk = {"path": str(directory), "hashes": {name: sha256_file(path) for name, path in paths.items()}}
         summary_path = directory / SUMMARY
-        if summary_path.exists():
-            chunk["summary_sha256"] = sha256_file(summary_path)
-            provenance = json.loads(summary_path.read_bytes())["provenance"]
-            if provenance.get("partition") != "train":
-                raise RunPolicyError(f"{directory}: clone runs must use the train partition")
-            chunk["provenance"] = provenance
+        try:
+            summary_bytes = summary_path.read_bytes()
+        except FileNotFoundError as error:
+            raise RunPolicyError(f"{directory}: missing summary.json for completed clone chunk") from error
+        summary = json.loads(summary_bytes)
+        provenance = summary.get("provenance") or {}
+        panel = provenance.get("panel") or {}
+        player = provenance.get("noncombat_player")
+        parent_sha = (provenance.get("stage1") or {}).get("policy_summary_sha256")
+        if (summary.get("schema") != "spire-learn-full-run-v1"
+                or summary.get("status", "complete") != "complete"
+                or provenance.get("partition") != "train" or panel.get("name") != "stage2-train"
+                or panel.get("round") != 0 or provenance.get("character") != "ironclad"
+                or not isinstance(player, dict) or player.get("kind") != "stage1"
+                or player.get("arm") != "full" or player.get("keys") != "on"
+                or not isinstance(parent_sha, str) or not _SHA256.fullmatch(parent_sha)):
+            raise RunPolicyError(f"{directory}: expected a completed round-0 stage-1 train chunk")
+
+        paths = {name: directory / f"{name}.jsonl" for name in ("runs", "clone_decisions", "policy_decisions")}
+        chunk = {"path": str(directory), "hashes": {name: sha256_file(path) for name, path in paths.items()},
+                 "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(), "provenance": provenance}
+        rows.parent_shas.add(parent_sha)
         returns = {}
-        censored = 0
+        censored = set()
         for run in _jsonl(paths["runs"]):
             run_id = run["run_id"]
             if run_id in run_ids:
@@ -576,12 +598,15 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
             episode_return = float(run["episode_return"])
             if not math.isfinite(episode_return):
                 raise RunPolicyError(f"non-finite episode return for clone run {run_id!r}")
-            censored += bool(run.get("censored"))
+            if run.get("censored"):
+                censored.add(run_id)
             returns[run_id] = episode_return
             if "stage1" in run:
                 rows.parent_shas.add(run["stage1"]["policy_summary_sha256"])
+        if not returns or (summary.get("aggregates") or {}).get("runs") != len(returns):
+            raise RunPolicyError(f"{directory}: completed chunk run count disagrees with runs.jsonl")
         chunk["runs"] = len(returns)
-        chunk["censored_runs"] = censored
+        chunk["censored_runs"] = len(censored)
         rows.chunks.append(chunk)
 
         seen = {}
@@ -615,7 +640,10 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
                     continue
                 seen[key] = (stream, record, target)
                 row = CloneRow(run_id, decision, kind, record, options, chosen, rule, target)
-                rows.value_rows.append(row)
+                if run_id in censored:
+                    rows.return_censored_rows += 1
+                else:
+                    rows.value_rows.append(row)
                 if is_clone:
                     if len(options) == 1:
                         rows.dropped_single_option[kind] += 1
@@ -659,11 +687,12 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     for row in clone_rows:
         split = clone_holdout if round0_holdout(row.run, config) else clone_train
         split.append(row)
+    return_train = clone_rows.return_training_rows(config)
     expert_path = Path(expert_dir) / "ironclad.jsonl"
     expert = read_rows(expert_path)
     expert_train = [row for row in expert if row.split == "train"]
     expert_selection = [row for row in expert if row.split == "selection"]
-    if not all((clone_train, clone_holdout, expert_train, expert_selection, clone_rows.value_rows)):
+    if not all((clone_train, clone_holdout, expert_train, expert_selection, return_train)):
         raise RunPolicyError("round 0 needs clone train/holdout, expert train/selection and return targets")
 
     adopted_dir = Path(adopted_dir)
@@ -692,8 +721,8 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     clone_enc = [encode_clone(row) for row in clone_train]
     expert_enc = [encode_row(vocab, row) for row in expert_train]
     # The return head consumes state alone, so no options are needed for this stream.
-    return_enc = [encode(vocab, row.record, (), row.type) for row in clone_rows.value_rows]
-    targets = [row.return_to_go / RETURN_SCALE for row in clone_rows.value_rows]
+    return_enc = [encode(vocab, row.record, (), row.type) for row in return_train]
+    targets = [row.return_to_go / RETURN_SCALE for row in return_train]
     clone_eval = prepare_eval([encode_clone(row) for row in clone_holdout], [row.type for row in clone_holdout], v4=True)
     expert_eval = prepare_eval([encode_row(vocab, row) for row in expert_selection],
                                [row.type for row in expert_selection], v4=True)
@@ -758,7 +787,9 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
                  "return_train": len(return_enc), "expert_train": len(expert_train),
                  "expert_selection": len(expert_selection), "expert_final": "excluded",
                  "clone_runs": sum(chunk["runs"] for chunk in clone_rows.chunks),
-                 "censored_clone_runs": sum(chunk["censored_runs"] for chunk in clone_rows.chunks)},
+                 "censored_clone_runs": clone_rows.return_censored_runs},
+        "return_censored_runs": clone_rows.return_censored_runs,
+        "return_censored_rows": clone_rows.return_censored_rows,
         "clone_counts": dict(counts), "clone_dropped_single_option": dict(clone_rows.dropped_single_option),
         "clone_census": _clone_census(counts), "history": history, "epochs_run": len(history),
         "chosen": {"epoch": best_epoch, "selection_nll": best_nll}, "selection": best_metrics,

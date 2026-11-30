@@ -22,14 +22,24 @@ def clone_row(run="run0", **changes):
     }
 
 
-def write_chunk(path, rows, policy=()):
+def write_chunk(path, rows, policy=(), *, censored=()):
     path.mkdir()
     write_rows(path / "clone_decisions.jsonl", rows)
     write_rows(path / "policy_decisions.jsonl", policy)
+    run_ids = sorted({row["run"] for row in (*rows, *policy)})
     write_rows(path / "runs.jsonl", [
-        {"run_id": run, "episode_return": 10, "reward_events": {"progress": 10}}
-        for run in sorted({row["run"] for row in (*rows, *policy)})
+        {"run_id": run, "episode_return": 10, "reward_events": {"progress": 10}, "censored": run in censored}
+        for run in run_ids
     ])
+    provenance = {
+        "partition": "train", "panel": {"name": "stage2-train", "round": 0},
+        "character": "ironclad", "noncombat_player": {"kind": "stage1", "arm": "full", "keys": "on"},
+        "stage1": {"policy_summary_sha256": (*rows, *policy)[0]["policy_summary_sha256"]},
+        "gym_build": "synthetic",
+    }
+    (path / "summary.json").write_text(json.dumps({
+        "schema": "spire-learn-full-run-v1", "aggregates": {"runs": len(run_ids)}, "provenance": provenance,
+    }), encoding="utf-8")
     return path
 
 
@@ -95,12 +105,7 @@ class CloneTests(unittest.TestCase):
         from spire_learn.neural.run_policy import ADOPTED_V3_SHA
 
         chunk = write_chunk(self.path, [clone_row(policy_summary_sha256=ADOPTED_V3_SHA)])
-        provenance = {
-            "partition": "train", "panel": {"name": "stage2-train", "round": 0},
-            "character": "ironclad", "noncombat_player": {"kind": "stage1", "arm": "full", "keys": "on"},
-            "stage1": {"policy_summary_sha256": ADOPTED_V3_SHA}, "gym_build": "synthetic",
-        }
-        (chunk / "summary.json").write_text(json.dumps({"provenance": provenance}), encoding="utf-8")
+        provenance = json.loads((chunk / "summary.json").read_bytes())["provenance"]
         config = chunk.parent / "config.toml"
         config.write_text("", encoding="utf-8")
         output = chunk.parent / "output"
@@ -114,3 +119,53 @@ class CloneTests(unittest.TestCase):
         self.assertEqual(train.call_args.args[1].chunks[0]["provenance"], provenance)
         self.assertEqual(train.call_args.kwargs["provenance"]["learner"], {"dirty": False})
         self.assertEqual(train.call_args.kwargs["adopted_sha"], ADOPTED_V3_SHA)
+
+    def test_censored_runs_keep_clone_labels_but_exclude_returns(self):
+        from spire_learn.neural.run_policy import build_clone_rows
+
+        censor = clone_row("censored")
+        duplicate = {**censor, "clone": False}
+        policy_only = {**duplicate, "decision": 2}
+        chunk = write_chunk(self.path, [censor, clone_row("complete")], [duplicate, policy_only],
+                            censored={"censored"})
+        rows = build_clone_rows([chunk])
+        self.assertEqual([row.run for row in rows], ["censored", "complete"])
+        self.assertEqual([row.run for row in rows.value_rows], ["complete"])
+        self.assertEqual(rows.return_censored_runs, 1)
+        self.assertEqual(rows.return_censored_rows, 2)
+
+    def test_return_training_excludes_holdout_runs(self):
+        from spire_learn.neural.run_policy import Round0Config, build_clone_rows, round0_holdout
+
+        config = Round0Config()
+        runs = {False: [], True: []}
+        for i in range(100):
+            run = f"run{i}"
+            runs[round0_holdout(run, config)].append(run)
+        train, holdout, policy_only = runs[False][0], *runs[True][:2]
+        policy = clone_row(policy_only, type="card_reward", rule="policy:card_reward", clone=False)
+        rows = build_clone_rows([write_chunk(self.path, [clone_row(train), clone_row(holdout)], [policy])])
+        self.assertEqual([row.run for row in rows.return_training_rows(config)], [train])
+
+    def test_refuses_missing_chunk_summary(self):
+        from spire_learn.neural.run_policy import RunPolicyError, build_clone_rows
+
+        chunk = write_chunk(self.path, [clone_row()])
+        (chunk / "summary.json").unlink()
+        with self.assertRaisesRegex(RunPolicyError, "summary.json"):
+            build_clone_rows([chunk])
+
+    def test_refuses_wrong_panel_or_incomplete_chunk(self):
+        from spire_learn.neural.run_policy import RunPolicyError, build_clone_rows
+
+        chunk = write_chunk(self.path, [clone_row()])
+        path = chunk / "summary.json"
+        original = path.read_bytes()
+        for section, key, value in (("provenance", "panel", {"name": "selection-256", "round": 0}),
+                                    ("aggregates", "runs", 2)):
+            with self.subTest(section=section):
+                summary = json.loads(original)
+                summary[section][key] = value
+                path.write_text(json.dumps(summary), encoding="utf-8")
+                with self.assertRaisesRegex(RunPolicyError, "completed round-0|run count"):
+                    build_clone_rows([chunk])

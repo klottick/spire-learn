@@ -162,7 +162,10 @@ class RunPolicyV4Tests(unittest.TestCase):
         holdout_row["options"][0] = {"kind": "key", "ident": "holdout_only"}
         policy = clone_row(train_run, decision=2, type="card_reward", policy_summary_sha256=parent_sha,
                            clone=False, rule="policy:card_reward")
-        rows = build_clone_rows([write_chunk(root / "chunk", [train_row, holdout_row], [policy])])
+        censored_run = runs[False][1]
+        censored = clone_row(censored_run, policy_summary_sha256=parent_sha)
+        rows = build_clone_rows([write_chunk(root / "chunk", [train_row, holdout_row, censored], [policy],
+                                             censored={censored_run})])
         expert = root / "expert"
         expert.mkdir()
         dataset = expert / "ironclad.jsonl"
@@ -174,9 +177,11 @@ class RunPolicyV4Tests(unittest.TestCase):
         self.assertEqual(summary["parents"]["v3_summary_sha256"], parent_sha)
         self.assertEqual(summary["hashes"]["clone_dataset_sha256"], rows.dataset_sha256)
         self.assertEqual(summary["hashes"]["expert_dataset_sha256"], sha256_file(dataset))
-        self.assertEqual(summary["rows"]["return_train"], 3)
-        self.assertEqual(summary["rows"]["clone_train"], 1)
+        self.assertEqual(summary["rows"]["return_train"], 2)
+        self.assertEqual(summary["rows"]["clone_train"], 2)
         self.assertEqual(summary["rows"]["clone_holdout"], 1)
+        self.assertEqual(summary["return_censored_runs"], 1)
+        self.assertEqual(summary["return_censored_rows"], 1)
         self.assertEqual(summary["chosen"]["selection_nll"], min(row["selection_nll"] for row in summary["history"]))
         player = load_run_policy(output)
         self.assertIn("emerald", player.vocab.names)

@@ -35,16 +35,6 @@ def main(argv=None) -> int:
         if args.adopted_sha != ADOPTED_V3_SHA:
             raise ValueError("--adopted-sha must match the pinned stage-1 summary SHA-256")
         rows = build_clone_rows(args.clone_runs)
-        for chunk in rows.chunks:
-            source = chunk.get("provenance", {})
-            panel = source.get("panel") or {}
-            player = source.get("noncombat_player") or {}
-            if (source.get("stage1", {}).get("policy_summary_sha256") != args.adopted_sha
-                    or panel.get("name") != "stage2-train" or panel.get("round") != 0
-                    or source.get("character") != "ironclad"
-                    or not isinstance(player, dict) or player.get("kind") != "stage1"
-                    or player.get("arm") != "full" or player.get("keys") != "on"):
-                raise ValueError(f"{chunk['path']}: expected a completed round-0 chunk from the adopted stage-1 policy")
         summary = train_round0(config, rows, args.expert, args.adopted, args.output, adopted_sha=args.adopted_sha,
                                provenance={"learner": _learner_state(), "config": str(args.config),
                                            "input_config_sha256": sha256_file(args.config)})

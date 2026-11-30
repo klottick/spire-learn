@@ -195,6 +195,35 @@ class RunPolicyTests(unittest.TestCase):
             path.write_text(original)
             load_run_policy(output)
 
+    def test_load_refuses_retired_architecture(self):
+        from spire_learn.neural.run_policy import RunPolicyError, load_run_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = train_fixture(Path(directory))
+            self.assertEqual(summary["architecture"], "run-policy-arch-v2")
+            path = output / "summary.json"
+            original = path.read_text()
+            data = json.loads(original)
+            data.update(schema="spire-learn-run-policy-summary-v1")
+            data.pop("architecture")
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(RunPolicyError, "retired"):
+                load_run_policy(output)
+            path.write_text(original)
+            # An old checkpoint whose hash is recorded in a (re-written) v2 summary is still refused.
+            checkpoint = output / "checkpoint-best.pt"
+            payload = self.torch.load(checkpoint, map_location="cpu", weights_only=True)
+            payload.update(schema="spire-learn-run-policy-checkpoint-v1")
+            payload.pop("architecture")
+            self.torch.save(payload, checkpoint)
+            from spire_learn.neural.run_policy import sha256_file
+
+            data = json.loads(original)
+            data["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(RunPolicyError, "retired"):
+                load_run_policy(output)
+
     def test_non_finite_selection_nll_names_the_epoch(self):
         from unittest import mock
 
@@ -228,6 +257,54 @@ class RunPolicyTests(unittest.TestCase):
                                str(Path(directory) / "out")])
             self.assertEqual(code, 1)
             self.assertFalse((Path(directory) / "out").exists())
+
+    def test_scalar_signal_survives_state_encoding(self):
+        """Campfire rest-vs-smith depends only on the HP share; the scalars must not be drowned by the deck."""
+        import dataclasses
+
+        from spire_learn.neural.run_policy import load_run_policy, train_run_policy
+
+        rng = random.Random(11)
+        names = [f"card_{i}" for i in range(30)]
+        relics = ("burning_blood", "vajra", "anchor", "lantern", "orrery")
+        options = (Option("rest_action", "rest"), Option("rest_action", "smith"))
+
+        def campfire(index: int, split: str, hp_share: float | None = None) -> DecisionRow:
+            share = rng.random() if hp_share is None else hp_share
+            max_hp = rng.randint(60, 100)
+            state = RunStateRecord(
+                character="ironclad", ascension=20, act=1 + index % 3, floor=1 + index % 50,
+                hp=max(1, round(share * max_hp)), max_hp=max_hp, gold=rng.randint(0, 400),
+                deck=tuple((rng.choice(names), rng.choice((0, 0, 1)), 0) for _ in range(rng.randint(15, 40))),
+                relics=tuple(rng.sample(relics, rng.randint(1, 4))),
+                potions=tuple(rng.choice((None, "fire_potion", "block_potion")) for _ in range(3)),
+                keys=(False, False, False), relic_counters=())
+            return DecisionRow(
+                run_id=f"run{index}", character="ironclad", split=split, type="campfire", floor=state.floor,
+                state=state, options=options, chosen=0 if state.hp / state.max_hp < 0.35 else 1,
+                run_floor_reached=30, run_victory=False, tags=())
+
+        import tomllib
+
+        shipped = tomllib.loads((Path(__file__).resolve().parents[2]
+                                 / "configs/neural/run-decisions/run-policy-ironclad-v1.toml").read_text())
+        shipped.update(batch=32, max_epochs=20, patience=20, threads=2, lr=3e-3)  # architecture stays as shipped
+        config_text = "".join(f"{key} = {json.dumps(value)}\n" for key, value in shipped.items())
+        rows = [campfire(i, "train") for i in range(512)] + [campfire(1000 + i, "selection") for i in range(128)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.toml").write_text(config_text)
+            write_dataset(root / "rows.jsonl", rows)
+            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
+            self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
+            player = load_run_policy(root / "out")
+        base = campfire(5000, "selection", 0.5).state
+        def gap(share: float) -> float:
+            state = dataclasses.replace(base, hp=round(share * base.max_hp))
+            rest, smith = player.scores(state, options, "campfire")
+            return rest - smith
+
+        self.assertGreaterEqual(gap(0.1) - gap(0.9), 1.0)
 
     def test_shipped_config_loads(self):
         from spire_learn.neural.run_policy import load_run_policy_config

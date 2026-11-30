@@ -34,8 +34,8 @@ UPGRADE_BUCKETS = 6
 DECK_SCALE = 40
 RELIC_SCALE = 30
 POTION_SCALE = 5
-V3_POLICY_VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v2"
-VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v3"
+VOCAB_SCHEMA = "spire-learn-run-policy-vocab-v2"
+VOCAB_SCHEMA_V4 = "spire-learn-run-policy-vocab-v3"
 SPLITS = ("train", "selection", "final")
 # See configs/neural/run-decisions/counter-conventions.json.
 _COUNTER_SCALES = {"neows_lament": 3, "omamori": 2, "girya": 3}
@@ -44,7 +44,7 @@ SCALAR_WIDTH = ACTS + 4 + 3 + 2 * len(SHARED_COUNTERS) + 3  # act, resources, ke
 
 
 class FeatureVocab:
-    schema = VOCAB_SCHEMA
+    schema = VOCAB_SCHEMA_V4
     kinds = OPTION_KINDS
     types = ALL_TYPES
     extra_features = EXTRA_FEATURES
@@ -61,7 +61,7 @@ class FeatureVocab:
         for entries, prefix in ((self.kinds, V3_OPTION_KINDS), (self.types, V3_TYPES)):
             if entries[:len(prefix)] != prefix:
                 raise ValueError("vocabulary kinds and types must preserve the v3 prefix")
-            if self.schema == V3_POLICY_VOCAB_SCHEMA and entries != prefix:
+            if self.schema == VOCAB_SCHEMA and entries != prefix:
                 raise ValueError("vocabulary does not match the frozen v3 kinds or types")
         self._boss_ids = {boss: FIRST_ID + index for index, boss in enumerate(self.bosses)}
         self._name_ids = {name: FIRST_ID + index for index, name in enumerate(self.names)}
@@ -107,9 +107,9 @@ class FeatureVocab:
     @classmethod
     def from_json(cls, data: dict) -> "FeatureVocab":
         schema = data.get("schema")
-        if schema == V3_POLICY_VOCAB_SCHEMA:
+        if schema == VOCAB_SCHEMA:
             vocab_class = V3FeatureVocab
-        elif schema == VOCAB_SCHEMA:
+        elif schema == VOCAB_SCHEMA_V4:
             vocab_class = FeatureVocab
         else:
             raise ValueError("unrecognized run-policy vocabulary schema")
@@ -122,7 +122,7 @@ class FeatureVocab:
 class V3FeatureVocab(FeatureVocab):
     """Vocabulary and feature shape for the existing Stage 1 model."""
 
-    schema = V3_POLICY_VOCAB_SCHEMA
+    schema = VOCAB_SCHEMA
     kinds = V3_OPTION_KINDS
     types = V3_TYPES
     extra_features = V3_EXTRA_FEATURES

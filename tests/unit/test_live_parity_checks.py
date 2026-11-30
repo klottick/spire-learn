@@ -7,10 +7,12 @@ and are reused by the stage-1 parity run in ``tests.integration.test_full_run_na
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
 from tests.integration.test_full_run_native import _lament_action, _parity_runs
+from tests.integration.test_live_reader_native import Checker
 from tests.integration.test_live_reader_native import (
     ParityTrace,
     _expected_floor0,
@@ -21,6 +23,29 @@ from tests.integration.test_live_reader_native import (
 from tests.unit.test_run_record import DESCRIPTOR, base, v
 
 READER = RunObservationReader(DESCRIPTOR)
+
+
+class NativeInputTests(unittest.TestCase):
+    def test_boss_parity_checks_the_fought_encounter_by_act(self):
+        checker = Checker(None, "ironclad", None)
+        checker.traces.append(ParityTrace("synthetic", relics_at_card_reward=False))
+        checker.reader = SimpleNamespace(
+            _scalar=lambda obs, group, field: obs.get(field), _known_name=READER._known_name,
+        )
+        before = {"act": 1, "floor": 16, "combats_settled": 8}
+        after = {**before, "combats_settled": 9, "last_encounter": v("encounter", "hexaghost")}
+        checker.observe_step(before)
+        checker.observe_step(after)
+        checker.observe_step({**after, "combats_settled": 10, "last_encounter": v("encounter", "slime_boss")})
+        record = replace(READER.record(base().obs), boss="hexaghost")
+        checker._check_boss(replace(record, boss="boss_hidden"))
+        checker._check_boss(replace(record, act=2))
+        checker._check_boss(record)
+        checker._check_boss(replace(record, boss="slime_boss"))
+        self.assertEqual(checker.traces[-1].checked["boss"], 2)
+        self.assertEqual(len(checker.traces[-1].failures), 1)
+        self.assertIn("hexaghost", checker.traces[-1].failures[0])
+
 
 
 def boundary(room, floor, *, hp=60, max_hp=80, gold=100, vajra=False, relic="vajra", offers=(), move=False):

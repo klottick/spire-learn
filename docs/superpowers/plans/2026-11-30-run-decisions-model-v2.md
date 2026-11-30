@@ -164,8 +164,10 @@ see "Carried to the stage-2 plan" at the end.
 
 **Interfaces:**
 - **Produces:**
-  - `boss_from_seed(seed_played: int | str, act: int, character: str) -> str | None`. It returns `None` for an
-    unparseable seed or an unsupported act.
+  - `verified_boss(run: dict, act: int) -> str | None` (Ruling AB): the only public boss entry point. It returns the
+    derived boss's Gym encounter id only when the run's logged seed reproduces every logged act 1-3 hallway and elite
+    fight (at least five); otherwise `None`. It replaces the planned `boss_from_seed(seed_played, act, character)`,
+    which could not tell a logged seed from the seed played.
   - `validate(raw_dirs, encounter_map) -> dict`.
     - Per character and act it reports `{logged, derived_equal, derived_differ, unparseable}`.
     - `passed` holds when `derived_differ == 0` and every logged act was compared.
@@ -178,7 +180,7 @@ see "Carried to the stage-2 plan" at the end.
   the algorithm. Never copy decompiled game source into the repo.
 - **Time box:** one implementer session plus one fix round.
 - If `passed` is false when the time box ends:
-  - ship `boss_from_seed` returning `None` for everything;
+  - ship the boss entry point returning `None` for everything;
   - record the validation table;
   - do not wire the derivation in (Ruling 1).
 
@@ -192,7 +194,7 @@ see "Carried to the stage-2 plan" at the end.
 - [ ] **Step 3: Implement**, then run the validation entry on the host. It uses only the stdlib and reads the local
   logs.
 - [ ] **Step 4: Run.** Expected: PASS. The controller records the validation table in the ledger.
-  - If `passed`, `expert_dataset_entry.py` passes `boss_from_seed` as `boss_source`.
+  - If `passed`, `expert_dataset_entry.py` passes `verified_boss` as `boss_source`.
   - If not, it is left unwired.
 - [ ] **Step 5: Commit** with `feat: offline seed-derived act bosses with validation`. Two reviewers.
 

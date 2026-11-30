@@ -76,24 +76,23 @@ class DerivationTest(unittest.TestCase):
                 self.assertIn(name, sb.BOSS_POOLS[act])
                 self.assertIn(name, ENCOUNTERS)
 
-    def test_boss_from_seed_maps_to_gym_ids_when_enabled(self):
-        with mock.patch.object(sb, "DERIVATION_VALIDATED", True):
-            names = sb.derived_bosses(4242)
-            for act in (1, 2, 3):
-                self.assertEqual(sb.boss_from_seed("4242", act, "ironclad"), ENCOUNTERS[names[act - 1]])
-            self.assertIsNone(sb.boss_from_seed("4242", 4, "ironclad"))
-            self.assertIsNone(sb.boss_from_seed("4242", 0, "ironclad"))
-            self.assertIsNone(sb.boss_from_seed("4242", 1, "necromancer"))
+    def test_verified_boss_is_the_only_boss_entry_point(self):
+        self.assertFalse(hasattr(sb, "boss_from_seed"))
+        public = {name for name in dir(sb) if "boss" in name and not name.startswith("_") and callable(getattr(sb, name))}
+        self.assertEqual(public, {"derived_bosses", "verified_boss"})  # derived_bosses: names, bare seed
 
-    def test_boss_from_seed_abstains_unless_validated(self):
-        with mock.patch.object(sb, "DERIVATION_VALIDATED", False):
-            for act in (1, 2, 3, 4):
-                self.assertIsNone(sb.boss_from_seed("4242", act, "ironclad"))
+    def test_roll_past_the_weights_raises(self):
+        class Draw:
+            def unit_float(self):
+                return 0.75
+
+        with self.assertRaises(sb.SeedDerivationError):
+            sb._roll([("a", 0.25), ("b", 0.25)], Draw())
+        self.assertTrue(issubclass(sb.SeedDerivationError, ValueError))
 
     def test_unparseable_seed_returns_none_and_is_counted(self):
         with mock.patch.object(sb, "DERIVATION_VALIDATED", True):
-            self.assertIsNone(sb.boss_from_seed("not-a-seed", 1, "ironclad"))
-            self.assertIsNone(sb.boss_from_seed(None, 1, "ironclad"))
+            self.assertIsNone(sb.verified_boss(_run(1, None, fights=_act1_fights(5)), 1))
             run = _run(1, "not-a-seed", bosses={1: "Hexaghost", 2: "Champ"}, fights=_act1_fights(5))
             self.assertFalse(sb.verify_run(run, "ironclad"))
             self.assertIsNone(sb.verified_boss(run, 3))
@@ -149,7 +148,8 @@ class VerificationTest(unittest.TestCase):
                 self.assertEqual(sb.verified_boss(verified, act), ENCOUNTERS[names[act - 1]])
                 self.assertIsNone(sb.verified_boss(unverified, act))
             self.assertIsNone(sb.verified_boss(verified, 4))
-            self.assertIsNone(sb.verified_boss(dict(verified, character_chosen="NECROMANCER"), 1))
+            with self.assertRaises(ValueError):  # as the record builder does for an unknown character
+                sb.verified_boss(dict(verified, character_chosen="NECROMANCER"), 1)
         with mock.patch.object(sb, "DERIVATION_VALIDATED", False):
             for act in (1, 2, 3):
                 self.assertIsNone(sb.verified_boss(verified, act))
@@ -262,7 +262,7 @@ class WiringTest(unittest.TestCase):
         self.assertTrue(sb.DERIVATION_VALIDATED)
 
 
-PLAY_TIME = ("spire_learn.neural.stage1_player", "spire_learn.neural.run_record", "spire_learn.neural.run_policy",
+PLAY_TIME = ("spire_learn.neural.expert_decisions", "spire_learn.neural.stage1_player", "spire_learn.neural.run_record", "spire_learn.neural.run_policy",
              "spire_learn.neural.run_policy_features", "spire_learn.neural.path_rules",
              "spire_learn.neural.elite_probe", "scripts.neural.full_run_entry")
 SEED_BOSSES = "spire_learn.neural.seed_bosses"

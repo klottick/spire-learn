@@ -20,10 +20,11 @@ How the selection works (as reconstructed and validated here):
   neither a daily nor endless. Act 4 always ends at the Corrupt Heart; the A20 second act-3 boss is not
   derived.
 
-Not every logged seed is the seed played (see ``DERIVATION_VALIDATED``), so the dataset's ``boss_source`` is
-``verified_boss`` (Ruling AB): it derives a run's boss only when the run's logged seed reproduces every logged
-act 1-3 hallway and elite fight (``verify_run``). ``boss_from_seed`` derives from a bare seed without that check.
-Both abstain (return None) unless ``DERIVATION_VALIDATED``.
+Not every logged seed is the seed played (see ``DERIVATION_VALIDATED``), so the only public boss entry point is
+``verified_boss`` (Ruling AB), the dataset's ``boss_source``: it derives a run's boss only when the run's logged
+seed reproduces every logged act 1-3 hallway and elite fight (``verify_run``), and abstains (returns None)
+otherwise or unless ``DERIVATION_VALIDATED``. ``derived_bosses`` and ``derivation`` work on a bare seed for the
+validation and tests; they do not check that the seed was played.
 """
 from __future__ import annotations
 
@@ -55,6 +56,10 @@ _M64 = (1 << 64) - 1
 _M48 = (1 << 48) - 1
 _LONG_MIN, _LONG_MAX = -(1 << 63), (1 << 63) - 1
 _DECIMAL = re.compile(r"-?[0-9]+")
+
+
+class SeedDerivationError(ValueError):
+    """The derivation cannot reproduce the game's choice for this seed."""
 
 
 def parse_seed(value: object) -> int | None:
@@ -184,7 +189,9 @@ def _roll(pool: list[tuple[str, float]], rng: _XorShift128Plus) -> str:
         running = _f32(running + weight)
         if draw < running:
             return name
-    raise AssertionError("weights do not sum past the draw")  # unreachable: the draw is below 1
+    # Single-precision rounding could leave the weights' running sum at or below a draw just under 1. The
+    # derivation does not guess what the game would then pick: it refuses the seed.
+    raise SeedDerivationError(f"draw {draw!r} lies past the running weight sum {running!r}")
 
 
 def _fill(out: list[str], pool: list[tuple[str, float]], count: int, rng: _XorShift128Plus, elites: bool) -> None:
@@ -285,28 +292,13 @@ def verify_run(run: dict, character: str) -> bool:
     return character in CHARACTERS and seed_check(run).verified
 
 
-def boss_from_seed(seed_played: int | str, act: int, character: str) -> str | None:
-    """The Gym encounter id of ``act``'s boss derived from ``seed_played``; None for an unparseable seed, an act
-    other than 1-3, an unknown character, or while the derivation is not validated (``DERIVATION_VALIDATED``).
-    ``character`` is one of ``CHARACTERS``; the boss pools are shared, so it does not change the result. It does
-    not check that the seed is the one played; use ``verified_boss`` for logged runs."""
-    if not DERIVATION_VALIDATED or act not in ACTS or character not in CHARACTERS:
-        return None
-    seed = parse_seed(seed_played)
-    if seed is None:
-        return None
-    return ed._encounter_map()[derived_bosses(seed)[act - 1]]
-
-
 def verified_boss(run: dict, act: int) -> str | None:
     """The dataset build's ``boss_source`` (Ruling AB): the Gym encounter id of ``act``'s derived boss when the
-    derivation is validated and ``run`` is seed-verified (``verify_run``), else None."""
+    derivation is validated and ``run`` is seed-verified (``verify_run``), else None. An unknown character raises
+    ``ValueError`` (``run_states._character``). A seed the derivation cannot follow raises ``SeedDerivationError``,
+    also a ``ValueError``, which the dataset build records as a malformed run."""
     if not DERIVATION_VALIDATED or act not in ACTS:
         return None
-    try:
-        character = rs._character(run)
-    except ValueError:
-        return None
-    if not verify_run(run, character):
+    if not verify_run(run, rs._character(run)):
         return None
     return ed._encounter_map()[derivation(parse_seed(run["seed_played"]))[act - 1].boss]

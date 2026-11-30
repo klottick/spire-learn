@@ -20,22 +20,28 @@ How the selection works (as reconstructed and validated here):
   neither a daily nor endless. Act 4 always ends at the Corrupt Heart; the A20 second act-3 boss is not
   derived.
 
-``boss_from_seed`` is the ``boss_source`` adapter's target. It abstains (returns None) unless
-``DERIVATION_VALIDATED`` records that the validation passed: see that constant.
+Not every logged seed is the seed played (see ``DERIVATION_VALIDATED``), so the dataset's ``boss_source`` is
+``verified_boss`` (Ruling AB): it derives a run's boss only when the run's logged seed reproduces every logged
+act 1-3 hallway and elite fight (``verify_run``). ``boss_from_seed`` derives from a bare seed without that check.
+Both abstain (return None) unless ``DERIVATION_VALIDATED``.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import functools
 import re
 import struct
 from typing import Mapping
 
 from spire_learn.neural import expert_decisions as ed
+from spire_learn.neural import run_states as rs
 
-# The validation (artifacts/development/neural-combat/run-decisions/seed-bosses/validation.json) did not pass:
-# every logged boss up to October 2023 reproduces, but in later logs the logged seed no longer reproduces any
-# seeded choice (bosses, hallway fights or Neow's options), so the logged seed is not the seed played. Until a
-# ruling restricts the derivation to verifiable runs, ``boss_from_seed`` abstains.
-DERIVATION_VALIDATED = False
+# Over all runs the validation fails: up to October 2023 every logged boss reproduces, but in later logs the
+# logged seed reproduces no seeded choice (bosses, hallway fights or Neow's options): it is not the seed played.
+# Over seed-verified runs (Ruling AB: ``verify_run``, which never looks at bosses) it passes, every logged boss of
+# all four characters reproducing (artifacts/development/neural-combat/run-decisions/seed-bosses/
+# validation-ab.json). Derived bosses are therefore used only for verified runs, through ``verified_boss``.
+DERIVATION_VALIDATED = True
 
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 ACTS = (1, 2, 3)
@@ -158,6 +164,9 @@ _ENCOUNTERS: Mapping[int, tuple] = {
 }
 _STRONG_COUNT = 12
 _ELITE_COUNT = 10
+# Hallway and elite floors of acts 1-3 (boss floors and the treasure floors after them excluded).
+_ACT_FLOORS = {1: (1, 15), 2: (18, 32), 3: (35, 49)}
+MIN_VERIFIED_FIGHTS = 5
 
 
 def _normalised(pool: tuple[tuple[str, float], ...]) -> list[tuple[str, float]]:
@@ -189,8 +198,8 @@ def _fill(out: list[str], pool: list[tuple[str, float]], count: int, rng: _XorSh
         added += 1
 
 
-def _draw_encounters(act: int, rng: _XorShift128Plus) -> None:
-    """Advance the monster stream past ``act``'s encounter lists (the lists themselves are not needed)."""
+def _encounter_lists(act: int, rng: _XorShift128Plus) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(hallway fights, elite fights) ``act`` draws from the monster stream, in the order they are met."""
     weak, weak_count, strong, elites, exclusions = _ENCOUNTERS[act]
     hallway: list[str] = []
     _fill(hallway, _normalised(weak), weak_count, rng, elites=False)
@@ -200,26 +209,104 @@ def _draw_encounters(act: int, rng: _XorShift128Plus) -> None:
         pass
     hallway.append(first)
     _fill(hallway, strong_pool, _STRONG_COUNT, rng, elites=False)
-    _fill([], _normalised(elites), _ELITE_COUNT, rng, elites=True)
+    elite_list: list[str] = []
+    _fill(elite_list, _normalised(elites), _ELITE_COUNT, rng, elites=True)
+    return tuple(hallway), tuple(elite_list)
+
+
+@dataclass(frozen=True)
+class ActDerivation:
+    hallway: tuple[str, ...]
+    elites: tuple[str, ...]
+    boss: str
+
+
+@functools.lru_cache(maxsize=4096)
+def derivation(seed: int) -> tuple[ActDerivation, ActDerivation, ActDerivation]:
+    """Acts 1-3 as the game derives them from ``seed``: encounter lists and boss, as logged encounter names."""
+    rng = _XorShift128Plus(seed)
+    acts = []
+    for act in ACTS:
+        hallway, elites = _encounter_lists(act, rng)
+        acts.append(ActDerivation(hallway, elites, _shuffled(BOSS_POOLS[act], _JavaRandom(rng.signed_long()))[0]))
+    return acts[0], acts[1], acts[2]
 
 
 def derived_bosses(seed: int) -> tuple[str, str, str]:
     """The logged encounter names of the act 1-3 bosses the game derives from ``seed``."""
-    rng = _XorShift128Plus(seed)
-    bosses = []
-    for act in ACTS:
-        _draw_encounters(act, rng)
-        bosses.append(_shuffled(BOSS_POOLS[act], _JavaRandom(rng.signed_long()))[0])
-    return bosses[0], bosses[1], bosses[2]
+    first, second, third = derivation(seed)
+    return first.boss, second.boss, third.boss
+
+
+def logged_fights(run: dict, act: int) -> tuple[list[str], list[str]]:
+    """(hallway, elite) fights the log shows in ``act`` (1-3), in floor order. Hallway fights are the floors
+    entered as monster rooms (including unknown rooms that rolled one), elites the elite rooms. Event fights
+    (logged on ``?`` floors) and bosses are not drawn from the act's lists and are left out."""
+    lo, hi = _ACT_FLOORS[act]
+    fights = {rs.as_int(row["floor"]): row.get("enemies") for row in run.get("damage_taken") or []}
+    path = run.get("path_per_floor") or []
+    hallway: list[str] = []
+    elites: list[str] = []
+    for floor in range(lo, min(hi, len(path)) + 1):
+        room = path[floor - 1]
+        if floor in fights and room in ("M", "E"):
+            (hallway if room == "M" else elites).append(fights[floor])
+    return hallway, elites
+
+
+@dataclass(frozen=True)
+class SeedCheck:
+    """A run's seed against its logged act 1-3 hallway and elite fights."""
+
+    parseable: bool
+    compared: int
+    mismatched: int
+
+    @property
+    def verified(self) -> bool:
+        return self.parseable and self.mismatched == 0 and self.compared >= MIN_VERIFIED_FIGHTS
+
+
+def seed_check(run: dict) -> SeedCheck:
+    seed = parse_seed(run.get("seed_played"))
+    if seed is None:
+        return SeedCheck(False, 0, 0)
+    compared = mismatched = 0
+    for act, derived in zip(ACTS, derivation(seed)):
+        for logged, expected in zip(logged_fights(run, act), (derived.hallway, derived.elites)):
+            compared += len(logged)
+            mismatched += sum(i >= len(expected) or name != expected[i] for i, name in enumerate(logged))
+    return SeedCheck(True, compared, mismatched)
+
+
+def verify_run(run: dict, character: str) -> bool:
+    """Whether ``run``'s logged seed is the seed played: it reproduces every logged act 1-3 hallway and elite
+    fight, and at least ``MIN_VERIFIED_FIGHTS`` were compared. Bosses are not used (they are the holdout)."""
+    return character in CHARACTERS and seed_check(run).verified
 
 
 def boss_from_seed(seed_played: int | str, act: int, character: str) -> str | None:
     """The Gym encounter id of ``act``'s boss derived from ``seed_played``; None for an unparseable seed, an act
     other than 1-3, an unknown character, or while the derivation is not validated (``DERIVATION_VALIDATED``).
-    ``character`` is one of ``CHARACTERS``; the boss pools are shared, so it does not change the result."""
+    ``character`` is one of ``CHARACTERS``; the boss pools are shared, so it does not change the result. It does
+    not check that the seed is the one played; use ``verified_boss`` for logged runs."""
     if not DERIVATION_VALIDATED or act not in ACTS or character not in CHARACTERS:
         return None
     seed = parse_seed(seed_played)
     if seed is None:
         return None
     return ed._encounter_map()[derived_bosses(seed)[act - 1]]
+
+
+def verified_boss(run: dict, act: int) -> str | None:
+    """The dataset build's ``boss_source`` (Ruling AB): the Gym encounter id of ``act``'s derived boss when the
+    derivation is validated and ``run`` is seed-verified (``verify_run``), else None."""
+    if not DERIVATION_VALIDATED or act not in ACTS:
+        return None
+    try:
+        character = rs._character(run)
+    except ValueError:
+        return None
+    if not verify_run(run, character):
+        return None
+    return ed._encounter_map()[derivation(parse_seed(run["seed_played"]))[act - 1].boss]

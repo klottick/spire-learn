@@ -13,7 +13,7 @@
   public history (``test_live_reader_native.ParityTrace``, relics included), every strong option is one the log
   path emits, fixed relic pickup deltas match, and published shared counters follow their conventions.
   Set ``SPIRE_LEARN_PARITY_RUNS=FIRST:COUNT`` to sweep a different range of smoke-panel indices.
-  Set ``SPIRE_LEARN_PARITY_LAMENT=1`` to play a focused public Neow's Lament counter probe.
+  The suite also runs a focused public Neow's Lament counter probe.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -623,8 +623,7 @@ class Stage1ParityTests(unittest.TestCase):
                            "no card reward was checked for state parity")
 
     def test_native_neows_lament_counter(self):
-        if os.environ.get("SPIRE_LEARN_PARITY_LAMENT") != "1":
-            self.skipTest("set SPIRE_LEARN_PARITY_LAMENT=1 for the focused native counter probe")
+        """Check the public Neow's Lament counter through three completed fights."""
         _require_inputs(self, S1_STUDENT, POLICY)
         from spire_lab.gymnasium import RunEnv
         from tests.integration.test_live_reader_native import COUNTER_CONVENTIONS, ParityTrace

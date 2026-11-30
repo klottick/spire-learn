@@ -835,6 +835,14 @@ Act transitions still hide the boss until the next map is available. Learn's
 floor-0 log rows use the logged Act 1 boss, then an injected boss source, then
 `boss_unknown`.
 
-The public search refusal set still contains 25 classes. Learn's native
-floor-0 parity and cross-release determinism checks are pending controller
-verification.
+The public search refusal set still contains 25 classes. The determinism check
+passed Ruling AE at gated root `e70a839` with
+`configs/neural/gym-1.2.8/runtime.json`. Gym v1.2.8 matches v1.2.7 everywhere
+except observations at floor-0 Neow and Neow follow-up boundaries.
+
+| Check | Result |
+| --- | --- |
+| Entry and qualification | Entry smoke OK (4 cases), 9/9 descriptors byte-identical to Gym v1.2.7, qualification passed, and card metadata fingerprint `effbb810…` unchanged. |
+| `current` teacher, `--train-sample 200`, seed `2026112501` | Zero differences across 5,280 decision rows and 200 fight rows. Both builds recorded 174 victories and 26 deaths. Cost unit 0.2977 vs 0.2940 (+1.3%, no recalibration). |
+| Full runs, selection-256 Ironclad runs 0–63, research seed `2026120101` | Same code under both profiles with the S1 student and stage-1 v1 player (full, keys on). Zero differing rows in `runs.jsonl` (64), `fights.jsonl` (524), and `policy_decisions.jsonl` (2,053), excluding timing fields. Both builds recorded 64 deaths, mean floor 15.23, and 551 probe calls. |
+| Native on v1.2.8 | `--live-reader-check` 5 OK, with empty floor-0 log/live diffs and a known Neow boss encounter. `--search-value-native` OK. `--full-run-native` 11/11 OK. |

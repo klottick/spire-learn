@@ -7,11 +7,12 @@ reports what stages 0 and 1 measured.
 
 ## Summary
 
-- Gate R2 passed. The stage-1 player (learned card, campfire, smith, event and boss-relic heads, path rules, an
+- Gate R2 passed. The stage-1 player (learned card, campfire, smith, event, Sapphire and boss-relic heads, path rules, an
   elite probe and key rules) ranks higher than the heuristic player on 145 of 256 paired runs and lower on 70
   (41 ties), a sign-test p of 3.5e-07, with a mean difference of +2.57 floors (95% interval 1.66 to 3.46).
 - The gain is depth, not boss wins. Stage 1 enters the Act 1 boss in 165 runs against the heuristic's 101, but
-  enters at about 0.45 of its HP against 0.68, and clears it in 38 runs against 37. The two arms are tied on
+  enters at about 0.45 of its HP against 0.68, and clears it in 38 runs against 37 (Act 1 boss entries 165 and
+  101). The two arms are tied on
   clears.
 - No run in any arm reached Act 4 or the Heart; no run cleared Act 3. One stage-1 run per full arm reached Act 3.
 - A model defect found by the smoke test (an HP-blind campfire choice) was fixed before R2 (PR #119). The fixed
@@ -22,7 +23,7 @@ reports what stages 0 and 1 measured.
 | Item | Value |
 |---|---|
 | Gym | v1.2.6, revision `c5b79b9e60c41283760b7418ed26cc6b8edb2dd1`, release build, clean, in rules epoch `gym-1.2.4` |
-| Learner | gated root commit `62e7d4679a9b08afe49a554cb27e31af425ae2f8`, clean tree, no learner change during the series |
+| Learner | gated root commit `62e7d4679a9b08afe49a554cb27e31af425ae2f8`, the R2 run manifests record a clean head at this commit; no learner change during the series. The policy summary's own revision is null because git is not available in the container |
 | Combat player | S1 student (`s1-pilot` run 1), checkpoint SHA256 `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6` (compact view) |
 | Policy (arch-2) | checkpoint `4b6b47a3ba199e7b4aff05da8a6b555d3e381d139ac48a5e1645ec4bbd87f2ef`; vocab `db5dbf9ee64e564c8cc16bd01f64ecefba330069a0c6daf8179219ee8eec4cb9`; config `e98682ba547c5f20a9652e12bd94232084f332247eee315533ddbd45fead9ebb`; dataset `35d012f112eb2e64554cb78531ca42a32716c60d3ad4167be76917748bd87a2d` |
 | Policy (arch-1, retired) | checkpoint `2cb640b03e4bb9713ed2e149e6fd1f86de99d6566848b6d2a64c7cabd87af0dc`, same vocab, config and dataset |
@@ -35,8 +36,8 @@ reports what stages 0 and 1 measured.
 
 R2 has four arms on the same 256 runs: the heuristic noncombat player (`noncombat-heuristic-v1`), the full
 stage-1 player with keys on (the gated arm, "stage 1"), and two report-only arms: the full player with keys
-forced off, and a card-only player (learned card decisions only, no path rules or probe, everything else delegated to the
-heuristic, keys off). Rank key is floors reached, then Heart victory. The gate is a paired sign test (alpha 0.05) with a
+forced off, and a card-only player (learned card-reward head only; smith, campfire and event decisions are delegated to the heuristic; no
+path rules or probe; keys off). Rank key is floors reached, then Heart victory. The gate is a paired sign test (alpha 0.05) with a
 10,000-resample bootstrap of the mean floor difference (seed 20261129). Censored runs stop the gate if the
 stage-1 arm has 3 or more than the heuristic; the margin was not approached.
 
@@ -53,11 +54,12 @@ Two shares are reported per character and decision type, and they mean different
 - **Rebuild share**: rows whose full deck and state could be rebuilt exactly from the log. Losses here are
   reported with a bias check and do not gate. (The user ruled on 2026-11-30 to stop dropping rows for fields the
   data does not contain and to use relic counters; reading that as "matching gates, rebuild reports" is the
-  project's, not a quote.)
+  controller's reading, pending user confirmation. If the 95% bar applied to rebuild share instead, no character
+  would pass: Watcher is 0.77 to 0.83 and the others 0.86 to 0.92.)
 
 Matching share is 1.000 for card reward, campfire, smith target, boss relic and Sapphire in every character.
 Event is lower, from events the Gym maps differently: 0.972 Defect, 0.967 Silent, 0.966 Ironclad, 0.965 Watcher
-(about 97.2% of event rows overall), all above the bar. The unmapped event rows in the Defect data are Match and Keep and Scrap Ooze.
+(96.6% of event rows overall; 97.2% is Defect's share alone), all above the bar. The unmapped event rows in the Defect data are Match and Keep and Scrap Ooze.
 Neow, shop buy and shop purge are recorded but not imitated in stage 1.
 
 Rebuild share by character (range over strong types):
@@ -111,7 +113,7 @@ under 20% HP predicted smith on 11 of 14. The model ignored HP.
 
 The cause was in the state encoder: deck embeddings were sum-pooled and concatenated with the relic, potion and
 scalar features before a single LayerNorm, so the summed deck dominated the statistics and squashed every scalar
-(HP, act, floor, gold, keys) to near zero. The same effect explains arch-1's Act 1 Sapphire picks in the smoke
+(HP, act, floor, gold, keys) to near zero. The same effect is consistent with arch-1's Act 1 Sapphire picks in the smoke
 test. The fix (PR #119, arch-2) gives the scalars their own projection outside the shared normalization and
 pools the deck so its scale does not swamp them. It was written test first: a synthetic dataset whose label
 depends only on HP share, with realistic deck sizes, failed on arch-1 (top-1 0.648 against a 0.9 floor) and
@@ -138,12 +140,12 @@ won the Act 1 boss fight.
 
 **Verdict: PASS.** The gated arm passes the paired sign test and its bootstrap interval excludes zero. The keys
 make no measurable difference to depth (15.31 versus 15.29). The card-only arm shows that the learned
-card decisions on their own do not move depth significantly; the rest of the gain comes with the path rules
-and the elite probe (and the other learned heads), which the experiment did not ablate individually.
+card-reward head on its own does not move depth significantly. The full arms differ from it in path rules, the
+elite probe and the other learned heads, and the experiment did not separate their effects.
 
 Terminal outcomes: every stage-1 run and all but two heuristic runs ended in death. The two heuristic exceptions
-were censored by the per-fight cap (`fight_cap`), a difference of -2 against the stage-1 arm, far under the
-stop margin of 3 in the heuristic's favour.
+were censored by the per-fight cap (`fight_cap`). The heuristic had 2 more censored runs than stage 1; the gate
+stops only if stage 1 has 3 or more censored runs than the heuristic.
 
 ## Act bosses, keys and HP
 
@@ -166,8 +168,12 @@ boss fights (including the few in Act 2), by boss for the gated arm against the 
 
 **Key finding.** Stage 1 reaches the Act 1 boss far more often (165 of 256 runs against 101) and clears it no
 more often (38 against 37, 14.8% against 14.5% of runs). It enters bosses at lower HP (0.40 to 0.48 against 0.67
-to 0.69) and so wins a smaller share of the fights it reaches. Depth gains come from surviving more Act 1 floors,
-not from beating the boss. Act 2 reached: 37, 37, 37, 38 runs (heuristic, card-only, full keys-off, full
+to 0.69) and wins a smaller share of the fights it reaches (22.6% to 23.0% of Act 1 entries against 36.6%). These
+are associations, not shown causes: stage 1 brings about 64 more runs to the Act 1 boss, and those entrants include
+weaker runs that the heuristic never gets there, so the two entrant groups are not comparable (a selection
+effect). The depth gain comes from reaching the boss more often, not from beating it. Act 1 boss entries and
+clears are 101/37 (heuristic), 118/37 (card-only), 164/37 (full keys-off) and 165/38 (full keys-on), with mean
+entering HP shares 0.676, 0.645, 0.444 and 0.448. Act 2 reached: 37, 37, 37, 38 runs (heuristic, card-only, full keys-off, full
 keys-on); Act 2 boss clears 0, 0, 1, 1; Act 3 reached by 1 run in each full arm.
 
 **Keys (keys-on arm).** Ruby 0, Sapphire 9, Emerald 5 of 256 runs held at the end. The five Emerald keys came from key-rule overrides. There were no key disagreements between the scorer and the key rules
@@ -177,7 +183,7 @@ and no Ruby keys. The keys-off arms hold none by construction.
 
 On 2026-11-30 the user noted that whether to rest before a boss is boss dependent: against Hexaghost one
 usually does not, because its Divider attack scales with current HP. The logged player's play agrees. Among his
-pre-boss campfires at under 50% HP (aggregate over the Baalorlord logs) the rest rate is 5% before Hexaghost
+pre-boss campfires at under 50% HP (from a separate aggregate analysis of the Baalorlord logs, not part of R2) the rest rate is 5% before Hexaghost
 (132 cases), 16% before the Slime Boss, 31% before the Guardian, 39% before the Champ and 51% before the
 Automaton. The all-smith pre-boss choices seen in the smoke tests are therefore closer to the logged player's
 play than they first looked, for Hexaghost especially, and low entering HP is not by itself evidence of a
@@ -220,12 +226,13 @@ The two censored heuristic runs hit the per-fight cap; no stage-1 run was censor
 
 - Simulator results only. No claim about transfer to the original game.
 - RNG-001 and TIME-001 qualifications apply: the simulator's randomness and its timing and turn-clock
-  behaviour are not claimed to match the original game.
+  behaviour are not claimed to match the original game, and project seeds are not original-game seeds.
 - One character, one panel, one seed, one training run of each policy. The sign test pairs runs by panel index,
   and the gate says nothing about how large the effect would be on another panel.
 - The stage-1 player imitates one logged player, with the rebuild bias above, and its combat is S1's. Entering-HP
-  and boss-clear results reflect S1's combat strength as well as the non-combat choices; boss deaths at 46 to 62
-  HP in the smoke tests point to combat.
+  and boss-clear results reflect S1's combat as well as the non-combat choices, and this experiment does not
+  separate the two. (In the 8-run arch-2 smoke test some boss deaths came from 46 to 62 HP; with 8 runs this is an
+  anecdote, not evidence about combat strength.)
 - Bottled cards are not published live, so the elite probe treats them as unlinked; relic counters are not
   published live for most relics (see below).
 - The policy was not tuned after the smoke test. The campfire under-resting and the event regression are
@@ -238,13 +245,14 @@ The two censored heuristic runs hit the per-fight cap; no stage-1 run was censor
   Bosses of acts not yet reached are derived from the seed only if the derivation reproduces 100% of the
   logged bosses of the acts that were reached; otherwise an explicit "boss unknown" token is used. This also
   covers the boss-dependent resting above.
-- **Gym v1.2.7 counters adopted.** v1.2.7 (a drop-in in epoch `gym-1.2.4`) publishes `visible_counter` for 18
-  relics. The user directed adopting it now, with the combat student S1 playing with the new counters directly
+- **Gym v1.2.7 counters, in progress.** v1.2.7 (a drop-in in epoch `gym-1.2.4`) publishes `visible_counter` for 18
+  relics, 16 of them new to the observation (Neow's Lament and Inserter were already published). The drop-in code
+  exists on its own branch and the Ruling W determinism check is running; nothing is merged yet. The user directed adopting it now, with the combat student S1 playing with the new counters directly
   and no mask or measure-first step. The drop-in check is: descriptors, qualification and card metadata
   identical, and teacher rows identical except on roots that own one of the 18 relics (listed and counted); any
   other difference fails. Because those roots get new digests by design, R2 was run on v1.2.6 and its numbers
   are not comparable with a later series on v1.2.7 case by case.
-- **Wider counter features.** The policy today uses only Neow's Lament's counter. With 18 relics published live,
+- **Wider counter features.** The policy today uses only Neow's Lament's counter. With 16 more relics published live,
   the counters the logs also recover (Omamori, Girya, Ancient Tea Set, Maw Bank, N'loth's Hungry Face) can be
   added to the encoder once the live and log meanings are checked for parity. Relic and potion counts are not
   yet scalar features and are batched with the next schema change.

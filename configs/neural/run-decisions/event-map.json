@@ -13,7 +13,8 @@
     "0": [
      {
       "option": 0,
-      "label": "forge"
+      "label": "forge",
+      "unstated_requires": "needs an upgradable card"
      },
      {
       "option": 1,
@@ -288,7 +289,8 @@
      "stage": 0,
      "option": 1
     }
-   }
+   },
+   "note": "Obtained Book and Stopped record the whole read, so both map to the first decision (read, stage 0 option 0)."
   },
   "Dead Adventurer": {
    "gym_event": "dead_adventurer",
@@ -348,53 +350,66 @@
      "stage": 0,
      "option": 0
     }
-   }
+   },
+   "note": "Searched N times is an outcome string: N=0 is taken as leaving at once, N>=1 as the first search."
   },
   "Designer": {
    "gym_event": "designer",
    "source": "crates/spire-core/src/run/rooms/standard/events/one_time.rs:249",
    "stages": {
-    "0": [
-     {
-      "option": 0,
-      "label": "adjust: upgrade one",
-      "requires": {
-       "gold": 50
+    "0": {
+     "options": [
+      {
+       "option": 0,
+       "label": "adjust: upgrade one",
+       "requires": {
+        "gold": 50
+       }
+      },
+      {
+       "option": 1,
+       "label": "adjust: upgrade two random",
+       "requires": {
+        "gold": 50
+       }
+      },
+      {
+       "option": 2,
+       "label": "clean up: remove one",
+       "requires": {
+        "gold": 75
+       }
+      },
+      {
+       "option": 3,
+       "label": "clean up: transform two",
+       "requires": {
+        "gold": 75
+       }
+      },
+      {
+       "option": 4,
+       "label": "full service",
+       "requires": {
+        "gold": 110
+       }
+      },
+      {
+       "option": 5,
+       "label": "punch"
       }
-     },
-     {
-      "option": 1,
-      "label": "adjust: upgrade two random",
-      "requires": {
-       "gold": 50
-      }
-     },
-     {
-      "option": 2,
-      "label": "clean up: remove one",
-      "requires": {
-       "gold": 75
-      }
-     },
-     {
-      "option": 3,
-      "label": "clean up: transform two",
-      "requires": {
-       "gold": 75
-      }
-     },
-     {
-      "option": 4,
-      "label": "full service",
-      "requires": {
-       "gold": 110
-      }
-     },
-     {
-      "option": 5,
-      "label": "punch"
-     }
-    ]
+     ],
+     "exclusive": [
+      [
+       0,
+       1
+      ],
+      [
+       2,
+       3
+      ]
+     ]
+    }
    },
    "choices": {
     "Upgrade": {
@@ -421,7 +436,8 @@
      "stage": 0,
      "option": 5
     }
-   }
+   },
+   "note": "Each run offers one of options 0/1 and one of 2/3 (hidden draws); pass the logged option as chosen to options()."
   },
   "Drug Dealer": {
    "gym_event": "drug_dealer",
@@ -520,7 +536,8 @@
     "0": [
      {
       "choice_kind": "falling_lose",
-      "label": "lose a card"
+      "label": "lose a card",
+      "unstated_requires": "one row stands for up to three, one per card type with a card in the deck"
      }
     ]
    },
@@ -537,7 +554,8 @@
      "stage": 0,
      "choice_kind": "falling_lose"
     }
-   }
+   },
+   "note": "The Gym may publish up to three falling_lose rows (Skill, Power, Attack) or only leave when no card qualifies; the table keeps one falling_lose row, and the log cannot say which card type was offered."
   },
   "Forgotten Altar": {
    "gym_event": "forgotten_altar",
@@ -721,7 +739,8 @@
      },
      {
       "option": 1,
-      "label": "destroy (gold)"
+      "label": "destroy (gold)",
+      "unstated_requires": "needs an attack with 10 or more damage"
      },
      {
       "option": 2,
@@ -840,7 +859,8 @@
      "stage": 0,
      "option": 0
     }
-   }
+   },
+   "note": "The log string lists every use in order; the first token is taken as the first decision (POTION 0, GOLD 1, CARD 2) and an empty string as leave."
   },
   "Lab": {
    "gym_event": "lab",
@@ -901,7 +921,8 @@
      },
      {
       "option": 2,
-      "label": "grow"
+      "label": "grow",
+      "unstated_requires": "needs an upgradable card"
      }
     ]
    },
@@ -946,70 +967,10 @@
    "gym_event": "match_and_keep",
    "source": "crates/spire-core/src/run/rooms/standard/events/shrines.rs:151",
    "stages": {
-    "0": [
-     {
-      "option": 0,
-      "label": "card 0",
-      "published_as": "event_card"
-     },
-     {
-      "option": 1,
-      "label": "card 1",
-      "published_as": "event_card"
-     },
-     {
-      "option": 2,
-      "label": "card 2",
-      "published_as": "event_card"
-     },
-     {
-      "option": 3,
-      "label": "card 3",
-      "published_as": "event_card"
-     },
-     {
-      "option": 4,
-      "label": "card 4",
-      "published_as": "event_card"
-     },
-     {
-      "option": 5,
-      "label": "card 5",
-      "published_as": "event_card"
-     },
-     {
-      "option": 6,
-      "label": "card 6",
-      "published_as": "event_card"
-     },
-     {
-      "option": 7,
-      "label": "card 7",
-      "published_as": "event_card"
-     },
-     {
-      "option": 8,
-      "label": "card 8",
-      "published_as": "event_card"
-     },
-     {
-      "option": 9,
-      "label": "card 9",
-      "published_as": "event_card"
-     },
-     {
-      "option": 10,
-      "label": "card 10",
-      "published_as": "event_card"
-     },
-     {
-      "option": 11,
-      "label": "card 11",
-      "published_as": "event_card"
-     }
-    ]
+    "0": []
    },
-   "choices": {}
+   "choices": {},
+   "note": "Every stage is a card board (event_card rows) with no first-stage decision for the reader; no option table and no choices."
   },
   "MindBloom": {
    "gym_event": "mind_bloom",
@@ -1107,14 +1068,12 @@
    "stages": {
     "0": [
      {
-      "option": 0,
-      "label": "trade first",
-      "published_as": "event_relic"
+      "choice_kind": "event_relic",
+      "label": "trade first offered relic"
      },
      {
-      "option": 1,
-      "label": "trade second",
-      "published_as": "event_relic"
+      "choice_kind": "event_relic",
+      "label": "trade second offered relic"
      },
      {
       "option": 2,
@@ -1126,6 +1085,10 @@
     "Ignored": {
      "stage": 0,
      "option": 2
+    },
+    "Traded Relic": {
+     "stage": 0,
+     "choice_kind": "event_relic"
     }
    }
   },
@@ -1337,7 +1300,8 @@
      "stage": 0,
      "option": 2
     }
-   }
+   },
+   "note": "Memory N is read as the Nth option (N-1 cards beyond the first, with the 5 and 10 HP costs); the log string is an outcome, not a menu position."
   },
   "Shining Light": {
    "gym_event": "shining_light",
@@ -1346,7 +1310,8 @@
     "0": [
      {
       "option": 0,
-      "label": "enter"
+      "label": "enter",
+      "unstated_requires": "needs an upgradable card"
      },
      {
       "option": 1,
@@ -1615,7 +1580,8 @@
      "stage": 0,
      "choice_kind": "leave"
     }
-   }
+   },
+   "note": "Wore Mask is read as tomb_gold and Paid as tomb_offer_gold from the game metric names; they depend on whether the player held the Red Mask."
   },
   "Transmorgrifier": {
    "gym_event": "transmogrifier",
@@ -1708,18 +1674,21 @@
    "stages": {
     "0": [
      {
-      "option": 0,
+      "choice_kind": "event_potion",
       "label": "give potion",
-      "published_as": "event_potion"
+      "unstated_requires": "needs a held potion"
      },
      {
       "option": 1,
-      "label": "give gold"
+      "label": "give gold",
+      "requires": {
+       "gold": 50
+      }
      },
      {
-      "option": 2,
+      "choice_kind": "event_card",
       "label": "give card",
-      "published_as": "event_card"
+      "unstated_requires": "needs a non-basic, non-curse card"
      },
      {
       "option": 3,
@@ -1735,8 +1704,17 @@
     "Ignored": {
      "stage": 0,
      "option": 3
+    },
+    "Gave Potion": {
+     "stage": 0,
+     "choice_kind": "event_potion"
+    },
+    "Gave Card": {
+     "stage": 0,
+     "choice_kind": "event_card"
     }
-   }
+   },
+   "note": "The gold row is published only when a captured value is positive, which needs 50 gold or more; the offered amount is hidden. The potion and card rows are offered only with a held potion or an eligible card."
   },
   "Wheel of Change": {
    "gym_event": "wheel_of_change",

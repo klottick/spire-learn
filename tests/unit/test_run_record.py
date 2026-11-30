@@ -13,13 +13,14 @@ VOCAB = {
     "relic": ["padding", "burning_blood", "vajra", "pen_nib"],
     "potion": ["padding", "fire_potion", "block_potion"],
     "character": ["padding", "ironclad", "silent", "defect", "watcher"],
-    "event": ["padding", "big_fish", "upgrade_shrine", "joust", "falling"],
+    "event": ["padding", "big_fish", "upgrade_shrine", "joust", "falling", "we_meet_again", "nloth"],
     "room": ["padding", "map", "card_reward", "campfire", "event", "shop", "rewards", "treasure", "neow", "boss_relic_choice"],
     "map_kind": ["padding", "monster", "elite", "shop", "rest", "question", "treasure", "boss", "event"],
     "verb": ["padding", "move", "choose", "select", "confirm", "cancel"],
     "row_group": ["none", "player", "map_nodes", "permanent_cards", "offers", "selection"],
     "choice": ["padding", "card", "emerald", "event_option", "joust_continue", "leave", "proceed", "recall",
-               "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge", "joust_murderer", "falling_lose", "confirm_skip", "cancel_skip"],
+               "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge", "joust_murderer", "falling_lose", "confirm_skip", "cancel_skip",
+               "event_potion", "event_card", "event_relic"],
     "selection_operation": ["padding", "smith", "shop_purge"],
 }
 CAP = {"map_nodes": 4, "map_edges": 4, "permanent_cards": 6, "relics": 4, "potions": 4, "offers": 6,
@@ -259,6 +260,27 @@ class RunRecordTests(unittest.TestCase):
         f = base("event", "falling")
         lose = f.offer(0, "falling_lose")
         self.assertEqual(self.reader.decision_type(f.obs, [lose]), "event")
+
+    def test_item_row_events_first_stage(self):
+        b = base("event", "we_meet_again")
+        potion, gold, card, attack = (b.offer(0, "event_potion"), b.offer(1, "event_option", event_stage=0, event_option=1),
+                                      b.offer(2, "event_card"), b.offer(3, "event_option", event_stage=0, event_option=3))
+        legal = [potion, gold, card, attack]
+        self.assertEqual(self.reader.decision_type(b.obs, legal), "event")
+        self.assertEqual([o for _, o in self.reader.options(b.obs, legal)], [
+            Option("event_option", "we_meet_again:event_potion", extra=(-1,)),
+            Option("event_option", "we_meet_again", extra=(0, 1)),
+            Option("event_option", "we_meet_again:event_card", extra=(-1,)),
+            Option("event_option", "we_meet_again", extra=(0, 3))])
+        n = base("event", "nloth")
+        first, second, leave = (n.offer(0, "event_relic"), n.offer(1, "event_relic"),
+                                n.offer(2, "event_option", event_stage=0, event_option=2))
+        self.assertEqual([o for _, o in self.reader.options(n.obs, [first, second, leave])], [
+            Option("event_option", "nloth:event_relic", extra=(-1,)), Option("event_option", "nloth:event_relic", extra=(-1,)),
+            Option("event_option", "nloth", extra=(0, 2))])
+        done = base("event", "nloth")
+        proceed = done.offer(0, "leave")
+        self.assertIsNone(self.reader.decision_type(done.obs, [proceed]))
 
     def test_boss_relic_boundary(self):
         b = base("boss_relic_choice")

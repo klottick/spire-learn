@@ -3,10 +3,20 @@
 The map is ``configs/neural/run-decisions/event-map.json`` (schema ``spire-learn-event-map-v1``). ``lookup``
 translates a logged ``(event_name, player_choice)`` into the Gym's ``(event, stage, option)``; ``options`` returns
 the options a stage offers as ``Option`` values built exactly as ``RunObservationReader`` builds them from a live
-observation. Rows the Gym publishes as ``event_card``/``event_potion``/``event_relic`` (``published_as``) are not
-``event_option`` rows and are skipped, as the live reader skips them. A ``requires`` entry limits a row to records
+observation. Rows the Gym publishes as item rows (We Meet Again, N'loth) are ``choice_kind`` rows, as the live reader names
+them. A ``requires`` entry limits a row to records
 that satisfy it: ``gold``/``hp``/``max_hp`` are minimums, ``relic`` and ``card`` name an owned relic or deck card,
 and a ``relic`` value starting with ``!`` requires the relic to be absent.
+
+A stage is a list of rows, or an object ``{"options": [...], "exclusive": [[a, b], ...]}``. Each ``exclusive``
+group lists rows (option index or choice kind) of which the Gym offers exactly one per run, the choice being hidden
+in a capture (the Designer's two variants). A row may carry ``unstated_requires``, a reason string for a condition
+the schema cannot state (an upgradable card, a held potion, several identical rows). An event may carry a ``note``.
+
+``options`` returns ``(options, approximate)``. ``chosen`` (an option index or choice kind, as ``lookup`` returns
+it) keeps that member of its exclusive group; any other group keeps only its first member. ``approximate`` is True
+when a group was collapsed without ``chosen`` naming one of its members, or when a returned row has
+``unstated_requires``, so callers can tag the dataset row.
 """
 
 from __future__ import annotations
@@ -43,11 +53,23 @@ class EventMap:
     def __init__(self, events: dict):
         self._lookup: dict[tuple[str, str], tuple[str, int, int | str]] = {}
         self._stages: dict[str, dict[int, list[dict]]] = {}
+        self._exclusive: dict[tuple[str, int], list[list]] = {}
         for event_name, entry in events.items():
             gym_event = entry["gym_event"]
             if gym_event in self._stages:
                 raise EventMapError(f"two log events map to Gym event {gym_event!r}")
-            stages = {int(stage): list(rows) for stage, rows in entry["stages"].items()}
+            stages = {}
+            for stage, body in entry["stages"].items():
+                if isinstance(body, dict):
+                    stages[int(stage)] = list(body["options"])
+                    groups = [list(group) for group in body.get("exclusive", ())]
+                    self._exclusive[(gym_event, int(stage))] = groups
+                    names = [row.get("option", row.get("choice_kind")) for row in stages[int(stage)]]
+                    members = [member for group in groups for member in group]
+                    if len(members) != len(set(members)) or any(member not in names for member in members):
+                        raise EventMapError(f"{event_name} stage {stage}: exclusive groups must be disjoint rows of the stage")
+                else:
+                    stages[int(stage)] = list(body)
             for stage, rows in stages.items():
                 for row in rows:
                     if ("option" in row) == ("choice_kind" in row):
@@ -74,16 +96,26 @@ class EventMap:
     def lookup(self, event_name: str, player_choice: str) -> tuple[str, int, int | str] | None:
         return self._lookup.get((event_name, player_choice))
 
-    def options(self, gym_event: str, stage: int, record: RunStateRecord) -> list[Option]:
+    def options(self, gym_event: str, stage: int, record: RunStateRecord,
+                chosen: int | str | None = None) -> tuple[list[Option], bool]:
+        rows = self._stages.get(gym_event, {}).get(stage, ())
+        dropped, approximate = set(), False
+        for group in self._exclusive.get((gym_event, stage), ()):
+            keep = chosen if chosen in group else group[0]
+            approximate = approximate or chosen not in group
+            dropped.update(member for member in group if member != keep)
         result = []
-        for row in self._stages.get(gym_event, {}).get(stage, ()):
-            if row.get("published_as", "event_option") != "event_option" or not _satisfied(row.get("requires", {}), record):
+        for row in rows:
+            if row.get("option", row.get("choice_kind")) in dropped:
                 continue
+            if not _satisfied(row.get("requires", {}), record):
+                continue
+            approximate = approximate or "unstated_requires" in row
             if "choice_kind" in row:
                 result.append(Option("event_option", f"{gym_event}:{row['choice_kind']}", extra=(-1,)))
             else:
                 result.append(Option("event_option", gym_event, extra=(stage, row["option"])))
-        return result
+        return result, approximate
 
 
 __all__ = ["EventMap", "EventMapError", "SCHEMA"]

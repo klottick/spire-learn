@@ -528,7 +528,7 @@ class FakeStage1:
         return Choice(legal[0], "policy:card_reward", scores=(0.5,))
 
     def summary(self):
-        return {"delegated": {"rewards:gold": 2}, "key_overrides": {"ruby": 1}, "key_decisions": 1,
+        return {"delegated": {"delegated:rewards:gold": 2}, "key_overrides": {"ruby": 1}, "key_decisions": 1,
                 "key_disagreements": 1, "keys_off_forced": 0, "probe_calls": 3, "probe_cpu_seconds": 1.5}
 
 
@@ -604,7 +604,7 @@ class Stage1HarnessTests(unittest.TestCase):
         plain = {key: value for key, value in run.items() if key != "stage1"}
         total = full._aggregate([run, run, plain])["stage1"]
         self.assertEqual((total["key_decisions"], total["probe_calls"], total["probe_cpu_seconds"]), (2, 6, 3.0))
-        self.assertEqual(total["delegated"], {"rewards:gold": 4})
+        self.assertEqual(total["delegated"], {"delegated:rewards:gold": 4})
         self.assertNotIn("stage1", full._aggregate([plain]))
 
 

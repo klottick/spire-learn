@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import unittest
 
@@ -129,6 +130,16 @@ class StrongTypeTests(unittest.TestCase):
         with self.assertRaises(Stage1Error):
             player(scorer=Short()).choose(b.obs, legal(b), RoomFlags())
 
+    def test_non_finite_score_is_an_error(self):
+        for bad in (math.nan, math.inf, -math.inf):
+            class Bad(FakeScorer):
+                def scores(self, record, options, decision_type):
+                    return [0.0] * (len(options) - 1) + [bad]
+
+            b = card_reward("bash", "anger")
+            with self.assertRaisesRegex(Stage1Error, "finite"):
+                player(scorer=Bad()).choose(b.obs, legal(b), RoomFlags())
+
     def test_full_arm_needs_rules_and_probe(self):
         with self.assertRaises(Stage1Error):
             Stage1Player(READER, FakeHeuristic(), FakeScorer(), None, None, arm="full", keys=True)
@@ -159,6 +170,20 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(pl.summary()["key_overrides"], {"sapphire": 1})
         early = treasure(act=2)  # before Act 3 there is no override: the scorer decides
         self.assertEqual(player(scorer=FakeScorer({"vajra": 1.0})).choose(early.obs, legal(early), RoomFlags()).action, 0)
+
+    def test_key_override_with_shifted_indices(self):
+        t = base("treasure")
+        t.scalar("context", act=3)
+        t.offer(0, "proceed"), t.offer(1, "relic", relic_kind=v("relic", "vajra")), t.offer(2, "sapphire")
+        pl = player(scorer=FakeScorer({"vajra": 1.0}))
+        choice = pl.choose(t.obs, legal(t), RoomFlags())
+        self.assertEqual((choice.action, pl.last["chosen"], choice.rule), (2, 1, "key-override:sapphire"))
+        c = base("campfire")
+        c.scalar("context", act=3)
+        c.offer(0, "proceed"), c.offer(1, "rest"), c.offer(2, "smith"), c.offer(3, "recall")
+        pl = player(scorer=FakeScorer({"smith": 1.0}))
+        choice = pl.choose(c.obs, legal(c), RoomFlags())
+        self.assertEqual((choice.action, pl.last["chosen"], choice.rule), (3, 2, "key-override:campfire"))
 
     def test_no_override_once_the_key_is_held(self):
         b = campfire(keys=(1, 0, 0))  # recall is not even offered in a real run; the scorer decides here
@@ -242,7 +267,7 @@ class RoutingTests(unittest.TestCase):
         pl.choose(b.obs, [0], RoomFlags())
         heuristic.choice = Choice(0, "fallback:rewards", fallback=True)
         pl.choose(b.obs, [0], RoomFlags())
-        self.assertEqual(pl.summary()["delegated"], {"rewards:proceed": 2})
+        self.assertEqual(pl.summary()["delegated"], {"delegated:rewards:proceed": 2})
         self.assertIsNone(pl.last)
 
     def test_later_event_stage_delegated(self):
@@ -253,7 +278,7 @@ class RoutingTests(unittest.TestCase):
         pl = player(heuristic=heuristic, scorer=scorer)
         self.assertEqual(pl.choose(b.obs, [0], RoomFlags()).rule, "heuristic:event:first")
         self.assertEqual(scorer.calls, [])
-        self.assertEqual(pl.summary()["delegated"], {"event:first": 1})
+        self.assertEqual(pl.summary()["delegated"], {"delegated:event:first": 1})
         first = base("event", "big_fish")
         first.offer(0, "event_option", event_stage=0, event_option=0)
         first.offer(1, "event_option", event_stage=0, event_option=1)
@@ -314,6 +339,15 @@ class MapTests(unittest.TestCase):
         pl.choose(b.obs, legal(b), RoomFlags())
         pl.choose(b.obs, legal(b), RoomFlags())
         self.assertEqual((pl.summary()["probe_calls"], pl.summary()["probe_cpu_seconds"]), (2, 0.25))
+
+    def test_illegal_map_action_is_a_stage1_error(self):
+        class Illegal(StubRules):
+            def choose_map(self, record, nodes, edges, moves, readiness):
+                return Choice(99, "map:path-rules-v1")
+
+        b = map_boundary()
+        with self.assertRaisesRegex(Stage1Error, "illegal map move 99"):
+            player(rules=Illegal()).choose(b.obs, legal(b), RoomFlags())
 
     def test_card_only_map_goes_to_the_heuristic(self):
         b = map_boundary()

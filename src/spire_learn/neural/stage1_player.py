@@ -10,6 +10,10 @@ Routing of one boundary, by ``RunObservationReader.decision_type``:
 - anything else: ``NoncombatHeuristic``, tallied as a delegation (``delegated:<rule>``) unless it is the heuristic's
   own fallback. ``arm == "card-only"`` scores ``card_reward`` only and delegates everything else.
 
+Prefixes: a delegated ``Choice.rule`` is ``heuristic:<rule>`` (so the harness's ``fallback_rules`` keys carry
+``heuristic:`` too and must be stripped before comparing with heuristic-mode keys); ``summary()["delegated"]`` keys
+are ``delegated:<rule>`` with the bare heuristic rule (Ruling 8).
+
 Option positions are mapped to legal action indices through the reader's ``(action, option)`` pairs. Everything
 here is stdlib: the scorer, path rules and probe are injected. Nothing it logs is a seed.
 """
@@ -17,6 +21,7 @@ here is stdlib: the scorer, path rules and probe are injected. Nothing it logs i
 from __future__ import annotations
 
 from collections import Counter
+import math
 from collections.abc import Sequence
 
 from spire_learn.neural.elite_probe import derive_seed
@@ -73,7 +78,7 @@ class Stage1Player:
     def _delegate(self, observation, legal, flags) -> Choice:
         choice = self.heuristic.choose(observation, legal, flags)
         if not choice.fallback:
-            self.delegated[choice.rule] += 1
+            self.delegated[f"delegated:{choice.rule}"] += 1
         return Choice(choice.action, f"heuristic:{choice.rule}", choice.fallback, choice.scores)
 
     def _emerald(self, observation, legal, flags) -> Choice:
@@ -102,6 +107,8 @@ class Stage1Player:
                                             self.reader.map_edges(observation), moves, readiness)
         pairs = self.reader.options(observation, legal)
         actions = [action for action, _ in pairs]
+        if choice.action not in actions:
+            raise Stage1Error(f"path rules chose illegal map move {choice.action}; legal map moves {actions}")
         return self._done("map", [option for _, option in pairs], None, actions.index(choice.action), choice.rule,
                           actions)
 
@@ -135,6 +142,8 @@ class Stage1Player:
 
     def _scores(self, record, options: list[Option], decision: str) -> tuple[float, ...]:
         scores = tuple(float(score) for score in self.scorer.scores(record, options, decision))
+        if not all(math.isfinite(score) for score in scores):
+            raise Stage1Error("the scorer returned a non-finite score")
         if len(scores) != len(options):
             raise Stage1Error(f"the scorer returned {len(scores)} scores for {len(options)} options")
         return scores

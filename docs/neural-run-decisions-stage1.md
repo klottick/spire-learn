@@ -392,8 +392,8 @@ Every arm: faults 0, fallbacks 0, Act 3 clears 0, Act 4 and Heart 0. Keys are he
 Family test: v2 higher on 72 runs, lower on 91, tied on 93 (p 0.158); mean difference -0.15 [-0.46, +0.17]. That is
 not significantly worse, so the rule adopts v2 seed 20261201 (highest v2 mean, 15.30) as the stage-1 baseline. As an
 informational pair, that seed against the original v1 baseline is 54 / 54 / 148 (p 1). Single-seed means span about
-0.5 to 0.6 floors (v1 14.76 to 15.37, v2 14.79 to 15.30), so R3's failure is attributed to training-seed variance, not to a
-v2 defect; this is an inference from the spread and the family test, and the seed check does not show v2 is better.
+0.5 to 0.6 floors (v1 14.76 to 15.37, v2 14.79 to 15.30), so R3's failure is consistent with training-seed variance rather than
+a v2 defect; this is an inference from the spread and the family test, and the seed check does not show v2 is better.
 
 The adopted seed was chosen on the selection panel, so it is a model-selection result. `final-512` was not
 played. No arm reached an Act 3 clear, Act 4 or the Heart.

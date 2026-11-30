@@ -33,7 +33,7 @@ from collections.abc import Sequence
 
 from spire_learn.neural.elite_probe import derive_seed
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_record import BOSS_HIDDEN, STRONG_TYPES, Option
+from spire_learn.neural.run_record import BOSS_HIDDEN, CLONE_TYPES, STRONG_TYPES, Decision, Option, Stage2Error
 
 ARMS = ("full", "card-only")
 KEY_DECISIONS = ("campfire", "sapphire")
@@ -63,9 +63,11 @@ class Stage1Player:
         self.key_decisions = self.key_disagreements = self.keys_off_forced = self.probe_calls = 0
         self.keys_off_only_option = self.card_reward_first = 0
         self.probe_cpu_seconds = 0.0
+        self.clone_unrouted = 0
         self._probe_results: list = []  # identity-distinct results: a cached probe is not charged twice
-        # The last policy-routed decision (type, options, scores, chosen position, rule), or None if delegated.
+        # Keep the legacy stage-1 row independent of clone capture.
         self.last: dict | None = None
+        self.last_clone: dict | None = None
 
     def summary(self) -> dict:
         return {"delegated": dict(self.delegated), "key_overrides": dict(self.key_overrides),
@@ -76,7 +78,31 @@ class Stage1Player:
 
     def choose(self, observation, legal: Sequence[int], flags) -> Choice:
         legal = sorted(int(index) for index in legal)
-        self.last = None
+        self.last = self.last_clone = None
+        choice = self._choose(observation, legal, flags)
+        if not choice.rule.startswith("policy:"):
+            self._record_clone(observation, legal, choice)
+        return choice
+
+    def _record_clone(self, observation, legal, choice):
+        try:
+            decision = self.reader.decision(observation, legal)
+        except Stage2Error:
+            self.clone_unrouted += 1
+            return
+        if not isinstance(decision, Decision) or decision.type not in CLONE_TYPES:
+            return
+        action = choice.action
+        if decision.type == "emerald_reward" and dict(self.reader.reward_choices(observation, legal)).get(action) in (
+                "proceed", "leave"):
+            action = None
+        actions = [option.action for option in decision.options]
+        if action in actions:
+            self.last_clone = {"type": decision.type, "record": decision.record.to_json(),
+                               "options": [option.to_json() for option in decision.options],
+                               "scores": None, "chosen": actions.index(action), "rule": choice.rule, "clone": True}
+
+    def _choose(self, observation, legal, flags) -> Choice:
         ordered = self._reward_order(observation, legal, flags)
         if ordered is not None:
             return ordered

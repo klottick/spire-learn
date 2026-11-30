@@ -111,11 +111,23 @@ class Stage2ReaderTests(unittest.TestCase):
                             neow_reward=1 + row % 2, neow_drawback=row % 2, price=60)
                 decision = b.read()
                 self.assertEqual(decision.type, expected)
-                self.assertEqual([option.action for option in decision.options], list(range(len(choices))))
+                actions = {"emerald_reward": [0, None], "sapphire": [0, 1]}
+                self.assertEqual([option.action for option in decision.options],
+                                 actions.get(expected, list(range(len(choices)))))
                 if expected == "neow":
                     self.assertEqual([o.ident for o in decision.options], ["HUNDRED_GOLD:NONE", "THREE_ENEMY_KILL:CURSE"])
                 if expected == "campfire":
                     self.assertEqual([o.kind for o in decision.options], ["rest_action"] * 5 + ["key"])
+
+    def test_sapphire_defers_potion_and_proceed(self):
+        b = Boundary("rewards")
+        relic = b.offer(0, "relic", relic_kind=2)
+        key = b.offer(1, "sapphire")
+        b.offer(2, "potion", potion_kind=1)
+        b.offer(3, "proceed")
+        decision = b.read()
+        self.assertEqual(decision.type, "sapphire")
+        self.assertEqual([option.action for option in decision.options], [relic, key])
 
     def test_mechanical_named(self):
         for room, name, choices, index in (

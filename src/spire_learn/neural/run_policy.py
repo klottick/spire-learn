@@ -7,7 +7,7 @@ neither torch nor numpy: torch is imported inside the functions that use it.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -75,6 +75,10 @@ class RunPolicyConfig:
 def load_run_policy_config(path: Path) -> RunPolicyConfig:
     with Path(path).open("rb") as handle:
         data = tomllib.load(handle)
+    return _run_policy_config(data)
+
+
+def _run_policy_config(data: Mapping) -> RunPolicyConfig:
     fields = RunPolicyConfig.__dataclass_fields__
     unknown = sorted(set(data) - set(fields))
     if unknown:
@@ -288,6 +292,46 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
     return summary
 
 
+def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapping, parents: Mapping) -> dict:
+    """Write a new v4 policy directory, with the complete summary published last."""
+    import torch
+
+    if (model.value_outputs != 3 or vocab.extra_features != V4_EXTRA_FEATURES
+            or model.vocab_sizes != vocab.sizes):
+        raise RunPolicyError("model and vocabulary must agree on the v4 architecture")
+    config_settings = dict(settings)
+    if config_settings.pop("value_outputs", 3) != 3:
+        raise RunPolicyError("v4 config requires three value outputs")
+    dimensions = {key: model.settings[key] for key in ("embed", "hidden", "layers")}
+    config = _run_policy_config(dimensions | config_settings)
+    if any(getattr(config, key) != value for key, value in dimensions.items()):
+        raise RunPolicyError("config dimensions do not match the model settings")
+    dataset_sha256 = provenance.get("dataset_sha256")
+    if dataset_sha256 is not None and (
+            not isinstance(dataset_sha256, str) or not _SHA256.fullmatch(dataset_sha256)):
+        raise RunPolicyError("dataset_sha256 must be a 64-hex sha256")
+
+    output = Path(output)
+    output.mkdir(parents=True)
+    _write_json_new(output / VOCAB, vocab.to_json())
+    with (output / CONFIG).open("x", encoding="utf-8") as handle:
+        for key, value in asdict(config).items():
+            handle.write(f"{key} = {json.dumps(value, allow_nan=False)}\n")
+    torch.save({"schema": CHECKPOINT_SCHEMA_V4, "architecture": ARCHITECTURE_V4,
+                "vocab_sizes": vocab.sizes, "settings": model.settings, "state_dict": model.state_dict()},
+               output / CHECKPOINT)
+    hashes = {"config_sha256": sha256_file(output / CONFIG), "vocab_sha256": sha256_file(output / VOCAB),
+              "checkpoint_sha256": sha256_file(output / CHECKPOINT)}
+    if dataset_sha256 is not None:
+        hashes["dataset_sha256"] = dataset_sha256
+    summary = {"schema": SUMMARY_SCHEMA_V4, "architecture": ARCHITECTURE_V4, "status": "complete",
+               "seed": config.seed, "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes,
+               "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
+               "torch_version": torch.__version__, "provenance": dict(provenance), "parents": dict(parents)}
+    _write_json_new(output / SUMMARY, summary)
+    return summary
+
+
 class RunPolicyPlayerModel:
     """A loaded scorer: ``scores`` returns one finite float per option (higher is preferred)."""
 
@@ -349,7 +393,10 @@ def _load_run_policy(directory: Path, summary: dict) -> RunPolicyPlayerModel:
     name = chosen.get("checkpoint")
     if not isinstance(name, str) or not name or Path(name).name != name:
         raise RunPolicyError("chosen checkpoint must be a file name inside the directory")
-    for key in ("dataset_sha256", "config_sha256", "vocab_sha256", "checkpoint_sha256"):
+    required_hashes = ("config_sha256", "vocab_sha256", "checkpoint_sha256")
+    if architecture == ARCHITECTURE or "dataset_sha256" in hashes:
+        required_hashes += ("dataset_sha256",)
+    for key in required_hashes:
         if not (isinstance(hashes.get(key), str) and _SHA256.fullmatch(hashes[key])):
             raise RunPolicyError(f"summary.json {key} must be a 64-hex sha256")
     for label, file, key in (("config", CONFIG, "config_sha256"), ("vocab", VOCAB, "vocab_sha256"),

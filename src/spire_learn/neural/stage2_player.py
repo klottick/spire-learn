@@ -1,0 +1,106 @@
+"""Arch-v4 non-combat policy with a private, per-run sampling stream."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+
+from spire_learn.neural.noncombat_heuristic import Choice
+from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy
+from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
+
+
+def stage2_summary(policy_dir: Path, expected_summary_sha256: str) -> dict:
+    data = (policy_dir / SUMMARY).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_summary_sha256:
+        raise Stage2Error("stage2 policy summary SHA-256 does not match the expected SHA-256")
+    summary = json.loads(data)
+    if summary.get("architecture") != ARCHITECTURE_V4:
+        raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")
+    return summary
+
+
+@lru_cache(maxsize=4)
+def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str):
+    return _load_run_policy(policy_dir, stage2_summary(policy_dir, expected_summary_sha256))
+
+
+class Stage2Player:
+    """Choose using a pinned v4 policy and a reader bound to the live public descriptor."""
+
+    def __init__(self, policy_dir: Path, *, expected_summary_sha256: str, sample: bool,
+                 research_seed: int, round: int, run_index: int):
+        self.scorer = load_stage2_policy(Path(policy_dir), expected_summary_sha256)
+        self.reader = None
+        self.sample = sample
+        digest = hashlib.sha256(f"{research_seed}:{round}:{run_index}".encode()).digest()
+        self._rng = random.Random(int.from_bytes(digest[:8], "big"))
+        self.last: dict | None = None
+        self.last_virtual: dict | None = None
+        self._emerald_skip_screen: tuple[int, int, str] | None = None
+
+    def choose(self, observation, legal, flags) -> Choice:
+        self.last = self.last_virtual = None
+        if self.reader is None:
+            raise Stage2Error("stage2 needs a reader for the live observation descriptor")
+        if (self._emerald_skip_screen is not None
+                and self.reader.reward_screen(observation) != self._emerald_skip_screen):
+            self._emerald_skip_screen = None
+        decision = self.reader.decision(observation, legal, emerald_skipped=self._emerald_skip_screen is not None)
+        action = self._choose_decision(decision, legal)
+        if action is None:
+            self.last_virtual = {**self.last, "virtual": True}
+            self.last = None
+            self._emerald_skip_screen = self.reader.reward_screen(observation)
+            decision = self.reader.decision(observation, legal, emerald_skipped=True)
+            action = self._choose_decision(decision, legal)
+            if action is None:
+                raise Stage2Error("emerald skip did not advance reward routing")
+        if self._emerald_skip_screen is not None:
+            if isinstance(decision, Mechanical):
+                exits = decision.name == "proceed"
+            else:
+                exits = decision.type == "potion_reward" and decision.options[self.last["chosen"]].kind == "skip"
+            if exits:
+                self._emerald_skip_screen = None
+        return action
+
+    def _choose_decision(self, decision, legal) -> Choice | None:
+        if isinstance(decision, Mechanical):
+            if decision.action not in legal:
+                raise Stage2Error(f"mechanical route {decision.name!r} produced an illegal action")
+            return Choice(decision.action, f"mechanical:{decision.name}")
+
+        record, options, kind = decision.record, decision.options, decision.type
+        actions = [option.action for option in options]
+        if (not actions or len(set(actions)) != len(actions)
+                or any(option.action not in legal and
+                       not (kind == "emerald_reward" and option.action is None and option.kind == "skip")
+                       for option in options)):
+            raise Stage2Error(f"invalid action indices for {kind!r}")
+        if record.boss == BOSS_HIDDEN or record.boss not in self.scorer.vocab.bosses:
+            raise Stage2Error(f"cannot score boss {record.boss!r} at {kind!r}")
+        logits, _ = self.scorer.scores_and_value(record, options, kind)
+        scores = tuple(float(score) for score in logits)
+        if len(scores) != len(options) or not all(map(math.isfinite, scores)):
+            raise Stage2Error(f"invalid scores for {kind!r}")
+
+        logp = None
+        if self.sample:
+            peak = max(scores)
+            shifted = [score - peak for score in scores]
+            weights = [math.exp(score) for score in shifted]
+            position = self._rng.choices(range(len(options)), weights=weights)[0]
+            logp = shifted[position] - math.log(sum(weights))
+        else:
+            position = max(range(len(options)),
+                           key=lambda i: (scores[i], -actions[i] if actions[i] is not None else -math.inf))
+
+        rule = f"policy:{kind}"
+        self.last = {"type": kind, "record": record.to_json(), "options": [option.to_json() for option in options],
+                     "scores": list(scores), "chosen": position, "rule": rule, "logp": logp, "sampled": self.sample}
+        return None if actions[position] is None else Choice(actions[position], rule, scores=scores)

@@ -12,7 +12,7 @@ from spire_learn.neural import expert_decisions as ed
 from spire_learn.neural import run_states as rs
 from spire_learn.neural import standard_stream as ss
 from spire_learn.neural.event_map import EventMap
-from spire_learn.neural.run_record import Option, RunStateRecord
+from spire_learn.neural.run_record import Option, RunRecordError, RunStateRecord
 from spire_learn.neural.standard_names import load_aliases
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +66,73 @@ def _row(run, kind, floor):
 
 def _drops(run, kind=None, floor=None):
     return [d for d in _decide(run)[2] if (kind is None or d.type == kind) and (floor is None or d.floor == floor)]
+
+
+ENCOUNTER_MAP = json.loads((ROOT / "configs/neural/standard/encounter-map.json").read_text())["encounters"]
+
+
+def _boss_fight(run, floor, enemies):
+    run["damage_taken"].append({"floor": floor, "enemies": enemies, "damage": 0, "turns": 5})
+
+
+class ActBossTest(unittest.TestCase):
+    def test_act_boss_from_logged_boss_floor(self):
+        run = {"damage_taken": []}
+        for floor, enemies in ((16, "Hexaghost"), (33, "Collector"), (50, "Time Eater"), (51, "Donu and Deca")):
+            _boss_fight(run, floor, enemies)
+        self.assertEqual([ed.act_boss(run, act, ENCOUNTER_MAP) for act in (1, 2, 3, 4)],
+                         ["hexaghost", "collector", "time_eater", "corrupt_heart"])
+        self.assertEqual(ed.BOSS_FLOORS, {1: 16, 2: 33, 3: 50})
+        self.assertEqual(ed.ACT4_BOSS, "corrupt_heart")
+        # Floor 51 (the A20 second boss) is never read: with only it logged, act 3 is unknown.
+        only51 = {"damage_taken": [{"floor": 51, "enemies": "Donu and Deca"}]}
+        self.assertIsNone(ed.act_boss(only51, 3, ENCOUNTER_MAP))
+        self.assertIsNone(ed.act_boss({"damage_taken": []}, 1, ENCOUNTER_MAP))
+
+    def test_unmapped_log_boss_raises(self):
+        run = {"damage_taken": [{"floor": 16, "enemies": "Not A Boss"}]}
+        with self.assertRaises(RunRecordError):
+            ed.act_boss(run, 1, ENCOUNTER_MAP)
+
+    def test_card_reward_row_carries_act_boss(self):
+        run = _base()
+        self.assertEqual(_row(run, "card_reward", 1).state.boss, "boss_unknown")
+        _boss_fight(run, 16, "Slime Boss")
+        self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
+
+    def test_floor0_rows_use_boss_hidden(self):
+        run = _base()
+        _boss_fight(run, 16, "Slime Boss")
+        self.assertEqual(_row(run, "neow", 0).state.boss, "boss_hidden")
+        self.assertEqual(ed.record_at(run, 0, NAMES, None, after_fight=False,
+                                      boss_source=lambda run, act: "hexaghost").boss, "boss_hidden")
+        self.assertEqual(_row(run, "card_reward", 1).state.boss, "slime_boss")
+
+    def test_boss_source_validated_and_act_range(self):
+        for bad in ("", "not_an_encounter"):
+            with self.assertRaises(RunRecordError):
+                ed.record_at(_base(), 5, NAMES, None, after_fight=False, boss_source=lambda run, act: bad)
+        with self.assertRaises(RunRecordError):
+            ed.act_boss({"damage_taken": []}, 5, ENCOUNTER_MAP)
+
+    def test_boss_source_used_only_when_unlogged(self):
+        calls = []
+
+        def source(run, act):
+            calls.append(act)
+            return "hexaghost"
+
+        run = _base()
+        record = ed.record_at(run, 5, NAMES, None, after_fight=False, boss_source=source)
+        self.assertEqual((record.boss, calls), ("hexaghost", [1]))
+        _boss_fight(run, 16, "Slime Boss")
+        calls.clear()
+        record = ed.record_at(run, 5, NAMES, None, after_fight=False, boss_source=source)
+        self.assertEqual((record.boss, calls), ("slime_boss", []))
+        record = ed.record_at(_base(), 5, NAMES, None, after_fight=False, boss_source=lambda run, act: None)
+        self.assertEqual(record.boss, "boss_unknown")
+        rows = ed.decisions(_base(), NAMES, EVENTS, boss_source=source)[0]
+        self.assertTrue(rows and all(row.state.boss == "hexaghost" for row in rows))
 
 
 class CardRewardTest(unittest.TestCase):
@@ -138,7 +205,7 @@ class CardRewardTest(unittest.TestCase):
         run["master_deck"].append("Flex")
         starter = RunStateRecord(character="ironclad", ascension=20, act=1, floor=0, hp=68, max_hp=75, gold=99,
                                  deck=STARTER, relics=("burning_blood",), potions=(None, None),
-                                 keys=(False, False, False))
+                                 keys=(False, False, False), boss="boss_hidden")
         row = _row(run, "card_reward", 0)
         self.assertEqual(row.state, starter)
         self.assertEqual((row.options, row.chosen), ((_card("havoc"), _card("clash"), _card("flex"), SKIP), 2))

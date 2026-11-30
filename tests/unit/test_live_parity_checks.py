@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+import contextlib
+import io
 import unittest
 
 from spire_learn.neural.run_record import Option, RunObservationReader
+from tests.integration import test_full_run_native as full_native
 from tests.integration.test_full_run_native import _lament_action, _parity_runs
 from tests.integration.test_live_reader_native import Checker
 from tests.integration.test_live_reader_native import (
@@ -26,6 +29,15 @@ READER = RunObservationReader(DESCRIPTOR)
 
 
 class NativeInputTests(unittest.TestCase):
+    def test_explicit_sweep_warns_for_each_uncovered_family(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            full_native._warn_uncovered_parity(None, {"relic_pickup": 0, "shared_counter": 0})
+            self.assertEqual(stderr.getvalue(), "")
+            full_native._warn_uncovered_parity("8:4", {"relic_pickup": 0, "shared_counter": 0})
+        self.assertIn("relic_pickup", stderr.getvalue())
+        self.assertIn("shared_counter", stderr.getvalue())
+
     def test_boss_parity_checks_the_fought_encounter_by_act(self):
         checker = Checker(None, "ironclad", None)
         checker.traces.append(ParityTrace("synthetic", relics_at_card_reward=False))

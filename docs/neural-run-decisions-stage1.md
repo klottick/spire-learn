@@ -335,6 +335,8 @@ training seeds per family, consistent with training-seed variance. Same limits a
   value or known-ness at the live state.
 - **Pickup-delta correction.** The log's card-reward state now subtracts the known max HP, HP and gold effects of
   relics gained on the same floor, which the live state does not yet show.
+  Use the Ruling AD sweep and the Lament probe as the evidence of record for counters and pickups
+  in place of the default native run.
 - **Count scalars and architecture.** Relic-count and potion-count scalars, in the new `run-policy-arch-v3` (arch-2
   artifacts are refused as retired).
 

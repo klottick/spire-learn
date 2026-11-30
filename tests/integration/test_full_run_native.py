@@ -522,6 +522,13 @@ class Stage1SmokeTests(unittest.TestCase):
 PARITY_RUNS = (8, 4)  # smoke-panel indices 8-11: disjoint from the 8-run smoke above
 
 
+def _warn_uncovered_parity(setting, checks):
+    if setting is not None:
+        for family, count in checks.items():
+            if count == 0:
+                print(f"warning: SPIRE_LEARN_PARITY_RUNS covered zero {family} checks", file=sys.stderr)
+
+
 def _parity_runs(override: str | None, panel_size: int) -> tuple[int, int]:
     if override is None:
         return PARITY_RUNS
@@ -592,7 +599,8 @@ class Stage1ParityTests(unittest.TestCase):
                 traces[id(player)].add(reader, observation, legal, action, completed_fights=completed_fights)
             return action
 
-        first, count = _parity_runs(os.environ.get("SPIRE_LEARN_PARITY_RUNS"), full.panel_size("smoke"))
+        parity_setting = os.environ.get("SPIRE_LEARN_PARITY_RUNS")
+        first, count = _parity_runs(parity_setting, full.panel_size("smoke"))
         card_reward_first = keys_off_only_option = 0
         with (patch.object(full, "noncombat_move", traced),
               patch.object(full, "fight_resource_fields", count_finished_fights)):
@@ -619,6 +627,10 @@ class Stage1ParityTests(unittest.TestCase):
                 for relic in SHARED_COUNTERS
             },
         }
+        _warn_uncovered_parity(parity_setting, {
+            "relic_pickup": coverage["relic_pickup"],
+            "shared_counter": sum(coverage["shared_counter_checks"].values()),
+        })
         evidence = {"schema": "spire-learn-stage1-parity-evidence-v1", "runs": [first, count],
                     "card_reward_first": card_reward_first, "keys_off_only_option": keys_off_only_option,
                     "coverage": coverage,

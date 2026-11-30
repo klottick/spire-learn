@@ -15,7 +15,7 @@ non-combat boundary, checks ``RunObservationReader`` and the event map against t
 - state parity at ``card_reward`` and ``boss_relic`` against the log convention, built from the run's own public
   history (``ParityTrace``; relics at card rewards are not asserted here because the heuristic takes a floor's
   relic before its card reward by design; the stage-1 parity run in ``test_full_run_native`` asserts them);
-- counter parity: shared values follow the convention table. The v1 policy uses only Neow's Lament.
+- counter parity: shared values follow the convention table and reach the policy features.
 
 Evidence (public data only) goes to ``live-reader-check.json`` under ``SPIRE_LEARN_RUNNER_OUTPUT``.
 numpy and the Gym are imported lazily, never at discovery.

@@ -23,11 +23,14 @@ from spire_learn.neural.run_policy_features import (
 from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v2"
-CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v2"
-# v2: per-part LayerNorms, mean-pooled deck, scalars through their own Linear (v1 squashed scalars under one norm).
-ARCHITECTURE = "run-policy-arch-v2"
-_RETIRED_SCHEMAS = {"spire-learn-run-policy-summary-v1", "spire-learn-run-policy-checkpoint-v1"}
+SUMMARY_SCHEMA = "spire-learn-run-policy-summary-v3"
+CHECKPOINT_SCHEMA = "spire-learn-run-policy-checkpoint-v3"
+# Retain per-part normalization and the independent scalar projection introduced in v2.
+ARCHITECTURE = "run-policy-arch-v3"
+_RETIRED_SCHEMAS = {
+    "spire-learn-run-policy-summary-v1", "spire-learn-run-policy-checkpoint-v1",
+    "spire-learn-run-policy-summary-v2", "spire-learn-run-policy-checkpoint-v2",
+}
 SUMMARY, VOCAB, CONFIG, CHECKPOINT = "summary.json", "vocab.json", "config.toml", "checkpoint-best.pt"
 
 
@@ -79,7 +82,7 @@ def to_tensors(batch: Mapping[str, Any]) -> dict:
     """A collated batch (nested lists) as tensors."""
     import torch
 
-    longs = ("deck_ids", "deck_up", "relic_ids", "potion_ids", "type_ids", "option_kinds", "option_ids",
+    longs = ("deck_ids", "deck_up", "relic_ids", "potion_ids", "boss_ids", "type_ids", "option_kinds", "option_ids",
              "option_up", "chosen")
     floats = ("deck_mask", "relic_mask", "potion_mask", "scalars", "option_extra", "option_mask", "floors", "win")
     tensors = {name: torch.tensor(batch[name], dtype=torch.long) for name in longs if name in batch}
@@ -100,9 +103,12 @@ def _module_class():
             self.upgrades = nn.Embedding(UPGRADE_BUCKETS, embed)
             self.kinds = nn.Embedding(vocab_sizes["kinds"], embed, padding_idx=1)
             self.types = nn.Embedding(vocab_sizes["types"], embed)
+            self.bosses = nn.Embedding(vocab_sizes["bosses"], embed, padding_idx=1)
             self.extras = nn.Linear(EXTRA_FEATURES, embed)
-            state_width = 4 * embed
-            self.deck_norm, self.relic_norm, self.potion_norm = (nn.LayerNorm(embed) for _ in range(3))
+            state_width = 5 * embed
+            self.deck_norm, self.relic_norm, self.potion_norm, self.boss_norm = (
+                nn.LayerNorm(embed) for _ in range(4)
+            )
             self.scalar_proj = nn.Sequential(nn.Linear(SCALAR_WIDTH, embed), nn.ReLU())
             blocks: list[nn.Module] = []
             width = state_width + 2 * embed
@@ -123,7 +129,8 @@ def _module_class():
             deck = self.deck_norm(self._pool(batch["deck_ids"], batch["deck_mask"], batch["deck_up"], mean=True))
             relics = self.relic_norm(self._pool(batch["relic_ids"], batch["relic_mask"], mean=True))
             potions = self.potion_norm(self._pool(batch["potion_ids"], batch["potion_mask"], mean=True))
-            return torch.cat([deck, relics, potions, self.scalar_proj(batch["scalars"])], dim=-1)
+            boss = self.boss_norm(self.bosses(batch["boss_ids"]))
+            return torch.cat([deck, relics, potions, boss, self.scalar_proj(batch["scalars"])], dim=-1)
 
         def forward(self, batch):
             """(option logits [B, max_options] with padded options at -inf, value [B, 2] = floors/57, P(win))."""

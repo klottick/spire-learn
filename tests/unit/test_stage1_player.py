@@ -198,17 +198,13 @@ class KeyTests(unittest.TestCase):
         t.offer(0, "proceed"), t.offer(1, "relic", relic_kind=v("relic", "vajra")), t.offer(2, "sapphire")
         pl = player(scorer=FakeScorer({"vajra": 1.0}))
         choice = pl.choose(t.obs, legal(t), RoomFlags())
-        self.assertEqual((choice.action, pl.last["chosen"], choice.rule), (2, 2, "key-override:sapphire"))
-        self.assertEqual([option["ident"] for option in pl.last["options"]], ["skip", "vajra", "sapphire"])
-        self.assertIsNone(pl.last["scores"])
+        self.assertEqual((choice.action, pl.last["chosen"], choice.rule), (2, 1, "key-override:sapphire"))
         c = base("campfire")
         c.scalar("context", act=3)
         c.offer(0, "proceed"), c.offer(1, "rest"), c.offer(2, "smith"), c.offer(3, "recall")
         pl = player(scorer=FakeScorer({"smith": 1.0}))
         choice = pl.choose(c.obs, legal(c), RoomFlags())
-        self.assertEqual((choice.action, choice.rule), (3, "key-override:campfire"))
-        self.assertIsNone(pl.last)
-        self.assertEqual(pl.clone_unrouted, 1)
+        self.assertEqual((choice.action, pl.last["chosen"], choice.rule), (3, 2, "key-override:campfire"))
 
     def test_no_override_once_the_key_is_held(self):
         b = campfire(keys=(1, 0, 0))  # recall is not even offered in a real run; the scorer decides here

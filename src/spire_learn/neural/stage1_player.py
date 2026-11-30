@@ -65,8 +65,9 @@ class Stage1Player:
         self.probe_cpu_seconds = 0.0
         self.clone_unrouted = 0
         self._probe_results: list = []  # identity-distinct results: a cached probe is not charged twice
-        # The latest policy or clone row at this boundary, when one is available.
+        # Keep the legacy stage-1 row independent of clone capture.
         self.last: dict | None = None
+        self.last_clone: dict | None = None
 
     def summary(self) -> dict:
         return {"delegated": dict(self.delegated), "key_overrides": dict(self.key_overrides),
@@ -77,7 +78,7 @@ class Stage1Player:
 
     def choose(self, observation, legal: Sequence[int], flags) -> Choice:
         legal = sorted(int(index) for index in legal)
-        self.last = None
+        self.last = self.last_clone = None
         choice = self._choose(observation, legal, flags)
         if not choice.rule.startswith("policy:"):
             self._record_clone(observation, legal, choice)
@@ -87,20 +88,19 @@ class Stage1Player:
         try:
             decision = self.reader.decision(observation, legal)
         except Stage2Error:
-            self.last = None
             self.clone_unrouted += 1
             return
         if not isinstance(decision, Decision) or decision.type not in CLONE_TYPES:
-            if self.last is not None and self.last["type"] in CLONE_TYPES:
-                self.last = None
             return
+        action = choice.action
+        if decision.type == "emerald_reward" and dict(self.reader.reward_choices(observation, legal)).get(action) in (
+                "proceed", "leave"):
+            action = None
         actions = [option.action for option in decision.options]
-        if choice.action not in actions:
-            self.last = None
-            self.clone_unrouted += 1
-            return
-        self._done(decision.record, decision.type, decision.options, None, actions.index(choice.action),
-                   choice.rule, actions)
+        if action in actions:
+            self.last_clone = {"type": decision.type, "record": decision.record.to_json(),
+                               "options": [option.to_json() for option in decision.options],
+                               "scores": None, "chosen": actions.index(action), "rule": choice.rule, "clone": True}
 
     def _choose(self, observation, legal, flags) -> Choice:
         ordered = self._reward_order(observation, legal, flags)

@@ -350,7 +350,14 @@ class RunObservationReader:
         card_row = self._cell(observation, "selection", row, "source_row")
         return card_row is not None and card_row >= 0
 
-    def decision(self, observation, legal: Sequence[int]) -> Decision | Mechanical:
+    def reward_screen(self, observation) -> tuple[int, int, str] | None:
+        room = self._room(observation)
+        if room in REWARD_ROOMS:
+            return (self._required(observation, "context", "act"),
+                    self._required(observation, "context", "floor"), room)
+        return None
+
+    def decision(self, observation, legal: Sequence[int], *, emerald_skipped: bool = False) -> Decision | Mechanical:
         """Classify a live noncombat boundary using the Gym's legal action indices."""
         indices = sorted(int(index) for index in legal)
         if len(indices) != len(set(indices)):
@@ -359,18 +366,21 @@ class RunObservationReader:
         ordinary = [item for item in actions if item["verb"] not in POTION_VERBS]
         room = self._room(observation)
         try:
-            return self._decision(observation, room, ordinary, actions)
+            return self._decision(observation, room, ordinary, actions, emerald_skipped)
         except Stage2Error:
             raise
         except RunRecordError as error:
             raise Stage2Error(str(error)) from error
 
-    def _decision(self, observation, room, ordinary, actions) -> Decision | Mechanical:
+    def _decision(self, observation, room, ordinary, actions, emerald_skipped) -> Decision | Mechanical:
         choices = {}
         for item in ordinary:
             if item["choice"] is not None:
                 choices.setdefault(item["choice"], item)
         if room in REWARD_ROOMS and ordinary and all(item["choice"] in REWARD_CHOICES for item in ordinary):
+            if emerald_skipped:
+                choices.pop("emerald", None)
+                ordinary = [item for item in ordinary if item["choice"] != "emerald"]
             return self._reward_decision(observation, ordinary, actions, choices)
         if room == "proceed_without_relic" and "confirm_skip" in choices:
             return Mechanical("confirm_boss_relic_skip", choices["confirm_skip"]["index"])
@@ -432,19 +442,15 @@ class RunObservationReader:
         # Neow's potion child publishes Leave as the action that closes its reward screen.
         exit_action = choices.get("proceed") or choices.get("leave")
         if "sapphire" in choices:
-            options = [item for item in ordinary if item["choice"] in {"relic", "sapphire"} or item is exit_action]
-            return self._typed(observation, "sapphire", options,
-                               lambda obs, item: Option("skip", "skip") if item is exit_action
-                               else self._option(obs, item, "sapphire", None))
+            options = [item for item in ordinary if item["choice"] in {"relic", "sapphire"}]
+            return self._stage2_existing(observation, "sapphire", options, {"relic", "sapphire"})
         if "relic" in choices:
             return Mechanical("relic", choices["relic"]["index"])
         if "emerald" in choices:
             if exit_action is None:
                 raise Stage2Error("emerald reward has no legal exit")
-            options = [item for item in ordinary if item["choice"] == "emerald" or item is exit_action]
-            return self._typed(observation, "emerald_reward", options,
-                               lambda obs, item: Option("skip", "skip") if item is exit_action
-                               else Option("key", "emerald"))
+            key = Option("key", "emerald", action=choices["emerald"]["index"])
+            return Decision("emerald_reward", self.record(observation), (key, Option("skip", "skip")))
         if "open_chest" in choices:
             return Mechanical("open_chest", choices["open_chest"]["index"])
 

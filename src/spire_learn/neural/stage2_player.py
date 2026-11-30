@@ -40,12 +40,36 @@ class Stage2Player:
         digest = hashlib.sha256(f"{research_seed}:{round}:{run_index}".encode()).digest()
         self._rng = random.Random(int.from_bytes(digest[:8], "big"))
         self.last: dict | None = None
+        self.last_virtual: dict | None = None
+        self._emerald_skip_screen: tuple[int, int, str] | None = None
 
     def choose(self, observation, legal, flags) -> Choice:
-        self.last = None
+        self.last = self.last_virtual = None
         if self.reader is None:
             raise Stage2Error("stage2 needs a reader for the live observation descriptor")
-        decision = self.reader.decision(observation, legal)
+        if (self._emerald_skip_screen is not None
+                and self.reader.reward_screen(observation) != self._emerald_skip_screen):
+            self._emerald_skip_screen = None
+        decision = self.reader.decision(observation, legal, emerald_skipped=self._emerald_skip_screen is not None)
+        action = self._choose_decision(decision, legal)
+        if action is None:
+            self.last_virtual = {**self.last, "virtual": True}
+            self.last = None
+            self._emerald_skip_screen = self.reader.reward_screen(observation)
+            decision = self.reader.decision(observation, legal, emerald_skipped=True)
+            action = self._choose_decision(decision, legal)
+            if action is None:
+                raise Stage2Error("emerald skip did not advance reward routing")
+        if self._emerald_skip_screen is not None:
+            if isinstance(decision, Mechanical):
+                exits = decision.name == "proceed"
+            else:
+                exits = decision.type == "potion_reward" and decision.options[self.last["chosen"]].kind == "skip"
+            if exits:
+                self._emerald_skip_screen = None
+        return action
+
+    def _choose_decision(self, decision, legal) -> Choice | None:
         if isinstance(decision, Mechanical):
             if decision.action not in legal:
                 raise Stage2Error(f"mechanical route {decision.name!r} produced an illegal action")
@@ -53,7 +77,10 @@ class Stage2Player:
 
         record, options, kind = decision.record, decision.options, decision.type
         actions = [option.action for option in options]
-        if not actions or len(set(actions)) != len(actions) or any(action not in legal for action in actions):
+        if (not actions or len(set(actions)) != len(actions)
+                or any(option.action not in legal and
+                       not (kind == "emerald_reward" and option.action is None and option.kind == "skip")
+                       for option in options)):
             raise Stage2Error(f"invalid action indices for {kind!r}")
         if record.boss == BOSS_HIDDEN or record.boss not in self.scorer.vocab.bosses:
             raise Stage2Error(f"cannot score boss {record.boss!r} at {kind!r}")
@@ -70,9 +97,10 @@ class Stage2Player:
             position = self._rng.choices(range(len(options)), weights=weights)[0]
             logp = shifted[position] - math.log(sum(weights))
         else:
-            position = max(range(len(options)), key=lambda i: (scores[i], -actions[i]))
+            position = max(range(len(options)),
+                           key=lambda i: (scores[i], -actions[i] if actions[i] is not None else -math.inf))
 
         rule = f"policy:{kind}"
         self.last = {"type": kind, "record": record.to_json(), "options": [option.to_json() for option in options],
                      "scores": list(scores), "chosen": position, "rule": rule, "logp": logp, "sampled": self.sample}
-        return Choice(actions[position], rule, scores=scores)
+        return None if actions[position] is None else Choice(actions[position], rule, scores=scores)

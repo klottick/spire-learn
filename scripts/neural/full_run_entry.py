@@ -48,6 +48,7 @@ Outputs: ``runs.jsonl`` (one deterministic row per run), ``fights.jsonl`` (the t
 rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall time per run, host) and
 ``summary.json`` (aggregates and provenance; written last). Stage 1, Stage 2 and train chunks also write
 ``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
+Stage 1 also writes ``clone_decisions.jsonl`` for rule-played decisions.
 """
 
 from __future__ import annotations
@@ -554,7 +555,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         from spire_learn.neural.run_record import RunObservationReader
 
         heuristic_reader = RunObservationReader(env.observation_spec())
-    policy_rows = []
+    policy_rows, clone_rows = [], []
     episode_return = 0.0
     reward_events = Counter()
     search = RunSearchRoot(env)
@@ -678,11 +679,15 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                            "options": [option.to_json() for _, option in pairs],
                            "scores": None, "chosen": actions.index(action), "rule": choice.rule,
                            "record": heuristic_reader.record(observation).to_json()}
+            metadata = {"run": job.run_id, "decision": decisions, "return_before": episode_return,
+                        "partition": panel_partition(context.panel), "round": context.round_index,
+                        "policy_summary_sha256": context.policy_summary_sha256, "logp": None, "sampled": False}
+            if stage2 is not None and stage2.last_virtual is not None:
+                policy_rows.append({**metadata, **stage2.last_virtual})
             if row is not None:
-                policy_rows.append({"run": job.run_id, "decision": decisions,
-                                    "return_before": episode_return, "partition": panel_partition(context.panel),
-                                    "round": context.round_index, "policy_summary_sha256": context.policy_summary_sha256,
-                                    "logp": None, "sampled": False, **row})
+                policy_rows.append({**metadata, **row})
+            if stage1 is not None and (clone := getattr(stage1, "last_clone", None)) is not None:
+                clone_rows.append({**metadata, **clone})
         observation, reward, terminated, truncated, info = env.step(action)
         episode_return += float(reward)
         events = info.get("reward_events")
@@ -741,6 +746,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
         run["stage1"]["policy_summary_sha256"] = context.policy_summary_sha256
         run["clone_unrouted"] = getattr(stage1, "clone_unrouted", 0)
+        result["clone_decisions"] = clone_rows
     if stage2 is not None:
         run["mechanical"] = sum(count for rule, count in rules.items() if rule.startswith("mechanical:"))
         run["rule_played"] = sum(count for rule, count in rules.items()
@@ -978,6 +984,8 @@ def run_chunk(args, output: Path) -> dict:
         fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
         policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
                          if noncombat.kind in ("stage1", "stage2") or panel == STAGE2_TRAIN_PANEL else None)
+        clone_stream = (stack.enter_context((output / "clone_decisions.jsonl").open("x", encoding="utf-8"))
+                        if noncombat.kind == "stage1" else None)
         for result in _results([(job, context) for job in jobs], args.parallel):
             runs.append(result["run"])
             timings.append(result["timing"])
@@ -986,6 +994,8 @@ def run_chunk(args, output: Path) -> dict:
                 fight_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
             for row in result.get("policy_decisions", ()) if policy_stream else ():
                 policy_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+            for row in result.get("clone_decisions", ()) if clone_stream else ():
+                clone_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
     label._write_json_atomic(output / "report.json", {
         "schema": "spire-learn-full-run-report-v1", "parallel": args.parallel, "host": platform.node(),
         "cpu_count": os.cpu_count(), "run_wall_seconds": perf_counter() - wall_start,

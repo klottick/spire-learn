@@ -28,11 +28,11 @@
 - Gym v1.2.8 was adopted (Ruling AE);
 - after R3 failed, the user chose the seed check, and it adopted v2 seed 20261201.
 
-**Baseline.** The adopted stage-1 baseline is `artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train`. It is pinned by summary SHA-256 `3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede`, Every stage-2 loader of it (`transfer_from_v3`) checks that hash. For stage-1 player runs, which take no hash option, the controller checks the recorded `stage1.policy_summary_sha256` against the pin after each run. `policy-ironclad-v2/train` is the arm that failed R3 and is never used.
+**Baseline.** The adopted stage-1 baseline is `artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train`. It is pinned by summary SHA-256 `3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede`. Every stage-2 loader of it (`transfer_from_v3`) checks that hash. For stage-1 player runs, which take no hash option, the controller checks the recorded `stage1.policy_summary_sha256` against the pin after each run. `policy-ironclad-v2/train` is the arm that failed R3 and is never used.
 
 **Public observations only at play time.**
 - Never feed seeds, RNG state, draw order, unvisited room contents or upcoming rewards to the policy.
-- The sampling RNG is the learner's own. It is seeded from the research seed and the run index, never from an environment seed, and it never reaches the model.
+- The sampling RNG is the learner's own. It is seeded from the research seed, the round and the run index, never from an environment seed, and it never reaches the model.
 
 **Faults.** Faults are errors, never losses, and are never retried. A failed chunk writes no `summary.json`.
 
@@ -42,7 +42,7 @@
 - `final-512` is played once, in Task 11.
 
 **Gates.**
-- **No tuning after a failed gate.** If R4 fails, or the round-stop rule fires, stop and ask the user.
+- **No tuning after a failed gate.** If R4 fails, or two consecutive rounds are rejected, stop and ask the user.
 - **Pin before playing.** Every constant in "Pinned constants" is committed before any run uses it. ROUND_RUNS is pinned in Task 8, before round 1.
 
 **Records and data.**
@@ -76,7 +76,7 @@
 | Sampling | Train runs sample at temperature 1.0 from a learner RNG seeded by `sha256(S2_TRAIN_SEED, round, run index)`. Selection and final runs use argmax, with ties going to the lowest legal index |
 | Elite probe | Off for the stage-2 player, which has no rule that consumes it. R4 measures the effect |
 | `R_MAX` | 8 policy-gradient rounds |
-| KL reference | Round 0, not the bare stage-1 model. Round 0 is stage 1 on the six imitation types, anchored to expert-v2, plus the cloned rules on the new types. The spec's "KL toward the stage-1 policy" has no stage-1 distribution on the new types, so this is a controller ruling |
+| KL reference | Round 0, not the bare stage-1 model. Round 0 is stage 1 on the six imitation types, anchored to expert-v2, plus the cloned rules on the new types. The spec's "KL toward the stage-1 policy" has no stage-1 distribution on the new types. This is a controller ruling, presented to the user with the plan on 2026-11-30; the user said to continue |
 | Round acceptance | Round k is accepted if `pair` refuses neither k vs the last accepted round nor k vs round 0, both at α 0.05 |
 | Round stop | After `R_MAX` rounds, go on to the final panel. After 2 consecutive rejections, stop and ask the user before any final panel. A rejected round is discarded, and the next round trains from the last accepted policy on fresh ordinals |
 | Gate research seed | `R3_SEED = 2026120101` for R4 and every round gate, and for no training run. The adopted baseline arm `full-run/r3/seedcheck-v2-s20261201` is reused as is |
@@ -104,8 +104,9 @@ The Task 11 exit check lists each mechanical name and its count individually.
 2. Open the card reward and decide `card_reward`.
 3. Claim `relic`, or decide `sapphire` when a key competes.
 4. Decide `emerald_reward`.
-5. Decide `potion_reward` for each unclaimed potion. Its `skip` is the legal `proceed` action, and there is one decision per potion.
-6. `proceed`.
+5. Claim `open_chest` where offered.
+6. Decide `potion_reward`. Its options are every claimable potion plus `skip`, which is the legal `proceed` and leaves the screen. After a claim, the decision repeats over the potions still claimable, until `skip` or none remain.
+7. `proceed`.
 
 
 ## Census of rule-played decisions (adopted baseline, R3 arm, 256 runs)
@@ -207,7 +208,7 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
 
 **Interfaces:**
 - Produces:
-  - `STAGE2_TYPES = ("map", "shop", "neow", "deck_select", "potion_reward", "emerald_reward")`. `CLONE_TYPES = STAGE2_TYPES + ("event", "campfire")`. Here `event` covers rule-played later stages and `least-loss`, and `campfire` covers `campfire:only-other`.
+  - `STAGE2_TYPES = ("map", "shop", "neow", "deck_select", "potion_reward", "emerald_reward")`. `CLONE_TYPES = STAGE2_TYPES + ("event", "campfire", "sapphire")`. Here `event` covers rule-played later stages and `least-loss`; `campfire` covers `campfire:only-other` and the Ruby `key-override:campfire`; `sapphire` covers `key-override:sapphire`.
   - `event` covers every stage and handler. Later-stage and handler options use ident `{event}:{choice}`, keep the v3 `extra` encoding where stage 1 had one, and set `extra2 = (stage / 4,)`.
   - `campfire` covers every campfire boundary: rest, smith, and Lift / Toke / Dig as `rest_action` options.
   - `deck_select` covers every selection operation except the campfire `smith`, which stays `smith_target`. That includes `boss_relic_child` selections.
@@ -225,7 +226,7 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
 | `shop` | `shop_card` / `shop_relic` / `shop_potion` / `purge` per purchasable legal row, plus `leave` | price / 300, price / gold, and an on-sale flag |
 | `neow` | One `neow` per blessing, with ident `bonus:cost`, the same naming as the expert weak rows | none |
 | `deck_select` | One `deck_card` per eligible card, plus `confirm` / `cancel` when legal | A one-hot operation (remove, upgrade, transform, duplicate, other) and the remaining picks / 3 |
-| `potion_reward` | `potion` (take) plus `skip`, which is the legal `proceed`; when slots are full, `discard:<potion>` options if legal | free slots / 5 |
+| `potion_reward` | One `potion` (take) per claimable potion, plus `skip`, which is the legal `proceed`; when slots are full, `discard:<potion>` options if legal | free slots / 5 |
 | `emerald_reward` | `key` (take) plus `skip` | none |
 | `event` | As in stage 1; later stages and handlers use ident `{event}:{choice}` | `stage / 4` |
 | `campfire` | As in stage 1, plus `rest_action` Lift / Toke / Dig | none |
@@ -294,12 +295,12 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
 **Interfaces:**
 - Consumes: Task 3 `RunObservationReader.decision`, Task 4 `scores_and_value`, Task 2 row fields.
 - Produces:
-  - `Stage2Player(policy_dir: Path, *, expected_summary_sha256: str, sample: bool, research_seed: int, run_index: int)`, with `.choose(observation, legal, flags) -> Choice`. `MECHANICAL` decisions get `rule="mechanical:<name>"`. Learned decisions get `rule="policy:<type>"`, and their rows carry `logp` when sampling.
+  - `Stage2Player(policy_dir: Path, *, expected_summary_sha256: str, sample: bool, research_seed: int, round: int, run_index: int)`, with `.choose(observation, legal, flags) -> Choice`. `MECHANICAL` decisions get `rule="mechanical:<name>"`. Learned decisions get `rule="policy:<type>"`, and their rows carry `logp` when sampling.
   - Harness: `--noncombat-player stage2:<abs dir>,sha=<summary sha>[,sample=on]`. No elite probe. `summary.json["provenance"]["noncombat_player"] = {"kind": "stage2", "policy": <dir>, "sample": <bool>}`.
   - `summary.json["provenance"]["stage2"] = {policy_summary_sha256, architecture, round, sample, research_seed, mechanical_set_sha256}`. The stage-1 block is absent for stage-2 arms.
   - `runs.jsonl` gains `rule_played` and `mechanical` counts. `rule_played` counts every `Choice.rule` that is neither `policy:` nor `mechanical:`, and must be 0.
   - The #133 boss guards (a hidden boss or an out-of-vocabulary boss at a scored decision raises) apply unchanged. `Stage2Error` covers the Task 3 unclassified boundaries.
-  - `Stage1Player` also writes a full Task 3 row (options from `RunObservationReader.decision`, with `chosen` set to the rule's action and `rule` set to the rule label) for every rule-played decision whose Task 3 type is in `CLONE_TYPES`. These rows are round 0's clone data.
+  - `Stage1Player` also writes a full Task 3 row (options from `RunObservationReader.decision`, with `chosen` set to the rule's action and `rule` set to the rule label) for every rule-played decision whose Task 3 type is in `CLONE_TYPES`. These rows are round 0's clone data. If `decision()` raises `Stage2Error` while a clone row is being written, the row is skipped and counted as `clone_unrouted` in `runs.jsonl`. The stage-1 run itself continues.
 
 - [ ] **Step 1: Write failing tests**
   - `test_sampling_deterministic_per_run`: same seed and run index → same choices; a different run index → a different stream.
@@ -419,7 +420,8 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
 - [ ] **Step 2:** Train round 0 with `run_policy_clone_entry.py`. Record in the ledger:
   - the clone row counts by type;
   - the selection NLL per type;
-  - the summary SHA.
+  - the summary SHA;
+  - `clone_unrouted`, which must be 0, or else each label is explained in the ledger and routed before round 0 trains.
 - [ ] **Step 3:** Play selection-256 with `stage2:<round0>,sha=…`, argmax, R3_SEED, in 32 chunks.
 - [ ] **Step 4:** Run `run_gates.py pair --gate R4 --a <round0 chunks> --b full-run/r3/seedcheck-v2-s20261201/chunk-*/runs`. If R4 is refused, stop and ask the user.
 - [ ] **Step 5:** Record in the ledger: `rule_played` (must be 0), the count for each mechanical name, fallbacks, CPU-s per run, and the probe-off effect (mean floors, boss entry HP). Expect small shop differences: the shop rule's one-buy, one-purge per room limit depends on room history that the features do not carry.
@@ -446,6 +448,7 @@ These counts come from that arm's `runs.jsonl` `heuristic_rules` and `policy_dec
   - the boss-source counts from Task 1;
   - the rest-by-boss table;
   - CPU;
+  - the censored runs per round, and the bias from dropping them: it falls against the longest runs and is bounded by the 2% cap;
   - RNG-001 and TIME-001.
   Add a README line. One Sonnet reviewer.
 - [ ] **Step 5:** Pin the stage-3 starting policy by summary SHA in the doc.

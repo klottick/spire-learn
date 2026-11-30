@@ -754,6 +754,8 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
 
 def run_chunk(args, output: Path) -> dict:
     wall_start = perf_counter()
+    if _TEST_DECISION_CAP is not None and args.parallel > 1:
+        raise ValueError("the test-only decision cap needs --parallel 1 (spawned workers would ignore it)")
     kind, value = args.combat_player
     panel, character, noncombat = args.panel, args.character, args.noncombat_player
     relaxed = args.smoke or panel == "smoke"  # smoke runs admit another priority list and any character

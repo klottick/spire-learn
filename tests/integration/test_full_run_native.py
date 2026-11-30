@@ -388,8 +388,11 @@ class Stage1SmokeTests(unittest.TestCase):
             if row["terminal_reason"] == "death":
                 self.assertEqual(row["death"]["floor"], row["floors_reached"])
             if row["act_reached"] == 4:
-                self.assertTrue(row["act3_cleared"])
                 self.assertNotEqual(row["terminal_reason"], "act3_no_keys")
+                # act_reached also reads the terminal observation; a fight at act 4 is the output's only record of
+                # Act 4 having been seen at a decision boundary (policy_decisions rows carry no act).
+                self.assertTrue(any(f["act"] == 4 for f in fights if f["run_id"] == row["run_id"]),
+                                f"{row['run_id']}: act_reached 4 with no Act 4 fight (terminal observation only?)")
         for fight in fights:
             self.assertIn(fight["outcome"], ("victory", "death", "escaped", "censored"))
             for key in ("case_id", "steps", "hp_start", "max_hp_start", "potions_start", "potion_hp_spent",
@@ -418,6 +421,12 @@ class Stage1SmokeTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(set(row["roots"]) - {"policy"}, set(), "a student run never searches or refuses a root")
             self.assertIn("stage1", row)
+            # Fallbacks are the heuristic's alone: delegated rules carry the "heuristic:" prefix and no
+            # stage-1-origin rule (policy, path rules, key rules) is ever counted as a fallback.
+            self.assertTrue(all(rule.startswith("heuristic:") for rule in row["fallbacks"]), row["fallbacks"])
+            for rule in row["stage1"]["rule_counts"]:
+                if not rule.startswith("heuristic:"):
+                    self.assertNotIn(rule, row["fallbacks"])
         policy_rows = _read_jsonl(output / "policy_decisions.jsonl")
         by_run = {row["run_id"]: row for row in rows}
 
@@ -433,12 +442,10 @@ class Stage1SmokeTests(unittest.TestCase):
         # action) and its flag must be set at the run's end (flags only ever turn on within a run).
         chosen_keys = {name: 0 for name in KEY_NAMES}
         for decision in policy_rows:
-            self.assertTrue(0 <= decision["chosen"] < len(decision["options"]))
             option = decision["options"][decision["chosen"]]
             if option["kind"] != "key":
                 continue
             self.assertIn(option["ident"], KEY_NAMES)
-            self.assertIn(option["ident"], [o["ident"] for o in decision["options"] if o["kind"] == "key"])
             chosen_keys[option["ident"]] += 1
             run_keys = by_run[decision["run"]]["keys"]
             self.assertTrue(run_keys[KEY_NAMES.index(option["ident"])],

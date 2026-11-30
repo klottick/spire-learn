@@ -281,6 +281,12 @@ class DecisionCapTests(unittest.TestCase):
         row = self._play(None)
         self.assertEqual((row["terminal_reason"], row["censored"], row["decisions"]), ("death", False, 3))
 
+    def test_cap_with_parallel_workers_is_an_error(self):
+        args = argparse.Namespace(parallel=2)
+        with patch.object(full, "_TEST_DECISION_CAP", 5):
+            with self.assertRaisesRegex(ValueError, "--parallel 1"):
+                full.run_chunk(args, Path("unused"))
+
     def test_cap_censors_as_run_cap(self):
         row = self._play(2)
         self.assertEqual((row["terminal_reason"], row["censored"], row["censor_reason"], row["decisions"]),

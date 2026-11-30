@@ -296,12 +296,34 @@ GYM_V1_2_6_CONTRACT = replace(
         "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
     ),
 )
+# A drop-in on v1.2.6: the same rules IDs, descriptor fingerprints, replay digests and rules epoch. Standard Run
+# observations and Standard combat views (dense and compact) publish player-visible persistent relic counters in
+# the existing ``relics.visible_counter`` column (``known = 1``); public-search roots that own one of those
+# relics get new root digests and so draw different sampled worlds. No new refusal class or fault kind.
+# Checkpoints, tables and recipes cross between v1.2.4, v1.2.5, v1.2.6 and v1.2.7.
+GYM_V1_2_7_CONTRACT = replace(
+    GYM_V1_2_6_CONTRACT,
+    source_revision="07445ce7173f1367cf0d292540870e2f0ff33c67",
+    runtime_revisions=("07445ce7173f1367cf0d292540870e2f0ff33c67",),
+    build=BuildIdentity(
+        "07445ce7173f1367cf0d292540870e2f0ff33c67",
+        "0b47ff923697281fecab84764d9cc59f638234b68a2c173a596ae22cfcbadebf",
+        "7e061f23e965e7e1f9be1c0c25b3b723fbdeeb579520ac539cd2ad6e159726d7",
+        "release",
+        ("spire-python/extension",),
+    ),
+    standard_stream_smoke_tests=(
+        "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_7",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+    ),
+)
 CONTRACTS_BY_REVISION: dict[str, GymContract] = {
     revision: contract
     for contract in (
         LEGACY_CONTRACT, CURRENT_CONTRACT, GYM_V1_CONTRACT, GYM_8726D467_CONTRACT,
         GYM_V1_1_0_CONTRACT, GYM_V1_1_1_CONTRACT, GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT,
-        GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT,
+        GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT,
     )
     for revision in contract.runtime_revisions
 }

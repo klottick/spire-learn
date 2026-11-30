@@ -245,11 +245,12 @@ The two censored heuristic runs hit the per-fight cap; no stage-1 run was censor
   Bosses of acts not yet reached are derived from the seed only if the derivation reproduces 100% of the
   logged bosses of the acts that were reached; otherwise an explicit "boss unknown" token is used. This also
   covers the boss-dependent resting above.
-- **Gym v1.2.7 counters, in progress.** v1.2.7 (a drop-in in epoch `gym-1.2.4`) publishes `visible_counter` for 18
+- **Gym v1.2.7 counters, adopted.** v1.2.7 (a drop-in in epoch `gym-1.2.4`) publishes `visible_counter` for 18
   relics, 16 of them new to the observation (Neow's Lament and Inserter were already published). The drop-in code
-  was written on its own branch and its Ruling W determinism check started on 2026-11-30; its outcome is recorded in `docs/neural-gym-v1-migration.md`, not here. The user directed adopting it now, with the combat student S1 playing with the new counters directly
+  was written on its own branch and its Ruling W determinism check passed on 2026-11-30; the results are recorded in `docs/neural-gym-v1-migration.md`, not here. The user directed adopting it now, with the combat student S1 playing with the new counters directly
   and no mask or measure-first step. The drop-in check is: descriptors, qualification and card metadata
-  identical, and teacher rows identical except on roots that own one of the 18 relics (listed and counted); any
+  identical, and teacher rows identical except on roots that own one of the 16 new relics (listed and counted; roots owning only Neow's Lament or
+  Inserter, already published, must match exactly); any
   other difference fails. Because those roots get new digests by design, R2 was run on v1.2.6 and its numbers
   are not comparable with a later series on v1.2.7 case by case.
 - **Wider counter features.** The policy today uses only Neow's Lament's counter. With 16 more relics published live,

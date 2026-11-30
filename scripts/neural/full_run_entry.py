@@ -433,7 +433,7 @@ class RunSearchRoot:
 def root_refusal(error: BaseException) -> str:
     """The class of a Run root refusal: the error text exactly, the one place it is normalised.
 
-    Gym v1.2.5 and v1.2.6 raise ``RunUnsupportedBoundaryError(u.reason())`` (crates/spire-python/src/run_env.rs:39) with
+    Gym v1.2.5, v1.2.6 and v1.2.7 raise ``RunUnsupportedBoundaryError(u.reason())`` (crates/spire-python/src/run_env.rs:39) with
     ``u.reason()`` a static class string (crates/spire-core/src/combat/belief.rs:61-75; mapped at
     crates/spire-env/src/public_search.rs:32 and :34): no prefix, no detail and under 80 characters, so the text
     is the class and ``search_view.refusal_class`` (which keeps the first 80 characters) returns the same string.

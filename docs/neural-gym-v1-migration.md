@@ -1,6 +1,6 @@
 # Spire Gym 1.0.0 and Standard adoption
 
-Updated **2026-11-29** (current release `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, both drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
+Updated **2026-11-30** (current release `v1.2.7`, build `07445ce`, and `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, all drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
 and supports the Gym 1.0.0 common, Standard combat and Standard Run contracts.
 The native extension revision is
 `1929e18b9f44372e020877bd62f2a5c9dee3e64e` (tag `v1.0.0` is `fc3c0118`,
@@ -8,6 +8,143 @@ documentation/data only). The release build identity is `release`, clean, with
 feature `spire-python/extension`, source digest
 `d4b3121226cfbb030b89731ed7ea3773f5c2b44988c9ec01c2355d53f2dfa9b2` and file
 digest `dce682976f221f5686d16beda7ced03f0221624da0a9b83e8b5969f7300f60ce`.
+
+## Drop-in v1.2.7 (2026-11-30)
+
+Learn's newest templates are `configs/neural/gym-1.2.7/`. They pin Gym release
+`v1.2.7`, revision `07445ce7173f1367cf0d292540870e2f0ff33c67`, as a third drop-in
+inside the rules epoch `gym-1.2.4`, on the v1.2.6 precedent below. The `v1.2.6`,
+`v1.2.5` and `v1.2.4` contracts, profiles and templates stay byte-identical and
+valid, and in-flight or finished work on them still validates. Checkpoints,
+run-states tables, recipes and panels cross between all four releases.
+
+| Item | Value |
+| --- | --- |
+| Packet | `~/.local/share/spire-gym/evidence/builds/07445ce/packet/` (read-only; never the network) |
+| Wheel SHA-256 | `292e30f48375b51874ef6a1f57cf3708293155f701075736790c85a65b3a9571` |
+| `_native` SHA-256 | `d677bd7749debcea25d2824e59014ca94e8adadabd7dd6d534272fbd61285adb` |
+| `delivery_manifest_sha256` (SHA-256 of `DELIVERY.md`) | `c7505b27988c3e36299dc5d25655a55d2e7db3fc67894a48c982ea20a91592cd` |
+| `build_info()` | version `1.2.7`, `dirty=false`, `release`, feature `spire-python/extension`, Rust `1.99.0` |
+| `source_digest` / `file_digest` | `0b47ff923697281fecab84764d9cc59f638234b68a2c173a596ae22cfcbadebf` / `7e061f23e965e7e1f9be1c0c25b3b723fbdeeb579520ac539cd2ad6e159726d7` |
+| Rules IDs | Unchanged: Standard `spire-gym-native-standard-rules-v9`; M10/Gym66 `spire-gym-native-m10-rules-v6`; M9 `spire-gym-native-m9-rules-v7` |
+| Fingerprints | All 14 descriptor fingerprints and all 36 frozen replay digests unchanged (packet `delivery.json`: all match the `7e1617e` build) |
+| Search and belief contracts | Unchanged: `spire-gym-public-search-v1`, `spire-gym-public-belief-v1` |
+| `rules_epoch` | `gym-1.2.4` (shared with `v1.2.4`, `v1.2.5` and `v1.2.6`) |
+
+**Gym changes** (`docs/releases/v1.2.7.md` and `CHANGES.md` at the tag; PR #136, `spire-dtm`; the packet's `delivery.json` lists PR 137 for the merge):
+1. Standard Run observations and Standard combat views, dense and compact, fill the
+   existing `relics.visible_counter` column (`known = 1` while the relic is owned)
+   for 18 persistent relics, following the combat catalog's `relic_counters`
+   convention. A relic with no stored counter shows its starting value.
+   - Numeric (Neow's Lament and Inserter were already published): Neow's Lament, Inserter, Pen Nib, Nunchaku, Ink Bottle, Happy Flower,
+     Incense Burner, Sundial, Girya, Tiny Chest, Omamori, Matryoshka, Wing Boots and
+     Circlet.
+   - Used or armed: Lizard Tail, Maw Bank and N'loth's Hungry Face (0 unused, 1
+     used), and Ancient Tea Set (0 unarmed, 1 armed).
+   - Previously only Neow's Lament and Inserter were published, so 16 of the 18 are
+     new to the observation. Du-Vu Doll, combat-only counters and hidden latches
+     stay unknown (`0`, `known = 0`).
+2. No layout, dtype, bound, vocabulary, fingerprint or gameplay change. No frozen
+   replay digest changed. Six of the eight Standard Heart pins were re-pinned with
+   identical steps, terminal and return (`Ironclad-A20` and `Silent-A0` unchanged).
+3. A `PublicSearch` or `PublicRoot` root that owns one of these relics gets a new
+   root digest, because the digest hashes the Standard combat view. It draws
+   different sampled worlds and `reachable_recipe` starts for the same seed, so
+   cross-build comparisons on those roots differ by design.
+
+Checked against the Gym source at the tag: `belief.rs` and `public_search.rs` are
+unchanged between `v1.2.6` and `v1.2.7`, so there is **no new root refusal class and
+no new fault kind**.
+
+**Epoch decision.** As for v1.2.6: no rules ID, fingerprint or replay digest
+changes, so the release stays in `gym-1.2.4`. The observation changes (more
+values known in an existing column), so the determinism check below applies
+Ruling W rather than demanding byte-identical decisions.
+
+**Student S1.** The combat student S1 now sees these counters at play time; it was
+trained when they were unknown. This is the user's decision of 2026-11-30.
+
+**Learn changes.**
+- `GYM_V1_2_7_CONTRACT` is `GYM_V1_2_6_CONTRACT` with v1.2.7's revision, build
+  identity and smoke tests (`tiered_playouts` stays true). The registry, the
+  accepted runtime revisions and every epoch-based revision guard accept it with
+  no further code change; resume stays strict.
+- `search_view.ROOT_REFUSAL_CLASSES` is unchanged (25 classes). `worker_faults` is unchanged.
+- Added the six `configs/neural/gym-1.2.7/` files: the v1.2.6 ones with the
+  revision, paths and run output directories changed. The package overlay is the
+  wheel extracted unchanged; the dependency venv is v1.2.6's (v1.2.4's).
+- `scripts/neural/full_run_entry.py`: only the `root_refusal` docstring now names
+  v1.2.7 beside v1.2.5 and v1.2.6, as 0dfd5af did for v1.2.6. The harness has no
+  default Gym profile or revision (its student template is distillation-owned), so
+  nothing else moved.
+- Tests: `tests/unit/test_neural_gym_1_2_7.py`; gated smoke
+  `test_standard_stream_smoke_gym_1_2_7` (a gym-1.2.4 table on v1.2.7); the gated
+  compact tests also run on v1.2.7.
+
+**Determinism check** (controller, runtime container, 2026-11-30; learner `0024a8c`, clean, on the
+gated root). Passed under Ruling W. Every run exited 0 with `learner_changed` false (profile
+`configs/neural/gym-1.2.7/runtime.json`; CPU only). Same checks
+as v1.2.6, in `artifacts/development/neural-combat/gym-1.2.7/`. Each run goes through
+`scripts/neural/runtime_container.py`; `R` is the learner root, `A` is
+`$R/artifacts/development/neural-combat/gym-1.2.7` and `RC` is
+`python3.12 $R/scripts/neural/runtime_container.py --profile $R/configs/neural/gym-1.2.7/runtime.json --root $R --authority "<user authority>"`.
+
+```
+RC --entry search_teacher_entry.py --output $A/entry-smoke --cpus 2 --memory 4g --timeout 1800 -- \
+   --recipe $R/configs/neural/baalorlord-standard-gym-1.2.4/recipe.json --train-sample 4 --seed 2026112501 \
+   --teacher current --teachers $R/configs/neural/search-teacher-gym-1.2.4/teachers.json --output $A/entry-smoke --workers 1 --parallel 1
+RC --entry capture_gym_descriptors.py --output $A/descriptors --cpus 2 --memory 4g -- \
+   $A/descriptors --revision 07445ce7173f1367cf0d292540870e2f0ff33c67 --compact
+RC --entry qualify_gym_v1.py --output $A/qualification --cpus 2 --memory 4g -- \
+   --output $A/qualification --profile-dir $R/configs/neural/gym-1.2.7
+RC --entry standard_names_probe.py --output $A/card-metadata --cpus 2 --memory 4g -- \
+   $R/configs/neural/standard/name-aliases.json
+RC --entry search_teacher_entry.py --output $A/cost-current --cpus 12 --memory 16g --timeout 14400 -- \
+   --recipe $R/configs/neural/baalorlord-standard-gym-1.2.4/recipe.json --train-sample 200 --seed 2026112501 \
+   --teacher current --teachers $R/configs/neural/search-teacher-gym-1.2.4/teachers.json --output $A/cost-current --workers 1 --parallel 12
+```
+
+**Criterion (Ruling W).** Descriptors, qualification and card metadata must be
+identical to v1.2.6's. Teacher decision rows and fight rows must be identical to
+v1.2.6's (`gym-1.2.6/cost-current`, `runs/gym-1.2.6/value-v2/current-v2-{selection,boss}`)
+except on roots that own one of the 16 relics new to the observation (`pen_nib`, `nunchaku`, `ink_bottle`, `happy_flower`, `incense_burner`, `sundial`, `girya`, `tiny_chest`, `omamori`, `matryoshka`, `wing_boots`, `circlet`, `lizard_tail`, `maw_bank`, `nloths_hungry_face` and `ancient_tea_set`),
+which are listed and counted. Roots that own only Neow's Lament or Inserter, which
+were already published, keep their digests and must match exactly. Any other difference fails the check. The comparison is every shared
+key of every decision row except `cpu_seconds`, and `case_id`, `outcome`,
+`censor_reason`, `steps` and `hp_after_cleanup` of every fight row.
+
+- **Setup.** The package overlay must be read-only (`chmod -R a-w <site>`, here `gym-1.2.7/site`), otherwise
+  `verify_profile` refuses it ("runtime overlay is writable"). The first launch failed that way; clearing the
+  write bits changed no content and the failed attempts wrote no output.
+- **Entry smoke** (`--train-sample 4`). Passed, 2 victories and 2 deaths, the same shape as v1.2.6.
+- **Descriptors.** All ten captures are byte-identical to v1.2.6's (compared by `cmp`; file names carry the revision).
+- **Qualification.** Passed (one reset per mode, 4 reset calls, 0 step calls); stdout differs only in the build identity lines.
+- **Card metadata.** Fingerprint `effbb810d345e906f6e20b47bd972e35d72ef48141378d54bd28b54afac5f406`, 0 alias rejections.
+- **v1 `current` on `--train-sample 200`, seed 2026112501,** compared with `gym-1.2.6/cost-current`.
+  **Ruling W holds.** 109 of 200 cases own one of the 16 relics:
+  - 99 cases differ (3,298 decision rows, 90 fight rows), all on relic roots; 0 differ on the 91 other cases;
+  - decision rows 5,217 to 5,280; 174 victories and 26 deaths on both sides; branch refusals 36 to 37.
+- **Panels.** `current-v2` on the selection and boss panels, seed 20261117, compared with
+  `gym-1.2.6/current-v2-{selection,boss}`. **Ruling W holds** on both:
+  - selection: 128 of 256 cases own one of the 16; 124 differ (3,832 decision rows, 118 fight rows), 0 on the other 128;
+    decision rows 6,625 to 6,835; v1.2.6 233 victories, 22 deaths and 1 censored, v1.2.7 235, 20 and 1; refusals 11 to 4;
+  - boss: 170 of 256 own one of the 16; 163 differ (6,297 decision rows, 156 fight rows), 0 on the other 86;
+    decision rows 8,167 to 8,264; v1.2.6 180 victories, 74 deaths and 2 escaped, v1.2.7 181, 73 and 2; refusals 223 to 195.
+    One refusal, "a queued repeat holds a randomly chosen target", is already in `ROOT_REFUSAL_CLASSES`.
+  Differing fields were `choice`, `values`, `simulations`, `root`, `branch_refusals` and rows present on one side only.
+  The differing cases span 15 of the 16 relics (none own Circlet). Outcome shifts sit entirely on relic roots.
+- **Relic-root classification.** Rows carry no relic data, so ownership comes from the run state behind each case
+  (`entry.relics` in the `run-states-gym-1.2.4` table for the cost run; for the panels, stored panel files whose
+  `content_sha256(manifest.cases)` equals this run's `case_manifest_sha256`, not a rebuild). Caveat: ownership is the
+  relic set at the start of the fight, so relics gained in-fight are not tracked; every differing case already owns at
+  least one of the 16 at entry. A differing row is attributed to its case, and a fight that diverges counts whole.
+  Per-row detail is in `A/ruling-w-{cost-current,current-v2-selection,current-v2-boss}.json`.
+- **Gated native tests** on v1.2.7. `--search-value-native` passed (1 test, OK); `--full-run-native` passed (9 tests, 0 skips).
+- **Teacher cost unit.** `cpu_seconds_per_searched_decision` was 0.2940, against 0.2916 on v1.2.6 (+0.8%). Panel cost
+  for `current-v2` is 0.8467 against 0.8408 on selection (+0.7%) and 0.5075 against 0.4783 on boss (+6.1%, the largest move;
+  the boss run ran alone). All are inside plus or minus 15%, so the tree budgets were not re-verified and `teachers.json` is unchanged.
+- **Verdict.** v1.2.7 joins epoch `gym-1.2.4` as a drop-in. The combat student S1 plays with the new counters by the
+  user's 2026-11-30 decision.
 
 ## Drop-in v1.2.6 (2026-11-29)
 

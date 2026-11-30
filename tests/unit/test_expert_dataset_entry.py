@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -61,6 +62,13 @@ class EntryTest(unittest.TestCase):
         self.assertEqual({r["character"] for r in rows}, {"ironclad"})
         self.assertTrue((self.out / "ironclad-weak.jsonl").read_text().strip())
         cov = self._coverage()
+        for field, path in {
+            "pickup_deltas_sha256": "run-decisions/pickup-deltas.json",
+            "counter_conventions_sha256": "run-decisions/counter-conventions.json",
+            "encounter_map_sha256": "standard/encounter-map.json",
+        }.items():
+            with self.subTest(field=field):
+                self.assertEqual(cov[field], hashlib.sha256((ROOT / "configs/neural" / path).read_bytes()).hexdigest())
         cell = cov["characters"]["ironclad"]["card_reward"]
         self.assertEqual(cell["rows"], sum(r["type"] == "card_reward" for r in rows))
         self.assertEqual(cell["matching_share"], 1.0)

@@ -37,7 +37,6 @@ PROFILE_ID = "standard-combat-v1"
 # The keys a standard-combat-v1 catalog entry admits for a fresh start (hidden state is never an input).
 ENTRY_KEYS = frozenset({"id", "character", "ascension", "encounter", "burning", "hp", "max_hp", "gold", "deck",
                         "relics", "relic_counters", "potions", "bottled_cards"})
-BOTTLE_DROPPED = "bottle_dropped"
 
 
 @dataclass(frozen=True)
@@ -100,9 +99,11 @@ def catalog_entry(record: RunStateRecord, encounter: str, burning: str | None,
     """A ``spire-gym-standard-combat-catalog-v1`` entry from public state, and its tags (Rulings 12-13).
 
     Bottles: the Run does not publish a bottle's card, so ``bottled_cards`` maps a bottle relic to the card
-    the player chose for it. A bottle with no recorded card, or whose card is no longer in the deck, is left
-    out of ``relics`` and the result is tagged ``bottle_dropped``. Counters are kept only for held relics the
-    descriptor admits counters for (the Gym default otherwise); a required counter that is missing raises.
+    the player chose for it. A bottle with no recorded card, or whose card is no longer in the deck, stays in
+    ``relics`` with ``bottled_cards[relic] = None`` (the Gym's form for a bottle linked to no card) and the
+    result is tagged ``bottle_card_unknown:<relic>``. Counters are kept only for held relics the descriptor
+    admits counters for and only when the value is admitted (otherwise the Gym default, tagged
+    ``counter_defaulted:<relic>``); a required counter that is missing or not admitted raises.
     ``relic_counters`` defaults to the record's own.
     """
     resources = load_entry_resources() if resources is None else resources
@@ -110,29 +111,32 @@ def catalog_entry(record: RunStateRecord, encounter: str, burning: str | None,
     bottled = {} if bottled_cards is None else dict(bottled_cards)
     deck = [{"card": card, "upgrades": upgrades, "misc": misc} for card, upgrades, misc in record.deck]
     tags: list[str] = []
-    relics: list[str] = []
-    bottles: dict[str, dict] = {}
-    for relic in record.relics:
+    bottles: dict[str, dict | None] = {}
+    relics = list(record.relics)
+    for relic in relics:
         if relic in resources.companions:
             row = _card_row(bottled[relic]) if bottled.get(relic) is not None else None
             if row is None or row not in deck:
-                if BOTTLE_DROPPED not in tags:
-                    tags.append(BOTTLE_DROPPED)
-                continue
-            bottles[relic] = row
-        relics.append(relic)
+                bottles[relic] = None  # explicit null: the Gym admits a bottle linked to no card
+                tags.append(f"bottle_card_unknown:{relic}")
+            else:
+                bottles[relic] = row
     kept = {}
     for relic in relics:
-        if relic not in resources.counters:
+        rule = resources.counters.get(relic)
+        if rule is None:
             continue
-        if relic in counters:
+        if relic in counters and rule.admits(int(counters[relic])):
             kept[relic] = int(counters[relic])
-        elif resources.counters[relic].rule == "required":
-            raise ValueError(f"relic {relic!r} requires a counter the record does not carry")
+        elif rule.rule == "required":
+            raise ValueError(f"relic {relic!r} requires a counter in its admitted range; the record has "
+                             f"{counters.get(relic)!r}")
+        elif relic in counters:
+            tags.append(f"counter_defaulted:{relic}")
     entry = {
         "id": f"probe-{encounter}-{burning or 'none'}", "character": record.character,
         "ascension": record.ascension, "encounter": encounter, "hp": record.hp, "max_hp": record.max_hp,
-        "gold": record.gold, "deck": deck, "relics": relics, "relic_counters": dict(sorted(kept.items())),
+        "gold": record.gold, "deck": deck, "relics": list(record.relics), "relic_counters": dict(sorted(kept.items())),
         "potions": list(record.potions),
     }
     if burning is not None:
@@ -142,7 +146,7 @@ def catalog_entry(record: RunStateRecord, encounter: str, burning: str | None,
     return entry, tuple(tags)
 
 
-def play_probe_fight(env, entry_id: str, seed: int, player, *, view, to_frame, turn_of,
+def play_probe_fight(env, entry_id: str, seed: int, player, *, hp_start: int, view, to_frame, turn_of,
                      turn_cap: int = TURN_CAP, fight_cap: int = FIGHT_CAP) -> FightResult:
     """One fight on a standalone combat env. ``view`` gives ``legal``/``player_hp_now``; ``turn_of`` the public turn.
 
@@ -150,8 +154,8 @@ def play_probe_fight(env, entry_id: str, seed: int, player, *, view, to_frame, t
     returned as ``capped`` (the caller counts it as a death). A terminal other than victory, death or escaped
     raises, as does a truncation.
     """
+    # ``hp_start`` is the entry's HP, taken before start-of-combat hooks (Blood Vial) can change it.
     observation, info = env.reset(seed=seed, options={"entry_id": entry_id})
-    hp_start = view.player_hp_now(observation)
     steps = turn_actions = 0
     turn = None
     while info.get("phase") != "terminal":
@@ -210,7 +214,7 @@ def native_fight_runner(plans: Sequence[tuple[dict, int]], player) -> list[Fight
                 raise RuntimeError("a probe fight needs a known public player turn")
             return int(observation["player"][turn_column])
 
-        return [play_probe_fight(env, entry["id"], seed, player, view=view,
+        return [play_probe_fight(env, entry["id"], seed, player, hp_start=entry["hp"], view=view,
                                  to_frame=lambda observation: snapshot_common(observation, schema),
                                  turn_of=turn_of) for entry, seed in plans]
     finally:
@@ -242,7 +246,7 @@ class EliteProbe:
             raise ValueError(f"act {record.act} has no elite set to probe")
         if record.hp < 1:
             raise ValueError("the probe needs a living player")
-        key = (record.deck, record.relics, tuple(sorted(counters.items())),
+        key = (record.deck, record.relics, record.potions, tuple(sorted(counters.items())),
                json.dumps(bottled, sort_keys=True, default=list), record.hp // HP_BUCKET, record.act, burning)
         result = self._cache.get(key)
         if result is None:

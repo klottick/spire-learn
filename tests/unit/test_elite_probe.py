@@ -7,7 +7,7 @@ from pathlib import Path
 import unittest
 
 from spire_learn.neural.elite_probe import (
-    BOTTLE_DROPPED, ENTRY_KEYS, EliteProbe, FightResult, catalog_entry, load_act_elites, play_probe_fight)
+    EliteProbe, FightResult, catalog_entry, load_act_elites, play_probe_fight)
 from spire_learn.neural.run_record import RunStateRecord
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,8 +41,8 @@ def probe(runner, **kwargs):
 class CatalogEntryTests(unittest.TestCase):
     def test_catalog_entry_has_no_hidden_fields(self):
         entry, tags = catalog_entry(record(), "lagavulin", "strength", {}, {})
-        self.assertLessEqual(set(entry), ENTRY_KEYS)
-        self.assertEqual(set(entry), ENTRY_KEYS - {"bottled_cards"})
+        self.assertEqual(set(entry), {"id", "character", "ascension", "encounter", "burning", "hp", "max_hp", "gold",
+                                      "deck", "relics", "relic_counters", "potions"})
         for hidden in ("seed", "rng", "draw_order", "hand"):
             self.assertNotIn(hidden, entry)
         self.assertEqual(entry["burning"], "strength")
@@ -50,15 +50,17 @@ class CatalogEntryTests(unittest.TestCase):
         plain, _ = catalog_entry(record(), "lagavulin", None, {}, {})
         self.assertNotIn("burning", plain)
 
-    def test_bottle_without_card_dropped_and_tagged(self):
+    def test_bottle_without_card_kept_as_null_and_tagged(self):
         held = record(relics=("burning_blood", "bottled_flame"))
         entry, tags = catalog_entry(held, "gremlin_nob", None, {}, {})
-        self.assertEqual(entry["relics"], ["burning_blood"])
-        self.assertNotIn("bottled_cards", entry)
-        self.assertEqual(tags, (BOTTLE_DROPPED,))
-        # A recorded card that is no longer in the deck is dropped too.
-        _, tags = catalog_entry(held, "gremlin_nob", None, {}, {"bottled_flame": ("anger", 0, 0)})
-        self.assertEqual(tags, (BOTTLE_DROPPED,))
+        # The Gym admits a bottle linked to no card (explicit null; omission is an Input error).
+        self.assertEqual(entry["relics"], ["burning_blood", "bottled_flame"])
+        self.assertEqual(entry["bottled_cards"], {"bottled_flame": None})
+        self.assertEqual(tags, ("bottle_card_unknown:bottled_flame",))
+        # A recorded card that is no longer in the deck is treated the same way.
+        entry, tags = catalog_entry(held, "gremlin_nob", None, {}, {"bottled_flame": ("anger", 0, 0)})
+        self.assertEqual(entry["bottled_cards"], {"bottled_flame": None})
+        self.assertEqual(tags, ("bottle_card_unknown:bottled_flame",))
         entry, tags = catalog_entry(held, "gremlin_nob", None, {}, {"bottled_flame": ("bash", 0, 0)})
         self.assertEqual(entry["relics"], ["burning_blood", "bottled_flame"])
         self.assertEqual(entry["bottled_cards"], {"bottled_flame": {"card": "bash", "upgrades": 0, "misc": 0}})
@@ -74,6 +76,14 @@ class CatalogEntryTests(unittest.TestCase):
         self.assertEqual(entry["relic_counters"], {})
         with self.assertRaises(ValueError):
             catalog_entry(record(relics=("burning_blood", "neows_lament")), "lagavulin", None, {}, {})
+
+    def test_non_admitted_counter_value_defaulted_and_tagged(self):
+        held = record(relics=("burning_blood", "pen_nib", "neows_lament"))
+        entry, tags = catalog_entry(held, "lagavulin", None, {"pen_nib": 99, "neows_lament": 2}, {})
+        self.assertEqual(entry["relic_counters"], {"neows_lament": 2})
+        self.assertEqual(tags, ("counter_defaulted:pen_nib",))
+        with self.assertRaises(ValueError):
+            catalog_entry(held, "lagavulin", None, {"neows_lament": 0}, {})
 
     def test_counters_default_to_the_record(self):
         held = record(relics=("burning_blood", "pen_nib"), relic_counters=(("pen_nib", 4),))
@@ -106,7 +116,7 @@ class ReadyTests(unittest.TestCase):
             probe(runner).ready(record(act=4), burning=False, decision_seed=5)
 
     def test_cache_hits_same_bucket(self):
-        runner, elite = FakeRunner(), None
+        runner = FakeRunner()
         elite = probe(runner)
         first = elite.ready(record(hp=50), burning=False, decision_seed=1)
         second = elite.ready(record(hp=52), burning=False, decision_seed=2)
@@ -127,10 +137,37 @@ class ReadyTests(unittest.TestCase):
         elite.ready(held, burning=False, relic_counters={"pen_nib": 2}, decision_seed=3)
         self.assertEqual(len(runner.calls), 2)
 
+    def test_potions_bottles_and_act_in_cache_key(self):
+        runner = FakeRunner()
+        elite = probe(runner)
+        elite.ready(record(), burning=False, decision_seed=1)
+        elite.ready(record(potions=("fire_potion", None)), burning=False, decision_seed=1)
+        self.assertEqual(len(runner.calls), 2)
+        held = record(relics=("burning_blood", "bottled_flame"))
+        elite.ready(held, burning=False, bottled_cards={"bottled_flame": ("bash", 0, 0)}, decision_seed=1)
+        elite.ready(held, burning=False, bottled_cards={"bottled_flame": ("strike", 0, 0)}, decision_seed=1)
+        self.assertEqual(len(runner.calls), 4)
+        elite.ready(record(act=2), burning=False, decision_seed=1)
+        self.assertEqual(len(runner.calls), 5)
+
+    def test_burning_seeds_distinct_and_follow_seeds(self):
+        runner = FakeRunner()
+        probe(runner).ready(record(), burning=True, decision_seed=1)
+        seeds = [seed for _, seed in runner.calls[0]]
+        self.assertEqual(len(set(seeds)), 12)
+        other = FakeRunner()
+        probe(other).ready(record(), burning=True, decision_seed=2)
+        self.assertTrue(set(seeds).isdisjoint(seed for _, seed in other.calls[0]))
+        third = FakeRunner()
+        acts, _ = load_act_elites(ELITES)
+        EliteProbe(lambda: object(), acts, fights_per_elite=2, research_seed=8, fight_runner=third).ready(
+            record(), burning=True, decision_seed=1)
+        self.assertTrue(set(seeds).isdisjoint(seed for _, seed in third.calls[0]))
+
     def test_bottle_tag_reaches_the_result(self):
         held = record(relics=("burning_blood", "bottled_flame"))
         _, result = probe(FakeRunner()).ready(held, burning=False, bottled_cards={}, decision_seed=1)
-        self.assertEqual(result.tags, (BOTTLE_DROPPED,))
+        self.assertEqual(result.tags, ("bottle_card_unknown:bottled_flame",))
 
 
 class FakeView:
@@ -138,7 +175,9 @@ class FakeView:
         return [0, 1]
 
     def player_hp_now(self, observation):
-        return 60
+        return 60 if self.hp is None else self.hp
+
+    hp = None
 
     def cleanup_hp(self, observation):
         return 50
@@ -170,7 +209,7 @@ class Idle:
 
 class CapTests(unittest.TestCase):
     def play(self, env, **caps):
-        return play_probe_fight(env, "e", 1, Idle(), view=FakeView(), to_frame=lambda obs: obs,
+        return play_probe_fight(env, "e", 1, Idle(), hp_start=60, view=FakeView(), to_frame=lambda obs: obs,
                                 turn_of=lambda obs: obs["turn"], **caps)
 
     def test_capped_probe_fight_counts_as_death(self):
@@ -182,6 +221,13 @@ class CapTests(unittest.TestCase):
             self.assertEqual(capped.hp_loss, 60)
         _, result = probe(lambda plans, player: [turn] * len(plans)).ready(record(), burning=False, decision_seed=1)
         self.assertEqual((result.deaths, result.capped), (6, 6))
+
+    def test_hp_start_is_the_entry_hp_not_the_post_reset_hp(self):
+        view = FakeView()
+        view.hp = 66  # a start-of-combat hook (Blood Vial) already healed
+        done = play_probe_fight(EndlessEnv(finish_after=1), "e", 1, Idle(), hp_start=60, view=view,
+                                to_frame=lambda obs: obs, turn_of=lambda obs: obs["turn"])
+        self.assertEqual((done.hp_start, done.hp_loss), (60, 10))
 
     def test_finished_fight_reports_hp_loss_and_faults_raise(self):
         done = self.play(EndlessEnv(finish_after=3))

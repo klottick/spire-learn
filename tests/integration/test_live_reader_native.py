@@ -478,16 +478,23 @@ class LiveReaderTests(unittest.TestCase):
     def test_floor0_parity_across_characters(self):
         """The first Run boundary (after reset) equals the log path's starter record for each character."""
         from spire_lab.gymnasium import RunEnv
-        from spire_learn.neural.run_record import RunObservationReader
+        from spire_learn.neural import expert_decisions as ed
+        from spire_learn.neural.run_record import BOSS_UNKNOWN, RunObservationReader
 
         full, diffs = self.full, {}
         for character in CHARACTERS:
             env = RunEnv(character, 20, profile="standard", partition="selection")
             try:
                 observation, _ = env.reset(seed=_seed(full, character, 0))
-                live = RunObservationReader(env.observation_spec()).record(observation)
+                reader = RunObservationReader(env.observation_spec())
+                live = reader.record(observation)
             finally:
                 env.close()
+            # The act boss is public live (context.map_boss) and unknown on the log path's starter record.
+            encounters = reader.vocab["encounter"]
+            self.assertIn(ed.ACT4_BOSS, encounters)
+            self.assertIn(live.boss, encounters)
+            self.assertNotIn(live.boss, ("padding", BOSS_UNKNOWN))
             expected = _expected_floor0(character)
             diffs[character] = _floor0_diff(live, expected)
             EVIDENCE["floor0"][character] = {"live": live.to_json(), "log": expected.to_json(), "diff": diffs[character]}

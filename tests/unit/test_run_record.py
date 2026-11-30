@@ -22,11 +22,12 @@ VOCAB = {
                "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge", "joust_murderer", "falling_lose", "confirm_skip", "cancel_skip",
                "event_potion", "event_card", "event_relic", "gold", "card_reward", "potion", "open_chest"],
     "selection_operation": ["padding", "smith", "shop_purge"],
+    "encounter": ["padding", "slime_boss", "hexaghost", "corrupt_heart"],
 }
 CAP = {"map_nodes": 4, "map_edges": 4, "permanent_cards": 6, "relics": 4, "potions": 4, "offers": 6,
        "selection": 4, "actions": 8}
 FIELDS = {
-    "context": ["character", "ascension", "act", "floor", "room_kind", "event_kind", "ruby", "sapphire", "emerald"],
+    "context": ["character", "ascension", "act", "floor", "room_kind", "event_kind", "ruby", "sapphire", "emerald", "map_boss"],
     "player": ["hp", "max_hp", "gold"],
     "map_nodes": ["floor", "x", "y", "kind", "resolved_room", "burning", "visited", "revealed"],
     "map_edges": ["source_row", "target_row"],
@@ -97,7 +98,8 @@ class Boundary:
 def base(room="map", event="padding"):
     b = Boundary()
     b.scalar("context", character=v("character", "ironclad"), ascension=20, act=1, floor=5,
-             room_kind=v("room", room), event_kind=v("event", event), ruby=0, sapphire=0, emerald=0)
+             room_kind=v("room", room), event_kind=v("event", event), ruby=0, sapphire=0, emerald=0,
+             map_boss=v("encounter", "slime_boss"))
     b.scalar("player", hp=60, max_hp=80, gold=123)
     for row, (card, up) in enumerate((("strike", 0), ("bash", 0), ("defend", 0))):
         b.row("permanent_cards", row, card_kind=v("card", card), upgrades=up, misc=0)
@@ -181,6 +183,28 @@ class RunRecordTests(unittest.TestCase):
         self.assertIn("relic_counters", data)
         del data["relic_counters"]
         self.assertEqual(RunStateRecord.from_json(data).relic_counters, ())
+
+    def test_record_boss_roundtrip_and_legacy_json(self):
+        record = self.reader.record(base().obs)
+        data = record.to_json()
+        self.assertEqual(data["boss"], "slime_boss")
+        self.assertEqual(RunStateRecord.from_json(json.loads(json.dumps(data))), record)
+        del data["boss"]
+        self.assertEqual(RunStateRecord.from_json(data).boss, "boss_unknown")
+
+    def test_reader_boss_from_map_boss(self):
+        b = base()
+        b.scalar("context", map_boss=v("encounter", "hexaghost"))
+        self.assertEqual(self.reader.record(b.obs).boss, "hexaghost")
+
+    def test_live_boss_never_unknown(self):
+        unknown = base()
+        unknown.obs["context_known"][FIELDS["context"].index("map_boss")] = 0
+        padding = base()
+        padding.scalar("context", map_boss=v("encounter", "padding"))
+        for b in (unknown, padding):
+            with self.assertRaises(RunRecordError):
+                self.reader.record(b.obs)
 
     def test_options_card_reward(self):
         b = base("card_reward")

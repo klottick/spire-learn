@@ -44,16 +44,16 @@ relic whose chest floor is missing from ``path_per_floor``, ``hp_unrecorded``.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import json
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 from spire_learn.neural import run_states as rs
 from spire_learn.neural.entry_resources import load_entry_resources
 from spire_learn.neural.event_map import EventMap
-from spire_learn.neural.run_record import STRONG_TYPES, Option, RunStateRecord
+from spire_learn.neural.run_record import BOSS_UNKNOWN, STRONG_TYPES, Option, RunRecordError, RunStateRecord
 from spire_learn.neural.run_states import Drop, RunHistory, as_int
 from spire_learn.neural.standard_names import NameAliases, split_card
 from spire_learn.neural.standard_stream import run_split
@@ -70,6 +70,11 @@ CAMPFIRE_ACTIONS = {"REST": "rest", "SMITH": "smith", "LIFT": "lift", "PURGE": "
 # relic_counter_unknown:<relic> tag per held relic whose counter no run file records.
 RECORD_TAGS = ("misc_defaulted", "potions_assumed_empty")
 RECORD_TAG_PREFIXES = ("relic_counter_unknown:", "bottle_card_unknown:")
+ENCOUNTER_MAP = Path(__file__).resolve().parents[3] / "configs/neural/standard/encounter-map.json"
+# Floor of each act's (first) boss fight; floor 51, the A20 second boss, is never used.
+BOSS_FLOORS = {1: 16, 2: 33, 3: 50}
+ACT4_BOSS = "corrupt_heart"  # the Gym encounter id of the Corrupt Heart (asserted against the live vocabulary)
+BossSource = Callable[[dict, int], "str | None"]
 SKIP = Option("skip", "skip")
 SINGING_BOWL = Option("singing_bowl", "singing_bowl")
 RUBY = Option("key", "ruby")
@@ -135,6 +140,34 @@ def unrecorded_counter_relics() -> frozenset[str]:
     return frozenset(load_entry_resources().defaulted_counter_relics(rs.RECORDED_COUNTER_RELICS))
 
 
+@functools.lru_cache(maxsize=1)
+def _encounter_map() -> Mapping[str, str]:
+    return json.loads(ENCOUNTER_MAP.read_text(encoding="utf-8"))["encounters"]
+
+
+def act_boss(run: dict, act: int, encounter_map: Mapping[str, str]) -> str | None:
+    """The map boss of ``act`` as a Gym encounter id: the logged fight on that act's boss floor (None if the run
+    never reached it). Act 4 is the Heart. A logged boss name the map lacks raises ``RunRecordError``."""
+    if act == 4:
+        return ACT4_BOSS
+    floor = BOSS_FLOORS[act]
+    for row in run.get("damage_taken") or []:
+        if rs._floor(row) == floor:
+            name = row.get("enemies")
+            if name not in encounter_map:
+                raise RunRecordError(f"act {act} boss {name!r} (floor {floor}) has no Gym encounter id")
+            return encounter_map[name]
+    return None
+
+
+def _with_boss(run: dict, record: RunStateRecord, boss_source: BossSource | None) -> RunStateRecord:
+    """``record`` with its act boss: logged, else from ``boss_source``, else ``boss_unknown``."""
+    boss = act_boss(run, record.act, _encounter_map())
+    if boss is None and boss_source is not None:
+        boss = boss_source(run, record.act)
+    return replace(record, boss=boss or BOSS_UNKNOWN)
+
+
 def _slots(run: dict, relics: tuple[str, ...]) -> int:
     return (2 if as_int(run.get("ascension_level", 0)) >= 11 else 3) + 2 * ("potion_belt" in relics)
 
@@ -159,11 +192,11 @@ def _starter(run: dict, names: NameAliases) -> RunStateRecord | Drop:
 
 
 def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | None,
-             after_fight: bool) -> tuple[RunStateRecord, tuple[str, ...], dict[str, int]] | Drop:
+             after_fight: bool, boss_source: BossSource | None = None) -> tuple[RunStateRecord, tuple[str, ...], dict[str, int]] | Drop:
     """(record, record tags, relic counters entering ``floor``), or why the state cannot be rebuilt."""
     if floor == 0:
         record = _starter(run, names)
-        return record if isinstance(record, Drop) else (record, (), {})
+        return record if isinstance(record, Drop) else (_with_boss(run, record, boss_source), (), {})
     if history is None:
         floors = {rs._floor(row) for row in run.get("damage_taken") or []} | {floor}
         history = rs.run_history(run, names, floors=floors)
@@ -178,20 +211,23 @@ def _rebuild(run: dict, floor: int, names: NameAliases, history: RunHistory | No
         hp=state.hp, max_hp=state.max_hp, gold=state.gold,
         deck=tuple(sorted((row["card"], row["upgrades"], row["misc"]) for row in state.deck)), relics=relics,
         potions=potions, keys=keys_at(run, floor), relic_counters=tuple(sorted(state.relic_counters.items())))
+    record = _with_boss(run, record, boss_source)
     tags = [tag for tag in state.tags if tag in RECORD_TAGS or tag.startswith(RECORD_TAG_PREFIXES)]
     tags += [f"relic_counter_unknown:{relic}" for relic in relics if relic in unrecorded_counter_relics()]
     return record, tuple(dict.fromkeys(tags)), dict(state.relic_counters)
 
 
 def record_at(run: dict, floor: int, names: NameAliases, history: RunHistory | None, *,
-              after_fight: bool) -> RunStateRecord | Drop:
+              after_fight: bool, boss_source: BossSource | None = None) -> RunStateRecord | Drop:
     """The run-state record at a decision on ``floor``, or why it cannot be rebuilt (module docstring).
 
     ``after_fight``: HP, gold and potions as at a reward screen on ``floor`` (``card_reward``); otherwise
     everything is as entering ``floor``. Floor 0 is the starter state. ``history`` is
     ``run_states.run_history(run, names, floors=...)`` with ``floor`` among its floors; None builds one.
+    ``boss`` is the logged act boss where the run reached it; otherwise ``boss_source(run, act)`` if given and
+    it names one; otherwise ``boss_unknown``.
     """
-    built = _rebuild(run, floor, names, history, after_fight)
+    built = _rebuild(run, floor, names, history, after_fight, boss_source)
     return built if isinstance(built, Drop) else built[0]
 
 
@@ -292,7 +328,7 @@ def _decision_floors(run: dict) -> set[int]:
 
 
 def decisions(run: dict, names: NameAliases, event_map: EventMap, *,
-              card_metadata: Path = CARD_METADATA) -> tuple[list[DecisionRow], list[DecisionRow], list[Drop]]:
+              card_metadata: Path = CARD_METADATA, boss_source: BossSource | None = None) -> tuple[list[DecisionRow], list[DecisionRow], list[Drop]]:
     """(strong rows, weak rows, drops) for one run, each in floor order (log order within a floor)."""
     character = rs._character(run)
     run_id = str(as_int(run["timestamp"]))
@@ -310,7 +346,7 @@ def decisions(run: dict, names: NameAliases, event_map: EventMap, *,
     def state(floor: int, after_fight: bool):
         key = (floor, after_fight and floor > 0)
         if key not in built:
-            built[key] = _rebuild(run, floor, names, history, key[1])
+            built[key] = _rebuild(run, floor, names, history, key[1], boss_source)
         return built[key]
 
     def gained_relics(floor: int) -> set[str]:
@@ -481,6 +517,6 @@ def decisions(run: dict, names: NameAliases, event_map: EventMap, *,
 
 
 __all__ = [
-    "CARD_METADATA", "DecisionDrop", "DecisionRow", "WEAK_TYPES", "campfire_options", "decisions", "keys_at",
+    "ACT4_BOSS", "BOSS_FLOORS", "CARD_METADATA", "DecisionDrop", "DecisionRow", "WEAK_TYPES", "act_boss", "campfire_options", "decisions", "keys_at",
     "out_of_pool", "record_at", "upgradable_cards",
 ]

@@ -22,6 +22,8 @@ OPTION_KINDS = (
     "shop_relic", "shop_potion", "purge", "leave", "key", "map_node", "deck_card",
 )
 STRONG_TYPES = ("card_reward", "boss_relic", "campfire", "smith_target", "event", "sapphire")
+# The log path's act boss when neither the log nor a boss source names it (never produced by live play).
+BOSS_UNKNOWN = "boss_unknown"
 MAP_COLUMNS = ("floor", "x", "y", "kind", "burning", "visited", "revealed")
 # Events whose handlers publish no event_stage/event_option; their options are named by choice kind.
 ACCEPTED_HANDLER_EVENTS = frozenset(
@@ -79,6 +81,8 @@ class RunStateRecord:
     keys: tuple[bool, bool, bool]
     # Sorted (relic id, value) pairs, known values only (the Gym counter convention; live: visible_counter).
     relic_counters: tuple[tuple[str, int], ...] = ()
+    # The act's boss as a Gym encounter id (live: context.map_boss), or BOSS_UNKNOWN (log path only).
+    boss: str = BOSS_UNKNOWN
 
     def to_json(self) -> dict:
         return {
@@ -87,6 +91,7 @@ class RunStateRecord:
             "deck": [list(card) for card in self.deck], "relics": list(self.relics),
             "potions": list(self.potions), "keys": list(self.keys),
             "relic_counters": [list(pair) for pair in self.relic_counters],
+            "boss": self.boss,
         }
 
     @classmethod
@@ -98,6 +103,7 @@ class RunStateRecord:
             relics=tuple(data["relics"]), potions=tuple(data["potions"]),
             keys=tuple(bool(key) for key in data["keys"]),
             relic_counters=tuple((str(relic), int(value)) for relic, value in data.get("relic_counters", ())),
+            boss=str(data.get("boss", BOSS_UNKNOWN)),
         )
 
 
@@ -165,6 +171,7 @@ class RunObservationReader:
             deck=tuple(sorted(deck)), relics=relics, potions=potions,
             keys=tuple(bool(self._scalar(observation, "context", name)) for name in ("ruby", "sapphire", "emerald")),
             relic_counters=tuple(sorted(self.relic_counters(observation).items())),
+            boss=self._known_name("encounter", self._scalar(observation, "context", "map_boss"), "context.map_boss"),
         )
 
     def relic_counters(self, observation) -> dict[str, int]:

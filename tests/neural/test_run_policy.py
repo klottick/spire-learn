@@ -80,8 +80,7 @@ class RunPolicyTests(unittest.TestCase):
         self.torch = _torch()
 
     def test_forward_shapes_and_mask(self):
-        from spire_learn.neural.run_policy import RunPolicy, to_tensors
-        from spire_learn.neural.run_policy_features import FeatureVocab, collate, encode_row
+        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, collate, encode_row, to_tensors
 
         rows = [make_row(0, count=2), make_row(1, count=5), make_row(2, count=3)]
         vocab = FeatureVocab.build(rows)
@@ -100,8 +99,7 @@ class RunPolicyTests(unittest.TestCase):
 
     def test_diagnostics_use_player_scores(self):
         from scripts.neural.run_policy_diagnostics_entry import diagnose
-        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
-        from spire_learn.neural.run_policy_features import FeatureVocab
+        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyPlayerModel
         from tests.unit.test_run_policy_diagnostics import campfire
 
         row = campfire()
@@ -118,8 +116,7 @@ class RunPolicyTests(unittest.TestCase):
         self.assertEqual(report["pre_boss_campfire_rest"]["hexaghost"]["<20%"]["predicted_rest_rate"], 0.0)
 
     def test_unknown_option_scores_finite(self):
-        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
-        from spire_learn.neural.run_policy_features import FeatureVocab
+        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyPlayerModel
 
         vocab = FeatureVocab.build([make_row(0)])
         player = RunPolicyPlayerModel(RunPolicy(vocab.sizes, embed=8, hidden=16), vocab)
@@ -131,8 +128,7 @@ class RunPolicyTests(unittest.TestCase):
         self.assertEqual(player.scores(state, [], "card_reward"), [])
 
     def test_overfit_tiny_dataset(self):
-        from spire_learn.neural.run_policy import RunPolicy, losses, to_tensors
-        from spire_learn.neural.run_policy_features import FeatureVocab, collate, encode_row
+        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, collate, encode_row, losses, to_tensors
 
         rows = [make_row(i) for i in range(32)]
         vocab = FeatureVocab.build(rows)
@@ -181,8 +177,7 @@ class RunPolicyTests(unittest.TestCase):
             load_run_policy(output)
 
     def test_non_finite_score_raises(self):
-        from spire_learn.neural.run_policy import RunPolicy, RunPolicyError, RunPolicyPlayerModel
-        from spire_learn.neural.run_policy_features import FeatureVocab
+        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyError, RunPolicyPlayerModel
 
         vocab = FeatureVocab.build([make_row(0)])
         model = RunPolicy(vocab.sizes, embed=8, hidden=16)

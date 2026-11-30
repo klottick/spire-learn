@@ -1,4 +1,4 @@
-"""Gate R2 logic on synthetic chunk directories using the real runs.jsonl/summary.json field names."""
+"""Gate R2 and R3 logic on synthetic chunk directories using the real runs.jsonl/summary.json field names."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def write_arm(root: Path, name: str, floors, chunks: int = 4, noncombat="noncomb
     return dirs
 
 
-class RunGatesTest(unittest.TestCase):
+class GateTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -58,6 +58,8 @@ class RunGatesTest(unittest.TestCase):
             code = rg.main(list(args))
         return code, err.getvalue()
 
+
+class RunGatesTest(GateTestCase):
     def test_rank_key_orders_floors_then_heart(self) -> None:
         self.assertGreater(rg.rank_key(row(0, 30)), rg.rank_key(row(0, 29, True)))
         self.assertGreater(rg.rank_key(row(0, 30, True)), rg.rank_key(row(0, 30)))
@@ -240,6 +242,124 @@ class RunGatesTest(unittest.TestCase):
         del rows[3]["floors_reached"]
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out)[0], 2)
+
+
+class PairGateTest(GateTestCase):
+    def pair_arm(self, name, floors=lambda i: 20, **over):
+        options = {"noncombat": FULL, "seed": 2026120101, **over}
+        return write_arm(self.root, name, floors, **options)
+
+    def run_pair(self, a, b, name="pair"):
+        out = self.root / f"{name}.json"
+        return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out))
+
+    def test_pair_accept_rule(self):
+        baseline = self.pair_arm("b")
+        for name, diff, count, code in (
+            ("better", 1, 256, 0), ("small_loss", -1, 3, 0), ("worse", -1, 256, 5),
+        ):
+            with self.subTest(name=name):
+                candidate = self.pair_arm(name, lambda i: 20 + diff * (i < count))
+                self.assertEqual(self.run_pair(candidate, baseline, name)[0], code)
+                result = json.loads((self.root / f"{name}.json").read_text())
+                self.assertEqual(result["gate"], "R3")
+                self.assertEqual(result["verdict"], "FAIL" if code else "PASS")
+                self.assertEqual(result["higher"], count if diff > 0 else 0)
+                self.assertEqual(result["lower"], count if diff < 0 else 0)
+                self.assertEqual(result["ties"], 256 - count)
+                self.assertEqual(result["p"] < 0.05, name != "small_loss")
+                self.assertEqual(result["mean_floor_diff"], diff * count / 256)
+                lo, hi = result["mean_floor_diff_ci95"]
+                self.assertLessEqual(lo, result["mean_floor_diff"])
+                self.assertGreaterEqual(hi, result["mean_floor_diff"])
+
+    def test_pair_refuses_mixed_provenance(self):
+        baseline = self.pair_arm("b")
+        for field, value, identity_key in (
+            ("gym_revision", "other", "gym_revision"),
+            ("panel", {"identity": "other", "name": "selection-256"}, "panel_identity"),
+            ("checkpoint", "other", "checkpoint"),
+            ("combat_player", "other", "combat_player"),
+            ("partition", "final", "partition"),
+        ):
+            with self.subTest(field=field):
+                code, err = self.run_pair(self.pair_arm(field, **{field: value}), baseline)
+                self.assertEqual(code, 2)
+                self.assertIn(identity_key, err)
+
+    def test_pair_allows_only_revision_to_differ(self):
+        baseline = self.pair_arm("b")
+        learner = {"revision": "b" * 40, "dirty": False}
+        candidate = self.pair_arm("a", learner=learner, noncombat={**FULL, "policy": "/other"})
+        self.assertEqual(self.run_pair(candidate, baseline)[0], 0)
+        out = self.root / "pair.json"
+        contents = out.read_text()
+        identities = json.loads(contents)["provenance"]["identities"]
+        self.assertEqual(identities["a"]["learner_revision"], "b" * 40)
+        self.assertEqual(identities["b"]["learner_revision"], "a" * 40)
+        self.assertEqual({**identities["a"], "learner_revision": "a" * 40}, identities["b"])
+        self.assertEqual(self.run_pair(candidate, baseline)[0], 2)
+        self.assertEqual(out.read_text(), contents)
+        path = Path(candidate[0]) / "summary.json"
+        chunk = json.loads(path.read_text())
+        chunk["provenance"]["learner"]["revision"] = "c" * 40
+        path.write_text(json.dumps(chunk))
+        code, err = self.run_pair(candidate, baseline, "mixed")
+        self.assertEqual(code, 2)
+        self.assertIn("first chunk", err)
+
+    def test_pair_requires_r3_seed(self):
+        for label, overrides, error in (
+            ("seed", {"seed": rg.R2_SEED}, "2026120101"),
+            ("panel", {"panel": {"identity": "pid", "name": "final-512"}}, "selection-256"),
+            ("partition", {"partition": "final"}, "selection"),
+        ):
+            with self.subTest(label=label):
+                code, err = self.run_pair(
+                    self.pair_arm(f"a-{label}", **overrides),
+                    self.pair_arm(f"b-{label}", **overrides),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn(error, err)
+
+    def test_pair_requires_clean_full_stage1_arms(self):
+        baseline = self.pair_arm("b")
+        cases = (
+            {"noncombat": "noncombat-heuristic-v1"},
+            {"noncombat": {**FULL, "arm": "card-only"}},
+            {"noncombat": {**FULL, "keys": "off"}},
+            {"learner": {"revision": "a" * 40, "dirty": True}},
+            {"learner": {"dirty": False}},
+        )
+        for i, overrides in enumerate(cases):
+            with self.subTest(overrides=overrides):
+                bad = self.pair_arm(f"bad{i}", **overrides)
+                self.assertEqual(self.run_pair(bad, baseline)[0], 2)
+                self.assertEqual(self.run_pair(baseline, bad)[0], 2)
+
+    def test_pair_requires_matching_indices_and_seeds(self):
+        baseline = self.pair_arm("b")
+        self.assertEqual(self.run_pair(self.pair_arm("missing", drop=7), baseline)[0], 2)
+        candidate = self.pair_arm("a")
+        path = Path(candidate[0]) / "runs.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0]["seed"] += 1
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        code, err = self.run_pair(candidate, baseline)
+        self.assertEqual(code, 2)
+        self.assertIn("seeds differ", err)
+        self.assertFalse((self.root / "pair.json").exists())
+
+    def test_pair_censor_stop(self):
+        baseline = self.pair_arm("b", capped=lambda i: i < 2)
+        for count, expected in ((4, 0), (5, 6)):
+            with self.subTest(count=count):
+                candidate = self.pair_arm(f"a{count}", lambda i: 21, capped=lambda i: i < count)
+                name = f"pair{count}"
+                self.assertEqual(self.run_pair(candidate, baseline, name)[0], expected)
+                result = json.loads((self.root / f"{name}.json").read_text())
+                self.assertEqual(result["verdict"], "STOP" if expected else "PASS")
+                self.assertEqual(result["a_minus_b_censored"], count - 2)
 
 
 if __name__ == "__main__":

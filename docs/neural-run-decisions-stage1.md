@@ -379,7 +379,9 @@ candidate v2 (seed 20261129), 5144 (20.09) for seed check v1 s20261201, 5510 (21
 
 ### Seed check
 
-The user chose a seed check first. The rule was stated before any run: retrain v1-style (`3d7d5e3`, `expert-v1`) and
+The user chose a seed check first. The rule was recorded in the local, gitignored plan ledger before any
+seed-check run and was committed only with these results. The rule was to retrain v1-style
+(`3d7d5e3`, `expert-v1`) and
 v2-style (`b28fad5`, `expert-v2`) with two more training seeds each (20261201, 20261202; configs identical except
 the seed), play each on `selection-256` at its own commit, then take the per-index mean floor of the three v2 seeds
 minus the three v1 seeds. If v2 is lower more often than higher with p < 0.05, keep v1 and R3 stands; otherwise adopt

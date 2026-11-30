@@ -1,0 +1,14 @@
+{
+  "schema": "spire-learn-path-rules-v1",
+  "value": {"monster": 1.0, "event": 0.6, "event_full_potions": 1.0, "treasure": 1.0, "shop": 0.5,
+            "fire_rest": 1.0, "fire_smith": 1.0, "elite_combo": 3.0, "elite_unready": -2.0},
+  "act1_hard_pool_penalty": 1.0,
+  "easy_pool": {"1": 3, "2": 2, "3": 2},
+  "easy_pool_source": "spire-lab crates/spire-core/src/run/world.rs:67,70,73 (domain(): regular_count < 3 selects ACT1_WEAK, < 2 selects ACT2_WEAK and ACT3_WEAK)",
+  "hallway_hp_cost": {"1": 0.12, "2": 0.15, "3": 0.18},
+  "rest_heal": 0.30,
+  "hp_floor": 0.10,
+  "rest_below": 0.50,
+  "max_paths": 20000,
+  "keys": {"ruby_sapphire_act": 3, "emerald_prefer_act": 3}
+}

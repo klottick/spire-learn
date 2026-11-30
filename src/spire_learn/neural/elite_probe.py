@@ -34,6 +34,10 @@ BURNING_TYPES = ("strength", "max_hp", "metallicize", "regeneration")
 TURN_CAP = 500
 FIGHT_CAP = 1024
 PROFILE_ID = "standard-combat-v1"
+# The partition probe fights are drawn from. Fixed on purpose: the probe is part of the player, so a player
+# evaluated on the final panel still plans with selection-partition practice fights (recorded in the stage-1
+# provenance), never with the panel's own partition.
+PROBE_PARTITION = "selection"
 # The keys a standard-combat-v1 catalog entry admits for a fresh start (hidden state is never an input).
 ENTRY_KEYS = frozenset({"id", "character", "ascension", "encounter", "burning", "hp", "max_hp", "gold", "deck",
                         "relics", "relic_counters", "potions", "bottled_cards"})
@@ -93,6 +97,29 @@ def _card_row(card) -> dict:
     return {"card": str(name), "upgrades": int(upgrades), "misc": int(misc)}
 
 
+def admitted_counters(record: RunStateRecord, counters: Mapping,
+                      resources: EntryResources) -> tuple[dict[str, int], tuple[str, ...]]:
+    """(the counters a catalog entry keeps, their ``counter_defaulted:<relic>`` tags) for the record's relics.
+
+    A counter is kept only for a held relic the descriptor admits counters for, and only when its value is
+    admitted; an admitted relic whose counter is present but not admitted is left to the Gym default and tagged.
+    A required counter that is missing or not admitted raises ``ValueError``.
+    """
+    kept, tags = {}, []
+    for relic in record.relics:
+        rule = resources.counters.get(relic)
+        if rule is None:
+            continue
+        if relic in counters and rule.admits(int(counters[relic])):
+            kept[relic] = int(counters[relic])
+        elif rule.rule == "required":
+            raise ValueError(f"relic {relic!r} requires a counter in its admitted range; the record has "
+                             f"{counters.get(relic)!r}")
+        elif relic in counters:
+            tags.append(f"counter_defaulted:{relic}")
+    return dict(sorted(kept.items())), tuple(tags)
+
+
 def catalog_entry(record: RunStateRecord, encounter: str, burning: str | None,
                   relic_counters: Mapping | None = None, bottled_cards: Mapping | None = None, *,
                   resources: EntryResources | None = None) -> tuple[dict, tuple[str, ...]]:
@@ -121,22 +148,12 @@ def catalog_entry(record: RunStateRecord, encounter: str, burning: str | None,
                 tags.append(f"bottle_card_unknown:{relic}")
             else:
                 bottles[relic] = row
-    kept = {}
-    for relic in relics:
-        rule = resources.counters.get(relic)
-        if rule is None:
-            continue
-        if relic in counters and rule.admits(int(counters[relic])):
-            kept[relic] = int(counters[relic])
-        elif rule.rule == "required":
-            raise ValueError(f"relic {relic!r} requires a counter in its admitted range; the record has "
-                             f"{counters.get(relic)!r}")
-        elif relic in counters:
-            tags.append(f"counter_defaulted:{relic}")
+    kept, counter_tags = admitted_counters(record, counters, resources)
+    tags.extend(counter_tags)
     entry = {
         "id": f"probe-{encounter}-{burning or 'none'}", "character": record.character,
         "ascension": record.ascension, "encounter": encounter, "hp": record.hp, "max_hp": record.max_hp,
-        "gold": record.gold, "deck": deck, "relics": list(record.relics), "relic_counters": dict(sorted(kept.items())),
+        "gold": record.gold, "deck": deck, "relics": list(record.relics), "relic_counters": kept,
         "potions": list(record.potions),
     }
     if burning is not None:
@@ -200,7 +217,7 @@ def native_fight_runner(plans: Sequence[tuple[dict, int]], player) -> list[Fight
 
     entries = list({entry["id"]: entry for entry, _ in plans}.values())
     catalog = {"catalog_schema_id": CATALOG_SCHEMA_ID, "profile_id": PROFILE_ID, "entries": entries}
-    env = StandardCombatEnv(catalog, partition="selection", observation="compact",
+    env = StandardCombatEnv(catalog, partition=PROBE_PARTITION, observation="compact",
                             capacity_preset=STANDARD_COMPACT_PRESET)
     try:
         descriptor = env.observation_spec()
@@ -246,7 +263,13 @@ class EliteProbe:
             raise ValueError(f"act {record.act} has no elite set to probe")
         if record.hp < 1:
             raise ValueError("the probe needs a living player")
-        key = (record.deck, record.relics, record.potions, tuple(sorted(counters.items())),
+        # Keyed on the counters the catalog entry actually uses (Minor 3): an unheld relic's counter, one with
+        # no counter rule or a value the entry would default changes nothing the probe fights see. A hit keeps the
+        # tags of the probe that filled it (a defaulted counter's ``counter_defaulted`` tag may be absent).
+        if self._resources is None:
+            self._resources = load_entry_resources()  # once per probe (per run), not per call
+        kept, _ = admitted_counters(record, counters, self._resources)
+        key = (record.deck, record.relics, record.potions, tuple(kept.items()),
                json.dumps(bottled, sort_keys=True, default=list), record.hp // HP_BUCKET, record.act, burning)
         result = self._cache.get(key)
         if result is None:
@@ -256,7 +279,7 @@ class EliteProbe:
 
     def _probe(self, record, burning, counters, bottled, decision_seed) -> ProbeResult:
         start = process_time()
-        resources = load_entry_resources() if self._resources is None else self._resources
+        resources = self._resources
         plans, tags = [], ()
         for encounter in self._act_elites[record.act]:
             variants = ([(kind, 1) for kind in self._burning_types] if burning

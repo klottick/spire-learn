@@ -20,7 +20,7 @@ VOCAB = {
     "row_group": ["none", "player", "map_nodes", "permanent_cards", "offers", "selection"],
     "choice": ["padding", "card", "emerald", "event_option", "joust_continue", "leave", "proceed", "recall",
                "rest", "sapphire", "shrine_upgrade", "singing_bowl", "skip", "smith", "relic", "purge", "joust_murderer", "falling_lose", "confirm_skip", "cancel_skip",
-               "event_potion", "event_card", "event_relic"],
+               "event_potion", "event_card", "event_relic", "gold", "card_reward", "potion", "open_chest"],
     "selection_operation": ["padding", "smith", "shop_purge"],
 }
 CAP = {"map_nodes": 4, "map_edges": 4, "permanent_cards": 6, "relics": 4, "potions": 4, "offers": 6,
@@ -190,6 +190,67 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(self.reader.options(b.obs, legal),
                          [(i, Option("card", "pommel_strike", 1)), (j, Option("skip", "skip"))])
 
+    def test_neow_card_choice_leave_is_the_skip_option(self):
+        """Ruling Y: Neow's card choice offers ``leave`` (no ``skip``); the log path always emits skip."""
+        b = base("card_reward")
+        b.scalar("context", floor=0)
+        cards = [b.offer(row, "card", card_kind=v("card", card))
+                 for row, card in enumerate(("anger", "bash", "strike"))]
+        leave = b.offer(3, "leave")
+        options = self.reader.options(b.obs, cards + [leave])
+        self.assertEqual(options[-1], (leave, Option("skip", "skip")))
+        self.assertEqual([o.kind for _, o in options], ["card", "card", "card", "skip"])
+        self.assertEqual(self.reader.decision_type(b.obs, cards + [leave]), "card_reward")
+
+    def test_card_reward_singing_bowl_option(self):
+        b = base("card_reward")
+        card, bowl, skip = (b.offer(0, "card", card_kind=v("card", "anger")), b.offer(1, "singing_bowl"),
+                            b.offer(2, "skip"))
+        self.assertEqual([o for _, o in self.reader.options(b.obs, [card, bowl, skip])], [
+            Option("card", "anger"), Option("singing_bowl", "singing_bowl"), Option("skip", "skip")])
+
+    def test_unknown_strong_option_cells_raise(self):
+        """Minor 9: an unpublished or padding ident or extra on a strong-boundary option is a fault."""
+        def card_reward(**values):
+            b = base("card_reward")
+            return b, [b.offer(0, "card", **values), b.offer(1, "skip")]
+
+        for values in ({}, {"card_kind": 0}):
+            b, legal = card_reward(**values)
+            with self.assertRaisesRegex(RunRecordError, "card"):
+                self.reader.options(b.obs, legal)
+        for room in ("boss_relic_choice", "treasure"):
+            b = base(room)
+            legal = [b.offer(0, "relic"), b.offer(1, "skip" if room == "boss_relic_choice" else "sapphire")]
+            with self.assertRaisesRegex(RunRecordError, "relic"):
+                self.reader.options(b.obs, legal)
+        e = base("event", "big_fish")
+        e.offer(0, "event_option", event_stage=0, event_option=1)
+        e.offer(1, "event_option", event_stage=0)
+        with self.assertRaisesRegex(RunRecordError, "event_option"):
+            self.reader.options(e.obs, [0, 1])
+        n = base("event")  # an event room whose event kind is unpublished
+        n.offer(0, "event_option", event_stage=0, event_option=0)
+        with self.assertRaisesRegex(RunRecordError, "event"):
+            self.reader.options(n.obs, [0])
+        s = base("campfire")
+        s.scalar("selection_counts", operation=v("selection_operation", "smith"))
+        s.row("selection", 0, source_group=v("row_group", "permanent_cards"), source_row=1, eligible=1, selected=0)
+        pick = s.action("select", "selection", 0)
+        s.obs["permanent_cards_known"][1][0] = 0
+        with self.assertRaises(RunRecordError):
+            self.reader.options(s.obs, [pick])
+
+    def test_unknown_held_relic_raises(self):
+        b = base()
+        b.obs["relics_known"][1][0] = 0
+        with self.assertRaisesRegex(RunRecordError, "relic"):
+            self.reader.record(b.obs)
+        b = base()
+        b.obs["relics"][1][0] = 0  # padding
+        with self.assertRaisesRegex(RunRecordError, "relic"):
+            self.reader.record(b.obs)
+
     def test_options_campfire_and_keys(self):
         b = base("campfire")
         rest, smith, recall = b.offer(0, "rest"), b.offer(1, "smith"), b.offer(2, "recall")
@@ -342,11 +403,12 @@ class RunRecordTests(unittest.TestCase):
 
     def test_every_returned_option_kind_is_declared(self):
         seen = []
+        named = {"card": {"card_kind": v("card", "anger")}, "relic": {"relic_kind": v("relic", "vajra")}}
         for room, choices in (("card_reward", ("card", "skip", "singing_bowl", "leave")),
                               ("campfire", ("rest", "smith", "recall")), ("treasure", ("relic", "sapphire")),
                               ("boss_relic_choice", ("relic", "skip")), ("rewards", ("emerald",))):
             b = base(room)
-            legal = [b.offer(row, choice) for row, choice in enumerate(choices)]
+            legal = [b.offer(row, choice, **named.get(choice, {})) for row, choice in enumerate(choices)]
             seen += self.reader.options(b.obs, legal)
         m = base("map")
         m.row("map_nodes", 0, kind=v("map_kind", "shop"), x=0, y=0, burning=0, visited=0, revealed=1)

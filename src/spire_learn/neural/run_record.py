@@ -4,6 +4,11 @@
 ``tensors``/``fields``, ``vocabularies``, ``*_known`` masks), so tests can use nested lists. It reads public
 fields and legal actions only. Map nodes expose the columns ``MAP_COLUMNS`` and ``resolved_room`` only for
 visited nodes; the record never contains map content.
+
+A strong-boundary option never carries an unknown name: an unpublished or ``padding`` card, relic or event ident,
+or an unpublished event stage/option cell, raises ``RunRecordError`` (as does an unnamed held relic or deck card)
+instead of reaching the scorer as an unknown id. At ``card_reward`` the Gym's ``leave`` (Neow's card choice offers
+it in place of ``skip``) is ``Option("skip", "skip")``, the pass the log path emits (Ruling Y).
 """
 
 from __future__ import annotations
@@ -117,6 +122,12 @@ class RunObservationReader:
     def _name(self, vocabulary: str, value: int | None) -> str | None:
         return None if value is None else self.vocab[vocabulary][value]
 
+    def _known_name(self, vocabulary: str, value: int | None, what: str) -> str:
+        name = self._name(vocabulary, value)
+        if name is None or name == "padding":
+            raise RunRecordError(f"{what} has no published {vocabulary} name")
+        return name
+
     def _required(self, observation, key: str, field_name: str) -> int:
         value = self._scalar(observation, key, field_name)
         if value is None:
@@ -136,8 +147,9 @@ class RunObservationReader:
                 deck.append((card, self._cell(observation, "permanent_cards", row, "upgrades") or 0,
                              self._cell(observation, "permanent_cards", row, "misc") or 0))
         occupied = observation["relics_occupied"]
-        relics = tuple(self._name("relic", self._cell(observation, "relics", row, "relic_kind"))
-                       for row in range(len(occupied)) if occupied[row])
+        relics = tuple(
+            self._known_name("relic", self._cell(observation, "relics", row, "relic_kind"), f"relic row {row}")
+            for row in range(len(occupied)) if occupied[row])
         known, occupied = observation["potions_known"], observation["potions_occupied"]
         potions = tuple(
             self._name("potion", self._cell(observation, "potions", row, "potion_kind")) if occupied[row] else None
@@ -162,7 +174,9 @@ class RunObservationReader:
             if occupied[row]:
                 value = self._cell(observation, "relics", row, "visible_counter")
                 if value is not None:
-                    counters[self._name("relic", self._cell(observation, "relics", row, "relic_kind"))] = value
+                    relic = self._known_name("relic", self._cell(observation, "relics", row, "relic_kind"),
+                                             f"relic row {row}")
+                    counters[relic] = value
         return counters
 
     # --- map (public columns only) ----------------------------------------------------------
@@ -212,6 +226,13 @@ class RunObservationReader:
                 choice = self._name("choice", self._cell(observation, "offers", row, "choice_kind"))
             actions.append({"index": int(index), "verb": verb, "group": group, "row": row, "choice": choice})
         return actions
+
+    def reward_choices(self, observation, legal: Sequence[int]) -> list[tuple[int, str]]:
+        """``(action index, choice kind)`` for each legal offer choice of a ``rewards`` room, else []."""
+        if self._room(observation) != "rewards":
+            return []
+        return [(item["index"], item["choice"]) for item in self._actions(observation, sorted(int(i) for i in legal))
+                if item["choice"] is not None]
 
     def map_moves(self, observation, legal: Sequence[int]) -> list[tuple[int, int]]:
         """``(action index, target map row)`` for each legal map move, in action order."""
@@ -302,7 +323,8 @@ class RunObservationReader:
             if not self._smith_candidate(observation, item):
                 return None
             card_row = self._cell(observation, "selection", row, "source_row")
-            card = self._name("card", self._cell(observation, "permanent_cards", card_row, "card_kind"))
+            card = self._known_name("card", self._cell(observation, "permanent_cards", card_row, "card_kind"),
+                                    f"smith target (permanent card row {card_row})")
             return Option("deck_card", card, self._cell(observation, "permanent_cards", card_row, "upgrades") or 0)
         if choice is None:
             return None
@@ -317,18 +339,26 @@ class RunObservationReader:
         if decision == "event" and event in ITEM_ROW_EVENTS and choice in ITEM_ROW_CHOICES:
             return Option("event_option", f"{event}:{choice}", extra=(-1,))
         if choice == "card":
-            card = self._name("card", self._cell(observation, "offers", row, "card_kind"))
+            card = self._known_name("card", self._cell(observation, "offers", row, "card_kind"),
+                                    f"{decision} card offer row {row}")
             return Option("card", card, self._cell(observation, "offers", row, "upgrades") or 0)
         if choice == "relic":
-            return Option("relic", self._name("relic", self._cell(observation, "offers", row, "relic_kind")))
+            return Option("relic", self._known_name("relic", self._cell(observation, "offers", row, "relic_kind"),
+                                                    f"{decision} relic offer row {row}"))
+        if choice == "leave" and decision == "card_reward":
+            return Option("skip", "skip")  # Ruling Y: the same pass as skip, which the log path emits
         if choice in ("skip", "singing_bowl", "leave"):
             return Option(choice, choice)
         if choice in REST_ACTIONS:
             return Option("rest_action", choice)
         if decision == "event" and choice == "event_option":
-            return Option("event_option", event, extra=(
-                self._cell(observation, "offers", row, "event_stage"),
-                self._cell(observation, "offers", row, "event_option")))
+            if event is None or event == "padding":
+                raise RunRecordError(f"event option row {row} is offered in a room with no published event")
+            extra = (self._cell(observation, "offers", row, "event_stage"),
+                     self._cell(observation, "offers", row, "event_option"))
+            if None in extra:
+                raise RunRecordError(f"{event} event_option row {row} has an unpublished event_stage or event_option")
+            return Option("event_option", event, extra=extra)
         return None
 
 

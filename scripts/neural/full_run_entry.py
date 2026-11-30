@@ -11,8 +11,8 @@ indices on ordinals past the panel (never a panel run) for harness checks.
 ``--panel`` picks the run set: ``r1-64`` (default, legacy and unchanged), ``selection-256``, ``final-512`` or
 ``smoke`` (see ``PANELS``; ordinals ``base + CHAR_BLOCK(character) + i``). ``--character`` other than ironclad runs
 only on ``--panel smoke``. ``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
-player (stage1 needs a fast combat player; it adds a ``stage1`` block to each run row and ``policy_decisions.jsonl``
-to the chunk). New panels set ``victory`` to
+player (stage1 needs a fast combat player and a panel other than ``r1-64``; it adds a ``stage1`` block to each run
+row and ``policy_decisions.jsonl`` to the chunk). New panels set ``victory`` to
 ``heart_victory``; every run row also has ``heart_victory``, ``act3_cleared`` and ``keys``.
 
 Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: combat boundaries
@@ -106,6 +106,9 @@ VICTORY_TERMINALS = ("act3_no_keys", "heart_victory")
 CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 LEGACY_PANEL = "r1-64"
+# r1-64 records keys "skipped" and counts act3_no_keys as a victory; a stage-1 player takes keys (Minor 6).
+STAGE1_LEGACY_REFUSAL = ("--noncombat-player stage1 is not on the legacy r1-64 panel (its settings record keys "
+                         "skipped and count act3_no_keys as a victory); use --panel selection-256, final-512 or smoke")
 # name -> (partition, ordinal base, size). ``r1-64`` is the legacy gate-R1 panel and is unchanged; the others add
 # CHAR_BLOCK(character) = index(character) * 2**22 to their base. The legacy ``--smoke`` ordinals
 # (2**34 + 64 + i) overlap Ironclad ``selection-256`` indices 64-127; that is harmless because legacy smoke runs are
@@ -732,7 +735,8 @@ def _aggregate(runs: list[dict]) -> dict:
     if stage1:
         aggregates["stage1"] = {
             **{name: sum(row[name] for row in stage1) for name in
-               ("key_decisions", "key_disagreements", "keys_off_forced", "probe_calls", "probe_cpu_seconds")},
+               ("key_decisions", "key_disagreements", "keys_off_forced", "keys_off_only_option",
+                "card_reward_first", "probe_calls", "probe_cpu_seconds")},
             **{name: dict(sum((Counter(row[name]) for row in stage1), Counter()))
                for name in ("delegated", "key_overrides")}}
     return aggregates
@@ -740,13 +744,16 @@ def _aggregate(runs: list[dict]) -> dict:
 
 def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
     """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe."""
+    from spire_learn.neural.elite_probe import PROBE_PARTITION
+
     full_arm = spec.arm == "full"
     return {
         "policy_summary_sha256": label._file_sha256(Path(spec.policy) / "summary.json"),
         "path_rules_sha256": label._file_sha256(_ROOT / PATH_RULES_PATH) if full_arm else None,
         "path_rules_smoke": panel == "smoke" if full_arm else None,
         "act_elites_sha256": label._file_sha256(_ROOT / ACT_ELITES_PATH) if full_arm else None,
-        "probe": {"fights_per_elite": PROBE_FIGHTS, "research_seed": PROBE_RESEARCH_SEED} if full_arm else None,
+        "probe": ({"fights_per_elite": PROBE_FIGHTS, "research_seed": PROBE_RESEARCH_SEED,
+                   "partition": PROBE_PARTITION} if full_arm else None),
         "probe_player": "the run's own combat player",
         "bottled_cards": "not published live; probe entries leave bottles unlinked (Ruling S2)",
     }
@@ -761,6 +768,8 @@ def run_chunk(args, output: Path) -> dict:
     relaxed = args.smoke or panel == "smoke"  # smoke runs admit another priority list and any character
     if noncombat.kind == "stage1" and kind == "teacher":
         raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
+    if noncombat.kind == "stage1" and panel == LEGACY_PANEL:
+        raise ValueError(STAGE1_LEGACY_REFUSAL)
     if character != CHARACTER and panel != "smoke":
         raise ValueError("characters other than ironclad run only on --panel smoke")
     teacher = teacher_sha = calibrated = None
@@ -897,6 +906,8 @@ def main(argv=None):
         parser.error("characters other than ironclad run only on --panel smoke")
     if args.noncombat_player.kind == "stage1" and kind == "teacher":
         parser.error("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
+    if args.noncombat_player.kind == "stage1" and args.panel == LEGACY_PANEL:
+        parser.error(STAGE1_LEGACY_REFUSAL)
     relaxed = args.smoke or args.panel == "smoke"
     size = panel_size(args.panel)
     first, count = args.runs

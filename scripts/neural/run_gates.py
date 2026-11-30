@@ -4,6 +4,8 @@ Paired by run index over the 256-run selection panel. Runs are ranked by
 (floors reached, Heart victory); the exact two-sided McNemar test is applied to
 the counts of runs the stage-1 arm ranks higher and lower (ties dropped). A
 capped (censored) run keeps its floors and is flagged and counted per arm.
+Every chunk of every arm must record the same learner revision and Gym revision, with
+a clean learner tree and a clean Gym build (a dirty or unrecorded state is refused).
 
 Stdlib only. Usage:
   PYTHONPATH=. python3 scripts/neural/run_gates.py r2 --stage1 DIR [DIR...] \
@@ -99,14 +101,31 @@ def censored_count(rows: list[dict]) -> dict:
 
 
 def _identity(summary: dict) -> dict:
+    """What every chunk of every arm must share, including the learner commit and both trees' dirty state."""
     p = summary["provenance"]
     panel = p.get("panel") or {}
+    learner = p.get("learner") or {}
+    gym_build = p.get("gym_build") or {}
     return {"panel_identity": panel.get("identity"), "panel_name": panel.get("name"),
             "character": p.get("character"), "combat_player": p.get("combat_player"),
             "checkpoint": p.get("checkpoint"),
             "checkpoint_model_config": p.get("checkpoint_model_config"),
             "research_seed": p.get("seed"), "gym_revision": p.get("gym_revision"),
-            "partition": p.get("partition")}
+            "partition": p.get("partition"),
+            "learner_revision": learner.get("revision"), "learner_dirty": learner.get("dirty"),
+            "gym_build_dirty": gym_build.get("dirty")}
+
+
+def _check_clean(identity: dict, name: str, chunk: str) -> None:
+    """A gated result is played on a recorded, clean learner commit and a clean Gym build (unknown is refused)."""
+    if not identity["learner_revision"]:
+        raise GateInputError(f"arm {name}: {chunk} records no learner revision")
+    if identity["learner_dirty"] is not False:
+        raise GateInputError(f"arm {name}: {chunk} was played on a dirty or unrecorded learner tree "
+                             f"(dirty={identity['learner_dirty']!r})")
+    if identity["gym_build_dirty"] is not False:
+        raise GateInputError(f"arm {name}: {chunk} was played on a dirty or unrecorded Gym build "
+                             f"(dirty={identity['gym_build_dirty']!r})")
 
 
 def load_arm(dirs: list[str], name: str) -> dict:
@@ -129,8 +148,9 @@ def load_arm(dirs: list[str], name: str) -> dict:
             chunk_stage1 = summary["provenance"].get("stage1")
             lines = (root / "runs.jsonl").read_text().splitlines()
             rows.extend(json.loads(line) for line in lines if line.strip())
-        except (OSError, KeyError, TypeError, ValueError) as exc:
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GateInputError(f"arm {name}: {d} is malformed ({exc!r})") from exc
+        _check_clean(chunk_identity, name, d)
         if identity is None:
             identity, noncombat, stage1 = chunk_identity, chunk_noncombat, chunk_stage1
         elif chunk_identity != identity or chunk_noncombat != noncombat or chunk_stage1 != stage1:

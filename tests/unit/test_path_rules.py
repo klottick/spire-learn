@@ -68,11 +68,11 @@ def rules():
     return PathRules.load(CONFIG)
 
 
-def choose(kinds, edges, *, rec=None, moves=None, probe=None, extra=None):
+def choose(kinds, edges, *, rec=None, moves=None, probe=None, extra=None, keys=True):
     nodes, edges = build(kinds, edges, extra)
     moves = [(0, 0), (1, 10)] if moves is None else moves
     probe = probe or Probe()
-    return rules().choose_map(rec or record(), nodes, edges, moves, probe), probe
+    return rules().choose_map(rec or record(), nodes, edges, moves, probe, keys=keys), probe
 
 
 class EnumerateTests(unittest.TestCase):
@@ -122,9 +122,20 @@ class ScoreTests(unittest.TestCase):
 
     def test_no_usable_fire_earns_no_combo(self):
         kinds, edges = two_chains(["elite", "rest"], ["monster", "shop"])
-        both = record(relics=("coffee_dripper", "fusion_hammer"))
+        both = record(relics=("coffee_dripper", "fusion_hammer"), keys=(True, False, False))
         choice, _ = choose(kinds, edges, rec=both, probe=Probe(ready=True))
         self.assertEqual(choice.action, 1)
+        # Keys off: Recall is never taken, so a fire worth nothing is no use either.
+        both = record(relics=("coffee_dripper", "fusion_hammer"))
+        choice, _ = choose(kinds, edges, rec=both, probe=Probe(ready=True), keys=False)
+        self.assertEqual(choice.action, 1)
+
+    def test_any_fire_counts_for_the_missing_ruby_key(self):
+        """Ruling P1: with keys on and the Ruby key missing, any fire is usable (Recall), even worth 0."""
+        kinds, edges = two_chains(["elite", "rest"], ["monster", "shop"])
+        both = record(relics=("coffee_dripper", "fusion_hammer"))
+        choice, _ = choose(kinds, edges, rec=both, probe=Probe(ready=True))
+        self.assertEqual(choice.action, 0)  # elite combo 3 + fire 0 > monster 1 + shop 0.5
 
     def test_event_equals_monster_with_full_potions(self):
         kinds, edges = two_chains(["event"], ["monster"])
@@ -170,12 +181,12 @@ class ScoreTests(unittest.TestCase):
         kinds[100] = "question"
         kinds[101] = "question"
         nodes, edges = build(kinds, edges)
-        base = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe())
+        base = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe(), keys=True)
         self.assertEqual(base.action, 1)  # hard-pool penalty before any fire
         for n in nodes:
             if n["row"] in (100, 101):
                 n["resolved_room"] = "rest"  # unvisited: reading it would mark the first fire as passed
-        again = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe())
+        again = rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe(), keys=True)
         self.assertEqual(again, base)
 
     def test_hp_floor_drops_path(self):
@@ -266,6 +277,40 @@ class KeyTests(unittest.TestCase):
         rec = record(act=3, keys=(True, True, False))
         choice, _ = choose(kinds, edges, rec=rec, extra=extra, probe=Probe(ready=True, loss=1.0))
         self.assertEqual(choice.action, 0)  # 6 + 0.5 + 2 vs 3+2+1
+
+    def test_keys_off_burning_elite_scores_plain(self):
+        """Keys off: a ready burning elite earns no Emerald combo; only a following usable fire counts."""
+        kinds, edges = two_chains(["elite", "shop"], ["monster", "shop"])
+        extra = {0: dict(burning=1)}
+        on, _ = choose(kinds, edges, extra=extra, probe=Probe(ready=False, burning_ready=True))
+        self.assertEqual(on.action, 0)
+        off, probe = choose(kinds, edges, extra=extra, probe=Probe(ready=False, burning_ready=True), keys=False)
+        self.assertEqual(off.action, 1)  # elite 0 + shop .5 < monster 1 + shop .5
+        self.assertEqual(probe.calls, [True])
+        # A ready burning elite followed by a fire still earns the plain elite/fire combo with keys off.
+        kinds, edges = two_chains(["elite", "rest"], ["monster", "rest"])
+        off, _ = choose(kinds, edges, extra=extra, probe=Probe(ready=False, burning_ready=True), keys=False)
+        self.assertEqual(off.action, 0)
+        # Act 3, keys off: no doubling either.
+        kinds, edges = two_chains(["elite", "shop", "rest"], ["monster", "monster", "monster", "rest", "treasure"])
+        rec = record(act=3, keys=(True, True, False))
+        off, _ = choose(kinds, edges, rec=rec, extra=extra, probe=Probe(ready=True, loss=1.0), keys=False)
+        self.assertEqual(off.action, 1)  # 3 + 0.5 + 2 = 5.5 < 3 + 2 + 1 = 6
+
+    def test_keys_off_has_no_act3_key_constraint(self):
+        kinds, edges = two_chains(["monster", "monster", "monster"], ["rest", "treasure"])
+        off, _ = choose(kinds, edges, rec=record(act=3), keys=False)
+        self.assertEqual(off, Choice(0, "map:path-rules-v1"))  # 3 = 2 + 1: a tie goes to the lowest action
+        on, _ = choose(kinds, edges, rec=record(act=3))
+        self.assertEqual(on, Choice(1, "map:path-rules-v1"))
+        kinds, edges = two_chains(["monster", "monster"], ["shop"])
+        off, _ = choose(kinds, edges, rec=record(act=3), keys=False)
+        self.assertEqual(off, Choice(0, "map:path-rules-v1"))  # never "key-constraint-dropped"
+
+    def test_keys_flag_is_required(self):
+        nodes, edges = build(*two_chains(["monster"], ["shop"]))
+        with self.assertRaises(TypeError):
+            rules().choose_map(record(), nodes, edges, [(0, 0), (1, 10)], Probe())
 
     def test_key_override_recall_and_sapphire_only_in_act3(self):
         r = rules()

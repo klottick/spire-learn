@@ -25,7 +25,9 @@ def summary(noncombat="noncombat-heuristic-v1", **over) -> dict:
     prov = {"panel": {"identity": "pid", "name": "selection-256"}, "character": "ironclad",
             "combat_player": "student", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
             "seed": rg.R2_SEED, "gym_revision": "rev", "partition": "selection",
-            "noncombat_player": noncombat}
+            "noncombat_player": noncombat,
+            "learner": {"revision": "a" * 40, "dirty": False, "dirty_paths": [], "source": "runner"},
+            "gym_build": {"revision": "rev", "dirty": False, "profile": "release"}}
     prov.update(over)
     return {"schema": "s", "aggregates": {}, "provenance": prov}
 
@@ -184,6 +186,34 @@ class RunGatesTest(unittest.TestCase):
         c2 = write_arm(self.root, "d", lambda i: 25, noncombat=CARD, stage1={**blk, "policy_summary_sha256": "b"})
         self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--arm", "x=" + ",".join(c2),
                                       "--out", out)[0], 2)
+
+    def test_learner_and_gym_build_provenance_compared_and_clean(self) -> None:
+        """Minor 5: every arm on one learner commit and Gym build, and neither tree dirty."""
+        out = str(self.root / "o.json")
+        h = write_arm(self.root, "h", lambda i: 20)
+        s = write_arm(self.root, "s", lambda i: 25, noncombat=FULL)
+        self.assertEqual(self.run_cli("r2", "--stage1", *s, "--heuristic", *h, "--out", out)[0], 0)
+        doc = json.loads(Path(out).read_text())
+        self.assertEqual((doc["provenance"]["learner_revision"], doc["provenance"]["learner_dirty"],
+                          doc["provenance"]["gym_build_dirty"]), ("a" * 40, False, False))
+        clean = {"revision": "a" * 40, "dirty": False, "dirty_paths": [], "source": "runner"}
+        cases = {
+            "other learner commit": {"learner": {**clean, "revision": "b" * 40}},
+            "dirty learner": {"learner": {**clean, "dirty": True, "dirty_paths": [" M x.py"]}},
+            "unknown learner dirty state": {"learner": {**clean, "dirty": None}},
+            "no learner revision": {"learner": {**clean, "revision": None}},
+            "dirty gym build": {"gym_build": {"revision": "rev", "dirty": True, "profile": "release"}},
+            "no learner record": {"learner": None},
+        }
+        for n, (label, over) in enumerate(cases.items()):
+            bad = write_arm(self.root, f"b{n}", lambda i: 25, noncombat=FULL, **over)
+            code, err = self.run_cli("r2", "--stage1", *bad, "--heuristic", *h, "--out", out)
+            self.assertEqual(code, 2, label)
+        # The heuristic arm is held to the same rule.
+        dirty_h = write_arm(self.root, "dh", lambda i: 20, gym_build={"revision": "rev", "dirty": True})
+        code, err = self.run_cli("r2", "--stage1", *s, "--heuristic", *dirty_h, "--out", out)
+        self.assertEqual(code, 2)
+        self.assertIn("dirty", err)
 
     def test_partition_and_panel_pinned(self) -> None:
         out = str(self.root / "o.json")

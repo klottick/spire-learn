@@ -36,6 +36,17 @@ def _git_state() -> dict:
         return {"revision": None, "dirty": None, "note": "git unavailable in this process"}
 
 
+def _learner_state() -> dict:
+    """The repo convention (``distill_label_entry._learner_state``: the runner's manifest, else git), else
+    this script's own git probe, which records an explicit null when git is unavailable."""
+    try:
+        from scripts.neural import distill_label_entry as label
+
+        return label._learner_state()
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return _git_state()
+
+
 def _check_output(output: Path) -> None:
     if not output.is_absolute():
         raise ValueError("--output must be an absolute path")
@@ -60,7 +71,7 @@ def main(argv=None) -> int:
         import torch
 
         summary = train_run_policy(args.config, args.dataset, args.output, provenance={
-            "learner": _git_state(), "torch_version": torch.__version__, "config": str(args.config),
+            "learner": _learner_state(), "torch_version": torch.__version__, "config": str(args.config),
             "dataset": str(args.dataset),
             "note": "CPU supervised training is seeded; simulator results are not original-game transfer."})
     except Exception as error:

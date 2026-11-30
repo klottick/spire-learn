@@ -1,6 +1,6 @@
-"""Pre-registered paired gates R2 and R3 on the selection panel.
+"""Pre-registered paired gates on the selection and final panels.
 
-Paired by run index over the 256-run selection panel. Runs are ranked by
+Paired by run index over the fixed panel. Runs are ranked by
 (floors reached, Heart victory); the exact two-sided McNemar test is applied to
 the counts of runs the stage-1 arm ranks higher and lower (ties dropped). A
 capped (censored) run keeps its floors and is flagged and counted per arm.
@@ -21,6 +21,9 @@ R2 passes for p < 0.05 and higher > lower. Its ``--arm`` entries are report-only
 R3 compares candidate --a with baseline --b, both full stage-1 players with keys
 on. It refuses a significant loss (p < 0.05 and lower > higher), applies the
 same censor stop, and requires a new output path.
+R4 compares stage 2 with the stage-1 baseline on selection-256. S2-ROUND
+compares two stage-2 policies on that same panel. S2-FINAL reports the
+stage-2 vs stage-1 comparison on final-512 and applies the censor stop.
 """
 
 from __future__ import annotations
@@ -37,7 +40,10 @@ R2_SEED = 2026112901
 R2_ALPHA = 0.05
 R3_SEED = 2026120101
 R3_ALPHA = 0.05
+S2_FINAL_SEED = 2026120301
 PANEL_RUNS = 256
+FINAL_PANEL_RUNS = 512
+PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL")
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261129
 CENSOR_STOP_MARGIN = 3
@@ -143,12 +149,12 @@ def _check_clean(identity: dict, name: str, chunk: str) -> None:
                              f"(dirty={identity['gym_build_dirty']!r})")
 
 
-def load_arm(dirs: list[str], name: str, *, pair: bool = False) -> dict:
+def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int = PANEL_RUNS) -> dict:
     """Rows and provenance for one arm's chunk directories."""
     if not dirs:
         raise GateInputError(f"arm {name} has no chunk directories")
     rows: list[dict] = []
-    identity = noncombat = stage1 = None
+    identity = noncombat = stage1 = stage2 = None
     for d in dirs:
         root = Path(d)
         try:
@@ -161,21 +167,25 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False) -> dict:
             chunk_identity = _identity(summary, pair=pair)
             chunk_noncombat = summary["provenance"]["noncombat_player"]
             chunk_stage1 = summary["provenance"].get("stage1")
+            chunk_stage2 = summary["provenance"].get("stage2")
             lines = (root / "runs.jsonl").read_text().splitlines()
             rows.extend(json.loads(line) for line in lines if line.strip())
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GateInputError(f"arm {name}: {d} is malformed ({exc!r})") from exc
         _check_clean(chunk_identity, name, d)
         if identity is None:
-            identity, noncombat, stage1 = chunk_identity, chunk_noncombat, chunk_stage1
-        elif chunk_identity != identity or chunk_noncombat != noncombat or chunk_stage1 != stage1:
+            identity, noncombat = chunk_identity, chunk_noncombat
+            stage1, stage2 = chunk_stage1, chunk_stage2
+        elif (chunk_identity, chunk_noncombat, chunk_stage1, chunk_stage2) != (
+            identity, noncombat, stage1, stage2
+        ):
             raise GateInputError(f"arm {name}: chunk {d} differs in provenance from the arm's first chunk")
     try:
         indices = sorted(row["index"] for row in rows)
     except KeyError as exc:
         raise GateInputError(f"arm {name}: a run row has no index") from exc
-    if indices != list(range(PANEL_RUNS)):
-        raise GateInputError(f"arm {name} must cover indices 0-{PANEL_RUNS - 1} exactly once "
+    if indices != list(range(panel_runs)):
+        raise GateInputError(f"arm {name} must cover indices 0-{panel_runs - 1} exactly once "
                              f"(got {len(indices)} rows, {len(set(indices))} distinct)")
     for row in rows:
         for field in ("seed", "floors_reached", "heart_victory", "censored", "censor_reason"):
@@ -186,11 +196,13 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False) -> dict:
         for field in ("heart_victory", "censored"):
             if type(row[field]) is not bool:
                 raise GateInputError(f"arm {name}: run {row['index']} {field} is not a boolean")
-    return {"rows": rows, "identity": identity, "noncombat_player": noncombat, "stage1": stage1}
+    return {"rows": rows, "identity": identity, "noncombat_player": noncombat,
+            "stage1": stage1, "stage2": stage2}
 
 
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
-                 allow_learner_revision_difference: bool = False) -> dict:
+                 allow_learner_revision_difference: bool = False,
+                 partition: str = "selection", panel_name: str = "selection-256") -> dict:
     names = list(arms)
     first = arms[names[0]]["identity"]
     if allow_learner_revision_difference:
@@ -202,8 +214,8 @@ def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
             raise GateInputError(f"arm {name} differs from {names[0]} in {diff}")
     if first["panel_identity"] is None or first["research_seed"] is None:
         raise GateInputError("summaries lack panel identity or research seed")
-    if first["partition"] != "selection" or first["panel_name"] != "selection-256":
-        raise GateInputError(f"arms must be the selection-256 panel on the selection partition "
+    if first["partition"] != partition or first["panel_name"] != panel_name:
+        raise GateInputError(f"arms must be the {panel_name} panel on the {partition} partition "
                              f"(got {first['panel_name']!r}, {first['partition']!r})")
     if first["research_seed"] != seed:
         raise GateInputError(f"research seed {first['research_seed']} is not the pre-registered {seed}")
@@ -269,24 +281,60 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
     }
 
 
-def evaluate_pair(candidate: dict, baseline: dict) -> dict:
-    """Evaluate the candidate against the baseline for gate R3."""
+def _check_stage2(name: str, arm: dict, seed: int) -> None:
+    spec, block = arm["noncombat_player"], arm.get("stage2")
+    if not isinstance(spec, dict) or spec.get("kind") != "stage2":
+        raise GateInputError(f"--{name} must record a stage2 player")
+    required = {"policy_summary_sha256", "architecture", "round", "sample",
+                "research_seed", "mechanical_set_sha256"}
+    if not isinstance(block, dict) or not required <= block.keys() or arm["stage1"] is not None:
+        raise GateInputError(f"arm {name} must record complete stage2 provenance")
+    if spec.get("sample") is not False or block["sample"] is not False:
+        raise GateInputError(f"arm {name} must record stage2 argmax play")
+    if block["research_seed"] != seed:
+        raise GateInputError(f"arm {name} stage2.research_seed must be {seed}")
+
+
+def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3") -> dict:
+    """Evaluate a paired result under the selected gate."""
+    if gate not in PAIR_GATES:
+        raise GateInputError(f"unknown pair gate {gate!r}")
     arms = {"a": candidate, "b": baseline}
-    for name, arm in arms.items():
-        spec = arm["noncombat_player"]
-        if not (_is_stage1(spec) and spec.get("arm") == "full" and spec.get("keys") == "on"):
-            raise GateInputError(f"--{name} must record a stage1 player with arm=full, keys=on")
     stage1 = {name: arm["stage1"] for name, arm in arms.items()}
-    for field in ("path_rules_sha256", "act_elites_sha256"):
-        if (stage1["a"] or {}).get(field) != (stage1["b"] or {}).get(field):
-            raise GateInputError(f"arm b differs from a in stage1.{field}")
-    shared = check_shared(arms, seed=R3_SEED, allow_learner_revision_difference=True)
+    stage2 = {name: arm.get("stage2") for name, arm in arms.items()}
+    final = gate == "S2-FINAL"
+    seed = S2_FINAL_SEED if final else R3_SEED
+    for name, arm in arms.items():
+        if gate == "S2-ROUND" or (gate != "R3" and name == "a"):
+            _check_stage2(name, arm, seed)
+        else:
+            spec = arm["noncombat_player"]
+            if not (_is_stage1(spec) and spec.get("arm") == "full" and spec.get("keys") == "on"):
+                raise GateInputError(f"--{name} must record a stage1 player with arm=full, keys=on")
+            if gate != "R3" and (not isinstance(stage1[name], dict) or stage2[name] is not None):
+                raise GateInputError(f"arm {name} must record stage1 provenance")
+    if gate == "R3":
+        for field in ("path_rules_sha256", "act_elites_sha256"):
+            if (stage1["a"] or {}).get(field) != (stage1["b"] or {}).get(field):
+                raise GateInputError(f"arm b differs from a in stage1.{field}")
+    if gate == "S2-ROUND":
+        # Policy summary and round identify the checkpoint being compared.
+        fields = stage2["a"].keys() | stage2["b"].keys()
+        for field in sorted(fields - {"policy_summary_sha256", "round"}):
+            if stage2["a"].get(field) != stage2["b"].get(field):
+                raise GateInputError(f"arm b differs from a in stage2.{field}")
+    shared = check_shared(
+        arms, seed=seed, allow_learner_revision_difference=gate in ("R3", "R4"),
+        partition="final" if final else "selection",
+        panel_name="final-512" if final else "selection-256",
+    )
     paired = compare(candidate["rows"], baseline["rows"])
     censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
     margin = censoring["a"]["total"] - censoring["b"]["total"]
     significant_loss = paired["lower"] > paired["higher"] and paired["p"] < R3_ALPHA
     return {
-        "gate": "R3", "verdict": _verdict(margin, not significant_loss), "alpha": R3_ALPHA,
+        "gate": gate, "verdict": _verdict(margin, final or not significant_loss), "alpha": R3_ALPHA,
+        **({"report_only": True} if final else {}),
         "rank_key": ["floors_reached", "heart_victory"],
         "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
         **paired,
@@ -294,6 +342,7 @@ def evaluate_pair(candidate: dict, baseline: dict) -> dict:
         "provenance": {
             **shared,
             "stage1": stage1,
+            **({"stage2": stage2} if gate != "R3" else {}),
             "identities": {name: arm["identity"] for name, arm in arms.items()},
             "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
         },
@@ -302,7 +351,7 @@ def evaluate_pair(candidate: dict, baseline: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    sub = ap.add_subparsers(dest="gate", required=True)
+    sub = ap.add_subparsers(dest="command", required=True)
     r2 = sub.add_parser("r2")
     r2.add_argument("--stage1", nargs="+", required=True)
     r2.add_argument("--heuristic", nargs="+", required=True)
@@ -312,12 +361,26 @@ def main(argv: list[str] | None = None) -> int:
     pair.add_argument("--a", nargs="+", required=True, help="candidate chunk directories")
     pair.add_argument("--b", nargs="+", required=True, help="baseline chunk directories")
     pair.add_argument("--out", type=Path, required=True)
+    pair.add_argument("--gate", choices=PAIR_GATES, default="R3")
+    round_gate = sub.add_parser("stage2-round")
+    for name in ("candidate", "previous", "round0"):
+        round_gate.add_argument(f"--{name}", nargs="+", required=True)
+    round_gate.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     try:
-        if args.gate == "pair":
-            result = evaluate_pair(load_arm(args.a, "a", pair=True), load_arm(args.b, "b", pair=True))
-            with args.out.open("x") as output:
-                output.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        if args.command == "pair":
+            panel_runs = FINAL_PANEL_RUNS if args.gate == "S2-FINAL" else PANEL_RUNS
+            a = load_arm(args.a, "a", pair=True, panel_runs=panel_runs)
+            b = load_arm(args.b, "b", pair=True, panel_runs=panel_runs)
+            result = evaluate_pair(a, b, gate=args.gate)
+        elif args.command == "stage2-round":
+            candidate = load_arm(args.candidate, "candidate", pair=True)
+            pairs = {
+                name: evaluate_pair(candidate, load_arm(dirs, name, pair=True), gate="S2-ROUND")
+                for name, dirs in (("previous", args.previous), ("round0", args.round0))
+            }
+            verdicts = {pair["verdict"] for pair in pairs.values()}
+            result = {"accepted": verdicts == {"PASS"}, "pairs": pairs}
         else:
             extra: dict[str, dict] = {}
             for spec in args.arm:
@@ -326,10 +389,16 @@ def main(argv: list[str] | None = None) -> int:
                     raise GateInputError(f"bad or duplicate --arm {spec!r}")
                 extra[name] = load_arm(dirs.split(","), name)
             result = evaluate(load_arm(args.stage1, "stage1"), load_arm(args.heuristic, "heuristic"), extra)
-            args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        mode = "w" if args.command == "r2" else "x"
+        with args.out.open(mode) as output:
+            output.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     except (GateInputError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_INPUT
+    if args.command == "stage2-round":
+        if "STOP" in verdicts:
+            return EXIT_STOP
+        return EXIT_PASS if result["accepted"] else EXIT_FAIL
     print(f"{result['gate']} {result['verdict']}: higher={result['higher']} lower={result['lower']} "
           f"ties={result['ties']} p={result['p']:.4g}")
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "STOP": EXIT_STOP}[result["verdict"]]

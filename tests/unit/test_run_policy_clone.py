@@ -228,3 +228,25 @@ class CloneTests(unittest.TestCase):
                 chunk = write_chunk(Path(directory) / "chunk", [clone_row()], [policy])
                 with self.assertRaises(RunPolicyError):
                     build_clone_rows([chunk])
+
+
+class Round0CoverageTests(unittest.TestCase):
+    def check_coverage(self, waive):
+        from spire_learn.neural.run_policy import ADOPTED_V3_SHA, CloneRows, train_round0
+        from spire_learn.neural.run_record import CLONE_TYPES
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "round0.toml"
+            config.write_text("waive_zero_types = " + json.dumps(list(CLONE_TYPES) if waive else []))
+            rows = CloneRows()
+            rows.parent_shas.add(ADOPTED_V3_SHA)
+            train_round0(config, rows, root, root, root / "output")
+
+    def test_round0_refuses_zero_row_type(self):
+        with self.assertRaisesRegex(ValueError, "zero clone-train rows.*emerald_reward"):
+            self.check_coverage(False)
+
+    def test_round0_waive_zero_types(self):
+        with self.assertRaisesRegex(FileNotFoundError, "ironclad.jsonl"):
+            self.check_coverage(True)

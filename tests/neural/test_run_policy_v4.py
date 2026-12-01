@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from scripts.neural.run_policy_fixture_entry import FIXTURE_SCHEMA
-from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES, V3_TYPES, Option, RunStateRecord
+from spire_learn.neural.run_record import CLONE_TYPES, OPTION_KINDS, STAGE2_TYPES, V3_TYPES, Option, RunStateRecord
 from tests.neural.test_run_policy import CONFIG, _torch, make_row
 
 BASELINE_SHA = "3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede"
@@ -53,7 +53,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         self.torch.manual_seed(42)
         model = RunPolicy(v3.sizes, **SETTINGS)
         summary_hash = write_policy(root, self.torch, model, v3, 3)
-        v4 = extend_vocab(v3, ["new_name"], OPTION_KINDS, STAGE2_TYPES)
+        v4 = extend_vocab(v3, ["new_name"], CLONE_TYPES, OPTION_KINDS, STAGE2_TYPES)
         return root, summary_hash, v4
 
     def assert_close(self, left: Sequence[float], right: Sequence[float]):
@@ -151,7 +151,8 @@ class RunPolicyV4Tests(unittest.TestCase):
 
         adopted, parent_sha, _ = self.fixture()
         root = adopted.parent
-        config = Round0Config(**SETTINGS, threads=1, max_epochs=2, batch=2)
+        config = Round0Config(**SETTINGS, threads=1, max_epochs=2, batch=2,
+                              waive_zero_types=tuple(kind for kind in CLONE_TYPES if kind != "emerald_reward"))
         runs = {False: [], True: []}
         for i in range(100):
             run = f"run{i}"

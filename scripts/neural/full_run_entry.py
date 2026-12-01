@@ -684,6 +684,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                         "policy_summary_sha256": context.policy_summary_sha256, "logp": None, "sampled": False}
             if stage2 is not None and stage2.last_virtual is not None:
                 policy_rows.append({**metadata, **stage2.last_virtual})
+                rules[stage2.last_virtual['rule']] += 1
             if row is not None:
                 policy_rows.append({**metadata, **row})
             if stage1 is not None and (clone := getattr(stage1, "last_clone", None)) is not None:
@@ -746,6 +747,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
         run["stage1"]["policy_summary_sha256"] = context.policy_summary_sha256
         run["clone_unrouted"] = getattr(stage1, "clone_unrouted", 0)
+        run["clone_divergent"] = dict(getattr(stage1, "clone_divergent", {}))
         result["clone_decisions"] = clone_rows
     if stage2 is not None:
         run["mechanical"] = sum(count for rule, count in rules.items() if rule.startswith("mechanical:"))
@@ -845,6 +847,10 @@ def _aggregate(runs: list[dict]) -> dict:
                 "card_reward_first", "probe_calls", "probe_cpu_seconds")},
             **{name: dict(sum((Counter(row[name]) for row in stage1), Counter()))
                for name in ("delegated", "key_overrides")}}
+        aggregates["clone_unrouted"] = sum(run.get("clone_unrouted", 0) for run in runs)
+        aggregates["clone_divergent"] = dict(sum((Counter(run.get("clone_divergent", {})) for run in runs), Counter()))
+    if any("rule_played" in run for run in runs):
+        aggregates["heuristic_rules"] = dict(sum((Counter(run["heuristic_rules"]) for run in runs), Counter()))
     return aggregates
 
 

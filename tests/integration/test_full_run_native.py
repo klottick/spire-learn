@@ -14,6 +14,8 @@
   path emits, fixed relic pickup deltas match, and published shared counters follow their conventions.
   Set ``SPIRE_LEARN_PARITY_RUNS=FIRST:COUNT`` to sweep a different range of smoke-panel indices.
   The suite also runs a focused public Neow's Lament counter probe.
+- Stage 3 recording (Task 2): two recorded stage2-train runs (round 63, S1, heuristic); every supported fight start
+  loads as a Gym reachable recipe whose first view (HP, max HP, encounter, hand size, deck) is the run's own view there.
 
 numpy, torch and the Gym are imported lazily, never at discovery.
 """
@@ -736,6 +738,129 @@ class Stage1ParityTests(unittest.TestCase):
         self.assertEqual(trace.failures, [], "live Neow's Lament counter parity failures")
         self.assertEqual(observed, expected, "no Lament run showed all four counter states through three completed fights")
         self.assertGreaterEqual(trace.shared_counter_checks[relic], 3, "too few live Lament counter comparisons")
+
+
+def _start_facts(spec, obs):
+    """HP, max HP, encounter, hand size and deck multiset of a Standard combat view (dense or compact)."""
+    tensors = {tensor["key"]: tensor for tensor in spec["tensors"]}
+    vocabularies = spec["vocabularies"]
+
+    def column(key, field):
+        return tensors[key]["fields"].index(field)
+
+    player, context = obs["player"], obs["combat_context"]
+    hand = vocabularies["zone"].index("hand")
+    cards, occupied = obs["combat_cards"], obs["combat_cards_occupied"]
+    deck, deck_occupied = obs["permanent_cards"], obs["permanent_cards_occupied"]
+    return {
+        "hp": int(player[column("player", "hp")]), "max_hp": int(player[column("player", "max_hp")]),
+        "encounter": vocabularies["encounter"][int(context[column("combat_context", "encounter")])],
+        "hand_size": sum(1 for row in range(len(occupied))
+                         if occupied[row] and int(cards[row][column("combat_cards", "zone")]) == hand),
+        "deck": sorted((vocabularies["card"][int(deck[row][column("permanent_cards", "card_kind")])],
+                        int(deck[row][column("permanent_cards", "upgrades")]),
+                        int(deck[row][column("permanent_cards", "misc")]))
+                       for row in range(len(deck_occupied)) if deck_occupied[row]),
+    }
+
+
+class RecordedRecipeTests(unittest.TestCase):
+    """Stage 3, Task 2: a recorded stage2-train run's supported fight starts load as Gym reachable recipes whose
+    first view is the run's own view at that fight start."""
+
+    RUNS = 2
+    ROUND = 63
+
+    @classmethod
+    def setUpClass(cls):
+        cls.np, cls.full = _modules()
+        cls.parent = Path(tempfile.mkdtemp(prefix="full-run-recipes-", dir=_output_parent()))
+
+    def test_recorded_fight_loads_as_recipe(self):
+        _require_inputs(self, S1_STUDENT)
+        from spire_lab.gymnasium import StandardCombatEnv
+        from spire_learn.neural import run_recipes
+
+        full = self.full
+        views, specs = {}, {}  # run id -> {accepted actions: the first combat view after them}; run id -> descriptor
+        original_play = full.play_run
+
+        class Watched:
+            """The harness's RunEnv, keeping the first combat view at each accepted-action count."""
+
+            def __init__(self, env, seen):
+                self.env, self.seen, self.steps = env, seen, 0
+
+            def __getattr__(self, name):
+                return getattr(self.env, name)
+
+            def reset(self, **options):
+                self.steps = 0
+                return self.env.reset(**options)
+
+            def step(self, action):
+                result = self.env.step(action)
+                self.steps += 1
+                return result
+
+            def combat_view(self, **options):
+                view = self.env.combat_view(**options)
+                if not options:
+                    self.seen.setdefault(self.steps, view["obs"])
+                return view
+
+        def watched_play(env, job, context):
+            specs[job.run_id] = env.combat_observation_spec()
+            return original_play(Watched(env, views.setdefault(job.run_id, {})), job, context)
+
+        output = self.parent / "stage2-train-recorded"
+        argv = ["--combat-player", f"student:{ROOT / S1_STUDENT}", "--panel", "stage2-train",
+                "--round", str(self.ROUND), "--runs", f"0:{self.RUNS}", "--seed", str(full.S2_TRAIN_SEED),
+                "--record-replay", "--output", str(output)]
+        with patch.object(full, "play_run", watched_play):
+            self.assertEqual(full.main(argv), 0)
+
+        summary = json.loads((output / "summary.json").read_text())
+        starts = _read_jsonl(output / "fight_starts.jsonl")
+        fights = _read_jsonl(output / "fights.jsonl")
+        self.assertIs(summary["provenance"]["record_replay"], True)
+        self.assertEqual([row["case_id"] for row in starts], [row["case_id"] for row in fights])
+        self.assertEqual(sum(summary["aggregates"]["start_classes"].values()), len(starts))
+        records = {path.stem: path.read_bytes() for path in (output / "records").iterdir()}
+        self.assertEqual(sorted(records), [full.run_id(i, panel="stage2-train") for i in range(self.RUNS)])
+        self.assertEqual(summary["provenance"]["records"],
+                         {run: hashlib.sha256(record).hexdigest() for run, record in records.items()})
+
+        supported = [row for row in starts if row["start_class"] == "supported"]
+        self.assertTrue(supported, "no supported fight start in the recorded runs")
+        compared = 0
+        for row in starts:
+            record = records[row["run_id"]]
+            self.assertEqual(row["record_sha256"], hashlib.sha256(record).hexdigest())
+            self.assertEqual(row["partition"], "train")
+            self.assertIn(row["start_class"], run_recipes.START_CLASSES)
+            if row["start_class"] != "supported":
+                continue
+            with self.subTest(case_id=row["case_id"]):
+                self.assertEqual(run_recipes.classify_start(record, row["steps"], row["entry_id"], partition="train"),
+                                 "supported")
+                expected = _start_facts(specs[row["run_id"]], views[row["run_id"]][row["steps"]])
+                self.assertEqual(expected["encounter"], row["encounter"])
+                catalog = run_recipes.recipe_catalog(
+                    [run_recipes.recipe_entry(row["entry_id"], row["record_sha256"], row["steps"])])
+                env = StandardCombatEnv(catalog, records=[record], partition="train")
+                try:
+                    for seed in (11, 12):
+                        observation, info = env.reset(seed=seed)
+                        self.assertEqual(info.get("start_kind"), "reachable_recipe")
+                        self.assertEqual(_start_facts(env.observation_spec(), observation), expected)
+                finally:
+                    env.close()
+                compared += 1
+        print(json.dumps({"recorded_recipes": {"starts": len(starts), "supported": compared,
+                                               "start_classes": summary["aggregates"]["start_classes"],
+                                               "record_bytes": summary["aggregates"]["record_bytes"]}},
+                         sort_keys=True))
 
 
 if __name__ == "__main__":

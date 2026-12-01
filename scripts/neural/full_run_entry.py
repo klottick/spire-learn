@@ -49,6 +49,19 @@ rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall ti
 ``summary.json`` (aggregates and provenance; written last). Stage 1, Stage 2 and train chunks also write
 ``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
 Stage 1 also writes ``clone_decisions.jsonl`` for rule-played decisions.
+
+``--record-replay`` (stage 3; ``stage2-train`` and ``selection-256`` only) plays every run with
+``RunEnv(..., record_replay=True)``. Each worker checks that the finished run's record holds exactly its accepted actions
+and loads each fight start as a one-entry Gym reachable recipe (``run_recipes.classify_start``): ``supported``,
+``unsupported_boundary`` or ``incompatible_replay``; any other error is a fault. A fight capped before it settled is
+``censored`` and never loaded. A successful chunk publishes, before ``report.json`` and ``summary.json``,
+``records/<run_id>.record`` (the raw record: privileged, holding the seed and action trace; a Gym input only) and
+``fight_starts.jsonl``: ``case_id``, ``entry_id``, ``run_id``, ``record_sha256``, ``steps`` (accepted actions before
+the fight's first combat decision), ``act``, ``floor``, ``boss``, ``kind`` (``hallway``, ``elite``, ``boss``, ``event``
+or ``other``, from the public map node), ``encounter`` (from ``last_exit``; None when censored), ``partition`` and
+``start_class``. The summary records ``provenance.record_replay``, ``provenance.records`` (run id -> record SHA-256) and
+``aggregates.start_classes`` and ``aggregates.record_bytes``. Records are staged in ``records.partial/`` and a failed
+chunk removes them; record bytes never enter a jsonl, the summary, the report, stderr or a fault payload.
 """
 
 from __future__ import annotations
@@ -67,6 +80,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import sys
 from typing import Protocol
 from time import perf_counter, process_time
@@ -81,6 +95,7 @@ from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F401
 from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
+from spire_learn.neural import run_recipes
 from spire_learn.neural.scenario_support import content_sha256
 
 # Pinned plan constants.
@@ -97,6 +112,10 @@ S2_TRAIN_SEED = 2026120201
 STAGE2_TRAIN_PANEL = "stage2-train"
 STAGE2_TRAIN_ROUNDS = 64
 STAGE2_TRAIN_ROUND_SIZE = 2 ** 16
+# --record-replay (stage 3): the panels whose runs may be recorded as Gym recipe sources (train and RS-256 chunks).
+RECORD_REPLAY_PANELS = (STAGE2_TRAIN_PANEL, "selection-256")
+# The public map node kind of a fight's room (the resolved room of a "?" node) -> the fight start's ``kind``.
+FIGHT_KINDS = {"monster": "hallway", "elite": "elite", "boss": "boss", "question": "event", "event": "event"}
 _TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision cap, censored as run_cap; never set by the CLI
 
 SCHEMA = "spire-learn-full-run-v1"
@@ -384,6 +403,7 @@ class PlayContext:
     panel: str = LEGACY_PANEL
     round_index: int | None = None
     policy_summary_sha256: str | None = None
+    record_replay: bool = False  # --record-replay: the RunEnv records and the result carries fight starts
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -507,6 +527,19 @@ def _boss_node(heuristic, observation) -> bool:
     return heuristic._name("map_kind", heuristic._cell(observation, "map_nodes", row, "kind")) == "boss"
 
 
+def _fight_kind(heuristic, observation) -> str:
+    """The fight start's kind from the public map: the current node's resolved room, else its kind (``FIGHT_KINDS``;
+    ``other`` when neither names a fight room). ``last_exit`` holds only visit, encounter, outcome and HP."""
+    row = heuristic._scalar(observation, "current_node", "row")
+    if row is None or row < 0:
+        return "other"
+    for field in ("resolved_room", "kind"):
+        room = heuristic._name("map_kind", heuristic._cell(observation, "map_nodes", row, field))
+        if room in FIGHT_KINDS:
+            return FIGHT_KINDS[room]
+    return "other"
+
+
 def fight_resource_fields(view, start, end) -> dict:
     """The teacher entry's resource fields of one fight, and ``end_state``.
 
@@ -567,7 +600,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         raise RunFault(f"run {job.run_id} did not start with experienced creation and a full Neow")
 
     roots, refusals, rules, fallbacks = Counter(), Counter(), Counter(), Counter()
-    fights, boss_entries = [], []
+    fights, boss_entries, starts = [], [], []
     potions_used = potions_discarded = branch_refusals = 0
     decisions = combat_decisions = 0
     floor_max = act_max = 0
@@ -584,7 +617,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             boss_entries.append({"act": act, "floor": floor, "hp": hp, "max_hp": max_hp})
         fight = {"visit": lifecycle.active_visit, "act": act, "floor": floor, "boss": boss, "steps": 0,
                  "turn": None, "turn_actions": 0, "start": entry._resources(view, compact),
-                 "roots": Counter(), "cpu": process_time(), "wall": perf_counter()}
+                 "roots": Counter(), "cpu": process_time(), "wall": perf_counter(),
+                 # Accepted actions before the fight's first combat decision: the recipe prefix length.
+                 "start_steps": decisions, "kind": _fight_kind(heuristic, observation)}
 
     def finish_fight(lifecycle, end_view, censor_reason=None):
         """Close the fight; ``end_view`` None when no boundary shows its settled state (a combat follows directly)."""
@@ -597,8 +632,13 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         else:
             outcome, hp = "censored", None
         end = None if end_view is None else entry._resources(view, bridge.arrays(end_view))
+        case_id = f"{job.run_id}/fight-{len(fights):03d}"
+        starts.append({"case_id": case_id, "run_id": job.run_id, "steps": fight["start_steps"], "act": fight["act"],
+                       "floor": fight["floor"], "boss": fight["boss"], "kind": fight["kind"],
+                       "encounter": None if censor_reason else last_exit.get("encounter"),
+                       "censored": censor_reason is not None})
         fights.append({
-            "case_id": f"{job.run_id}/fight-{len(fights):03d}", "run": job.index, "run_id": job.run_id,
+            "case_id": case_id, "run": job.index, "run_id": job.run_id,
             "act": fight["act"], "floor": fight["floor"], "boss": fight["boss"],
             "encounter": None if censor_reason else last_exit.get("encounter"),
             "outcome": outcome, "censor_reason": censor_reason, "steps": fight["steps"],
@@ -755,18 +795,67 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                                  if not rule.startswith(("policy:", "mechanical:")))
     if stage1 is not None or stage2 is not None or heuristic_reader is not None:
         result["policy_decisions"] = policy_rows
+    if context.record_replay:
+        result["fight_starts"] = starts
     return result
+
+
+def _open_run_env(context: PlayContext):
+    from spire_lab.gymnasium import RunEnv
+
+    return RunEnv(context.character, ASCENSION, profile="standard", partition=panel_partition(context.panel),
+                  record_replay=context.record_replay)
+
+
+def _record_of(env, job: RunJob, decisions: int) -> bytes:
+    """The finished run's record (privileged bytes): present, and holding exactly the run's accepted actions.
+
+    Error messages name the run and counts only, never record content.
+    """
+    record = env.record()
+    if not isinstance(record, bytes) or not record:
+        raise RunFault(f"{job.run_id}: recording was on but the Gym returned no run record")
+    try:
+        recorded = len(json.loads(record)["steps"])
+    except (ValueError, KeyError, TypeError):
+        raise RunFault(f"{job.run_id}: the run record is not a JSON record with steps") from None
+    if recorded != decisions:
+        raise RunFault(f"{job.run_id}: the run record holds {recorded} steps, the run accepted {decisions}")
+    return record
+
+
+def classify_fight_starts(starts: list[dict], record: bytes, partition: str) -> list[dict]:
+    """The published ``fight_starts.jsonl`` rows of one run: each uncensored start is loaded as a one-entry Gym recipe
+    and classified (``run_recipes.classify_start``; any other error raises); a capped fight's start is ``censored``."""
+    digest = run_recipes.record_sha256(record)
+    rows = []
+    for start in starts:
+        entry_id = run_recipes.recipe_entry_id(start["case_id"])
+        start_class = (run_recipes.CENSORED if start["censored"] else
+                       run_recipes.classify_start(record, start["steps"], entry_id, partition=partition))
+        if start_class not in run_recipes.START_CLASSES:
+            raise RunFault(f"{start['case_id']}: unknown start class {start_class!r}")
+        rows.append({"case_id": start["case_id"], "entry_id": entry_id, "run_id": start["run_id"],
+                     "record_sha256": digest, "steps": start["steps"], "act": start["act"], "floor": start["floor"],
+                     "boss": start["boss"], "kind": start["kind"], "encounter": start["encounter"],
+                     "partition": partition, "start_class": start_class})
+    return rows
 
 
 def _play_job(item):
     job, context = item
-    from spire_lab.gymnasium import RunEnv
-
-    env = RunEnv(context.character, ASCENSION, profile="standard", partition=panel_partition(context.panel))
+    env = _open_run_env(context)
     try:
-        return play_run(env, job, context)
+        result = play_run(env, job, context)
+        record = _record_of(env, job, result["run"]["decisions"]) if context.record_replay else None
     finally:
         env.close()
+    if record is not None:
+        cpu, wall = process_time(), perf_counter()
+        result["fight_starts"] = classify_fight_starts(result["fight_starts"], record, panel_partition(context.panel))
+        result["timing"].update(classify_cpu_seconds=process_time() - cpu, classify_wall_seconds=perf_counter() - wall)
+        result["record"] = record
+    return result
 
 
 def _guarded_play_job(item):
@@ -907,6 +996,9 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError("the test-only decision cap needs --parallel 1 (spawned workers would ignore it)")
     kind, value = args.combat_player
     panel, character, noncombat = args.panel, args.character, args.noncombat_player
+    record_replay = bool(getattr(args, "record_replay", False))
+    if record_replay and panel not in RECORD_REPLAY_PANELS:
+        raise ValueError(f"--record-replay is only for --panel {' or '.join(RECORD_REPLAY_PANELS)}")
     relaxed = args.smoke or panel == "smoke"  # smoke runs admit another priority list and any character
     if noncombat.kind == "stage1" and kind == "teacher":
         raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
@@ -947,7 +1039,8 @@ def run_chunk(args, output: Path) -> dict:
                           student_template=str(STUDENT_TEMPLATE) if student else None,
                           character=character, noncombat=noncombat, panel=panel,
                           round_index=stage2_provenance["round"] if stage2_provenance else round_index,
-                          policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None)
+                          policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None,
+                          record_replay=record_replay)
     panel_provenance = None
     if not args.smoke:
         settings = panel_settings(panel, character, round_index=round_index)
@@ -985,34 +1078,78 @@ def run_chunk(args, output: Path) -> dict:
         "priority_preregistered": priority.sha256 == PRIORITY_SHA256,
         "thread_pin": {**{name: os.environ.get(name) for name in label._THREAD_VARIABLES},
                        "torch_threads": 1 if checkpoint else None},
+        "record_replay": record_replay,
     }
 
     output.mkdir(parents=True)
     runs, timings = [], []
-    with contextlib.ExitStack() as stack:
-        run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
-        fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
-        policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
-                         if noncombat.kind in ("stage1", "stage2") or panel == STAGE2_TRAIN_PANEL else None)
-        clone_stream = (stack.enter_context((output / "clone_decisions.jsonl").open("x", encoding="utf-8"))
-                        if noncombat.kind == "stage1" else None)
-        for result in _results([(job, context) for job in jobs], args.parallel):
-            runs.append(result["run"])
-            timings.append(result["timing"])
-            run_stream.write(json.dumps(result["run"], sort_keys=True, allow_nan=False) + "\n")
-            for row in result["fights"]:
-                fight_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-            for row in result.get("policy_decisions", ()) if policy_stream else ():
-                policy_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-            for row in result.get("clone_decisions", ()) if clone_stream else ():
-                clone_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-    label._write_json_atomic(output / "report.json", {
+    # Records are written to a staging directory and published as records/ only once every run has succeeded; a
+    # failed chunk removes it, so it never leaves a record behind.
+    staging, records = output / "records.partial", {}
+    start_classes = Counter(dict.fromkeys(run_recipes.START_CLASSES, 0))
+    record_sizes = []
+    try:
+        with contextlib.ExitStack() as stack:
+            run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
+            fight_stream = stack.enter_context((output / "fights.jsonl").open("x", encoding="utf-8"))
+            policy_stream = (stack.enter_context((output / "policy_decisions.jsonl").open("x", encoding="utf-8"))
+                             if noncombat.kind in ("stage1", "stage2") or panel == STAGE2_TRAIN_PANEL else None)
+            clone_stream = (stack.enter_context((output / "clone_decisions.jsonl").open("x", encoding="utf-8"))
+                            if noncombat.kind == "stage1" else None)
+            start_stream = None
+            if record_replay:
+                start_stream = stack.enter_context((output / "fight_starts.jsonl").open("x", encoding="utf-8"))
+                staging.mkdir()
+            for result in _results([(job, context) for job in jobs], args.parallel):
+                runs.append(result["run"])
+                timings.append(result["timing"])
+                run_stream.write(json.dumps(result["run"], sort_keys=True, allow_nan=False) + "\n")
+                for row in result["fights"]:
+                    fight_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+                for row in result.get("policy_decisions", ()) if policy_stream else ():
+                    policy_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+                for row in result.get("clone_decisions", ()) if clone_stream else ():
+                    clone_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+                if start_stream is not None:
+                    _write_record(staging, result, records, record_sizes)
+                    for row in result["fight_starts"]:
+                        start_classes[row["start_class"]] += 1
+                        start_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+        if record_replay:
+            os.rename(staging, output / "records")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    provenance["records"] = dict(sorted(records.items())) if record_replay else None
+    report = {
         "schema": "spire-learn-full-run-report-v1", "parallel": args.parallel, "host": platform.node(),
         "cpu_count": os.cpu_count(), "run_wall_seconds": perf_counter() - wall_start,
-        "run_cpu_seconds": sum(row["cpu_seconds"] for row in timings), "gpu_seconds": 0, "timings": timings})
-    summary = {"schema": SCHEMA, "aggregates": _aggregate(runs), "provenance": provenance}
+        "run_cpu_seconds": sum(row["cpu_seconds"] for row in timings), "gpu_seconds": 0, "timings": timings}
+    aggregates = _aggregate(runs)
+    if record_replay:
+        report["classify_cpu_seconds"] = sum(row["classify_cpu_seconds"] for row in timings)
+        aggregates["start_classes"] = dict(start_classes)
+        aggregates["record_bytes"] = {"total": sum(record_sizes), "max": max(record_sizes, default=0),
+                                      "records": len(record_sizes)}
+    label._write_json_atomic(output / "report.json", report)
+    summary = {"schema": SCHEMA, "aggregates": aggregates, "provenance": provenance}
     label._write_json_atomic(output / "summary.json", summary)
     return summary
+
+
+def _write_record(staging: Path, result: dict, records: dict, sizes: list) -> None:
+    """Stage one run's record as ``<run_id>.record`` and check that its fight starts name it by SHA-256."""
+    run_id, record = result["run"]["run_id"], result.pop("record")
+    digest = run_recipes.record_sha256(record)
+    if run_id in records or any(row["record_sha256"] != digest or row["run_id"] != run_id
+                                for row in result["fight_starts"]):
+        raise RunFault(f"{run_id}: the fight starts do not name this run's record")
+    with (staging / f"{run_id}.record").open("xb") as handle:
+        handle.write(record)
+        handle.flush()
+        os.fsync(handle.fileno())
+    records[run_id] = digest
+    sizes.append(len(record))
 
 
 def main(argv=None):
@@ -1035,6 +1172,9 @@ def main(argv=None):
     parser.add_argument("--priority", type=Path, default=PRIORITY_PATH)
     parser.add_argument("--output", type=Path, required=True, help=f"a fresh directory under {OUTPUT_ROOT}/")
     parser.add_argument("--parallel", type=entry._positive, default=1)
+    parser.add_argument("--record-replay", action="store_true",
+                        help="record every run (records/<run_id>.record, privileged) and classify each fight start as "
+                             f"a Gym reachable recipe (fight_starts.jsonl); only on {' and '.join(RECORD_REPLAY_PANELS)}")
     args = parser.parse_args(argv)
 
     given = _ROOT / args.output
@@ -1059,6 +1199,8 @@ def main(argv=None):
         parser.error(f"--parallel must be at most {CHUNK_RUNS}")
     if args.smoke and args.panel != LEGACY_PANEL:
         parser.error("--smoke is the legacy r1-64 smoke; use --panel smoke alone")
+    if args.record_replay and args.panel not in RECORD_REPLAY_PANELS:
+        parser.error(f"--record-replay is only for --panel {' or '.join(RECORD_REPLAY_PANELS)}")
     if args.noncombat_player.kind == "stage1" and kind == "teacher":
         parser.error("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     if args.noncombat_player.kind == "stage1" and args.panel == LEGACY_PANEL:

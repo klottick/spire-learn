@@ -9,7 +9,7 @@ kl_coef = 0.05
 grad_clip = 1.0
 seed_base = 20261202
 # Task 8 pins this count before round 1.
-rollout_runs = 0
+rollout_runs = 16384  # Task 8: 2.56 CPU-s/run measured (round 0, 256 sampled runs, 4 concurrent containers) → rule gives 28,070 → cap 16,384
 max_censored_share = 0.02
 threads = 8
 device = "cpu"

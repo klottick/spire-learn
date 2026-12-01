@@ -307,8 +307,8 @@ run's first emerald decision.
 **Gate.** The `stage2-round` gate ACCEPTED the repair. Against round 8, the
 repaired policy ranked higher in 0 pairs, lower in 2 and tied in 254
 (p = 0.5), with mean floor difference −0.10 [−0.27, 0.00]. Against round 0
-(`round0-r2`), it ranked higher in 135 pairs and lower in 38, with mean floor
-difference +3.98 [+3.11, +4.85]. The 2 lower runs diverge only after the
+(`round0-r2`), it ranked higher in 135 pairs, lower in 38 and tied in 83
+(p = 6.05 × 10⁻¹⁴), with mean floor difference +3.98 [+3.11, +4.85]. The 2 lower runs diverge only after the
 emerald key changes the state. The gate file is
 `artifacts/development/neural-combat/run-decisions/s2-round8e-gate/gate.json`.
 

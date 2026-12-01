@@ -2,8 +2,14 @@
 
 Round 8 reached a mean of 19.09 floors on `final-512`, against 14.58 for the
 adopted stage-1 player. It cleared the Act 1 boss in 191 of 512 runs, against
-68 of 512. Both players finished with zero Heart wins. Round 8 passed the
-stage-2 exit check for non-combat decisions.
+68 of 512. Both players finished with zero Heart wins. Round 8 recorded no
+rule-played decisions and no fallbacks, but it FAILED in substance the
+spec's requirement that every key choice comes from a learned head: its
+emerald head was never trained, and it held the emerald key in 0 of 512
+final runs. The final review found this defect. A targeted repair (Ruling U)
+trained only the emerald embeddings. The repaired policy took the emerald key
+at 8 of 8 emerald decisions on `selection-256`, passed its round gate and is
+the stage-3 starting policy.
 
 ## Setup and provenance
 
@@ -34,7 +40,7 @@ The starting census covers the adopted R3 arm on 256 runs.
 | `heuristic:event:{first,least-loss}` | 744 | `event` across stages and handlers |
 | `heuristic:selection:{remove,upgrade}` | 457 | `deck_select` |
 | `heuristic:rewards:potion` | 783 | `potion_reward` |
-| `key:emerald-reward` | 2 | `emerald_reward` |
+| `key:emerald-reward` | 2 | Intended `emerald_reward`; routed as Mechanical gold or relic (defect, below) |
 | Gold, card-reward opening, relic, chest and proceed | 6,901 | Mechanical |
 
 Clone collection kept 3,840 of the planned 4,096 runs (15 complete chunks) at
@@ -44,7 +50,21 @@ campfire, 3 sapphire and 0 emerald reward rows. Under Ruling O, map, potion,
 deck selection and Neow counts were within ±5% of the census scaled to 15
 chunks. Shop and event rows were down 33% and 70%, respectively, because
 leave-only shops and single-choice event continuations route to
-`Mechanical(single)`. A lone emerald claim also routes to `single`.
+`Mechanical(single)`.
+
+The 0 emerald reward rows were a defect, found by the final review. Ruling O
+had explained them as a lone emerald claim routing to `single`. That
+explanation was wrong. Stage 1 claims the emerald while gold or a relic is
+still on the reward screen, and the stage-2 router classified that boundary
+as a mechanical gold or relic claim. The clone row was dropped silently.
+Round 0 therefore had 0 `emerald_reward` rows, and its vocabulary lacked the
+`emerald_reward` type and the `emerald` name. The untrained embeddings lost to
+a trained `skip` (P(key) ≤ 0.002), and PPO never sampled the key. The reward
+could not have valued the key anyway, since no run reached Act 4. PR #147
+fixed the capture: it emits the emerald clone row, adds a `clone_divergent`
+counter, makes round 0 refuse zero-row clone types and counts virtual emerald
+decisions. The round-8 policy was repaired separately under Ruling U
+([Emerald repair](#emerald-repair-ruling-u)).
 
 Round 0 transferred the stage-1 weights, cloned the rule choices and retained
 an expert-v2 imitation anchor. The initial trainer failed while parsing
@@ -106,11 +126,12 @@ Round acceptance required passing against both the last accepted policy and
 round 0. Pairs rank by floors reached and then Heart victory. The paired
 sign test uses α = 0.05, and the reported floor intervals use a paired
 bootstrap. A significant loss fails the pair. A candidate with at least 3 more censored runs than its comparator
-stops the pair. Up to 9 gates
-(1 R4 plus up to 8 round gates, up to 17 pair tests) reuse `selection-256`.
-R4 was also replayed on that panel after the fix, and round 1's two comparisons
-coincide. Reuse makes the selection results dependent and subject to
-selection bias. The final panel was reserved for the last accepted policy.
+stops the pair. `selection-256` served 11 gate evaluations: R4 twice (the
+first arm and the replay), 8 round gates and the emerald repair gate. That is
+20 pair tests: 2 for R4, 16 for the rounds and 2 for the repair. Round 1's
+two comparisons coincide. Reuse makes the selection results dependent and subject to
+selection bias. The final panel was reserved for round 8, the last accepted
+round; the emerald repair did not replay it.
 
 | Policy | Selection mean floors | Act 1 boss clears | Act 2 boss clears | Censored | p vs previous | p vs round 0 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -166,7 +187,9 @@ fresh seeds slightly biases training against runs that reach the Gym
 card-issue cap in long, scaling combats. There were 3 faults in about
 136,000 training runs (about 1 in 45,000), none in the selection or final
 panels. The faulted chunks were excluded from training and scoring. The
-round 6 and 7 rows above use the corrected complete-chunk aggregates.
+round 6 and 7 rows above use the corrected complete-chunk aggregates. With the
+user's approval, the `issued_combat_cards` cap was filed against Spire Gym
+as bead spire-k79.
 
 ### Resting by boss
 
@@ -211,15 +234,101 @@ both arms. Round 8 recorded 22,106 mechanical actions.
 | `act4_continue` | 0 | Continue to Act 4 when legal. No run reached Act 4 |
 | `confirm_boss_relic_skip` | 0 | Confirm the committed boss-relic skip. No skip boundary arose |
 
-Round 8 recorded 19,103 policy decisions across `card_reward` (4,318),
+Round 8 recorded 19,128 policy decisions across `card_reward` (4,318),
 `map` (3,905), `event` (2,086), `campfire` (1,941), `potion_reward`
 (1,910), `smith_target` (1,358), `deck_select` (1,137), `shop` (1,126),
-`sapphire` (617), `neow` (512) and `boss_relic` (193).
+`sapphire` (617), `neow` (512), `boss_relic` (193) and `emerald_reward` (25).
+All 25 `emerald_reward` decisions chose `skip`, and round 8 held the emerald
+key in 0 runs. Round 8 therefore FAILED in substance the spec's requirement
+that every key choice comes from a learned head: the emerald head was never
+trained (see [Rule census and round 0](#rule-census-and-round-0)).
+
+### Keys
+
+The table counts runs holding each key at the end of the run.
+
+| Arm | Runs | Ruby | Sapphire | Emerald |
+|---|---:|---:|---:|---:|
+| final, round 8 | 512 | 92 | 218 | 0 |
+| final, stage 1 | 512 | 0 | 16 | 17 |
+| selection, stage 1 (R3 arm) | 256 | 0 | 4 | 2 |
+| selection, round 0 (round0-r2) | 256 | 0 | 12 | 0 |
+| selection, round 1 | 256 | 0 | 21 | 0 |
+| selection, round 2 | 256 | 2 | 33 | 0 |
+| selection, round 3 | 256 | 8 | 49 | 0 |
+| selection, round 4 | 256 | 10 | 59 | 0 |
+| selection, round 5 | 256 | 13 | 76 | 0 |
+| selection, round 6 | 256 | 24 | 87 | 0 |
+| selection, round 7 | 256 | 41 | 93 | 0 |
+| selection, round 8 | 256 | 49 | 99 | 0 |
+| selection, round 8 + emerald repair | 256 | 48 | 99 | 8 |
+| rollouts, round 1 | 16384 | 130 | 1537 | 0 |
+| rollouts, round 2 | 16384 | 669 | 2170 | 0 |
+| rollouts, round 3 | 16384 | 1163 | 2814 | 0 |
+| rollouts, round 4 | 16384 | 1705 | 3559 | 0 |
+| rollouts, round 5 | 16384 | 1830 | 4400 | 0 |
+| rollouts, round 6 | 16384 | 2379 | 4994 | 0 |
+| rollouts, round 7 | 16384 | 3139 | 5510 | 0 |
+| rollouts, round 8 | 16384 | 3876 | 6143 | 0 |
+
+On `final-512`, round 8 raised ruby keys from 0 to 92 and sapphire keys from
+16 to 218 over stage 1, but held the emerald key in 0 runs, against 17 for
+stage 1. No round-1 to round-8 arm took the emerald key on selection or in
+its training rollouts.
+
+## Emerald repair (Ruling U)
+
+The user chose a targeted repair of round 8.
+
+**Method.** The repair adds the `emerald_reward` type row and the `emerald`
+name row to round 8's vocabulary as copies of the UNKNOWN_ID rows, so the
+start is function-identical to round 8. It trains only those rows and keeps
+every other parameter frozen. Every non-emerald score is therefore
+bit-identical to round 8, which the tests prove.
+
+**Data and training.** The rows are the emerald boundaries from the stage-2
+train rollouts, rounds 1–8 (512 chunks), labelled with the stage-1 rule
+`key:emerald-reward`, which always takes the emerald. A 10% run-level holdout
+gives 5,442 train and 605 holdout rows, with dataset sha `822f52ac…`.
+Training ran 1 epoch on CPU in 4.6 CPU-s. Holdout mean P(key) rose from
+3.4e-5 to 0.99995, above the 0.95 acceptance bar.
+
+**Selection.** The repaired policy played `selection-256` at clean learner
+revision `da20c55`, like the round-8 and round-0 arms it is compared with
+(Ruling V).
+
+| Repaired arm | Mean floors | Act 1 boss clears | Act 2 boss clears | Censored | Rule-played | Fallbacks | Emerald key taken |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| round8e-da20 | 19.406 | 97 | 2 | 0 | 0 | 0 | 8/8 |
+
+In all 256 runs, the decision sequence was identical to round 8's up to the
+run's first emerald decision.
+
+**Gate.** The `stage2-round` gate ACCEPTED the repair. Against round 8, the
+repaired policy ranked higher in 0 pairs, lower in 2 and tied in 254
+(p = 0.5), with mean floor difference −0.10 [−0.27, 0.00]. Against round 0
+(`round0-r2`), it ranked higher in 135 pairs, lower in 38 and tied in 83
+(p = 6.05 × 10⁻¹⁴), with mean floor difference +3.98 [+3.11, +4.85]. The 2 lower runs diverge only after the
+emerald key changes the state. The gate file is
+`artifacts/development/neural-combat/run-decisions/s2-round8e-gate/gate.json`.
+
+The repaired arm first played at `30b0d79` (`round8e`). The gate refused
+that arm with exit 2 because its learner revision differed from the other
+arms. It was decision-identical to the `da20c55` replay and is kept as
+evidence.
+
+**Final panel not replayed.** `final-512` stays played once, for round 8.
+The repaired policy is decision-identical to round 8 until an emerald
+boundary, and round 8 faced such a boundary in at most 25 of 512 final runs.
+The repaired policy's final-panel figures are therefore inferred, not
+measured, for at most those 25 runs.
 
 ## Stage-3 starting policy
 
-- Round 8 in the gated root at `artifacts/development/neural-combat/run-decisions/s2-round8/train`
-- `summary.json` SHA-256 `edd65bf59c0a48776df197fee4bb5bfa776bfd651c0edc7e9fc0263e7064a2de`
+- The emerald-repaired policy in the gated root at `artifacts/development/neural-combat/run-decisions/s2-round8-emerald/train`
+- `summary.json` SHA-256 `a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc`
+- Parent: round 8 at `artifacts/development/neural-combat/run-decisions/s2-round8/train`,
+  `summary.json` SHA-256 `edd65bf59c0a48776df197fee4bb5bfa776bfd651c0edc7e9fc0263e7064a2de`
 
 The final gate file is
 `artifacts/development/neural-combat/run-decisions/s2-final-gate/s2-final.json`.

@@ -244,7 +244,9 @@ class Round0CoverageTests(unittest.TestCase):
             train_round0(config, rows, root, root, root / "output")
 
     def test_round0_refuses_zero_row_type(self):
-        with self.assertRaisesRegex(ValueError, "zero clone-train rows.*emerald_reward"):
+        from spire_learn.neural.run_policy import RunPolicyError
+
+        with self.assertRaisesRegex(RunPolicyError, "zero clone-train rows.*emerald_reward"):
             self.check_coverage(False)
 
     def test_round0_waive_zero_types(self):

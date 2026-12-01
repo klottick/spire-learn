@@ -33,7 +33,7 @@ from collections.abc import Sequence
 
 from spire_learn.neural.elite_probe import derive_seed
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_record import BOSS_HIDDEN, CLONE_TYPES, STRONG_TYPES, Decision, Mechanical, Option, Stage2Error
+from spire_learn.neural.run_record import BOSS_HIDDEN, CLONE_TYPES, STRONG_TYPES, Decision, Mechanical, Option, RunRecordError
 
 ARMS = ("full", "card-only")
 KEY_DECISIONS = ("campfire", "sapphire")
@@ -86,21 +86,20 @@ class Stage1Player:
         return choice
 
     def _record_clone(self, observation, legal, choice):
+        action = choice.action
         try:
             decision = self.reader.decision(observation, legal)
-        except Stage2Error:
-            self.clone_unrouted += 1
-            return
-        action = choice.action
-        if isinstance(decision, Mechanical):
-            if choice.rule == RULE_EMERALD:
+            if isinstance(decision, Mechanical) and choice.rule == RULE_EMERALD:
                 decision = Decision("emerald_reward", self.reader.record(observation),
                                     (Option("key", "emerald", action=action), Option("skip", "skip")))
-            else:
-                # A mechanical boundary agrees when stage 1 takes the router's exact action.
-                if action != decision.action:
-                    self.clone_divergent[decision.name] += 1
-                return
+        except RunRecordError:
+            self.clone_unrouted += 1
+            return
+        if isinstance(decision, Mechanical):
+            # A mechanical boundary agrees when stage 1 takes the router's exact action.
+            if action != decision.action:
+                self.clone_divergent[decision.name] += 1
+            return
         if decision.type == "emerald_reward" and dict(self.reader.reward_choices(observation, legal)).get(action) in (
                 "proceed", "leave"):
             action = None

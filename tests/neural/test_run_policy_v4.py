@@ -53,7 +53,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         self.torch.manual_seed(42)
         model = RunPolicy(v3.sizes, **SETTINGS)
         summary_hash = write_policy(root, self.torch, model, v3, 3)
-        v4 = extend_vocab(v3, ["new_name"], CLONE_TYPES, OPTION_KINDS, STAGE2_TYPES)
+        v4 = extend_vocab(v3, ["new_name"], OPTION_KINDS, STAGE2_TYPES)
         return root, summary_hash, v4
 
     def assert_close(self, left: Sequence[float], right: Sequence[float]):

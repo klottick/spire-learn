@@ -13,8 +13,8 @@ from tests.unit.test_run_policy_clone import clone_row, write_rows
 class EmeraldRowsTests(unittest.TestCase):
     def test_load_emerald_rows_relabels_and_splits(self):
         with tempfile.TemporaryDirectory() as directory:
-            chunk = Path(directory) / "chunk"
-            chunk.mkdir()
+            chunk = Path(directory) / "train" / "round1" / "chunk-10" / "runs"
+            chunk.mkdir(parents=True)
             summary = chunk / "summary.json"
             summary.write_text(json.dumps({"provenance": {
                 "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
@@ -53,3 +53,19 @@ class EmeraldRowsTests(unittest.TestCase):
             summary.unlink()
             with self.assertRaisesRegex(RunPolicyError, "missing summary.json"):
                 load_emerald_rows([chunk])
+
+
+    def test_same_chunk_name_in_distinct_rounds_uses_distinct_split_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            chunks = [Path(directory) / "train" / f"round{index}" / "chunk-10" / "runs" for index in (1, 2)]
+            for chunk in chunks:
+                chunk.mkdir(parents=True)
+                (chunk / "summary.json").write_text(json.dumps({"provenance": {
+                    "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
+                }}))
+                write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{i}") for i in range(100)])
+
+            first, second = (load_emerald_rows([chunk]) for chunk in chunks)
+            self.assertNotEqual({row.run for row in first.holdout}, {row.run for row in second.holdout})
+            self.assertNotEqual(first.dataset_sha256, second.dataset_sha256)
+            self.assertEqual(load_emerald_rows(chunks), load_emerald_rows(chunks[::-1]))

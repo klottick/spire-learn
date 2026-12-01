@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from scripts.neural import full_run_entry as full
 from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, NoncombatHeuristic
 from spire_learn.neural.run_policy_features import ALL_TYPES
-from spire_learn.neural.run_record import MECHANICAL, Decision, Mechanical, Option, RunObservationReader, RunStateRecord, Stage2Error
+from spire_learn.neural.run_record import MECHANICAL, Decision, Mechanical, Option, RunObservationReader, RunRecordError, RunStateRecord, Stage2Error
 from spire_learn.neural import stage2_player
 from spire_learn.neural.stage1_player import Stage1Player
 from tests.unit.test_run_record_stage2 import Boundary as PublicBoundary
@@ -280,6 +280,21 @@ class Stage2Tests(unittest.TestCase):
             "chosen": 0, "rule": choice.rule, "scores": None, "clone": True,
         })
         self.assertEqual(player.clone_divergent, {})
+
+    def test_emerald_clone_record_error_is_unrouted(self):
+        boundary = PublicBoundary("rewards")
+        boundary.offer(0, "gold")
+        emerald = boundary.offer(1, "emerald")
+        boundary.offer(2, "proceed")
+        player = stage1_player()
+        player.reader = RunObservationReader(boundary.descriptor)
+        record = player.reader.record(boundary.obs)
+        with patch.object(player.reader, "record", side_effect=[record, RunRecordError("missing field")]):
+            choice = player.choose(boundary.obs, [0, 1, 2], full.RoomFlags())
+        self.assertEqual((choice.action, choice.rule), (emerald, "key:emerald-reward"))
+        self.assertEqual(player.last["record"], record.to_json())
+        self.assertIsNone(player.last_clone)
+        self.assertEqual(player.clone_unrouted, 1)
 
     def test_clone_divergent_counts(self):
         reader = Mock()

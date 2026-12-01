@@ -99,6 +99,9 @@ def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
                 or panel.get("name") != "stage2-train" or panel.get("partition", "train") != "train"
                 or stage2.get("sample") is not True):
             raise RunPolicyError(f"{directory}: expected a completed sampled stage2-train chunk")
+        resolved = directory.resolve()
+        train_root = next((parent for parent in resolved.parents if parent.name == "train"), None)
+        chunk_id = resolved.relative_to(train_root).as_posix() if train_root is not None else resolved.as_posix()
         for _, data in _jsonl_bytes(directory / "policy_decisions.jsonl"):
             if data.get("type") != EMERALD_TYPE:
                 continue
@@ -115,12 +118,12 @@ def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
             if len(targets) != 1:
                 raise RunPolicyError(f"{directory}: expected exactly one emerald key option for {run!r}")
             row = EmeraldRow(run, record, options, targets[0])
-            identity = directory.name, run
+            identity = chunk_id, run
             group = int.from_bytes(hashlib.sha256(_canonical(identity)).digest(), "big")
             split = holdout if group < (1 << 256) // 10 else train
             split.append(row)
             digest.update(_canonical({
-                "chunk": directory.name, "run": run, "decision": data.get("decision"),
+                "chunk": chunk_id, "run": run, "decision": data.get("decision"),
                 "type": EMERALD_TYPE, "record": record.to_json(), "options": [option.to_json() for option in options],
                 "chosen": row.chosen, "rule": row.rule,
             }) + b"\n")
@@ -166,6 +169,10 @@ def repair_emerald(parent_dir: Path, parent_sha256: str, rows: EmeraldRows, conf
             if target.shape == original.shape:
                 target.copy_(original)
             else:
+                if (original.ndim == 0 or target.ndim != original.ndim or
+                        target.shape[0] != original.shape[0] + 1 or target.shape[1:] != original.shape[1:]):
+                    raise RunPolicyError(f"unexpected shape change for {name}: {tuple(original.shape)} to "
+                                         f"{tuple(target.shape)}; expected exactly one additional row")
                 target[:-1].copy_(original)
                 target[-1].copy_(original[UNKNOWN_ID])
                 parameter = model.get_parameter(name)

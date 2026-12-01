@@ -18,7 +18,7 @@ if __package__ in (None, ""):
 
 from scripts.neural.run_policy_train_entry import _check_output, _learner_state
 from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy, save_run_policy_v4, sha256_file
-from spire_learn.neural.run_policy_pg import load_pg_config, load_rollout_rows, pg_update
+from spire_learn.neural.run_policy_pg import STALE_VALUE_HEADS, load_pg_config, load_rollout_rows, pg_update
 
 
 def _policy_identity(directory: Path) -> tuple[dict, str, int]:
@@ -37,6 +37,8 @@ def main(argv=None) -> int:
     parser.add_argument("--rollouts", type=Path, nargs="+", required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--round", type=int, required=True)
+    parser.add_argument("--combat-checkpoint", metavar="SHA", required=True,
+                        help="checkpoint-directory SHA-256 of the combat player every rollout chunk must record")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -53,7 +55,8 @@ def main(argv=None) -> int:
             raise ValueError("round-0 parent and reference must be the same policy")
         if parent_round > 0 and (parent_summary.get("parents") or {}).get("reference_summary_sha256") != ref_sha:
             raise ValueError("reference must match the parent's round-0 reference")
-        rows = load_rollout_rows(args.rollouts, round=args.round, parent_sha256=parent_sha)
+        rows = load_rollout_rows(args.rollouts, round=args.round, parent_sha256=parent_sha,
+                                 combat_checkpoint_sha256=args.combat_checkpoint)
         actor = _load_run_policy(args.parent, parent_summary)
         reference = _load_run_policy(args.reference, ref_summary)
         cpu_start, wall_start = process_time(), perf_counter()
@@ -67,6 +70,7 @@ def main(argv=None) -> int:
         }, provenance={
             "round": args.round, "dataset_sha256": rows.dataset_sha256, "rollout_chunks": rows.chunks,
             "rollout_runs": rows.total_runs, "censored_runs": rows.censored_runs, "censored_rows": rows.censored_rows,
+            "combat_checkpoint_sha256": rows.combat_checkpoint_sha256, "stale_value_heads": list(STALE_VALUE_HEADS),
             "pg_report": asdict(report), "pg_config": asdict(config), "input_config_sha256": sha256_file(args.config),
             "learner": _learner_state(), "training_cpu_seconds": process_time() - cpu_start,
             "training_wall_seconds": perf_counter() - wall_start, "gpu_seconds": 0,

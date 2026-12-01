@@ -112,7 +112,7 @@ class Stage2Tests(unittest.TestCase):
                 self.assertIsNone(player.last)
 
     def test_stage2_provenance_checks_pin_and_mode(self):
-        data = json.dumps({"architecture": "run-policy-arch-v4"}).encode()
+        data = json.dumps({"architecture": "run-policy-arch-v4", "provenance": {"round": 62}}).encode()
         sha = hashlib.sha256(data).hexdigest()
         spec = full.parse_noncombat_player(f"stage2:/policy,sha={sha},sample=on")
         self.assertEqual(spec.describe(), {"kind": "stage2", "policy": "/policy", "sample": True})
@@ -123,10 +123,25 @@ class Stage2Tests(unittest.TestCase):
             evidence = full._stage2_provenance(spec, 63, 2026120201)
             self.assertEqual(evidence["policy_summary_sha256"], sha)
             self.assertEqual(evidence["round"], 63)
+            self.assertEqual(evidence["policy_round"], 62)
             self.assertTrue(evidence["sample"])
             self.assertRegex(evidence["mechanical_set_sha256"], r"^[a-f0-9]{64}$")
             with self.assertRaisesRegex(Stage2Error, "SHA-256"):
                 full._stage2_provenance(replace(spec, summary_sha256="0" * 64), 63, 2026120201)
+
+    def test_stage2_provenance_policy_round(self):
+        # A selection panel has no panel round; the policy's own round is recorded separately.
+        def evidence(provenance):
+            data = json.dumps({"architecture": "run-policy-arch-v4", "provenance": provenance}).encode()
+            spec = full.parse_noncombat_player(f"stage2:/policy,sha={hashlib.sha256(data).hexdigest()}")
+            with patch.object(Path, "read_bytes", return_value=data):
+                return full._stage2_provenance(spec, None, 2026120101)
+
+        recorded = evidence({"round": 8})
+        self.assertEqual((recorded["round"], recorded["policy_round"]), (0, 8))
+        for provenance in ({}, {"round": None}, {"round": True}, {"round": -1}, {"round": "8"}):
+            with self.subTest(provenance=provenance), self.assertRaisesRegex(Stage2Error, "round"):
+                evidence(provenance)
 
     def test_row_replay_reproduces_scores(self):
         player = self.player()

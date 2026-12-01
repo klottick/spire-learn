@@ -20,7 +20,7 @@ from spire_learn.neural.run_policy_pg import (
 )
 from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES
 from tests.neural.test_run_policy import _torch
-from tests.unit.test_run_policy_pg_rows import OPTIONS, RECORD, decision
+from tests.unit.test_run_policy_pg_rows import COMBAT, OPTIONS, RECORD, decision, write_chunk
 
 
 class PolicyGradientTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class PolicyGradientTests(unittest.TestCase):
         before = torch.tensor(logits).log_softmax(-1)
         positive = RolloutRow("r0", 5, "emerald_reward", RECORD, OPTIONS, 0, before[0].item(), 10.)
         negative = replace(positive, run="r1", chosen=1, logp=before[1].item(), return_to_go=0.)
-        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, ())
+        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, (), COMBAT)
         weight = model.value[-1].weight[:2].detach().clone()
         bias = model.value[-1].bias[:2].detach().clone()
         report = pg_update(actor, reference, rows, PgConfig(threads=1, value_coef=0))
@@ -78,34 +78,36 @@ class PolicyGradientTests(unittest.TestCase):
         self.assertEqual(len(report.epochs), 3)
         self.assertEqual(reference.scores_and_value(RECORD, OPTIONS, "emerald_reward")[0], logits)
 
-    def test_entry_writes_loadable_v4_policy_with_lineage(self):
+    def run_entry(self, root: Path):
+        """Run the PG entry on one synthetic chunk; return the saved summary, parent SHA, decision bytes and output."""
         actor = self.fixture()
-        with tempfile.TemporaryDirectory(dir=os.environ.get("SPIRE_LEARN_RUNNER_OUTPUT")) as directory:
-            root = Path(directory)
-            parent, chunk, output = (root / name for name in ("parent", "chunk", "output"))
-            save_run_policy_v4(actor.model, actor.vocab, {}, parent, provenance={"round": 0}, parents={})
-            parent_sha = sha256_file(parent / "summary.json")
-            chunk.mkdir()
-            summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": 1},
-                       "provenance": {"partition": "train", "panel": {
-                           "name": "stage2-train", "partition": "train", "round": 1, "replica": 200,
-                       }, "stage2": {"round": 1, "sample": True, "policy_summary_sha256": parent_sha,
-                                     "research_seed": 2026120201}}}
-            (chunk / "summary.json").write_text(json.dumps(summary))
-            (chunk / "runs.jsonl").write_text('{"run_id": "r0", "episode_return": 10, "censored": false}\n')
+        parent, chunk, output = (root / name for name in ("parent", "chunk", "output"))
+        save_run_policy_v4(actor.model, actor.vocab, {}, parent, provenance={"round": 0}, parents={})
+        parent_sha = sha256_file(parent / "summary.json")
+        logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
+        logp = self.torch.tensor(logits).log_softmax(-1)[1].item()
+        virtual = decision(policy_summary_sha256=parent_sha, logp=logp, scores=logits)
+        physical = decision(policy_summary_sha256=parent_sha, type="potion_reward", rule="policy:potion_reward",
+                            virtual=False, chosen=0, options=[OPTIONS[1].to_json()], scores=[0.0], logp=0.0)
+        write_chunk(chunk, [], parent=parent_sha)
+        raw = "".join(json.dumps(row) + "\n" for row in (virtual, physical)).encode()
+        (chunk / "policy_decisions.jsonl").write_bytes(raw)
+        config = root / "pg.toml"
+        config.write_text("threads = 1\nrollout_runs = 1\n")
+        self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
+                               "--config", str(config), "--round", "1", "--combat-checkpoint", COMBAT,
+                               "--output", str(output)]), 0)
+        return json.loads((output / "summary.json").read_text()), parent_sha, raw, output
 
-            logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
-            logp = self.torch.tensor(logits).log_softmax(-1)[1].item()
-            virtual = decision(policy_summary_sha256=parent_sha, logp=logp, scores=logits)
-            physical = decision(policy_summary_sha256=parent_sha, type="potion_reward", rule="policy:potion_reward",
-                                virtual=False, chosen=0, options=[OPTIONS[1].to_json()], scores=[0.0], logp=0.0)
-            raw = "".join(json.dumps(row) + "\n" for row in (virtual, physical)).encode()
-            (chunk / "policy_decisions.jsonl").write_bytes(raw)
-            config = root / "pg.toml"
-            config.write_text("threads = 1\nrollout_runs = 1\n")
-            self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
-                                   "--config", str(config), "--round", "1", "--output", str(output)]), 0)
-            saved = json.loads((output / "summary.json").read_text())
+    def test_pg_summary_marks_stale_heads(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("SPIRE_LEARN_RUNNER_OUTPUT")) as directory:
+            saved, *_ = self.run_entry(Path(directory))
+            self.assertEqual(saved["provenance"]["stale_value_heads"], ["floor", "win"])
+            self.assertEqual(saved["provenance"]["combat_checkpoint_sha256"], COMBAT)
+
+    def test_entry_writes_loadable_v4_policy_with_lineage(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("SPIRE_LEARN_RUNNER_OUTPUT")) as directory:
+            saved, parent_sha, raw, output = self.run_entry(Path(directory))
             self.assertEqual(saved["parents"], {"parent_summary_sha256": parent_sha,
                                                "reference_summary_sha256": parent_sha})
             self.assertEqual(saved["hashes"]["dataset_sha256"], hashlib.sha256(raw).hexdigest())

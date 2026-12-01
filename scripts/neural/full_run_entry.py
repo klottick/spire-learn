@@ -872,14 +872,18 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
 
 
 def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_seed: int) -> dict:
-    from spire_learn.neural.run_record import MECHANICAL
+    """``round`` is the panel round (0 off stage2-train); ``policy_round`` is the policy's own training round."""
+    from spire_learn.neural.run_record import MECHANICAL, Stage2Error
     from spire_learn.neural.stage2_player import stage2_summary
 
     summary = stage2_summary(Path(spec.policy), spec.summary_sha256)
+    policy_round = (summary.get("provenance") or {}).get("round")
+    if type(policy_round) is not int or policy_round < 0:
+        raise Stage2Error("stage2 policy summary must record a nonnegative integer provenance.round")
     mechanical = json.dumps(sorted(MECHANICAL), separators=(",", ":")).encode()
     return {"policy_summary_sha256": spec.summary_sha256, "architecture": summary["architecture"],
-            "round": round_index or 0, "sample": spec.sample, "research_seed": research_seed,
-            "mechanical_set_sha256": hashlib.sha256(mechanical).hexdigest()}
+            "round": round_index or 0, "policy_round": policy_round, "sample": spec.sample,
+            "research_seed": research_seed, "mechanical_set_sha256": hashlib.sha256(mechanical).hexdigest()}
 
 
 def _validate_panel_request(panel, character, round_index, smoke, runs, seed):

@@ -166,19 +166,16 @@ complete-chunk aggregates. No selection or final-panel run faulted.
 
 ### Resting by boss
 
-The ledger reports smith choice shares, round-8 Ruby key shares and HP at
-the floor-15 campfire on `selection-256`. Direct floor-15 rest rates are
-unavailable in the listed sources.
+Campfire choices on `selection-256` compare round 0 (`round0-r2`) with
+round 8. HP is the mean fraction of max HP at the campfire. No run reached
+a floor-49 campfire.
 
-| Boss | Round 0 smith | Round 8 smith | Round 8 Ruby | HP at campfire, round 0 → round 8 |
-|---|---:|---:|---:|---|
-| Guardian | 72% | 80% | 3% | 0.50 → 0.68 |
-| Hexaghost | 85% | 79% | 3% | 0.48 → 0.61 |
-| Slime Boss | 83% | 65% | 18% | 0.47 → 0.66 |
-
-Before Bronze Automaton, the floor-32 campfire was reached 6 times by
-round 0 and 29 times by round 8. Round 8 rested there 72% of the time.
-The round-0 rest rate at that campfire is unavailable in the listed sources.
+| Floor | Boss | Round 0 n | Round 0 HP | Round 0 options, count (share) | Round 8 n | Round 8 HP | Round 8 options, count (share) |
+|---:|---|---:|---:|---|---:|---:|---|
+| 15 | Guardian | 53 | 0.50 | smith 38 (72%), rest 14 (26%), dig 1 (2%) | 65 | 0.68 | smith 52 (80%), rest 11 (17%), ruby 2 (3%) |
+| 15 | Hexaghost | 71 | 0.48 | smith 60 (85%), rest 10 (14%), lift 1 (1%) | 91 | 0.61 | smith 72 (79%), rest 15 (16%), ruby 3 (3%), lift 1 (1%) |
+| 15 | Slime Boss | 46 | 0.47 | smith 38 (83%), rest 8 (17%) | 65 | 0.66 | smith 42 (65%), ruby 12 (18%), rest 11 (17%) |
+| 32 | Bronze Automaton | 6 | 0.59 | smith 4 (67%), rest 2 (33%) | 29 | 0.47 | rest 21 (72%), ruby 3 (10%), smith 3 (10%), lift 1 (3%), toke 1 (3%) |
 
 ## Final panel and stage-2 exit
 
@@ -222,9 +219,10 @@ Round 8 recorded 19,103 policy decisions across `card_reward` (4,318),
 
 The final gate file is
 `artifacts/development/neural-combat/run-decisions/s2-final-gate/s2-final.json`.
-Its candidate `stage2.round` field reads 0, as do the round-gate candidate
-fields. The final gate's policy path and summary hash identify round 8
-and match the stage-3 pin above.
+In panel summaries, `provenance.stage2.round` records the panel's `--round`
+argument, the stage2-train seed-ordinal component that defaults to 0 on
+selection and final panels, while `policy_summary_sha256` identifies the
+policy played in each arm.
 
 ## Caveats
 

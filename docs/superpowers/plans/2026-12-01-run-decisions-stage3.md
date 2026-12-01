@@ -29,6 +29,10 @@
 - proceed with stage 3 after the probe (2026-12-01);
 - implementers are Opus, with Sol low for simple work; reviewers are Codex plus Neon (2026-12-01);
 - all stage-2 rulings stand.
+- the user accepted the plan's three recommended calls (2026-12-01):
+  1. cycle continuation needs both the combat step (S3-COMBAT) and the run step (S3-RUN) to improve, with S3-CYCLE report-only;
+  2. G5 and the run gates are regression screens, not margin-based non-inferiority tests;
+  3. the final panel reuses `final-512` with the stage-2 end arm played on it, reported as a comparison on a previously examined panel.
 
 **Starting points.** Each is pinned by SHA-256 and checked by every loader:
 - Run policy: `artifacts/development/neural-combat/run-decisions/s2-round8-emerald/train`, summary `a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc`.

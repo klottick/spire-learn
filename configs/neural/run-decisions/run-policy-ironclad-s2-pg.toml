@@ -1,0 +1,15 @@
+lr = 1e-4
+weight_decay = 1e-4
+epochs = 3
+minibatch = 2048
+clip = 0.2
+value_coef = 0.5
+entropy_coef = 0
+kl_coef = 0.05
+grad_clip = 1.0
+seed_base = 20261202
+# Task 8 pins this count before round 1.
+rollout_runs = 0
+max_censored_share = 0.02
+threads = 8
+device = "cpu"

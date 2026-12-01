@@ -529,18 +529,26 @@ class CloneRow:
     return_to_go: float
 
 
+@dataclass(frozen=True)
+class ReturnRow:
+    run: str
+    decision: int
+    record: RunStateRecord
+    return_to_go: float
+
+
 class CloneRows(list[CloneRow]):
     """Rule labels plus the joined, deduplicated value dataset and input provenance."""
 
     def __init__(self):
         super().__init__()
-        self.value_rows: list[CloneRow] = []
+        self.value_rows: list[ReturnRow] = []
         self.return_censored_rows = 0
         self.dropped_single_option: Counter[str] = Counter()
         self.chunks: list[dict] = []
         self.parent_shas: set[str] = set()
 
-    def return_training_rows(self, config: Round0Config) -> list[CloneRow]:
+    def return_training_rows(self, config: Round0Config) -> list[ReturnRow]:
         return [row for row in self.value_rows if not round0_holdout(row.run, config)]
 
     @property
@@ -613,24 +621,27 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
         for stream in ("clone_decisions", "policy_decisions"):
             is_clone = stream == "clone_decisions"
             for data in _jsonl(paths[stream]):
-                run_id, decision = data["run"], data["decision"]
+                run_id, decision = data.get("run"), data.get("decision")
                 if data.get("partition") != "train":
                     raise RunPolicyError(f"{run_id}: clone runs must use the train partition")
-                if data.get("round") != 0 or run_id not in returns:
+                round_index = data.get("round")
+                if (type(round_index) is not int or round_index != 0
+                        or not isinstance(run_id, str) or run_id not in returns):
                     raise RunPolicyError(f"{run_id}: decision must belong to a round-0 run in this chunk")
-                rows.parent_shas.add(data["policy_summary_sha256"])
-                kind, rule, chosen = data["type"], data["rule"], data["chosen"]
-                if kind not in ALL_TYPES or (is_clone and (
-                    data.get("clone") is not True or kind not in CLONE_TYPES or rule.startswith("policy:")
-                )):
-                    raise RunPolicyError(f"{run_id}: invalid {stream} row for {kind!r}")
-                options = tuple(Option.from_json(option) for option in data["options"])
-                if type(chosen) is not int or not 0 <= chosen < len(options):
-                    raise RunPolicyError(f"{run_id}: chosen must index a recorded option")
-                target = returns[run_id] - float(data["return_before"])
+                if type(decision) is not int or decision < 0:
+                    raise RunPolicyError(f"{run_id}: invalid decision index in {stream}")
+                if data.get("policy_summary_sha256") != parent_sha:
+                    raise RunPolicyError(f"{run_id}: wrong policy summary SHA-256 in {stream}")
+                return_before = data.get("return_before")
+                if type(return_before) not in (int, float):
+                    raise RunPolicyError(f"{run_id}: invalid return_before in {stream}")
+                try:
+                    target = returns[run_id] - return_before
+                    record = RunStateRecord.from_json(data["record"])
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    raise RunPolicyError(f"{run_id}: invalid record or return_before in {stream}") from error
                 if not math.isfinite(target):
                     raise RunPolicyError(f"{run_id}: non-finite return target")
-                record = RunStateRecord.from_json(data["record"])
                 key = (run_id, decision)
                 if key in seen:
                     origin, old_record, old_target = seen[key]
@@ -639,16 +650,26 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
                     seen[key] = (stream, old_record, old_target)
                     continue
                 seen[key] = (stream, record, target)
-                row = CloneRow(run_id, decision, kind, record, options, chosen, rule, target)
                 if run_id in censored:
                     rows.return_censored_rows += 1
                 else:
-                    rows.value_rows.append(row)
-                if is_clone:
-                    if len(options) == 1:
-                        rows.dropped_single_option[kind] += 1
-                    else:
-                        rows.append(row)
+                    rows.value_rows.append(ReturnRow(run_id, decision, record, target))
+                if not is_clone:
+                    continue
+                kind, rule, chosen = data.get("type"), data.get("rule"), data.get("chosen")
+                if (data.get("clone") is not True or kind not in CLONE_TYPES
+                        or not isinstance(rule, str) or rule.startswith("policy:")):
+                    raise RunPolicyError(f"{run_id}: invalid {stream} row for {kind!r}")
+                try:
+                    options = tuple(Option.from_json(option) for option in data["options"])
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    raise RunPolicyError(f"{run_id}: invalid {stream} option data") from error
+                if type(chosen) is not int or not 0 <= chosen < len(options):
+                    raise RunPolicyError(f"{run_id}: chosen must index a recorded option")
+                if len(options) == 1:
+                    rows.dropped_single_option[kind] += 1
+                else:
+                    rows.append(CloneRow(run_id, decision, kind, record, options, chosen, rule, target))
     return rows
 
 
@@ -721,7 +742,7 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     clone_enc = [encode_clone(row) for row in clone_train]
     expert_enc = [encode_row(vocab, row) for row in expert_train]
     # The return head consumes state alone, so no options are needed for this stream.
-    return_enc = [encode(vocab, row.record, (), row.type) for row in return_train]
+    return_enc = [encode(vocab, row.record, (), "") for row in return_train]
     targets = [row.return_to_go / RETURN_SCALE for row in return_train]
     clone_eval = prepare_eval([encode_clone(row) for row in clone_holdout], [row.type for row in clone_holdout], v4=True)
     expert_eval = prepare_eval([encode_row(vocab, row) for row in expert_selection],

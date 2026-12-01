@@ -169,3 +169,62 @@ class CloneTests(unittest.TestCase):
                 path.write_text(json.dumps(summary), encoding="utf-8")
                 with self.assertRaisesRegex(RunPolicyError, "completed round-0|run count"):
                     build_clone_rows([chunk])
+
+    def test_legacy_map_options_are_ignored_for_return_targets(self):
+        from spire_learn.neural.run_policy import build_clone_rows
+
+        policy = clone_row(decision=2, type="map", rule="map:path-rules-v1", return_before=7,
+                           options=[{"kind": "map_node", "ident": "monster", "extra": [2, 3, None]}],
+                           chosen=0, clone=False)
+        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([(row.decision, row.return_to_go) for row in rows.value_rows], [(1, 6), (2, 3)])
+
+    def test_clone_refuses_null_option_extra(self):
+        from spire_learn.neural.run_policy import RunPolicyError, build_clone_rows
+
+        row = clone_row(type="map", options=[
+            {"kind": "map_node", "ident": "monster", "extra": [2, 3, None]},
+            {"kind": "map_node", "ident": "event", "extra": [3, 3, 0]},
+        ])
+        with self.assertRaisesRegex(RunPolicyError, "clone_decisions.*option"):
+            build_clone_rows([write_chunk(self.path, [row])])
+
+    def test_value_row_requires_only_return_fields(self):
+        from spire_learn.neural.run_policy import build_clone_rows
+
+        fields = ("run", "decision", "record", "return_before", "partition", "round", "policy_summary_sha256")
+        policy = {key: value for key, value in clone_row(decision=2).items() if key in fields}
+        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])])
+        self.assertEqual([(row.decision, row.return_to_go) for row in rows.value_rows], [(1, 6), (2, 6)])
+
+    def test_trainer_entries_report_tracebacks(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from scripts.neural import run_policy_clone_entry, run_policy_pg_entry
+
+        for entry, extra in (
+            (run_policy_clone_entry, ["--clone-runs", "chunk", "--expert", "expert", "--adopted", "adopted",
+                                      "--adopted-sha", "unused"]),
+            (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
+                                   "--round", "1"]),
+        ):
+            with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr:
+                code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])
+                self.assertEqual(code, 1)
+                self.assertIn("Traceback (most recent call last):", stderr.getvalue())
+                self.assertIn("FileNotFoundError", stderr.getvalue())
+
+    def test_value_row_refuses_invalid_return_fields(self):
+        from spire_learn.neural.run_policy import RunPolicyError, build_clone_rows
+
+        for field, value in (("decision", True), ("decision", -1), ("round", False),
+                             ("policy_summary_sha256", "b" * 64), ("return_before", "4"),
+                             ("return_before", float("inf")), ("record", {})):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                policy = clone_row(decision=2)
+                policy[field] = value
+                chunk = write_chunk(Path(directory) / "chunk", [clone_row()], [policy])
+                with self.assertRaises(RunPolicyError):
+                    build_clone_rows([chunk])

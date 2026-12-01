@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import pickle
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -113,6 +114,16 @@ class RecordingRun:
         self.closed = True
 
 
+class Raising:
+    """A fake StandardCombatEnv class whose construction raises ``error``."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __call__(self, *args, **kwargs):
+        raise self.error
+
+
 def _chunk_args(**overrides):
     return argparse.Namespace(**{
         "panel": "stage2-train", "character": "ironclad", "round": 63, "smoke": False, "runs": (0, 2),
@@ -137,9 +148,12 @@ class ChunkHarness:
 
     def classify(self, record, steps, entry_id, *, partition):
         self.classified.append((hashlib.sha256(record).hexdigest(), steps, entry_id, partition))
-        return self.classes.get(entry_id, "supported")
+        outcome = self.classes.get(entry_id, "supported")
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
-    def run(self, output, args=None, writes=None):
+    def run(self, output, args=None, writes=None, fail_on=None):
         heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
         live = SimpleNamespace(rules_epoch="fake", standard_combat_fingerprint="fake")
         compact = {"fingerprint": "fake", "semantics": {"capacity_preset": "fake"}}
@@ -149,6 +163,8 @@ class ChunkHarness:
             if writes is not None:
                 writes.append((path.name, sorted(p.name for p in path.parent.iterdir()),
                                sorted(p.name for p in (path.parent / "records").glob("*"))))
+            if path.name == fail_on:
+                raise OSError(f"injected failure writing {path.name}")
             write(path, document)
 
         with patch.object(full, "_check_gym", return_value=({}, "fake", live, None)), \
@@ -256,6 +272,60 @@ class RecordReplayChunkTests(unittest.TestCase):
         payload = json.dumps(vars(raised.exception), default=str) + str(raised.exception) + stderr.getvalue()
         self.assertNotIn(SECRET, payload)
         self.assertIn("run-001", payload)
+
+    def test_classifier_fault_is_redacted_at_the_worker_boundary(self):
+        """An unexpected classifier error may carry record content; its text and traceback never leave the worker."""
+        error = RuntimeError(f"seed 123456789 and record {SECRET}")
+        harness, stderr = ChunkHarness(self, classes={"run-000_fight-001": error}), io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(full.WorkerFault) as raised:
+            harness.run(self.output)
+        fault = raised.exception
+        payload = json.dumps(vars(fault), default=str) + str(fault) + repr(fault) + stderr.getvalue()
+        self.assertNotIn(SECRET, payload)
+        self.assertNotIn("123456789", payload)
+        self.assertEqual((fault.kind, fault.run_id, fault.case_id, fault.operation, fault.error_type),
+                         ("run", "run-000", "run-000/fight-001", "classify_start", "builtins.RuntimeError"))
+        self.assertIsNone(fault.__cause__)
+        self.assertTrue(fault.__suppress_context__)
+        # The fault survives the process pool's pickling with the same redacted fields.
+        clone = pickle.loads(pickle.dumps(fault))
+        self.assertEqual((str(clone), clone.case_id, clone.operation), (str(fault), "run-000/fight-001", "classify_start"))
+        self.assertFalse((self.output / "records").exists())
+        self.assertFalse((self.output / "records.partial").exists())
+        self.assertFalse((self.output / "summary.json").exists())
+
+    def test_classifier_returns_its_refusals_unchanged(self):
+        """The direct contract stands: classify_start itself still propagates unexpected errors (no redaction there)."""
+        error = RuntimeError(SECRET)
+        with patch.object(run_recipes, "_gym", return_value=(Raising(error), KeyError, ValueError)), \
+                self.assertRaises(RuntimeError) as raised:
+            run_recipes.classify_start(b"{}", 0, "run-000_fight-000", partition="train")
+        self.assertIs(raised.exception, error)
+
+    def test_record_read_fault_is_redacted(self):
+        harness = ChunkHarness(self)
+
+        def leaking_record(env):
+            raise RuntimeError(f"record {SECRET}")
+
+        with patch.object(RecordingRun, "record", leaking_record), self.assertRaises(full.WorkerFault) as raised:
+            harness.run(self.output)
+        self.assertNotIn(SECRET, json.dumps(vars(raised.exception), default=str) + str(raised.exception))
+        self.assertEqual((raised.exception.operation, raised.exception.error_type), ("record", "builtins.RuntimeError"))
+        self.assertFalse((self.output / "records").exists())
+
+    def test_publication_failure_removes_published_records(self):
+        for name in ("report.json", "summary.json"):
+            with self.subTest(fail_on=name):
+                output = self.output.with_name(f"chunk-{name}")
+                writes = []
+                with self.assertRaisesRegex(OSError, "injected"):
+                    ChunkHarness(self).run(output, writes=writes, fail_on=name)
+                # records/ had been published when the write failed, and the failed chunk removed it.
+                self.assertEqual(writes[-1][2], ["run-000.record", "run-001.record"])
+                self.assertFalse((output / "records").exists())
+                self.assertFalse((output / "records.partial").exists())
+                self.assertFalse((output / "summary.json").exists())
 
     def test_missing_record_is_a_fault(self):
         harness = ChunkHarness(self, record=False)

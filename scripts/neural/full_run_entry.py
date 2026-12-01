@@ -60,8 +60,11 @@ and loads each fight start as a one-entry Gym reachable recipe (``run_recipes.cl
 the fight's first combat decision), ``act``, ``floor``, ``boss``, ``kind`` (``hallway``, ``elite``, ``boss``, ``event``
 or ``other``, from the public map node), ``encounter`` (from ``last_exit``; None when censored), ``partition`` and
 ``start_class``. The summary records ``provenance.record_replay``, ``provenance.records`` (run id -> record SHA-256) and
-``aggregates.start_classes`` and ``aggregates.record_bytes``. Records are staged in ``records.partial/`` and a failed
-chunk removes them; record bytes never enter a jsonl, the summary, the report, stderr or a fault payload.
+``aggregates.start_classes`` and ``aggregates.record_bytes``. Records are staged in ``records.partial/``; a chunk that fails
+before ``summary.json`` is written removes them, and ``records/`` too if it was already published. Record bytes never
+enter a jsonl, the summary, the report, stderr or a fault payload: an unexpected error while a record is held (reading
+it, classifying a start) becomes a ``WorkerFault`` naming the run, case, operation and error type, with its message and
+traceback withheld (``RecordFault``).
 """
 
 from __future__ import annotations
@@ -167,6 +170,21 @@ _COMPACT_PROBE_ENTRY = {
 
 class RunFault(RuntimeError):
     """A combat boundary the harness cannot play faithfully (a state error at a live root, an unknown refusal)."""
+
+
+class RecordFault(RuntimeError):
+    """An unexpected error while a run's record was held (reading it, or classifying a fight start from it).
+
+    The original error's text and traceback may carry record content (the seed or the action trace), so they are
+    withheld: only the operation, the failing case and the error's type survive. ``_guarded_play_job`` turns it into a
+    ``WorkerFault`` with these fields alone.
+    """
+
+    def __init__(self, operation: str, error: BaseException, case_id: str | None = None):
+        self.operation, self.case_id = operation, case_id
+        self.error_type = f"{type(error).__module__}.{type(error).__qualname__}"
+        super().__init__(f"{operation} failed with {self.error_type}"
+                         + (f" at {case_id}" if case_id else "") + " (message withheld: a run record was held)")
 
 
 def char_block(character: str) -> int:
@@ -812,7 +830,10 @@ def _record_of(env, job: RunJob, decisions: int) -> bytes:
 
     Error messages name the run and counts only, never record content.
     """
-    record = env.record()
+    try:
+        record = env.record()
+    except Exception as error:
+        raise RecordFault("record", error) from None
     if not isinstance(record, bytes) or not record:
         raise RunFault(f"{job.run_id}: recording was on but the Gym returned no run record")
     try:
@@ -831,10 +852,16 @@ def classify_fight_starts(starts: list[dict], record: bytes, partition: str) -> 
     rows = []
     for start in starts:
         entry_id = run_recipes.recipe_entry_id(start["case_id"])
-        start_class = (run_recipes.CENSORED if start["censored"] else
-                       run_recipes.classify_start(record, start["steps"], entry_id, partition=partition))
+        if start["censored"]:
+            start_class = run_recipes.CENSORED
+        else:
+            try:
+                start_class = run_recipes.classify_start(record, start["steps"], entry_id, partition=partition)
+            except Exception as error:
+                # classify_start propagates unexpected errors as they are; this boundary withholds their text.
+                raise RecordFault("classify_start", error, start["case_id"]) from None
         if start_class not in run_recipes.START_CLASSES:
-            raise RunFault(f"{start['case_id']}: unknown start class {start_class!r}")
+            raise RunFault(f"{start['case_id']}: unknown start class")
         rows.append({"case_id": start["case_id"], "entry_id": entry_id, "run_id": start["run_id"],
                      "record_sha256": digest, "steps": start["steps"], "act": start["act"], "floor": start["floor"],
                      "boss": start["boss"], "kind": start["kind"], "encounter": start["encounter"],
@@ -862,6 +889,12 @@ def _guarded_play_job(item):
     """Run the job; re-raise any exception as a picklable WorkerFault naming the case."""
     try:
         return _play_job(item)
+    except RecordFault as error:
+        job = item[0]
+        case = {"index": job.index, "run_id": job.run_id, "operation": error.operation,
+                **({"case_id": error.case_id} if error.case_id else {})}
+        raise WorkerFault("run", case, error.error_type, str(error),
+                          "withheld: the failing operation held the run record") from None
     except Exception as error:
         job = item[0]
         raise fault_from(error, "run", {"index": job.index, "run_id": job.run_id}) from None
@@ -1086,8 +1119,10 @@ def run_chunk(args, output: Path) -> dict:
     # Records are written to a staging directory and published as records/ only once every run has succeeded; a
     # failed chunk removes it, so it never leaves a record behind.
     staging, records = output / "records.partial", {}
+    published = output / "records"
     start_classes = Counter(dict.fromkeys(run_recipes.START_CLASSES, 0))
     record_sizes = []
+    renamed = False
     try:
         with contextlib.ExitStack() as stack:
             run_stream = stack.enter_context((output / "runs.jsonl").open("x", encoding="utf-8"))
@@ -1116,24 +1151,29 @@ def run_chunk(args, output: Path) -> dict:
                         start_classes[row["start_class"]] += 1
                         start_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
         if record_replay:
-            os.rename(staging, output / "records")
+            os.rename(staging, published)
+            renamed = True
+        # Publication stays under rollback: until summary.json exists, a failure removes the records this call
+        # published, so no chunk without a summary keeps a record.
+        provenance["records"] = dict(sorted(records.items())) if record_replay else None
+        report = {
+            "schema": "spire-learn-full-run-report-v1", "parallel": args.parallel, "host": platform.node(),
+            "cpu_count": os.cpu_count(), "run_wall_seconds": perf_counter() - wall_start,
+            "run_cpu_seconds": sum(row["cpu_seconds"] for row in timings), "gpu_seconds": 0, "timings": timings}
+        aggregates = _aggregate(runs)
+        if record_replay:
+            report["classify_cpu_seconds"] = sum(row["classify_cpu_seconds"] for row in timings)
+            aggregates["start_classes"] = dict(start_classes)
+            aggregates["record_bytes"] = {"total": sum(record_sizes), "max": max(record_sizes, default=0),
+                                          "records": len(record_sizes)}
+        label._write_json_atomic(output / "report.json", report)
+        summary = {"schema": SCHEMA, "aggregates": aggregates, "provenance": provenance}
+        label._write_json_atomic(output / "summary.json", summary)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
+        if renamed:
+            shutil.rmtree(published, ignore_errors=True)
         raise
-    provenance["records"] = dict(sorted(records.items())) if record_replay else None
-    report = {
-        "schema": "spire-learn-full-run-report-v1", "parallel": args.parallel, "host": platform.node(),
-        "cpu_count": os.cpu_count(), "run_wall_seconds": perf_counter() - wall_start,
-        "run_cpu_seconds": sum(row["cpu_seconds"] for row in timings), "gpu_seconds": 0, "timings": timings}
-    aggregates = _aggregate(runs)
-    if record_replay:
-        report["classify_cpu_seconds"] = sum(row["classify_cpu_seconds"] for row in timings)
-        aggregates["start_classes"] = dict(start_classes)
-        aggregates["record_bytes"] = {"total": sum(record_sizes), "max": max(record_sizes, default=0),
-                                      "records": len(record_sizes)}
-    label._write_json_atomic(output / "report.json", report)
-    summary = {"schema": SCHEMA, "aggregates": aggregates, "provenance": provenance}
-    label._write_json_atomic(output / "summary.json", summary)
     return summary
 
 

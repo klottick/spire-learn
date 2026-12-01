@@ -293,7 +293,7 @@ gives 5,442 train and 605 holdout rows, with dataset sha `822f52ac…`.
 Training ran 1 epoch on CPU in 4.6 CPU-s. Holdout mean P(key) rose from
 3.4e-5 to 0.99995, above the 0.95 acceptance bar.
 
-**Selection.** The repaired policy played `selection-256` at learner
+**Selection.** The repaired policy played `selection-256` at clean learner
 revision `da20c55`, like the round-8 and round-0 arms it is compared with
 (Ruling V).
 

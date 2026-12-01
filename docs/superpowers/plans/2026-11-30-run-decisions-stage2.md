@@ -81,7 +81,7 @@
 | Round stop | After `R_MAX` rounds, go on to the final panel. After 2 consecutive rejections, stop and ask the user before any final panel. A rejected round is discarded, and the next round trains from the last accepted policy on fresh ordinals |
 | Gate research seed | `R3_SEED = 2026120101` for R4 and every round gate, and for no training run. The adopted baseline arm `full-run/r3/seedcheck-v2-s20261201` is reused as is |
 | Final | `final-512`: the last accepted round vs the adopted stage-1 player. Seed `S2_FINAL_SEED = 2026120301`. Report-only, played once |
-| `ROUND_RUNS` | Pinned by Task 8 before round 1 by this rule: the largest power of two ≤ `86400 / (1.2 × measured CPU-s per run)`, capped at 16,384. That is about one core-day per round, roughly one wall-hour on 24 cores, with 20% headroom |
+| `ROUND_RUNS` | Pinned by Task 8 before round 1 by this rule: the largest power of two ≤ `86400 / (1.2 × measured CPU-s per run)`, capped at 16,384. That is about one core-day per round, roughly one wall-hour on 24 cores, with 20% headroom. **Pinned 2026-12-01 (Task 8): 16,384.** Measured 2.565 CPU-s per run (656.6 CPU-s over 256 sampled stage2-train runs with the round-0 policy, train ordinal round 63, run alongside three selection containers). The rule's bound is 86400 / (1.2 × 2.565) ≈ 28,070, whose largest power of two is 16,384, equal to the cap |
 
 **The `MECHANICAL` set.** Each entry is a named `Mechanical(name)`, and the list is exhaustive:
 - `single`: exactly one non-potion legal action;

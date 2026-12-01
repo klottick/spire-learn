@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -82,6 +82,7 @@ class Round0Config(RunPolicyConfig):
     expert_weight: float = 1.0
     return_weight: float = 0.5
     clone_holdout_share: float = 0.1
+    waive_zero_types: tuple[str, ...] = ()
 
 
 def load_round0_config(path: Path) -> Round0Config:
@@ -107,6 +108,10 @@ def _run_policy_config(data: Mapping, config_class=RunPolicyConfig) -> RunPolicy
             or config.layers < 1:
         raise RunPolicyError("batch, epochs, patience, threads and widths must be positive")
     if isinstance(config, Round0Config):
+        waived = config.waive_zero_types
+        if not isinstance(waived, (list, tuple)) or any(kind not in CLONE_TYPES for kind in waived):
+            raise RunPolicyError("waive_zero_types must be an array of CLONE_TYPES names")
+        config = replace(config, waive_zero_types=tuple(waived))
         if not 0 < config.clone_holdout_share < 1:
             raise RunPolicyError("clone_holdout_share must be between 0 and 1")
         for name in ("clone_weight", "expert_weight", "return_weight", "value_weight"):
@@ -544,6 +549,8 @@ class CloneRows(list[CloneRow]):
         super().__init__()
         self.value_rows: list[ReturnRow] = []
         self.return_censored_rows = 0
+        self.clone_unrouted = 0
+        self.clone_divergent: Counter[str] = Counter()
         self.dropped_single_option: Counter[str] = Counter()
         self.chunks: list[dict] = []
         self.parent_shas: set[str] = set()
@@ -599,6 +606,8 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
         returns = {}
         censored = set()
         for run in _jsonl(paths["runs"]):
+            rows.clone_unrouted += run.get("clone_unrouted", 0)
+            rows.clone_divergent.update(run.get("clone_divergent", {}))
             run_id = run["run_id"]
             if run_id in run_ids:
                 raise RunPolicyError(f"duplicate clone run {run_id!r}")
@@ -708,6 +717,10 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     for row in clone_rows:
         split = clone_holdout if round0_holdout(row.run, config) else clone_train
         split.append(row)
+    required_types = set(CLONE_TYPES) - set(config.waive_zero_types)
+    missing_rows = required_types - {row.type for row in clone_train}
+    if missing_rows:
+        raise RunPolicyError(f"zero clone-train rows for types: {', '.join(sorted(missing_rows))}")
     return_train = clone_rows.return_training_rows(config)
     expert_path = Path(expert_dir) / "ironclad.jsonl"
     expert = read_rows(expert_path)
@@ -725,6 +738,9 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     names = PolicyVocab.build(_CloneVocabRow(row.record, row.options) for row in clone_train).names
     vocab = extend_vocab(v3, names, sorted({option.kind for row in clone_train for option in row.options}),
                          sorted({row.type for row in clone_train}))
+    missing_vocab = required_types - set(vocab.types)
+    if missing_vocab:
+        raise RunPolicyError(f"clone types missing from the vocabulary: {', '.join(sorted(missing_vocab))}")
 
     import torch
     import torch.nn.functional as F
@@ -812,7 +828,8 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
         "return_censored_runs": clone_rows.return_censored_runs,
         "return_censored_rows": clone_rows.return_censored_rows,
         "clone_counts": dict(counts), "clone_dropped_single_option": dict(clone_rows.dropped_single_option),
-        "clone_census": _clone_census(counts), "history": history, "epochs_run": len(history),
+        "clone_census": _clone_census(counts) | {"clone_unrouted": clone_rows.clone_unrouted,
+                                                "clone_divergent": dict(clone_rows.clone_divergent)}, "history": history, "epochs_run": len(history),
         "chosen": {"epoch": best_epoch, "selection_nll": best_nll}, "selection": best_metrics,
         "hashes": {"clone_dataset_sha256": clone_rows.dataset_sha256, "expert_dataset_sha256": sha256_file(expert_path)},
     })

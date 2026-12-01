@@ -1,0 +1,7 @@
+lr = 0.05
+max_epochs = 200
+batch = 256
+seed = 20261204
+target_holdout_p = 0.95
+threads = 8
+device = "cpu"

@@ -33,7 +33,7 @@ from collections.abc import Sequence
 
 from spire_learn.neural.elite_probe import derive_seed
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_record import BOSS_HIDDEN, CLONE_TYPES, STRONG_TYPES, Decision, Option, Stage2Error
+from spire_learn.neural.run_record import BOSS_HIDDEN, CLONE_TYPES, STRONG_TYPES, Decision, Mechanical, Option, RunRecordError
 
 ARMS = ("full", "card-only")
 KEY_DECISIONS = ("campfire", "sapphire")
@@ -64,6 +64,7 @@ class Stage1Player:
         self.keys_off_only_option = self.card_reward_first = 0
         self.probe_cpu_seconds = 0.0
         self.clone_unrouted = 0
+        self.clone_divergent: Counter[str] = Counter()
         self._probe_results: list = []  # identity-distinct results: a cached probe is not charged twice
         # Keep the legacy stage-1 row independent of clone capture.
         self.last: dict | None = None
@@ -85,19 +86,27 @@ class Stage1Player:
         return choice
 
     def _record_clone(self, observation, legal, choice):
+        action = choice.action
         try:
             decision = self.reader.decision(observation, legal)
-        except Stage2Error:
+            if isinstance(decision, Mechanical) and choice.rule == RULE_EMERALD:
+                decision = Decision("emerald_reward", self.reader.record(observation),
+                                    (Option("key", "emerald", action=action), Option("skip", "skip")))
+        except RunRecordError:
             self.clone_unrouted += 1
             return
-        if not isinstance(decision, Decision) or decision.type not in CLONE_TYPES:
+        if isinstance(decision, Mechanical):
+            # A mechanical boundary agrees when stage 1 takes the router's exact action.
+            if action != decision.action:
+                self.clone_divergent[decision.name] += 1
             return
-        action = choice.action
         if decision.type == "emerald_reward" and dict(self.reader.reward_choices(observation, legal)).get(action) in (
                 "proceed", "leave"):
             action = None
         actions = [option.action for option in decision.options]
-        if action in actions:
+        if action not in actions:
+            self.clone_divergent[decision.type] += 1
+        elif decision.type in CLONE_TYPES:
             self.last_clone = {"type": decision.type, "record": decision.record.to_json(),
                                "options": [option.to_json() for option in decision.options],
                                "scores": None, "chosen": actions.index(action), "rule": choice.rule, "clone": True}

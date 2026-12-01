@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from scripts.neural import full_run_entry as full
 from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, NoncombatHeuristic
 from spire_learn.neural.run_policy_features import ALL_TYPES
-from spire_learn.neural.run_record import MECHANICAL, Decision, Mechanical, Option, RunObservationReader, RunStateRecord, Stage2Error
+from spire_learn.neural.run_record import MECHANICAL, Decision, Mechanical, Option, RunObservationReader, RunRecordError, RunStateRecord, Stage2Error
 from spire_learn.neural import stage2_player
 from spire_learn.neural.stage1_player import Stage1Player
 from tests.unit.test_run_record_stage2 import Boundary as PublicBoundary
@@ -264,3 +264,61 @@ class Stage2Tests(unittest.TestCase):
         self.assertEqual(result["policy_decisions"], [])
         self.assertEqual(result["clone_decisions"], [])
         self.assertEqual(result["run"]["decisions"], 4)
+
+    def test_clone_emits_emerald_at_mechanical_boundary(self):
+        boundary = PublicBoundary("rewards")
+        boundary.offer(0, "gold")
+        emerald = boundary.offer(1, "emerald")
+        boundary.offer(2, "proceed")
+        player = stage1_player()
+        player.reader = RunObservationReader(boundary.descriptor)
+        choice = player.choose(boundary.obs, [0, 1, 2], full.RoomFlags())
+        self.assertEqual((choice.action, choice.rule), (emerald, "key:emerald-reward"))
+        self.assertEqual(player.last_clone, {
+            "type": "emerald_reward", "record": player.reader.record(boundary.obs).to_json(),
+            "options": [Option("key", "emerald", action=emerald).to_json(), Option("skip", "skip").to_json()],
+            "chosen": 0, "rule": choice.rule, "scores": None, "clone": True,
+        })
+        self.assertEqual(player.clone_divergent, {})
+
+    def test_emerald_clone_record_error_is_unrouted(self):
+        boundary = PublicBoundary("rewards")
+        boundary.offer(0, "gold")
+        emerald = boundary.offer(1, "emerald")
+        boundary.offer(2, "proceed")
+        player = stage1_player()
+        player.reader = RunObservationReader(boundary.descriptor)
+        record = player.reader.record(boundary.obs)
+        with patch.object(player.reader, "record", side_effect=[record, RunRecordError("missing field")]):
+            choice = player.choose(boundary.obs, [0, 1, 2], full.RoomFlags())
+        self.assertEqual((choice.action, choice.rule), (emerald, "key:emerald-reward"))
+        self.assertEqual(player.last["record"], record.to_json())
+        self.assertIsNone(player.last_clone)
+        self.assertEqual(player.clone_unrouted, 1)
+
+    def test_clone_divergent_counts(self):
+        reader = Mock()
+        reader.reward_choices.return_value = []
+        reader.decision_type.return_value = None
+        reader.decision.side_effect = [Mechanical("gold", 1), Mechanical("gold", 0),
+                                       Decision("card_reward", RECORD, (OPTIONS[0],))]
+        heuristic = Mock()
+        heuristic.choose.return_value = Choice(0, "rewards:gold")
+        player = Stage1Player(reader, heuristic, None, None, None, arm="card-only", keys=True)
+        result = self.play(player, "stage1", 3)
+        expected = {"gold": 1, "card_reward": 1}
+        self.assertEqual(result["run"]["clone_divergent"], expected)
+        aggregates = full._aggregate([result["run"]])
+        self.assertEqual(aggregates["clone_divergent"], expected)
+
+    def test_virtual_emerald_counted(self):
+        player = self.player()
+        player.scorer.scores_and_value = lambda *_: ([-1000.0, 0.0], [0.0] * 3)
+        emerald = Decision("emerald_reward", RECORD, (Option("key", "emerald", action=1), Option("skip", "skip")))
+        player.reader.decision.side_effect = [emerald, Mechanical("proceed", 0)]
+        result = self.play(player, "stage2", 1)
+        run = result["run"]
+        self.assertTrue(result["policy_decisions"][0]["virtual"])
+        self.assertEqual(run["heuristic_rules"]["policy:emerald_reward"], 1)
+        self.assertEqual(run["rule_played"], 0)
+        self.assertEqual(full._aggregate([run])["heuristic_rules"]["policy:emerald_reward"], 1)

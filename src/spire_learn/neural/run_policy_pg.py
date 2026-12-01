@@ -12,7 +12,7 @@ import tomllib
 
 from spire_learn.neural.run_policy import (
     RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _round0_batches,
-    collate_policy, encode, sha256_file, to_tensors,
+    collate, encode, sha256_file, to_tensors,
 )
 from spire_learn.neural.run_policy_features import ALL_TYPES
 from spire_learn.neural.run_record import Option, RunStateRecord
@@ -303,7 +303,7 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
     ]
 
     def batch(indices, encodings=encoded):
-        return to_tensors(collate_policy([encodings[i] for i in indices]))
+        return to_tensors(collate([encodings[i] for i in indices]))
 
     ordered = [range(start, min(start + config.minibatch, len(rows)))
                for start in range(0, len(rows), config.minibatch)]

@@ -80,12 +80,12 @@ class RunPolicyTests(unittest.TestCase):
         self.torch = _torch()
 
     def test_forward_shapes_and_mask(self):
-        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, collate, encode_row, to_tensors
+        from spire_learn.neural.run_policy import RunPolicy, V3FeatureVocab, collate_v3, encode_row, to_tensors
 
         rows = [make_row(0, count=2), make_row(1, count=5), make_row(2, count=3)]
-        vocab = FeatureVocab.build(rows)
+        vocab = V3FeatureVocab.build(rows)
         model = RunPolicy(vocab.sizes, embed=8, hidden=16, layers=2).eval()
-        batch = to_tensors(collate([encode_row(vocab, row) for row in rows]))
+        batch = to_tensors(collate_v3([encode_row(vocab, row) for row in rows]))
         logits, value = model(batch)
         self.assertEqual(tuple(logits.shape), (3, 5))
         self.assertEqual(tuple(value.shape), (3, 2))
@@ -99,11 +99,11 @@ class RunPolicyTests(unittest.TestCase):
 
     def test_diagnostics_use_player_scores(self):
         from scripts.neural.run_policy_diagnostics_entry import diagnose
-        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel, V3FeatureVocab
         from tests.unit.test_run_policy_diagnostics import campfire
 
         row = campfire()
-        vocab = FeatureVocab.build([row])
+        vocab = V3FeatureVocab.build([row])
         model = RunPolicy(vocab.sizes, embed=4, hidden=8)
         with self.torch.no_grad():
             for parameter in model.parameters():
@@ -116,9 +116,9 @@ class RunPolicyTests(unittest.TestCase):
         self.assertEqual(report["pre_boss_campfire_rest"]["hexaghost"]["<20%"]["predicted_rest_rate"], 0.0)
 
     def test_unknown_option_scores_finite(self):
-        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel, V3FeatureVocab
 
-        vocab = FeatureVocab.build([make_row(0)])
+        vocab = V3FeatureVocab.build([make_row(0)])
         player = RunPolicyPlayerModel(RunPolicy(vocab.sizes, embed=8, hidden=16), vocab)
         state = make_row(0).state
         options = [Option("card", "never_seen"), Option("brand_new_kind", "x", 3, (1, 2, 3, 4, 5)), Option("skip", "skip")]
@@ -128,13 +128,13 @@ class RunPolicyTests(unittest.TestCase):
         self.assertEqual(player.scores(state, [], "card_reward"), [])
 
     def test_overfit_tiny_dataset(self):
-        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, collate, encode_row, losses, to_tensors
+        from spire_learn.neural.run_policy import RunPolicy, V3FeatureVocab, collate_v3, encode_row, losses, to_tensors
 
         rows = [make_row(i) for i in range(32)]
-        vocab = FeatureVocab.build(rows)
+        vocab = V3FeatureVocab.build(rows)
         self.torch.manual_seed(3)
         model = RunPolicy(vocab.sizes, embed=16, hidden=64, layers=2)
-        batch = to_tensors(collate([encode_row(vocab, row) for row in rows]))
+        batch = to_tensors(collate_v3([encode_row(vocab, row) for row in rows]))
         optimizer = self.torch.optim.AdamW(model.parameters(), lr=3e-3)
         for _ in range(200):
             total, _, _ = losses(model, batch, value_weight=0.1)
@@ -177,9 +177,9 @@ class RunPolicyTests(unittest.TestCase):
             load_run_policy(output)
 
     def test_non_finite_score_raises(self):
-        from spire_learn.neural.run_policy import FeatureVocab, RunPolicy, RunPolicyError, RunPolicyPlayerModel
+        from spire_learn.neural.run_policy import RunPolicy, RunPolicyError, RunPolicyPlayerModel, V3FeatureVocab
 
-        vocab = FeatureVocab.build([make_row(0)])
+        vocab = V3FeatureVocab.build([make_row(0)])
         model = RunPolicy(vocab.sizes, embed=8, hidden=16)
         with self.torch.no_grad():
             model.score[-1].bias.fill_(float("nan"))

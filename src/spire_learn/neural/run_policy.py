@@ -20,9 +20,9 @@ import tomllib
 from typing import Any
 
 from spire_learn.neural.run_policy_features import (
-    ALL_TYPES, EXTRA_FEATURES as V4_EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES as EXTRA_FEATURES,
-    FeatureVocab as PolicyVocab, V3FeatureVocab as FeatureVocab,
-    collate as collate_policy, collate_v3 as collate, encode, encode_row, extend_vocab, read_rows,
+    ALL_TYPES, EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES,
+    FeatureVocab, V3FeatureVocab,
+    collate, collate_v3, encode, encode_row, extend_vocab, read_rows,
 )
 from spire_learn.neural.run_record import BOSS_UNKNOWN, CLONE_TYPES, STRONG_TYPES, Option, RunStateRecord
 
@@ -153,7 +153,7 @@ def _module_class():
             self.kinds = nn.Embedding(vocab_sizes["kinds"], embed, padding_idx=1)
             self.types = nn.Embedding(vocab_sizes["types"], embed)
             self.bosses = nn.Embedding(vocab_sizes["bosses"], embed, padding_idx=1)
-            extra_features = EXTRA_FEATURES if value_outputs == 2 else V4_EXTRA_FEATURES
+            extra_features = V3_EXTRA_FEATURES if value_outputs == 2 else EXTRA_FEATURES
             self.extras = nn.Linear(extra_features, embed)
             state_width = 5 * embed
             self.deck_norm, self.relic_norm, self.potion_norm, self.boss_norm = (
@@ -217,7 +217,7 @@ def losses(model, batch: Mapping[str, Any], *, value_weight: float):
 
 def prepare_eval(encodings: Sequence[dict], types: Sequence[str], *, batch_size: int = 512, v4: bool = False) -> list:
     """Collate an evaluation set into tensor batches once: a list of (tensors, decision types)."""
-    batch_rows = collate_policy if v4 else collate
+    batch_rows = collate if v4 else collate_v3
     return [(to_tensors(batch_rows(encodings[start:start + batch_size])), list(types[start:start + batch_size]))
             for start in range(0, len(encodings), batch_size)]
 
@@ -261,7 +261,7 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
     rows = read_rows(dataset_path)
     train = [row for row in rows if row.split == "train"]
     selection = [row for row in rows if row.split == "selection"]
-    vocab = FeatureVocab.build(train)
+    vocab = V3FeatureVocab.build(train)
     if not set(vocab.bosses) - {BOSS_UNKNOWN}:
         raise RunPolicyError("the dataset looks pre-v2: train rows have no boss field with a named boss")
     if not selection:
@@ -285,7 +285,7 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
         order = torch.randperm(len(train_enc), generator=shuffler).tolist()
         running = 0.0
         for start in range(0, len(order), config.batch):
-            part = to_tensors(collate([train_enc[i] for i in order[start:start + config.batch]]))
+            part = to_tensors(collate_v3([train_enc[i] for i in order[start:start + config.batch]]))
             total, _, _ = losses(model, part, value_weight=config.value_weight)
             optimizer.zero_grad()
             total.backward()
@@ -328,7 +328,7 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapp
     """Write a new v4 policy directory, with the complete summary published last."""
     import torch
 
-    if (model.value_outputs != 3 or vocab.extra_features != V4_EXTRA_FEATURES
+    if (model.value_outputs != 3 or vocab.extra_features != EXTRA_FEATURES
             or model.vocab_sizes != vocab.sizes):
         raise RunPolicyError("model and vocabulary must agree on the v4 architecture")
     config_settings = dict(settings)
@@ -372,7 +372,7 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapp
 class RunPolicyPlayerModel:
     """A loaded scorer: ``scores`` returns one finite float per option (higher is preferred)."""
 
-    def __init__(self, model, vocab: PolicyVocab):
+    def __init__(self, model, vocab: FeatureVocab):
         self.model = model.eval()
         self.vocab = vocab
 
@@ -394,7 +394,7 @@ class RunPolicyPlayerModel:
                  decision_type: str) -> tuple[list[float], list[float]]:
         import torch
 
-        batch = collate_policy([encode(self.vocab, record, options, decision_type)],
+        batch = collate([encode(self.vocab, record, options, decision_type)],
                                extra_features=self.vocab.extra_features)
         with torch.no_grad():
             logits, value = self.model(to_tensors(batch))
@@ -445,8 +445,8 @@ def _load_run_policy(directory: Path, summary: dict) -> RunPolicyPlayerModel:
     else:
         load_run_policy_config(directory / CONFIG)
     torch.set_num_threads(1)
-    vocab = PolicyVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
-    if isinstance(vocab, FeatureVocab) != (architecture == ARCHITECTURE):
+    vocab = FeatureVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
+    if isinstance(vocab, V3FeatureVocab) != (architecture == ARCHITECTURE):
         raise RunPolicyError("vocabulary schema disagrees with the run-policy architecture")
     payload = torch.load(directory / name, map_location="cpu", weights_only=True)
     if payload.get("schema") in _RETIRED_SCHEMAS or payload.get("architecture") not in _POLICY_SCHEMAS:
@@ -470,7 +470,7 @@ class TransferReport:
     expanded: tuple[str, ...]
 
 
-def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: PolicyVocab,
+def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: FeatureVocab,
                      settings: Mapping[str, Any]) -> tuple[Any, TransferReport]:
     """Copy a pinned v3 checkpoint into v4, zeroing the added parameter regions."""
     directory = Path(v3_dir)
@@ -483,7 +483,7 @@ def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: PolicyVo
         raise RunPolicyError("transfer requires an arch-v3 source summary")
     source = _load_run_policy(directory, summary)
 
-    if vocab.extra_features != V4_EXTRA_FEATURES:
+    if vocab.extra_features != EXTRA_FEATURES:
         raise RunPolicyError("transfer requires a v4 policy vocabulary")
     for table in ("names", "kinds", "types", "bosses"):
         old_entries, new_entries = getattr(source.vocab, table), getattr(vocab, table)
@@ -733,9 +733,9 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     summary = json.loads((adopted_dir / SUMMARY).read_bytes())
     if sha256_file(adopted_dir / SUMMARY) != adopted_sha or summary.get("architecture") != ARCHITECTURE:
         raise RunPolicyError("adopted policy must have the pinned v3 summary SHA-256")
-    v3 = PolicyVocab.from_json(json.loads((adopted_dir / VOCAB).read_bytes()))
+    v3 = FeatureVocab.from_json(json.loads((adopted_dir / VOCAB).read_bytes()))
     # Reuse the record-name collection used by the expert trainer. Keep the v3 boss table.
-    names = PolicyVocab.build(_CloneVocabRow(row.record, row.options) for row in clone_train).names
+    names = FeatureVocab.build(_CloneVocabRow(row.record, row.options) for row in clone_train).names
     vocab = extend_vocab(v3, names, sorted({option.kind for row in clone_train for option in row.options}),
                          sorted({row.type for row in clone_train}))
     missing_vocab = required_types - set(vocab.types)
@@ -778,9 +778,9 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
         running = 0.0
         for step in range(steps):
             clone_ids, expert_ids, return_ids = (indices[step % len(indices)] for indices in batches)
-            clone_batch = to_tensors(collate_policy([clone_enc[i] for i in clone_ids]))
-            expert_batch = to_tensors(collate_policy([expert_enc[i] for i in expert_ids]))
-            return_batch = to_tensors(collate_policy([return_enc[i] for i in return_ids]))
+            clone_batch = to_tensors(collate([clone_enc[i] for i in clone_ids]))
+            expert_batch = to_tensors(collate([expert_enc[i] for i in expert_ids]))
+            return_batch = to_tensors(collate([return_enc[i] for i in return_ids]))
             logits, _ = model(clone_batch)
             clone_nll = F.cross_entropy(logits, clone_batch["chosen"])
             _, expert_nll, expert_value = losses(model, expert_batch, value_weight=config.value_weight)

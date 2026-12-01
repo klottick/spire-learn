@@ -73,12 +73,13 @@ is restricted to verified runs. Live play reads the boss from the public map.
 
 ## Gate R4
 
-R4 paired round 0 with the adopted stage-1 R3 arm at clean learner revision
-`b28fad5` on `selection-256`. The first stage-2 arm (`7715f74`) stopped
-with exit 6 after a campfire smith choice repeatedly reopened the campfire
-through `smith_target` cancel. Ruling Q and PR #145 removed reopen-parent
-actions from committed choices. The replay (`round0-r2`, clean revision
-`da20c55`) used the same round-0 weights and research seed.
+R4 used `selection-256`. The adopted stage-1 R3 arm ran at clean learner
+revision `b28fad5`. The round-0 arm first ran at clean revision `7715f74`
+and stopped with exit 6 after a campfire smith choice repeatedly reopened
+the campfire through `smith_target` cancel. Ruling Q and PR #145 removed
+reopen-parent actions from committed choices. The round-0 replay
+(`round0-r2`) ran at clean revision `da20c55` with the same weights and
+research seed.
 
 | Round-0 arm | Higher / lower / ties | Sign-test p | Mean floor difference [95% CI] | Censored, round 0 / stage 1 | Verdict |
 |---|---|---:|---|---|---|
@@ -160,9 +161,12 @@ share of dropped runs. Training refuses a round above the cap.
 Three training chunks faulted with
 `issued_combat_cards attempted 1000 (limit 999)`. Clone chunk 11 was
 excluded under Ruling N. Round 6 chunk 58 and round 7 chunk 10 were each
-replaced by a fresh chunk 64 under Ruling T. The faulted chunks were never
-retried or scored as losses. The round 6 and 7 rows above use the corrected
-complete-chunk aggregates. No selection or final-panel run faulted.
+replaced by a fresh chunk 64 under Ruling T. Replacing faulted chunks with
+fresh seeds slightly biases training against runs that reach the Gym
+card-issue cap in long, scaling combats. There were 3 faults in about
+136,000 training runs (about 1 in 45,000), none in the selection or final
+panels. The faulted chunks were excluded from training and scoring. The
+round 6 and 7 rows above use the corrected complete-chunk aggregates.
 
 ### Resting by boss
 
@@ -229,7 +233,7 @@ policy played in each arm.
 - These are simulator-only results. RNG-001 and TIME-001 qualify the
   simulator's random sequences, timing and turn-clock behaviour. Project
   seeds reproduce cases within the simulator only. Transfer to the original game was
-  outside the evaluation. [Intentional deviations](reference/spire-gym/docs/intentional-deviations.md)
+  outside the evaluation. [Intentional deviations](reference/spire-gym/docs/intentional-deviations.md).
 - Results cover one character, one difficulty and a fixed combat student.
   The final boss-entry HP shares describe the runs that reached the boss
   in each arm. The arms reached it at different rates, so the shares

@@ -98,7 +98,7 @@ class RolloutRowsTests(unittest.TestCase):
         config = load_pg_config(Path(__file__).resolve().parents[2] /
                                 "configs/neural/run-decisions/run-policy-ironclad-s2-pg.toml")
         self.assertEqual((config.lr, config.epochs, config.minibatch, config.seed_base), (1e-4, 3, 2048, 20261202))
-        self.assertEqual(config.rollout_runs, 0)
+        self.assertEqual(config.rollout_runs, 16384)
         path = self.root / "config.toml"
         path.write_text("mystery = 1\n")
         with self.assertRaisesRegex(RunPolicyError, "unknown"):

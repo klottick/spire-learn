@@ -19,6 +19,10 @@
 - It builds on `docs/neural-run-decisions-stage1.md`, including "Model v2 and gate R3".
 - It binds the findings in "Carried to the stage-2 plan" at the end of `docs/superpowers/plans/2026-11-30-run-decisions-model-v2.md`.
 
+## Amendment 2026-12-01 (Ruling Q)
+
+Stage 2 never offers a reopen-parent action: `cancel` on `smith_target` and `deck_select` selections, and the boss-relic or card-reward warning's `cancel_skip`. They are excluded like potion verbs. A boundary left with exactly one eligible action is `Mechanical("single")`; one left with none raises `Stage2Error`. "Legal actions" in the bijection test and in `single` means non-potion, non-reopen legal actions. `Stage2Player` also raises `Stage2Error` when one decision type repeats with an identical record and option list more than 50 times in a row. Prompted by R4 round 0, where greedy play looped campfire, smith, cancel.
+
 ## Global Constraints
 
 **Authority.** The spec is the authority. User rulings since the spec:

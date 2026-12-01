@@ -93,7 +93,7 @@ def map_boundary():
 
 
 class Stage2ReaderTests(unittest.TestCase):
-    def test_options_biject_legal_actions(self):
+    def test_options_biject_non_potion_non_reopen_legal_actions(self):
         for room, expected, choices in (
             ("shop", "shop", ("card", "relic", "potion", "purge", "leave")),
             ("neow", "neow", ("neow_blessing", "neow_blessing")),
@@ -235,14 +235,49 @@ class Stage2ReaderTests(unittest.TestCase):
         o = b.read().options[0]
         self.assertEqual((o.ident, o.extra, o.extra2), ("big_fish", (0, 2), (0.0,)))
 
-    def test_smith_stays_smith_target(self):
+    def test_smith_target_excludes_cancel(self):
         b = Boundary("campfire")
         b.set("selection_counts", operation=b.id("selection_operation", "smith"), required=1, selected_count=0)
-        b.pick(0, 0)
+        picks = [b.pick(0, 0), b.pick(1, 1)]
         b.action("cancel")
         result = b.read()
         self.assertEqual(result.type, "smith_target")
-        self.assertEqual([(o.action, o.kind) for o in result.options], [(0, "deck_card"), (1, "cancel")])
+        self.assertEqual([(o.action, o.kind) for o in result.options], [(i, "deck_card") for i in picks])
+
+    def test_deck_select_excludes_cancel(self):
+        b = Boundary("shop")
+        b.set("selection_counts", operation=b.id("selection_operation", "shop_purge"), required=1, selected_count=0)
+        picks = [b.pick(0, 0), b.pick(1, 1)]
+        cancel = b.action("cancel")
+        confirm = b.action("confirm")
+        for legal, expected in (([*picks, cancel], picks), ([*picks, cancel, confirm], [*picks, confirm])):
+            with self.subTest(legal=legal):
+                result = b.read(legal)
+                self.assertEqual(result.type, "deck_select")
+                self.assertEqual([o.action for o in result.options], expected)
+                self.assertEqual([o.kind for o in result.options],
+                                 ["deck_card", "deck_card"] + (["confirm"] if confirm in legal else []))
+
+    def test_cancel_only_is_single(self):
+        b = Boundary("campfire")
+        b.set("selection_counts", operation=b.id("selection_operation", "smith"), required=1, selected_count=0)
+        pick = b.pick(0, 0)
+        b.action("cancel")
+        result = b.read()
+        self.assertEqual(result, run_record.Mechanical("single"))
+        self.assertEqual(result.action, pick)
+
+    def test_no_action_after_excluding_cancel(self):
+        for room, verb, choice in (("shop", "cancel", None),
+                                   ("proceed_without_relic", "choose", "cancel_skip")):
+            with self.subTest(room=room):
+                b = Boundary(room)
+                if choice is None:
+                    b.action(verb)
+                else:
+                    b.offer(0, choice)
+                with self.assertRaises(run_record.Stage2Error):
+                    b.read()
 
     def test_boss_relic_child_is_deck_select(self):
         b = Boundary("boss_relic_child")
@@ -340,7 +375,6 @@ class Stage2ReaderTests(unittest.TestCase):
             "event:least-loss": ("event", event),
             "event:least-loss-lethal": ("event", event),
             "selection:confirm": ("single", selection("boss_relic_child", "empty_cage", "confirm")),
-            "selection:only-cancel": ("single", selection("shop", "shop_purge", "cancel")),
             "selection:remove": ("single", selection("shop", "shop_purge", "select")),
             "selection:upgrade": ("single", selection("campfire", "smith", "select")),
         }
@@ -384,7 +418,8 @@ class Stage2ReaderTests(unittest.TestCase):
             and not label.startswith("rewards:")
             and not (label.startswith("card_reward:") and label != "card_reward:card")
         }
-        self.assertEqual(emitted, literals | dynamic)
+        # The legacy heuristic can cancel. Stage 2 rejects that boundary.
+        self.assertEqual(emitted, literals | dynamic | {repr("selection:only-cancel")})
         self.assertEqual({family for family in heuristic.SELECTION_RULES.values()} - {"fallback", "combat"},
                          {"remove", "upgrade"})
 

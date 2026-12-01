@@ -48,10 +48,32 @@ class Stage2Tests(unittest.TestCase):
     def test_sampling_deterministic_per_run(self):
         def stream(index):
             player = self.player(index=index)
-            return [player.choose(None, [0, 1], None).action for _ in range(64)]
+            stream = []
+            for floor in range(1, 65):
+                player.reader.decision.return_value = Decision("card_reward", replace(RECORD, floor=floor), OPTIONS)
+                stream.append(player.choose(None, [0, 1], None).action)
+            return stream
 
         self.assertEqual(stream(0), stream(0))
         self.assertNotEqual(stream(0), stream(1))
+
+    def test_stage2_non_progress_guard(self):
+        original = Decision("card_reward", RECORD, OPTIONS)
+        for interruption in (Mechanical("single", 0), replace(original, type="map"),
+                             replace(original, record=replace(RECORD, hp=49)),
+                             replace(original, options=OPTIONS[::-1])):
+            with self.subTest(interruption=interruption):
+                player = self.player()
+                for _ in range(50):
+                    player.choose(None, [0, 1], None)
+                player.reader.decision.return_value = interruption
+                player.choose(None, [0, 1], None)
+                player.reader.decision.return_value = original
+                for _ in range(50):
+                    player.choose(None, [0, 1], None)
+                with self.assertRaisesRegex(Stage2Error, "card_reward"):
+                    player.choose(None, [0, 1], None)
+                self.assertIsNone(player.last)
 
     def test_sampling_rng_never_reads_env_seed(self):
         tree = ast.parse(Path(stage2_player.__file__).read_text())

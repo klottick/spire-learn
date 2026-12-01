@@ -41,6 +41,8 @@ class Stage2Player:
         self._rng = random.Random(int.from_bytes(digest[:8], "big"))
         self.last: dict | None = None
         self.last_virtual: dict | None = None
+        self._previous_boundary: tuple | None = None
+        self._boundary_count = 0
         self._emerald_skip_screen: tuple[int, int, str] | None = None
 
     def choose(self, observation, legal, flags) -> Choice:
@@ -51,6 +53,7 @@ class Stage2Player:
                 and self.reader.reward_screen(observation) != self._emerald_skip_screen):
             self._emerald_skip_screen = None
         decision = self.reader.decision(observation, legal, emerald_skipped=self._emerald_skip_screen is not None)
+        self._check_progress(decision)
         action = self._choose_decision(decision, legal)
         if action is None:
             self.last_virtual = {**self.last, "virtual": True}
@@ -68,6 +71,19 @@ class Stage2Player:
             if exits:
                 self._emerald_skip_screen = None
         return action
+
+    def _check_progress(self, decision) -> None:
+        if isinstance(decision, Mechanical):
+            self._previous_boundary = None
+            self._boundary_count = 0
+            return
+
+        # Compare public options without their decision-local action indices.
+        boundary = (decision.type, decision.record, [option.to_json() for option in decision.options])
+        self._boundary_count = self._boundary_count + 1 if boundary == self._previous_boundary else 1
+        self._previous_boundary = boundary
+        if self._boundary_count > 50:
+            raise Stage2Error(f"non-progress at {decision.type!r}: more than 50 identical consecutive boundaries")
 
     def _choose_decision(self, decision, legal) -> Choice | None:
         if isinstance(decision, Mechanical):

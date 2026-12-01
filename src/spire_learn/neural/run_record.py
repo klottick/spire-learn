@@ -27,6 +27,7 @@ V3_OPTION_KINDS = (
 V3_TYPES = ("card_reward", "boss_relic", "campfire", "smith_target", "event", "sapphire")
 # Stage 1 callers still use the v3 type set for routing and dataset selection.
 STRONG_TYPES = V3_TYPES
+# Keep the cancel kind ID for existing v4 vocabularies and serialized rows.
 OPTION_KINDS = V3_OPTION_KINDS + ("confirm", "cancel")
 STAGE2_TYPES = ("map", "shop", "neow", "deck_select", "potion_reward", "emerald_reward")
 CLONE_TYPES = STAGE2_TYPES + ("event", "campfire", "sapphire")
@@ -363,7 +364,8 @@ class RunObservationReader:
         if len(indices) != len(set(indices)):
             raise Stage2Error("duplicate legal action index")
         actions = self._actions(observation, indices)
-        ordinary = [item for item in actions if item["verb"] not in POTION_VERBS]
+        ordinary = [item for item in actions if item["verb"] not in POTION_VERBS
+                    and item["verb"] != "cancel" and item["choice"] != "cancel_skip"]
         room = self._room(observation)
         try:
             return self._decision(observation, room, ordinary, actions, emerald_skipped)
@@ -555,8 +557,8 @@ class RunObservationReader:
 
         def option_for(obs, item):
             verb = item["verb"]
-            if verb in {"confirm", "cancel"}:
-                return Option(verb, verb, extra2=extra)
+            if verb == "confirm":
+                return Option("confirm", "confirm", extra2=extra)
             if not self._deck_candidate(obs, item):
                 return None
             card_row = self._cell(obs, "selection", item["row"], "source_row")

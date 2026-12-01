@@ -65,9 +65,12 @@ class Stage2NativeTests(unittest.TestCase):
 
         def check_move(heuristic, observation, legal, flags, rules, fallbacks, player=None):
             action = move(heuristic, observation, legal, flags, rules, fallbacks, player)
+            mask_actions = player.reader._actions(observation, legal)
+            eligible_actions = [item for item in mask_actions
+                                if item["verb"] != "cancel" and item["choice"] != "cancel_skip"]
+            self.assertIn(action, [item["index"] for item in eligible_actions])
             if player.last is None and player.last_virtual is None:
                 return action
-            mask_actions = player.reader._actions(observation, legal)
             for row in (player.last_virtual, player.last):
                 if row is None:
                     continue
@@ -77,20 +80,20 @@ class Stage2NativeTests(unittest.TestCase):
                 self.assertEqual(decision.type, row["type"])
                 options = decision.options
                 indices = [option.action for option in options]
-                expected = [item["index"] for item in mask_actions if item["verb"] not in POTION_VERBS]
+                expected = [item["index"] for item in eligible_actions if item["verb"] not in POTION_VERBS]
                 if decision.type == "sapphire":
-                    expected = [item["index"] for item in mask_actions if item["choice"] in {"relic", "sapphire"}]
+                    expected = [item["index"] for item in eligible_actions if item["choice"] in {"relic", "sapphire"}]
                 elif decision.type == "emerald_reward":
-                    expected = [item["index"] for item in mask_actions if item["choice"] == "emerald"]
+                    expected = [item["index"] for item in eligible_actions if item["choice"] == "emerald"]
                     self.assertEqual([option.kind for option in options if option.action is None], ["skip"])
                 elif decision.type == "potion_reward":
-                    expected = [item["index"] for item in mask_actions
+                    expected = [item["index"] for item in eligible_actions
                                 if item["choice"] in {"potion", "proceed", "leave"}]
                     free_slot = any(known[0] and not occupied for known, occupied in
                                     zip(observation["potions_known"], observation["potions_occupied"], strict=True))
                     if (not free_slot and not any(item["choice"] == "potion" for item in mask_actions)
                             and player.reader._pending_potion(observation)):
-                        expected.extend(item["index"] for item in mask_actions
+                        expected.extend(item["index"] for item in eligible_actions
                                         if item["verb"] == "discard_potion" and item["group"] == "potions")
                 self.assertCountEqual([index for index in indices if index is not None], expected)
                 self.assertEqual(indices[row["chosen"]], None if row.get("virtual") else action)

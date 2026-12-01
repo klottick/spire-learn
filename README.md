@@ -144,6 +144,9 @@ the Heart. It also records model v2 and gate R3 (failed; a seed check found no
 significant difference across three training seeds per family, consistent with
 training-seed variance).
 
+The [run decisions stage 2 results](docs/neural-run-decisions-stage2.md) cover
+eight accepted rounds and the final-panel comparison with stage 1.
+
 The [Gym v1.2.0 Standard baselines](docs/neural-standard-baseline-gym-1.2.0.md) rerun
 the two replicates on the v1.2.0 pin with a 500-action per-turn cap, beside the
 panels, the search reference and the training-fight root availability. They are a

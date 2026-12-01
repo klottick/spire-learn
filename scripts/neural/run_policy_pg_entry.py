@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 from time import perf_counter, process_time
+import traceback
 
 if __package__ in (None, ""):
     _repo = Path(__file__).resolve().parents[2]
@@ -71,8 +72,8 @@ def main(argv=None) -> int:
             "training_wall_seconds": perf_counter() - wall_start, "gpu_seconds": 0,
             "qualifications": ["RNG-001", "TIME-001", "simulator-only"],
         })
-    except Exception as error:
-        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    except Exception:
+        traceback.print_exc()
         return 1
     print(json.dumps({"status": summary["status"], "round": args.round, "pg_report": asdict(report)},
                      sort_keys=True, allow_nan=False))

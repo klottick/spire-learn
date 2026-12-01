@@ -7,6 +7,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import traceback
 
 if __package__ in (None, ""):
     _repo = Path(__file__).resolve().parents[2]
@@ -38,8 +39,8 @@ def main(argv=None) -> int:
         summary = train_round0(config, rows, args.expert, args.adopted, args.output, adopted_sha=args.adopted_sha,
                                provenance={"learner": _learner_state(), "config": str(args.config),
                                            "input_config_sha256": sha256_file(args.config)})
-    except Exception as error:
-        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    except Exception:
+        traceback.print_exc()
         return 1
     print(json.dumps({key: summary[key] for key in ("status", "chosen", "clone_counts", "clone_census")},
                      sort_keys=True))

@@ -27,8 +27,9 @@ same censor stop, and requires a new output path.
 R4 compares stage 2 with the stage-1 baseline on selection-256. S2-ROUND
 compares two stage-2 policies on that same panel. S2-FINAL reports the
 stage-2 vs stage-1 comparison on final-512 and applies the censor stop.
-S2-ROUND and S2-FINAL pin arm b's policy summary SHA-256 (``--b-sha``; the
-stage2-round command pins each baseline with ``--previous-sha`` and ``--round0-sha``).
+S2-FINAL requires ``--b-sha``, arm b's policy summary SHA-256; ``pair --gate
+S2-ROUND`` checks it when given. The stage2-round command pins each baseline with
+the required ``--previous-sha`` and ``--round0-sha``.
 """
 
 from __future__ import annotations
@@ -49,8 +50,9 @@ S2_FINAL_SEED = 2026120301
 PANEL_RUNS = 256
 FINAL_PANEL_RUNS = 512
 PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL")
-# Gates whose baseline is a fixed reference policy, pinned by its summary SHA-256.
+# Gates whose baseline policy can be pinned by its summary SHA-256 (--b-sha), and those that require it.
 PINNED_GATES = ("S2-ROUND", "S2-FINAL")
+REQUIRED_PIN_GATES = ("S2-FINAL",)
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261129
 CENSOR_STOP_MARGIN = 3
@@ -305,13 +307,16 @@ def _check_stage2(name: str, arm: dict, seed: int) -> None:
 def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: str | None = None) -> dict:
     """Evaluate a paired result under the selected gate.
 
-    The pinned gates require ``b_sha``, the summary SHA-256 that arm b's stage-2 (S2-ROUND) or
-    stage-1 (S2-FINAL) policy must record.
+    ``b_sha`` is the summary SHA-256 that arm b's stage-2 (S2-ROUND) or stage-1 (S2-FINAL) policy
+    must record. S2-FINAL requires it, S2-ROUND checks it when given (the stage2-round command
+    always passes it), and the other gates refuse it.
     """
     if gate not in PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
-    if (b_sha is None) == (gate in PINNED_GATES):
-        raise GateInputError(f"--b-sha is required for, and only for, {' and '.join(PINNED_GATES)}")
+    if b_sha is None and gate in REQUIRED_PIN_GATES:
+        raise GateInputError(f"--b-sha is required for {' and '.join(REQUIRED_PIN_GATES)}")
+    if b_sha is not None and gate not in PINNED_GATES:
+        raise GateInputError(f"--b-sha applies only to {' and '.join(PINNED_GATES)}")
     arms = {"a": candidate, "b": baseline}
     stage1 = {name: arm["stage1"] for name, arm in arms.items()}
     stage2 = {name: arm.get("stage2") for name, arm in arms.items()}
@@ -380,7 +385,8 @@ def main(argv: list[str] | None = None) -> int:
     pair.add_argument("--b", nargs="+", required=True, help="baseline chunk directories")
     pair.add_argument("--out", type=Path, required=True)
     pair.add_argument("--gate", choices=PAIR_GATES, default="R3")
-    pair.add_argument("--b-sha", help=f"baseline policy summary SHA-256; required for {', '.join(PINNED_GATES)}")
+    pair.add_argument("--b-sha", help=f"baseline policy summary SHA-256; required for {', '.join(REQUIRED_PIN_GATES)}, "
+                                      f"optional for the other gates in {', '.join(PINNED_GATES)}")
     round_gate = sub.add_parser("stage2-round")
     round_gate.add_argument("--candidate", nargs="+", required=True)
     for name in ("previous", "round0"):

@@ -363,6 +363,22 @@ class PairGateTest(GateTestCase):
         self.assertEqual(code, 2)
         self.assertIn("--b-sha", error)
 
+    def test_pair_s2_round_pin_is_optional(self):
+        # Direct `pair --gate S2-ROUND` keeps its contract: --b-sha is optional, and checked if given.
+        a = self.stage2_arm("a", round_index=1)
+        b = self.stage2_arm("b")
+        self.assertEqual(self.run_pair(a, b, "unpinned", gate="S2-ROUND"), (0, ""))
+        self.assertEqual(json.loads((self.root / "unpinned.json").read_text())["verdict"], "PASS")
+        self.assertEqual(self.run_pair(a, b, "pinned", gate="S2-ROUND", b_sha="b")[0], 0)
+        code, error = self.run_pair(a, b, "wrong", gate="S2-ROUND", b_sha="other")
+        self.assertEqual(code, 2)
+        self.assertIn("stage2.policy_summary_sha256", error)
+        self.assertFalse((self.root / "wrong.json").exists())
+        code, error = self.run_pair(a, self.pair_arm("r4-b", stage1={"policy_summary_sha256": "s1"}), "r4",
+                                    gate="R4", b_sha="s1")
+        self.assertEqual(code, 2)
+        self.assertIn("--b-sha", error)
+
     def test_s2_final_requires_final_panel(self):
         b = self.pair_arm("b", stage1={"policy_summary_sha256": "baseline"})
         a = self.stage2_arm("a")

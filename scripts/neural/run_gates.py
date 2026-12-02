@@ -455,6 +455,25 @@ def _play_identity(provenance: dict, *, combat_may_differ: bool) -> dict:
     return play
 
 
+def _validate_s3_provenance(name: str, directory: str, provenance: dict) -> None:
+    """The shape of every provenance field the S3 checks read (a malformed chunk is an input error, exit 2)."""
+    from scripts.neural import full_run_entry as full
+
+    missing = [key for key in S3_REQUIRED_PROVENANCE if key not in provenance]
+    if missing or provenance["schema"] != FULL_RUN_SCHEMA or provenance["smoke"] is not False:
+        raise GateInputError(f"arm {name}: {directory} is not a full-run panel chunk "
+                             f"(missing {missing}, schema {provenance.get('schema')!r}, "
+                             f"smoke {provenance.get('smoke')!r})")
+    student = provenance["student"]
+    identity = student.get("identity") if isinstance(student, dict) else None
+    if not isinstance(identity, dict) or not isinstance(identity.get("config_hashes"), dict):
+        raise GateInputError(f"arm {name}: {directory} student provenance must be an object with an identity "
+                             "object holding a config_hashes object")
+    character = provenance.get("character")
+    if not isinstance(character, str) or character not in full.CHARACTERS:
+        raise GateInputError(f"arm {name}: {directory} records an unknown character {character!r}")
+
+
 def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ: bool) -> None:
     """Every chunk of both arms: the producer's play provenance, the named panel's identity and per-index seeds."""
     from scripts.neural import full_run_entry as full
@@ -463,11 +482,7 @@ def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ:
     for name, arm in arms.items():
         first = None
         for directory, provenance in arm["provenances"]:
-            missing = [key for key in S3_REQUIRED_PROVENANCE if key not in provenance]
-            if missing or provenance["schema"] != FULL_RUN_SCHEMA or provenance["smoke"] is not False:
-                raise GateInputError(f"arm {name}: {directory} is not a full-run panel chunk "
-                                     f"(missing {missing}, schema {provenance.get('schema')!r}, "
-                                     f"smoke {provenance.get('smoke')!r})")
+            _validate_s3_provenance(name, directory, provenance)
             play = _play_identity(provenance, combat_may_differ=False)
             if first is None:
                 first = play
@@ -481,12 +496,17 @@ def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ:
             diff = sorted(key for key in reference.keys() | play.keys() if reference.get(key) != play.get(key))
             raise GateInputError(f"arm {name} differs from a in provenance {diff}")
         character = arm["identity"]["character"]
-        expected_panel = full.panel_identity(panel_name, character)
+        try:  # the producer's own derivation; a lookup it refuses is an input error
+            expected_panel = full.panel_identity(panel_name, character)
+            expected = {row["index"]: full.run_seed(row["index"], panel=panel_name, character=character)
+                        for row in arm["rows"]}
+        except (ValueError, TypeError, KeyError) as exc:
+            raise GateInputError(f"arm {name}: cannot derive {panel_name}'s identity and seeds ({exc})") from exc
         if arm["identity"]["panel_identity"] != expected_panel:
             raise GateInputError(f"arm {name}: panel identity {arm['identity']['panel_identity']!r} is not "
                                  f"{panel_name}'s {expected_panel}")
         for row in arm["rows"]:
-            if row["seed"] != full.run_seed(row["index"], panel=panel_name, character=character):
+            if row["seed"] != expected[row["index"]]:
                 raise GateInputError(f"arm {name}: run {row['index']} seed is not {panel_name}'s seed for that index")
 
 

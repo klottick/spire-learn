@@ -251,15 +251,19 @@ def _clean_learner(path: str, revision: object, dirty: object) -> str:
 
 def _student_learner(path: str, summary: dict) -> str:
     """The summary's git state, else the runtime runner's record beside it (as ``distill_label_entry._learner_state``)."""
-    learner = (summary.get("provenance") or {}).get("learner") or {}
+    provenance = summary.get("provenance") or {}
+    learner = provenance.get("learner") if isinstance(provenance, dict) else None
+    if not isinstance(learner, dict):
+        raise GateInputError(f"{path}: provenance.learner must be an object")
     if learner.get("revision") is not None:
         return _clean_learner(path, learner.get("revision"), learner.get("dirty"))
     manifest = Path(path).parent / "manifest.json"
     if not manifest.is_file():
         raise GateInputError(f"{path}: records no learner revision and has no runner manifest.json beside it")
     record, _ = _read_json(str(manifest))
-    runner = record.get("learner") or {}
-    if record.get("schema") != RUNNER_MANIFEST_SCHEMA or not isinstance(runner.get("dirty"), list):
+    runner = record.get("learner")
+    if (record.get("schema") != RUNNER_MANIFEST_SCHEMA or not isinstance(runner, dict)
+            or not isinstance(runner.get("dirty"), list)):
         raise GateInputError(f"{manifest}: not a runtime runner manifest with a learner record")
     return _clean_learner(str(manifest), runner.get("head"), bool(runner["dirty"]))
 
@@ -288,11 +292,18 @@ def _panel_case_ids(path: str, panel: str, manifest_sha256: str) -> list[str]:
         ids = [case["case_id"] for case in cases]
         if any(type(case["environment_seed"]) is not int for case in cases):
             raise GateInputError(f"{panel_path}: a panel case has no integer environment seed")
-    except (KeyError, TypeError, AttributeError) as exc:
+    except GateInputError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
         raise GateInputError(f"{panel_path}: malformed panel file ({exc!r})") from exc
     if len(set(ids)) != len(ids):
         raise GateInputError(f"{panel_path}: the panel manifest repeats a case id")
     return ids
+
+
+def _require_sha(path: str, field: str, value: object) -> None:
+    if not isinstance(value, str) or not value:
+        raise GateInputError(f"{path}: {field} must be a non-empty string (got {value!r})")
 
 
 def load_student_side(path: str, panel: str) -> dict:
@@ -348,8 +359,11 @@ def load_student_side(path: str, panel: str) -> dict:
             "evaluation": {"recipe_sha256": summary["inputs"]["recipe_sha256"],
                            "template_sha256": summary["inputs"]["template_sha256"]},
         }
-    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+    except GateInputError:
+        raise
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError) as exc:
         raise GateInputError(f"{path}: malformed student evaluation summary ({exc!r})") from exc
+    _require_sha(path, "student.training_summary_sha256", side["training_summary_sha256"])
     side["checkpoint_sha256"] = _checkpoint_sha256(path, checkpoint)
     return side
 
@@ -390,8 +404,12 @@ def load_rs_side(path: str, rs_manifest: str) -> dict:
             "checkpoint_sha256": summary["checkpoint_sha256"],
             "evaluation": {"template_sha256": provenance["template_sha256"]},
         }
-    except (KeyError, TypeError, AttributeError) as exc:
+    except GateInputError:
+        raise
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError) as exc:
         raise GateInputError(f"{path}: malformed recipe evaluation summary ({exc!r})") from exc
+    _require_sha(path, "provenance.student.training_summary_sha256", side["training_summary_sha256"])
+    _require_sha(path, "checkpoint_sha256", side["checkpoint_sha256"])
     return side
 
 

@@ -613,7 +613,8 @@ class S3GateTest(GateTestCase):
                    "combat_view_fingerprint": "cv", "priority": {"id": "p", "sha256": "ps"},
                    "thread_pin": {"OMP_NUM_THREADS": "1", "torch_threads": 1},
                    "checkpoint": {"sha256": checkpoint, "files": {"model": checkpoint}},
-                   "student": {"checkpoint": f"/students/{checkpoint}/checkpoint-best",
+                   "student": student if isinstance(student, str) else {
+                               "checkpoint": f"/students/{checkpoint}/checkpoint-best",
                                "training_output": f"/students/{checkpoint}", "training_summary_sha256": f"t-{checkpoint}",
                                "chosen_name": "checkpoint-best", "chosen_step": 1, "final_step": 2, "tied_steps": [1],
                                "identity": {"model_id": "ff", "config_hashes": {"model": "m", "distill": f"d-{checkpoint}"}},
@@ -762,6 +763,25 @@ class S3GateTest(GateTestCase):
         a, b = self.arms("S3-RUN", a_over={"student": {"training_output": "/elsewhere", "checkpoint": "/elsewhere/c"}},
                          tag="paths")
         self.assertEqual(self.run_s3("S3-RUN", a, b, S3_CASES["S3-RUN"][0])[0], 0)
+
+    def test_s3_malformed_provenance_refused(self):
+        """Malformed provenance the S3 checks read exits 2 (never a traceback), even when both arms share it."""
+        for label, over, needle in (
+            ("string student", {"student": "s1"}, "student"),
+            ("string student identity", {"student": {"identity": "ff"}}, "student"),
+            ("string config hashes", {"student": {"identity": {"model_id": "ff", "config_hashes": "m"}}}, "student"),
+            ("unknown character", {"character": "necromancer"}, "character"),
+            ("unhashable character", {"character": ["ironclad"]}, "character"),
+            ("string panel", {"panel": "selection-256"}, "malformed"),
+        ):
+            for gate in ("S3-COMBAT", "S3-RUN"):
+                with self.subTest(label, gate=gate):
+                    a, b = self.arms(gate, a_over=over, b_over=over, tag=f"{gate}-{abs(hash(label))}")
+                    code, err, doc = self.run_s3(gate, a, b, S3_CASES[gate][0])
+                    self.assertEqual(code, 2, err)
+                    self.assertTrue(err.startswith("error:"), err)
+                    self.assertIsNone(doc)
+                    self.assertIn(needle, err)
 
     def test_s3_malformed_rows_refused(self):
         for label, bad in (("string index", lambda r: {**r, "index": "3"}), ("not an object", lambda r: [r]),

@@ -312,6 +312,51 @@ class G5Test(G5TestCase):
         self.assertEqual(self.run_g5(self.inputs())[0], 0)
         self.assertEqual(self.run_g5(self.inputs())[0], 2)
 
+    def test_g5_malformed_values_exit_2(self) -> None:
+        """Wrongly typed or non-finite values in any input exit 2 with an error, never a traceback."""
+        def panel_with_nan(paths):
+            (Path(paths["boss"][0]).parent / dg.PANEL_FILES["boss"]).write_text(
+                json.dumps(panel_file("boss")).replace('"environment_seed": 1000', '"environment_seed": NaN', 1))
+            return paths
+
+        def runner_learner_string(paths):
+            (Path(paths["selection"][0]).parent / "manifest.json").write_text(json.dumps(
+                {"schema": "spire-learn-runtime-container-manifest-v1", "learner": "a" * 40}))
+            return paths
+
+        def edit(panel, side, fn):
+            docs = self.inputs()
+            fn(docs[panel][side])
+            return docs
+
+        cases = {
+            "training summary sha is a list": edit("selection", 0, lambda d: d["student"].update(
+                training_summary_sha256=["t"])),
+            "rs training summary sha is a list": edit("rs", 1, lambda d: d["provenance"]["student"].update(
+                training_summary_sha256=["t"])),
+            "rs provenance is a string": edit("rs", 0, lambda d: d.update(provenance="p")),
+            "evaluations is a list": edit("boss", 1, lambda d: d.update(evaluations=["final"])),
+            "case row is a string": edit("selection", 1, lambda d: d["evaluations"]["final"]["cases"].update(
+                {"selection-001": "win"})),
+            "outcome is a list": edit("rs", 0, lambda d: d["cases"]["rs256/run-002/fight-002"].update(
+                outcome=["win"])),
+            "gym provenance is a string": edit("boss", 0, lambda d: d["provenance"].update(gym="v1.2.8")),
+            "learner provenance is a string": edit("selection", 1, lambda d: d["provenance"].update(learner="a")),
+        }
+        for label, docs in cases.items():
+            with self.subTest(label):
+                code, err = self.run_g5(docs, out=f"m-{abs(hash(label))}.json")
+                self.assertEqual(code, 2, f"{label}: {err}")
+                self.assertTrue(err.startswith("error:"), err)
+        for label, mutate in (("NaN seed in a panel file", panel_with_nan),
+                              ("runner learner record is a string", runner_learner_string)):
+            with self.subTest(label):
+                docs = self.inputs(cand={"learner": None, "dirty": None}) if "runner" in label else self.inputs()
+                paths = mutate({panel: [self.write(doc, panel) for doc in pair] for panel, pair in docs.items()})
+                code, err = self.run_g5(paths, out=f"m-{abs(hash(label))}.json")
+                self.assertEqual(code, 2, f"{label}: {err}")
+                self.assertTrue(err.startswith("error:"), err)
+
     def test_g5_refuses_coordinated_omission(self) -> None:
         """Both sides dropping the same case under a self-consistent 39-case manifest is refused."""
         from spire_learn.neural.scenario_support import content_sha256

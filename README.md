@@ -22,9 +22,9 @@ requirement is assumed met (TIME-001).
 | Combat player | **S1**, a small network distilled from a public-information search teacher. On the selection fight panel the adopted S1 wins as often as the teacher (233 of 256). On the boss panel it wins slightly less often (172 against 180). |
 | Run player | Learned heads make every real non-combat choice: map, cards, campfires, shops, events, Neow, boss relics and keys. Only forced or mechanical actions, such as routine relic pickups, are handled directly. It was trained by imitation, then by 8 rounds of reinforcement learning on simulated runs. |
 | Best result | Stage-2 round 8 averaged 19.1 floors on the 512-run final panel, against 14.6 for the stage-1 player. It cleared the Act 1 boss in 191 of 512 runs. Zero Act 3 clears and zero Heart wins. |
-| Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only the two new emerald embedding rows, with every other weight frozen; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel, and it is the stage-3 starting policy. |
+| Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only the two new emerald embedding rows, with every other weight frozen; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel. With S1, it is still the best agent. |
 | Main wall | Bosses. Most runs die at the Act 1 boss or in Act 2. In a selection-panel probe, even the search teacher lost 53% of the Act 1 boss fights it entered. |
-| In progress | Stage 3 is underway: its goal is to retrain the combat student on fights reached in the agent's own runs. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
+| Stage 3 | Closed after one cycle, with a negative result. The combat student was retrained with 606k teacher-labelled rows from fights in the agent's own runs. The new student did not pass the regression screen: on the selection fight panel it won 223 fights against S1's 233 (p = 0.031), with no gain on boss or run-sourced fights. In full runs it was +0.54 floors, which is not significant. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
 
 ## How the agent works
 
@@ -39,14 +39,14 @@ A run is played by two models.
    hand-written rules with learned heads, then improves the policy with PPO on
    simulated full runs. A penalty keeps each round close to the starting
    (cloned) policy.
-3. **Closing the loop (stage 3, in progress).** Fights reached in the agent's
-   own runs are recorded and relabelled by the teacher, and the student is
-   retrained on them. The run policy is then updated against the new student.
+3. **Closing the loop (stage 3, tried).** Fights reached in the agent's own
+   runs were recorded and relabelled by the teacher, and the student was
+   retrained on them. The first retrained student was not better than S1, so
+   the stage closed after one cycle.
 
 Every candidate must pass a pre-registered gate on a fixed panel before it is
-adopted. In stage 2, the final panel was played once each by round 8 and the stage-1 baseline. Stage 3 will
-reuse the same final panel. Its report will say the comparison is on a
-previously examined panel.
+adopted. In stage 2, the final panel was played once each by round 8 and the
+stage-1 baseline. Stage 3 closed before reaching its final panel.
 
 ## Results
 

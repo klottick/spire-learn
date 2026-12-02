@@ -323,7 +323,8 @@ class RunCaseJobTests(unittest.TestCase):
                 recipe_sha256=None, states_table_sha256=None,
                 mixed_checkpoint_sha256=label.checkpoint_sha256(student / "checkpoint-best")["sha256"], mixed_every=2,
                 roundtrip_every=1, gym_revision=GYM, rules_epoch="gym-1.2.4",
-                run_cases_sha256=label._file_sha256(manifest_path))
+                **label.run_cases_expectation(manifest_path, 10000, 2))
+            self.assertEqual(expected["run_cases_sha256"], label._file_sha256(manifest_path))
             self.assertEqual(label.verify_chunk(output, expected), manifest)
             self.assertEqual(manifest["schema"], label.CHUNK_SCHEMA)
             self.assertEqual(manifest["observation"]["gym_revision"], GYM)
@@ -340,13 +341,20 @@ class RunCaseJobTests(unittest.TestCase):
             self.assertEqual(manifest["counts"]["roundtrips"], sum(manifest["counts"]["rows"].values()))
 
             refused = {
-                "as a recipe chunk": {**expected, "run_cases_sha256": None},
+                "as a recipe chunk": {**expected, "run_cases_sha256": None, "run_cases_shards": None},
                 "another run-cases manifest": {**expected, "run_cases_sha256": "0" * 64},
                 "another Gym": {**expected, "gym_revision": "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"},
             }
             for what, wrong in refused.items():
                 with self.subTest(what), self.assertRaises(label.ChunkError):
                     label.verify_chunk(output, wrong)
+            # A run-sourced expectation must carry the trusted shard descriptors, from the pinned manifest's bytes.
+            with self.assertRaisesRegex(ValueError, "shard descriptors"):
+                label.verify_chunk(output, {**expected, "run_cases_shards": None})
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                label.run_cases_expectation(manifest_path, 10000, 2, sha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "no shard-010002"):
+                label.run_cases_expectation(manifest_path, 10001, 2)
 
             def tampered(name, edit):
                 copy = root / name
@@ -367,7 +375,17 @@ class RunCaseJobTests(unittest.TestCase):
             def old_build(chunk):
                 chunk["observation"]["gym_revision"] = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"
 
-            for name, edit in (("shards", drop_shard), ("split", swap_split), ("build", old_build)):
+            edits = [("shards", drop_shard), ("split", swap_split), ("build", old_build)]
+            for shard in ("shard-010000", "shard-010001"):
+                for key in ("cases_sha256", "block_sha256"):
+                    def change(chunk, shard=shard, key=key):
+                        chunk["run_cases"]["shards"][shard][key] = "0" * 64
+
+                    def remove(chunk, shard=shard, key=key):
+                        del chunk["run_cases"]["shards"][shard][key]
+
+                    edits += [(f"{shard}-{key}-changed", change), (f"{shard}-{key}-removed", remove)]
+            for name, edit in edits:
                 with self.subTest(tamper=name), self.assertRaises(label.ChunkError):
                     label.verify_chunk(tampered(f"tampered-{name}", edit), expected)
 
@@ -563,6 +581,64 @@ class RecordsTests(unittest.TestCase):
         self.assertEqual((fault.case["operation"], fault.case["shard"]), ("load", 10000))
         self.assertTrue(fault.error_type.endswith("RuntimeError"))
 
+    def test_record_backed_fight_errors_are_withheld(self):
+        """Reset, step and close errors of a record-backed fight keep only their type and the safe case identity."""
+        job = label.FightJob(case=self.CASES[1], run_id="s3-c1/run-004", shard=10001, local=1, series="validation",
+                             mixed=False, research_seed=1, mixed_seed=2, record=b'{"seed": 424242}')
+        context = label.LabelContext(teacher=TEACHER, gym_revision=GYM, schema_fingerprint=None,
+                                     mixed_checkpoint=None, mixed_mapping=None)
+        secret = 'diverged at record step {"seed": 424242, "steps": [3, 1]}'
+
+        class Broken(Fight):
+            def __init__(self, where):
+                super().__init__(3, "victory")
+                self.where = where
+
+            def reset(self, case):
+                if self.where == "reset":
+                    raise RuntimeError(secret)
+                return super().reset(case)
+
+            def step(self, action):
+                if self.where == "step":
+                    raise RuntimeError(secret)
+                return super().step(action)
+
+        for where, operation in (("reset", "fight"), ("step", "fight"), ("close", "close")):
+            @contextmanager
+            def fight_env(case, split, **kwargs):
+                yield Broken(where), _descriptor()
+                if where == "close":
+                    raise RuntimeError(secret)
+
+            with self.subTest(where=where), patch.object(entry, "_fight_env", fight_env), \
+                    patch.object(label, "_schema_for", return_value=SCHEMA), \
+                    patch.object(entry, "_decision", side_effect=scripted_decision), \
+                    patch("spire_learn.neural.snapshot.snapshot_common", side_effect=frame_of), \
+                    patch.dict(sys.modules, {"spire_learn.neural.distill_data": fake_distill_data()}), \
+                    self.assertRaises(WorkerFault) as caught:
+                label._guarded_label_job((job, context))
+            fault = caught.exception
+            self.assertNotIn("424242", str(fault))
+            self.assertNotIn("424242", fault.traceback_text)
+            self.assertEqual(fault.case, {"shard": 10001, "local": 1, "run_id": "s3-c1/run-004",
+                                          "case_id": "c1", "operation": operation})
+            self.assertTrue(fault.error_type.endswith("RuntimeError"))
+        # A recipe-mode (record-free) fight keeps its message, as before.
+        plain = dataclasses.replace(job, record=None)
+
+        @contextmanager
+        def plain_env(case, split, **kwargs):
+            yield Broken("step"), _descriptor()
+
+        with patch.object(entry, "_fight_env", plain_env), patch.object(label, "_schema_for", return_value=SCHEMA), \
+                patch.object(entry, "_decision", side_effect=scripted_decision), \
+                patch("spire_learn.neural.snapshot.snapshot_common", side_effect=frame_of), \
+                patch.dict(sys.modules, {"spire_learn.neural.distill_data": fake_distill_data()}), \
+                self.assertRaises(WorkerFault) as caught:
+            label._guarded_label_job((plain, context))
+        self.assertIn("424242", caught.exception.error_message)
+
     def test_run_chunk_preflights_every_case_with_its_record(self):
         with scratch() as directory:
             root = Path(directory)
@@ -570,23 +646,124 @@ class RecordsTests(unittest.TestCase):
             student = write_student(root)
             with labelling() as calls:
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), root / "chunk")
-            (cases, split, kwargs), = calls
             jobs = label.plan_run_case_jobs(label.load_run_cases(manifest_path, 10000, 2)["shards"], seed=SEED,
                                             mixed_every=2)
-            self.assertEqual(split, "train")
-            self.assertEqual(cases, [job.case for job in jobs])
-            self.assertEqual(kwargs, {"records": [[job.record] for job in jobs]})
+            # One preflight per case, in job order, each with that case's record alone.
+            self.assertEqual(calls, [([job.case], "train", {"records": [[job.record]]}) for job in jobs])
 
             def leak(cases, split, **kwargs):
-                raise RuntimeError('capacity fault in {"seed": 424242}')
+                if cases[0]["case_id"] == second.case["case_id"]:
+                    raise RuntimeError('capacity fault in {"seed": 424242}')
 
+            second = next(job for job in jobs if job.shard == 10001)
             with labelling(preflight=leak), self.assertRaises(label.RecordFault) as caught:
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), root / "never")
-            self.assertNotIn("424242", str(caught.exception))
+            fault = caught.exception
+            # The fault names its global shard, local position and case (never the message), so the controller can
+            # exclude that shard and relabel the rest.
+            self.assertNotIn("424242", str(fault))
+            self.assertEqual((fault.operation, fault.shard, fault.local, fault.case_id),
+                             ("preflight", 10001, 0, second.case["case_id"]))
+            self.assertIn("shard 10001 local 0", str(fault))
+            self.assertTrue(fault.error_type.endswith("RuntimeError"))
             self.assertFalse((root / "never").exists())
 
 
+def snapshot_reads(test, path: Path, replacement: bytes):
+    """Count every open of ``path`` (``Path.read_bytes`` opens through ``Path.open``); after the first read, replace
+    the file on disk with ``replacement`` (another valid manifest), so any second read would see other content."""
+    reads = []
+    original_open = Path.open
+    target = path.resolve()
+
+    def opened(self, *args, **kwargs):
+        if Path(self).resolve() != target:
+            return original_open(self, *args, **kwargs)
+        reads.append(1)
+        if len(reads) > 1:
+            test.fail("the manifest was read twice")
+        with original_open(self, *args, **kwargs) as handle:
+            data = handle.read()
+        with original_open(target, "wb") as handle:
+            handle.write(replacement)
+        return io.BytesIO(data) if isinstance(data, bytes) else io.StringIO(data)
+
+    return patch.object(Path, "open", opened), reads
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_run_cases_are_hashed_and_parsed_from_one_snapshot(self):
+        with scratch() as directory:
+            root = Path(directory)
+            manifest_path = build_manifest(root)
+            original = manifest_path.read_bytes()
+            other = json.loads(original)
+            other["identity"]["policy_sample"] = not other["identity"]["policy_sample"]
+            patcher, reads = snapshot_reads(self, manifest_path, json.dumps(other).encode())
+            with patcher:
+                source = label.load_run_cases(manifest_path, 10000, 2)
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(source["sha256"], sha(original))
+            self.assertEqual(source["data"], json.loads(original))
+            self.assertEqual(len(source["shards"]), 2)
+            # The trusted expectation is taken the same way.
+            manifest_path.write_bytes(original)
+            patcher, reads = snapshot_reads(self, manifest_path, json.dumps(other).encode())
+            with patcher:
+                expectation = label.run_cases_expectation(manifest_path, 10000, 2)
+            self.assertEqual((len(reads), expectation["run_cases_sha256"]), (1, sha(original)))
+
+    def test_load_shard_accepts_verified_manifest_bytes(self):
+        with scratch() as directory:
+            root = Path(directory)
+            manifest_path = build_manifest(root)
+            raw = manifest_path.read_bytes()
+            expected = run_cases.load_shard(manifest_path, "shard-010000", role="train")
+            manifest_path.unlink()  # the bytes are the manifest: the file is never read again
+            given = run_cases.load_shard(manifest_path, "shard-010000", role="train", manifest_bytes=raw)
+            self.assertEqual([(case.case_id, case.record) for case in given],
+                             [(case.case_id, case.record) for case in expected])
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(manifest_path, "shard-010000", role="rs-eval", manifest_bytes=raw)
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(manifest_path, "shard-010000", role="train", manifest_bytes=b"{not json")
+
+
+EXTRA_SEED = 777_777_777_777
+
+
+def add_extra_fields(manifest_path: Path) -> None:
+    """Extra identity and rules fields carrying a seed, in an otherwise valid manifest."""
+    data = json.loads(manifest_path.read_text())
+    data["identity"]["run_seed"] = EXTRA_SEED
+    data["identity"]["notes"] = {"reset_seed": EXTRA_SEED}
+    data["rules"]["reset_seed_value"] = EXTRA_SEED
+    manifest_path.write_text(json.dumps(data))
+
+
 class PrivacyTests(unittest.TestCase):
+    def test_manifest_extras_never_reach_outputs(self):
+        with scratch() as directory:
+            root = Path(directory)
+            manifest_path = build_manifest(root)
+            add_extra_fields(manifest_path)
+            student = write_student(root)
+            output = root / "chunk"
+            with labelling():
+                manifest = label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), output)
+            self.assertEqual(set(manifest["run_cases"]["identity"]), set(label.RUN_CASES_IDENTITY))
+            for path in sorted(item for item in output.rglob("*") if item.is_file()):
+                with self.subTest(file=str(path.relative_to(output))):
+                    self.assertNotIn(str(EXTRA_SEED).encode(), path.read_bytes())
+            # A malformed allowlisted field is refused, never copied.
+            data = json.loads(manifest_path.read_text())
+            data["identity"]["checkpoint_sha256"] = str(EXTRA_SEED)
+            manifest_path.write_text(json.dumps(data))
+            with labelling(), self.assertRaisesRegex(ValueError, "checkpoint_sha256") as caught:
+                label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), root / "never")
+            self.assertNotIn(str(EXTRA_SEED), str(caught.exception))  # the refusal names the field, not its value
+            self.assertFalse((root / "never").exists())
+
     def test_rows_hold_no_privileged_bytes(self):
         with scratch() as directory:
             root = Path(directory)

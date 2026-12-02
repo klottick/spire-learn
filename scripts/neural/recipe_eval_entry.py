@@ -15,8 +15,11 @@ plays every move by reflex argmax (``CheckpointPlayer(deterministic=True)``; a s
 directly). Caps: ``TURN_CAP`` actions in one public turn and ``FIGHT_CAP`` in one fight, as ``student_eval_entry``; a
 capped fight is ``incomplete`` with its censor reason. Outcomes use the panel evaluation's words: ``win``, ``loss``,
 ``escaped``, ``incomplete``. Gym faults, contract errors and illegal moves are errors, never losses: the call stops,
-nothing is retried and no ``summary.json`` is written; rerun into a fresh ``--out``. An unexpected error while a
-record is loaded keeps only its type (``distill_label_entry.RecordFault``).
+nothing is retried and no ``summary.json`` is written; rerun into a fresh ``--out``. Any Gym or player error of a
+record-backed env (load, reset, steps, close) keeps only its type, operation, shard, local index and case id
+(``distill_label_entry.RecordFault``); the evaluator's own refusals (``RecipeEvalError``, ``PlayFault``) keep their
+text. The manifest is read once (its SHA, content and every shard's load share that byte snapshot), and only its
+allowlisted identity fields are copied (``distill_label_entry.RUN_CASES_IDENTITY``).
 
 ``summary.json`` (schema ``spire-learn-recipe-eval-v1``, written last) holds, at top level, the panel manifest SHA,
 the checkpoint SHA (``distill_label_entry.checkpoint_sha256`` of the chosen checkpoint directory, as the full-run
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 from collections.abc import Callable, Mapping
 import json
 import os
@@ -66,20 +70,27 @@ class RecipeEvalError(ValueError):
     """An RS-256 panel, student or Gym this evaluator may not use."""
 
 
+class PlayFault(RuntimeError):
+    """The evaluator's own invariant failed during a fight (a fault, never a loss); its text holds no Gym content."""
+
+
 # --- the panel ---------------------------------------------------------------------------------------------------
 
 def load_panel(manifest: Path) -> dict:
     """The ``rs-eval`` manifest and its cases as plain jobs in panel order, every shard verified by ``load_shard``.
 
-    Returns ``data`` (the manifest), ``sha256`` (of its bytes, unchanged while the shards were loaded) and ``jobs``:
-    ``case_id``, ``entry``, ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``local``, ``panel_index``.
+    The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot.
+    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity) and ``jobs``: ``case_id``,
+    ``entry``, ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``local``, ``panel_index``.
     """
     manifest = Path(manifest).resolve()
-    before = label._file_sha256(manifest)
-    data = run_cases.read_manifest(manifest, role=run_cases.RS_ROLE)
+    raw = manifest.read_bytes()
+    data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE)
+    identity = label.run_cases_identity(data["identity"])
     jobs = []
     for block in data["shards"]:
-        for local, case in enumerate(run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE)):
+        for local, case in enumerate(run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE,
+                                                          manifest_bytes=raw)):
             match = _RS_CASE_ID.fullmatch(case.case_id)
             if match is None or case.record is None:
                 raise RecipeEvalError(f"case {local} of {block['name']} is not an RS-256 recipe case")
@@ -89,13 +100,12 @@ def load_panel(manifest: Path) -> dict:
             jobs.append({"case_id": case.case_id, "entry": json_value(case.entry),
                          "environment_seed": case.environment_seed, "record": case.record,
                          "shard": block["name"], "local": local, "panel_index": panel_index})
-    if label._file_sha256(manifest) != before:
-        raise RecipeEvalError("the RS-256 manifest changed while its shards were loaded")
     indices = sorted(job["panel_index"] for job in jobs)
     if indices != list(range(run_cases.RS_PANEL_SIZE)) or len(jobs) != data["counts"]["fights"]["total"]:
         raise RecipeEvalError(f"the RS-256 manifest does not cover run indices 0..{run_cases.RS_PANEL_SIZE - 1} "
                               "exactly once")
-    return {"data": data, "sha256": before, "jobs": sorted(jobs, key=lambda job: job["panel_index"])}
+    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity,
+            "jobs": sorted(jobs, key=lambda job: job["panel_index"])}
 
 
 # --- one fight ---------------------------------------------------------------------------------------------------
@@ -115,14 +125,14 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
         turn = entry._public_turn(observation, turn_column)
         legal = view.legal(observation)
         if not legal:
-            raise RuntimeError(f"live fight has no legal action at step {steps}")
+            raise PlayFault(f"live fight has no legal action at step {steps}")
         action = player.act(snapshot(observation, schema), legal)
         if action not in legal:
-            raise RuntimeError(f"the student played an action outside the legal set at step {steps}")
+            raise PlayFault(f"the student played an action outside the legal set at step {steps}")
         observation, reward, done, truncated, info = env.step(action)
         steps += 1
         if truncated:
-            raise RuntimeError("unexpected native Standalone combat truncation")
+            raise PlayFault("unexpected native Standalone combat truncation")
         if done:
             break
         turn_actions = turn_actions + 1 if entry._public_turn(observation, turn_column) == turn else 0
@@ -132,7 +142,7 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
     terminal = None if censor_reason else info.get("terminal_reason")
     if censor_reason is None and (terminal not in entry.TERMINAL_REWARDS
                                   or reward is not None and reward != entry.TERMINAL_REWARDS[terminal]):
-        raise RuntimeError("terminal fight has an invalid public outcome or reward")
+        raise PlayFault("terminal fight has an invalid public outcome or reward")
     end = entry._resources(view, observation)
     hp = info.get("hp_after_cleanup") if censor_reason is None else None
     row = {"panel_index": job["panel_index"], "shard": job["shard"], "local": job["local"],
@@ -175,6 +185,27 @@ def _default_dependencies() -> dict:
 
 # --- the evaluation ----------------------------------------------------------------------------------------------
 
+def _evaluate_case(env, job, state: dict, deps, expected_view, live_revision, record, identity, model_config):
+    """Check the case's view (the first case also builds the schema, view and student) and play it."""
+    spec = env.observation_spec()
+    if spec.get("fingerprint") != expected_view:
+        raise RecipeEvalError(f"{job['case_id']}: the compact view is not the live Gym's compact preset")
+    if state["schema"] is None:
+        state.update(descriptor=spec, schema=deps["parse_schema"](spec, live_revision), view=View(spec),
+                     turn_column=label._turn_column(spec))
+        state["player"] = deps["make_player"](record["checkpoint"], state["schema"], identity, model_config)
+    return play_case(env, job, state["view"], state["schema"], state["turn_column"], state["player"],
+                     snapshot=deps["snapshot"])
+
+
+def _student_provenance(record: Mapping) -> dict:
+    """The resolved student's fields the summary records (an allowlist; its identity's four ids only)."""
+    trained = record.get("identity") or {}
+    return {**{key: record.get(key) for key in ("training_output", "training_summary_sha256", "chosen_step",
+                                               "chosen_name", "checkpoint", "final_step")},
+            "identity": {key: trained.get(key) for key in ("model_id", "features_id", "action_id", "objective_id")}}
+
+
 def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping | None = None) -> dict:
     """Play every RS-256 case once with the student; writes ``summary.json`` last and returns it."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
@@ -196,28 +227,37 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
     out.mkdir(parents=True)
 
     cases, timings = {}, {}
-    schema = view = turn_column = player = descriptor = None
+    state = {"schema": None}
     for job in panel["jobs"]:
         cpu, wall = process_time(), perf_counter()
-        try:  # the Gym replays the record's prefix here; its errors may echo record content
+
+        def fault(operation, error, job=job):
+            return label.RecordFault(operation, error, job["case_id"], shard=job["shard"], local=job["local"])
+
+        # A record-backed env (its load, reset, steps and close) may echo record content in any error: Gym and player
+        # errors keep only their type and the case identity. The evaluator's own refusals keep their text.
+        try:
             env = deps["open_env"](job)
         except Exception as error:
-            raise label.RecordFault("load", error, job["case_id"]) from None
+            raise fault("load", error) from None
+        failure = None
         try:
             load = {"load_cpu_seconds": process_time() - cpu, "load_wall_seconds": perf_counter() - wall}
-            spec = env.observation_spec()
-            if spec.get("fingerprint") != expected_view:
-                raise RecipeEvalError(f"{job['case_id']}: the compact view is not the live Gym's compact preset")
-            if schema is None:
-                descriptor = spec
-                schema = deps["parse_schema"](spec, live_revision)
-                view, turn_column = View(spec), label._turn_column(spec)
-                player = deps["make_player"](record["checkpoint"], schema, identity, model_config)
-            row, timing = play_case(env, job, view, schema, turn_column, player, snapshot=deps["snapshot"])
-        finally:
+            row, timing = _evaluate_case(env, job, state, deps, expected_view, live_revision, record, identity,
+                                         model_config)
+        except (RecipeEvalError, PlayFault) as error:
+            failure = error
+        except Exception as error:
+            failure = fault("fight", error)
+        try:
             env.close()
+        except Exception as error:
+            failure = failure or fault("close", error)
+        if failure is not None:
+            raise failure from None
         cases[job["case_id"]] = row
         timings[job["case_id"]] = {**load, **timing}
+    schema, descriptor = state["schema"], state["descriptor"]
 
     counts = Counter(row["outcome"] for row in cases.values())
     template_path = str(template.relative_to(_ROOT)) if template.is_relative_to(_ROOT) else str(template)
@@ -231,9 +271,9 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
                    **{f"total_{name}": sum(row[name] for row in timings.values()) for name in TIMING_FIELDS},
                    "gpu_seconds": 0},
         "provenance": {
-            "manifest": str(Path(manifest).resolve()), "role": data["role"], "panel_identity": json_value(data["identity"]),
-            "panel_rules": json_value(data["rules"]), "panel_size": run_cases.RS_PANEL_SIZE,
-            "student": json_value(record), "checkpoint": checkpoint,
+            "manifest": str(Path(manifest).resolve()), "role": data["role"], "panel_identity": dict(panel["identity"]),
+            "panel_size": run_cases.RS_PANEL_SIZE, "student": json_value(_student_provenance(record)),
+            "checkpoint": checkpoint,
             "checkpoint_model_config": model_config_hash_payload(model_config),
             "template": template_path, "template_sha256": label._file_sha256(template),
             "learner": learner, "gym_build": gym_build, "rules_epoch": live.rules_epoch,
@@ -242,7 +282,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
             "profile": descriptor.get("profile_id"), "capacity_preset": STANDARD_COMPACT_PRESET,
             "partition": run_cases.ROLE_SPLITS[run_cases.RS_ROLE], "action_selection": "argmax",
             "fight_cap": FIGHT_CAP, "turn_cap": TURN_CAP, "reward": dict(entry.TERMINAL_REWARDS),
-            "character": data["identity"]["character"], "ascension": data["identity"]["ascension"],
+            "character": panel["identity"]["character"], "ascension": panel["identity"]["ascension"],
             "thread_pin": {name: os.environ.get(name) for name in label._THREAD_VARIABLES},
         },
     }

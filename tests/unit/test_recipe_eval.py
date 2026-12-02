@@ -199,21 +199,14 @@ class RecipeEvalTests(unittest.TestCase):
         with self.assertRaisesRegex(recipe_eval.RecipeEvalError, "compact preset"):
             self.run_eval("view", open_env=OtherView)
 
-        # A fault is an error, never a loss: the call stops and writes no summary.
-        class Faulty(Env):
-            def step(self, action):
-                raise RuntimeError("native fault")
-
-        with self.assertRaisesRegex(RuntimeError, "native fault"):
-            self.run_eval("fault", open_env=Faulty)
-        self.assertFalse((self.root / "fault" / "summary.json").exists())
-
+        # The evaluator's own invariant failures keep their (safe) text; the call stops and writes no summary.
         class Illegal(Player):
             def act(self, frame, legal):
                 return 99
 
-        with self.assertRaisesRegex(RuntimeError, "outside the legal set"):
+        with self.assertRaisesRegex(recipe_eval.PlayFault, "outside the legal set"):
             self.run_eval("illegal", make_player=lambda *args: Illegal())
+        self.assertFalse((self.root / "illegal" / "summary.json").exists())
 
         def leaky(job):
             raise RuntimeError('replay failed near {"seed": 424242}')
@@ -223,6 +216,66 @@ class RecipeEvalTests(unittest.TestCase):
         self.assertNotIn("424242", str(caught.exception))
         self.assertIn("load failed", str(caught.exception))
         self.assertIn("rs256/run-000/", str(caught.exception))
+
+    def test_record_backed_errors_are_withheld(self):
+        """A fault is an error, never a loss: reset, step and close errors stop the call with their type and the case
+        identity only (a record-backed env's messages may echo record content); no summary is written."""
+        secret = 'diverged at record step {"seed": 424242, "steps": [3, 1]}'
+
+        class Broken(Env):
+            where = None
+
+            def reset(self, **kwargs):
+                if self.where == "reset":
+                    raise RuntimeError(secret)
+                return super().reset(**kwargs)
+
+            def step(self, action):
+                if self.where == "step" and self.index == 2:
+                    raise RuntimeError(secret)
+                return super().step(action)
+
+            def close(self):
+                super().close()
+                if self.where == "close":
+                    raise RuntimeError(secret)
+
+        for where, operation, index in (("reset", "fight", 0), ("step", "fight", 2), ("close", "close", 0)):
+            env = type(f"Broken{where}", (Broken,), {"where": where})
+            with self.subTest(where=where), self.assertRaises(label.RecordFault) as caught:
+                self.run_eval(f"broken-{where}", open_env=env)
+            fault = caught.exception
+            self.assertNotIn("424242", str(fault))
+            self.assertTrue(fault.__suppress_context__)
+            self.assertEqual(fault.operation, operation)
+            self.assertIn(f"rs256/run-{index:03d}/", fault.case_id)
+            self.assertEqual((fault.shard, fault.local), ("rs-000", index))
+            self.assertTrue(fault.error_type.endswith("RuntimeError"))
+            self.assertFalse((self.root / f"broken-{where}" / "summary.json").exists())
+
+    def test_manifest_extras_never_reach_the_summary(self):
+        data = json.loads(self.manifest.read_text())
+        data["identity"]["run_seed"] = 777_777_777_777
+        data["rules"]["reset_seed_value"] = 777_777_777_777
+        self.manifest.write_text(json.dumps(data))
+        summary = self.run_eval()
+        self.assertNotIn(b"777777777777", (self.root / "out" / "summary.json").read_bytes())
+        self.assertEqual(set(summary["provenance"]["panel_identity"]), set(label.RUN_CASES_IDENTITY))
+        self.assertEqual(summary["manifest_sha256"], sha(self.manifest.read_bytes()))
+
+    def test_panel_is_hashed_and_parsed_from_one_snapshot(self):
+        from tests.unit.test_distill_label_runcases import snapshot_reads
+
+        original = self.manifest.read_bytes()
+        other = json.loads(original)
+        other["identity"]["policy_sample"] = not other["identity"]["policy_sample"]
+        patcher, reads = snapshot_reads(self, self.manifest, json.dumps(other).encode())
+        with patcher:
+            panel = recipe_eval.load_panel(self.manifest)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(panel["sha256"], sha(original))
+        self.assertEqual(panel["data"], json.loads(original))
+        self.assertEqual(len(panel["jobs"]), PANEL)
 
     def test_cli_refuses_unsafe_arguments(self):
         good = str(self.root / "student")

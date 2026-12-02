@@ -235,10 +235,6 @@ def _parse_json(data: bytes, path: Path, what: str):
         raise RunCasesError(f"cannot parse {what} {path}: {type(error).__name__}") from None
 
 
-def _load_json(path: Path, what: str):
-    return _parse_json(_read_bytes(path, what), path, what)
-
-
 def _read_verified(path: Path, digest: object, what: str) -> bytes:
     """``path``'s bytes, read once and checked against ``digest``; callers use these bytes, never a second read."""
     data = _read_bytes(path, what)
@@ -722,7 +718,16 @@ def read_manifest(manifest: Path, *, role: str) -> dict:
     """The manifest of ``role`` (``train`` or ``rs-eval``); any other role, schema or shard list is refused."""
     if role not in ROLE_SPLITS:
         raise RunCasesError(f"role must be {TRAIN_ROLE!r} or {RS_ROLE!r}")
-    data = _load_json(Path(manifest), "run-cases manifest")
+    return parse_manifest(_read_bytes(Path(manifest), "run-cases manifest"), manifest, role=role)
+
+
+def parse_manifest(data: bytes, manifest: Path, *, role: str) -> dict:
+    """``read_manifest`` over manifest bytes the caller has already read (and hashed): one snapshot for both."""
+    if role not in ROLE_SPLITS:
+        raise RunCasesError(f"role must be {TRAIN_ROLE!r} or {RS_ROLE!r}")
+    if not isinstance(data, bytes):
+        raise RunCasesError("manifest bytes must be bytes")
+    data = _parse_json(data, Path(manifest), "run-cases manifest")
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise RunCasesError(f"{manifest} is not a {SCHEMA} manifest")
     if data.get("role") != role:
@@ -789,14 +794,17 @@ def _read_shard_files(directory: Path, shard: dict) -> tuple[bytes, bytes, bytes
     return catalog, cases, annotations, records
 
 
-def load_shard(manifest: Path, shard: str, *, role: str) -> list[NeuralCase]:
+def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes | None = None) -> list[NeuralCase]:
     """One shard's cases, each carrying its run record, after every SHA and the pinned identity are verified.
 
     Refuses a role mismatch (the labeller loads ``train``, the recipe evaluator ``rs-eval``), an unknown shard, a
     substituted, missing or extra record, and any edited catalog, cases or annotations file. Each file is read once;
-    the bytes that were verified are the bytes parsed and returned."""
+    the bytes that were verified are the bytes parsed and returned. ``manifest_bytes``, when given, is the manifest
+    as the caller already read and hashed it: it is parsed instead of reading ``manifest`` again (whose directory
+    still locates the shards), so one snapshot serves the caller's SHA and every shard."""
     manifest = Path(manifest).resolve()
-    data = read_manifest(manifest, role=role)
+    data = (read_manifest(manifest, role=role) if manifest_bytes is None
+            else parse_manifest(manifest_bytes, manifest, role=role))
     matches = [block for block in data["shards"] if block["name"] == shard]
     if not isinstance(shard, str) or len(matches) != 1:
         raise RunCasesError(f"{manifest} has no such shard")
@@ -873,6 +881,7 @@ __all__ = [
     "collect_round",
     "hallway_selected",
     "load_shard",
+    "parse_manifest",
     "read_manifest",
     "rs_choice",
     "rs_reset_seed",

@@ -41,9 +41,13 @@ Run-sourced recipes (stage 3): ``--run-cases MANIFEST`` (a ``spire-learn-run-cas
 split), so its fights label into that series; the other series gets an empty shard of the same index. Jobs are ordered
 by (shard, local). Each fight's run record is passed to the Gym (``records=``) for its preflight and its fight, and is
 otherwise never read, logged or written: shard rows, labels, the report and the chunk manifest hold no record bytes,
-reset seed or record seed (only the manifest's SHA-256 and its shard blocks' SHA-256s, in the ``run_cases`` block and
-``provenance.run_cases_sha256``). An unexpected error while a record is held (preflight or a fight's env load) keeps
-only its type (``RecordFault``). Records replay only on the Gym build that recorded them (v1.2.8). The mixed player is
+reset seed or record seed (only the manifest's SHA-256 and its shard descriptors, in the ``run_cases`` block and
+``provenance.run_cases_sha256``; the manifest identity is copied through an allowlist, ``RUN_CASES_IDENTITY``). The
+manifest is read once: its SHA, its content and every shard's load come from that byte snapshot. Each case is
+preflighted alone. Any error of a record-backed env (preflight, load, reset, steps, searches, close) keeps only its
+type, operation and the case's global shard, local index and case id (``RecordFault``), so the controller can exclude
+the shard. ``verify_chunk`` compares the chunk's shard descriptors with ``run_cases_expectation`` (trusted, from the
+pinned manifest). Records replay only on the Gym build that recorded them (v1.2.8). The mixed player is
 ``--mixed-student DIR`` (the cycle's current student), resolved as ``student_eval_entry.load_student`` does (through
 ``full_run_entry.resolve_student`` and its student-eval template) and played as a ``CheckpointPlayer`` that samples
 from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
@@ -114,7 +118,8 @@ EXPECTED_PROVENANCE = ("seed", "teacher", "config_sha256", "recipe_sha256", "sta
                        "gym_revision", "rules_epoch", "run_cases_sha256")
 # Recipe chunks (dataset-v1, written before stage 3) carry no run_cases_sha256; absent reads as None.
 _OPTIONAL_PROVENANCE = ("run_cases_sha256",)
-EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE)
+# A run-sourced chunk is also checked against its trusted shard descriptors (``run_cases_expectation``).
+EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE, "run_cases_shards")
 # A run-sourced case id: ``s3-c<cycle>/run-NNN/fight-NNN`` (run_cases); the run id is its first two parts.
 _RUN_CASE_ID = re.compile(r"(s3-c[0-9]+/run-[0-9]{3,})/fight-[0-9]{3,}")
 
@@ -134,11 +139,14 @@ class RecordFault(RuntimeError):
     survive; ``_guarded_label_job`` turns it into a ``WorkerFault`` with those fields alone.
     """
 
-    def __init__(self, operation: str, error: BaseException, case_id: str | None = None):
-        self.operation, self.case_id = operation, case_id
+    def __init__(self, operation: str, error: BaseException, case_id: str | None = None, *,
+                 shard: int | str | None = None, local: int | None = None):
+        self.operation, self.case_id, self.shard, self.local = operation, case_id, shard, local
         self.error_type = f"{type(error).__module__}.{type(error).__qualname__}"
-        super().__init__(f"{operation} failed with {self.error_type}" + (f" at {case_id}" if case_id else "")
-                         + " (message withheld: a run record was held)")
+        where = f" at shard {shard} local {local}" if shard is not None else ""
+        if case_id:
+            where += f" ({case_id})" if where else f" at {case_id}"
+        super().__init__(f"{operation} failed with {self.error_type}{where} (message withheld: a run record was held)")
 
 
 def derive_seed(*parts) -> int:
@@ -259,36 +267,103 @@ def plan_run_case_jobs(shards, *, seed: int, mixed_every: int, case_limit: int |
     return sorted(jobs, key=lambda job: (job.shard, job.local))
 
 
-def load_run_cases(path: Path, first: int, count: int) -> dict:
-    """The ``train`` run-cases manifest and its shards ``first .. first+count-1`` (global indices), all verified.
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
-    Returns ``data`` (the manifest), ``sha256`` (of its bytes, unchanged while the shards were loaded) and ``shards``
-    (``(block, cases)`` pairs in index order).
-    """
-    from spire_learn.neural import run_cases
 
-    path = Path(path)
-    before = _file_sha256(path)
-    data = run_cases.read_manifest(path, role=run_cases.TRAIN_ROLE)
+def _is_sha(value) -> bool:
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def _identity_checks() -> dict:
+    from spire_learn.neural.run_cases import RECIPE_GYM_REVISIONS
+
+    return {"gym_revision": lambda value: value in RECIPE_GYM_REVISIONS,
+            "character": lambda value: value in ("ironclad", "silent", "defect", "watcher"),
+            "ascension": lambda value: type(value) is int and 0 <= value <= 20,
+            "combat_player": lambda value: value == "student", "checkpoint_sha256": _is_sha,
+            "student_training_summary_sha256": _is_sha, "noncombat_player": lambda value: value == "stage2",
+            "policy_sample": lambda value: type(value) is bool, "policy_summary_sha256": _is_sha}
+
+
+# The run-cases manifest identity fields (``run_cases`` builds exactly these) that outputs may copy.
+RUN_CASES_IDENTITY = ("gym_revision", "character", "ascension", "combat_player", "checkpoint_sha256",
+                      "student_training_summary_sha256", "noncombat_player", "policy_sample", "policy_summary_sha256")
+
+
+def run_cases_identity(identity) -> dict:
+    """The manifest identity's allowlisted fields, each checked against its format; nothing else is ever copied.
+
+    A missing or malformed field is refused by name, never echoing its value (an unknown field may hold anything)."""
+    checks = _identity_checks()
+    result = {}
+    for key in RUN_CASES_IDENTITY:
+        value = identity.get(key) if isinstance(identity, Mapping) else None
+        if not checks[key](value):
+            raise ValueError(f"the run-cases manifest identity field {key} is missing or malformed")
+        result[key] = value
+    return result
+
+
+def _shard_blocks(data: dict, first: int, count: int) -> list[dict]:
     blocks = {block["name"]: block for block in data["shards"]}
     names = [shard_name(index) for index in range(first, first + count)]
     missing = [name for name in names if name not in blocks]
     if missing:
         raise ValueError(f"the run-cases manifest has no {missing[0]} (FIRST:COUNT names global shard indices)")
-    shards = [(blocks[name], run_cases.load_shard(path, name, role=run_cases.TRAIN_ROLE)) for name in names]
-    if _file_sha256(path) != before:
-        raise ValueError("the run-cases manifest changed while its shards were loaded")
-    return {"data": data, "sha256": before, "shards": shards}
+    return [blocks[name] for name in names]
+
+
+def _shard_descriptor(block: dict) -> dict:
+    """One labelled shard as the chunk records it: index, split, entries, cases SHA and the whole block's SHA."""
+    return {"index": block["index"], "split": block["split"], "entries": block["entries"],
+            "cases_sha256": block["cases_sha256"], "block_sha256": content_sha256(block)}
+
+
+def load_run_cases(path: Path, first: int, count: int) -> dict:
+    """The ``train`` run-cases manifest and its shards ``first .. first+count-1`` (global indices), all verified.
+
+    The manifest is read once: its SHA, its parsed content and every shard's load (``load_shard(manifest_bytes=)``)
+    come from that one byte snapshot. Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted
+    identity) and ``shards`` (``(block, cases)`` pairs in index order).
+    """
+    import hashlib
+
+    from spire_learn.neural import run_cases
+
+    path = Path(path).resolve()
+    raw = path.read_bytes()
+    data = run_cases.parse_manifest(raw, path, role=run_cases.TRAIN_ROLE)
+    identity = run_cases_identity(data["identity"])
+    shards = [(block, run_cases.load_shard(path, block["name"], role=run_cases.TRAIN_ROLE, manifest_bytes=raw))
+              for block in _shard_blocks(data, first, count)]
+    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "shards": shards}
+
+
+def run_cases_expectation(path: Path, first: int, count: int, *, sha256: str | None = None) -> dict:
+    """The trusted ``run_cases_sha256`` and ``run_cases_shards`` of a chunk over shards ``first .. first+count-1``,
+    from one byte snapshot of the pinned manifest (``sha256``, when given, must be its SHA-256); pass them to
+    ``chunk_expectation``."""
+    import hashlib
+
+    from spire_learn.neural import run_cases
+
+    path = Path(path).resolve()
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if sha256 is not None and digest != sha256:
+        raise ValueError("the run-cases manifest does not match its pinned SHA-256")
+    data = run_cases.parse_manifest(raw, path, role=run_cases.TRAIN_ROLE)
+    return {"run_cases_sha256": digest,
+            "run_cases_shards": {block["name"]: _shard_descriptor(block) for block in _shard_blocks(data, first, count)}}
 
 
 def run_cases_block(source: dict) -> dict:
-    """The chunk manifest's ``run_cases`` block: the manifest SHA and each labelled shard's block SHA (no seeds)."""
+    """The chunk manifest's ``run_cases`` block: the manifest SHA, the allowlisted identity and each labelled shard's
+    descriptor (no seeds)."""
     data = source["data"]
     return {"manifest_sha256": source["sha256"], "role": data["role"], "cycle": data["cycle"], "round": data["round"],
-            "identity": json_value(data["identity"]),
-            "shards": {block["name"]: {"index": block["index"], "split": block["split"], "entries": block["entries"],
-                                       "cases_sha256": block["cases_sha256"], "block_sha256": content_sha256(block)}
-                       for block, _ in source["shards"]}}
+            "identity": dict(source["identity"]),
+            "shards": {block["name"]: _shard_descriptor(block) for block, _ in source["shards"]}}
 
 
 # --- one fight -----------------------------------------------------------------------------
@@ -464,26 +539,34 @@ def _turn_column(descriptor) -> int:
     return [column["field"] for column in player["columns"]].index("turn")
 
 
-def _label_job(item):
-    job, context = item
-    record = getattr(job, "record", None)
+def _play_label_job(job, context, record, phase: list) -> dict:
+    """One fight's env lifecycle; ``phase[0]`` names the stage in progress (load, fight, close)."""
     with ExitStack() as stack:
         cpu, wall = process_time(), perf_counter()
-        if record is None:
-            env, descriptor = stack.enter_context(entry._fight_env(job.case, "train"))
-        else:
-            try:  # the Gym replays the record's prefix here; its errors may echo record content
-                env, descriptor = stack.enter_context(entry._fight_env(job.case, "train", records=[record]))
-            except Exception as error:
-                raise RecordFault("load", error, job.case["case_id"]) from None
+        options = {} if record is None else {"records": [record]}
+        env, descriptor = stack.enter_context(entry._fight_env(job.case, "train", **options))
+        phase[0] = "fight"
         load = {"load_cpu_seconds": process_time() - cpu, "load_wall_seconds": perf_counter() - wall}
         schema = _schema_for(descriptor, context.gym_revision, context.schema_fingerprint)
         player = _player_for(context, schema) if job.mixed else None
         result = label_fight(env, job, View(descriptor), schema, _turn_column(descriptor), context.teacher,
                              player=player)
         reset = getattr(env, "reset_timing", None) or {}
+        phase[0] = "close"
     result.update(load, reset_cpu_seconds=reset.get("cpu_seconds"), reset_wall_seconds=reset.get("wall_seconds"))
     return result
+
+
+def _label_job(item):
+    job, context = item
+    record = getattr(job, "record", None)
+    phase = ["load"]
+    if record is None:
+        return _play_label_job(job, context, None, phase)
+    try:  # a record-backed env (load, reset, steps, searches, close) may echo record content in any error
+        return _play_label_job(job, context, record, phase)
+    except Exception as error:
+        raise RecordFault(phase[0], error, job.case["case_id"], shard=job.shard, local=job.local) from None
 
 
 def _guarded_label_job(item):
@@ -492,7 +575,8 @@ def _guarded_label_job(item):
         return _label_job(item)
     except RecordFault as error:
         job = item[0]
-        case = {"shard": job.shard, "local": job.local, "run_id": job.run_id, "operation": error.operation}
+        case = {"shard": job.shard, "local": job.local, "run_id": job.run_id, "case_id": error.case_id,
+                "operation": error.operation}
         raise WorkerFault("label", case, error.error_type, str(error),
                           "withheld: the failing operation held a run record") from None
     except Exception as error:
@@ -692,11 +776,14 @@ def run_chunk(args, output: Path) -> dict:
                                   case_limit=args.case_limit)
         if not jobs:
             raise ValueError("No fights selected")
-        try:  # each preflight env replays a record's prefix; its errors may echo record content
-            descriptor = entry.preflight([job.case for job in jobs], "train", records=[[job.record] for job in jobs])
-        except Exception as error:
-            raise RecordFault("preflight", error) from None
-        identity = source["data"]["identity"]
+        descriptor = None
+        for job in jobs:  # one preflight per case, so a fault names its shard for the controller to exclude
+            try:  # each preflight env replays a record's prefix; its errors may echo record content
+                found = entry.preflight([job.case], "train", records=[[job.record]])
+            except Exception as error:
+                raise RecordFault("preflight", error, job.case["case_id"], shard=job.shard, local=job.local) from None
+            descriptor = descriptor if descriptor is not None else found
+        identity = source["identity"]
         character, ascension = identity["character"], identity["ascension"]
         origin = {"recipe_sha256": None, "states_table_sha256": None, "run_cases_sha256": source["sha256"],
                   "holdout_runs": None, "holdout_sha256": None,
@@ -821,15 +908,17 @@ def run_chunk(args, output: Path) -> dict:
 
 def chunk_expectation(*, first_shard, shard_count, seed, teacher, config_sha256, recipe_sha256,
                       states_table_sha256, mixed_checkpoint_sha256, mixed_every, roundtrip_every,
-                      gym_revision, rules_epoch, case_limit=None, run_cases_sha256=None) -> dict:
+                      gym_revision, rules_epoch, case_limit=None, run_cases_sha256=None,
+                      run_cases_shards=None) -> dict:
     """What a driver means to produce for one chunk (``case_limit`` stays None for real labels).
 
-    A run-sourced chunk names its run-cases manifest's ``run_cases_sha256`` (and None recipe and table hashes)."""
+    A run-sourced chunk names its run-cases manifest's ``run_cases_sha256`` and trusted ``run_cases_shards`` (both from
+    ``run_cases_expectation`` over the pinned manifest), with None recipe and table hashes."""
     return dict(first_shard=first_shard, shard_count=shard_count, seed=seed, teacher=teacher,
                 config_sha256=config_sha256, recipe_sha256=recipe_sha256, states_table_sha256=states_table_sha256,
                 mixed_checkpoint_sha256=mixed_checkpoint_sha256, mixed_every=mixed_every,
                 roundtrip_every=roundtrip_every, case_limit=case_limit, gym_revision=gym_revision,
-                rules_epoch=rules_epoch, run_cases_sha256=run_cases_sha256)
+                rules_epoch=rules_epoch, run_cases_sha256=run_cases_sha256, run_cases_shards=run_cases_shards)
 
 
 def _check_provenance(what, provenance, expected):
@@ -853,6 +942,8 @@ def _check_run_cases(manifest, names, expected):
     shards = block.get("shards")
     if not isinstance(shards, dict) or set(shards) != set(names):
         raise ChunkError("the chunk's run_cases block does not list exactly the chunk's shards")
+    if shards != expected["run_cases_shards"]:
+        raise ChunkError("the chunk's run_cases shard descriptors differ from the pinned manifest's")
     revision = manifest["observation"]["gym_revision"]
     if revision not in RECIPE_GYM_REVISIONS or revision != expected["gym_revision"]:
         raise ChunkError(f"a run-sourced chunk's observation gym_revision is {revision!r}, not v1.2.8")
@@ -875,6 +966,9 @@ def verify_chunk(path: Path, expected) -> dict:
     path = Path(path)
     if set(expected) != set(EXPECTED_KEYS):
         raise ValueError(f"expected must name exactly {sorted(EXPECTED_KEYS)}")
+    if (expected["run_cases_sha256"] is None) != (expected["run_cases_shards"] is None):
+        raise ValueError("a run-sourced expectation names both its manifest SHA and its trusted shard descriptors "
+                         "(run_cases_expectation); a recipe expectation names neither")
     try:
         manifest = json.loads((path / CHUNK_MANIFEST).read_text())
         if manifest.get("schema") != CHUNK_SCHEMA:

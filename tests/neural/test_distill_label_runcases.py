@@ -213,7 +213,7 @@ class RunCasesLabelNativeTests(unittest.TestCase):
             recipe_sha256=None, states_table_sha256=None,
             mixed_checkpoint_sha256=self.run_cases.S1_CHECKPOINT_SHA256, mixed_every=2, roundtrip_every=1,
             gym_revision=revision, rules_epoch=contract_for_revision(revision).rules_epoch, case_limit=LABEL_FIGHTS,
-            run_cases_sha256=label._file_sha256(self.manifest))
+            **label.run_cases_expectation(self.manifest, index, 1, sha256=label._file_sha256(self.manifest)))
         manifest = label.verify_chunk(output, expected)
         self.assertEqual(manifest["observation"]["gym_revision"], self.run_cases.RECIPE_GYM_REVISIONS[0])
         counts = manifest["counts"]

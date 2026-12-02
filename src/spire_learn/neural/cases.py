@@ -1,9 +1,15 @@
-"""Strict, authored dual-mode manifests and deterministic seed domains."""
+"""Strict, authored dual-mode manifests and deterministic seed domains.
+
+A ``standard-standalone`` case may hold a reachable recipe entry, ``{"id", "recipe": {"record_sha256", "steps"}}``
+(stage 3): its case JSON names the character and ascension itself, and the run record it replays is carried on the
+``NeuralCase`` (``record``, bound to the entry by SHA-256) but never serialized or shown. Record bytes are privileged
+(seed, ordinal and the full action trace); only their SHA-256 appears in case JSON.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -15,6 +21,7 @@ from spire_learn.neural.modes import NEURAL_MODES
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*\Z")
 _ENTRY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _SPLITS = {"train", "selection", "final"}
 _MODES = NEURAL_MODES
 _STANDARD_CHARACTERS = {"ironclad", "silent", "defect", "watcher"}
@@ -88,6 +95,8 @@ class NeuralCase:
     character: str | None
     ascension: int | None
     creation: object | None = None
+    # A recipe case's run record (privileged bytes, a Gym input only): never in repr, never serialized.
+    record: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("case_id", "lineage_id", "cohort"):
@@ -112,7 +121,9 @@ class NeuralCase:
                     raise ValueError("standalone cases cannot declare Run creation fields")
             else:
                 _validate_standard_identity(self.character, self.ascension)
-                if (self.entry.get("character") != self.character
+                if "recipe" in self.entry:
+                    _validate_recipe_entry(self.entry)
+                elif (self.entry.get("character") != self.character
                         or self.entry.get("ascension") != self.ascension):
                     raise ValueError("standard-standalone case identity must match its catalog entry")
                 if self.profile_id is not None or self.creation is not None:
@@ -145,6 +156,14 @@ class NeuralCase:
             if not isinstance(frozen, MappingProxyType):
                 raise ValueError("standalone entry must be a JSON object")
             object.__setattr__(self, "entry", frozen)
+        if self.record is not None:
+            if self.mode != "standard-standalone" or "recipe" not in self.entry:
+                raise ValueError("only a standard-standalone recipe case carries a run record")
+            if type(self.record) is not bytes or not self.record:
+                raise ValueError("a recipe case's run record must be nonempty bytes")
+            # Messages name the SHA-256 only, never record content.
+            if hashlib.sha256(self.record).hexdigest() != self.entry["recipe"]["record_sha256"]:
+                raise ValueError("the carried run record does not match the recipe entry's record_sha256")
 
 
 def _validate_standard_identity(character: object, ascension: object) -> None:
@@ -267,7 +286,25 @@ def _validate_entry(value: object, *, entry_id: object) -> dict[str, object]:
     return value
 
 
+def _validate_recipe_entry(value: object) -> Mapping[str, object]:
+    """A reachable recipe entry: exactly ``id`` and ``recipe`` (``record_sha256``, ``steps``); no literal fields."""
+    if not isinstance(value, Mapping) or set(value) != {"id", "recipe"}:
+        raise ValueError("a recipe entry must contain exactly id and recipe")
+    if not isinstance(value["id"], str) or _ENTRY_ID.fullmatch(value["id"]) is None:
+        raise ValueError("recipe entry id must be 1..64 ASCII alphanumeric, underscore, or hyphen characters")
+    recipe = value["recipe"]
+    if not isinstance(recipe, Mapping) or set(recipe) != {"record_sha256", "steps"}:
+        raise ValueError("a recipe must contain exactly record_sha256 and steps")
+    if not isinstance(recipe["record_sha256"], str) or _SHA256.fullmatch(recipe["record_sha256"]) is None:
+        raise ValueError("recipe record_sha256 must be 64 lowercase hexadecimal digits")
+    if type(recipe["steps"]) is not int or recipe["steps"] < 0:
+        raise ValueError("recipe steps must be a non-negative integer")
+    return value
+
+
 def _validate_standard_entry(value: object) -> dict[str, object]:
+    if isinstance(value, dict) and "recipe" in value:
+        return _validate_recipe_entry(value)
     required = {"id", "character", "ascension", "encounter", "hp", "max_hp", "gold",
                 "deck", "relics", "potions"}
     optional = {"relic_counters", "bottled_cards", "burning"}
@@ -317,8 +354,10 @@ def _parse_case(raw: object, *, split: str) -> NeuralCase:
         if set(raw) != common | {"profile_id", "character", "ascension"}:
             raise ValueError("invalid Run neural case fields; catalog/resource resets are forbidden")
     elif mode == "standard-standalone":
-        if set(raw) != common | {"entry"}:
-            raise ValueError("invalid Standard standalone neural case fields")
+        recipe = isinstance(raw.get("entry"), dict) and "recipe" in raw["entry"]
+        if set(raw) != common | ({"entry", "character", "ascension"} if recipe else {"entry"}):
+            raise ValueError("invalid Standard standalone neural case fields"
+                             + ("; a recipe case names character and ascension" if recipe else ""))
     elif mode == "standard-run":
         if set(raw) not in (common | {"character", "ascension"},
                             common | {"character", "ascension", "creation"}):
@@ -338,6 +377,10 @@ def _parse_case(raw: object, *, split: str) -> NeuralCase:
                           raw["profile_id"], raw["character"], raw["ascension"])
     if mode == "standard-standalone":
         entry = _validate_standard_entry(raw["entry"])
+        if "recipe" in entry:
+            _validate_standard_identity(raw["character"], raw["ascension"])
+            return NeuralCase(case_id, lineage_id, mode, seed, cohort, entry["id"], entry,
+                              None, raw["character"], raw["ascension"])
         return NeuralCase(case_id, lineage_id, mode, seed, cohort, entry["id"], entry,
                           None, entry["character"], entry["ascension"])
     _validate_standard_identity(raw["character"], raw["ascension"])

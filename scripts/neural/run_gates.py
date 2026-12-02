@@ -30,6 +30,20 @@ stage-2 vs stage-1 comparison on final-512 and applies the censor stop.
 S2-FINAL requires ``--b-sha``, arm b's policy summary SHA-256; ``pair --gate
 S2-ROUND`` checks it when given. The stage2-round command pins each baseline with
 the required ``--previous-sha`` and ``--round0-sha``.
+
+Stage 3 adds four ``pair`` modes. Both arms are stage-2 players (argmax) with a
+student combat player, on Gym v1.2.8, sharing one clean learner revision; every
+mode keeps the censor stop and adds ``improves`` (higher > lower and p < 0.05).
+Checkpoints are pinned by ``provenance.checkpoint.sha256`` and policies by
+``stage2.policy_summary_sha256``. A pin flag a mode does not take is refused.
+  S3-COMBAT  --a-checkpoint --b-checkpoint --policy-sha: only the checkpoint may
+             differ; both arms play the pinned policy. FAIL on a significant loss.
+  S3-RUN     --checkpoint --a-policy-sha --b-policy-sha: only the policy SHA and
+             stage2.policy_round may differ. FAIL on a significant loss.
+  S3-CYCLE   all four of --a/--b-checkpoint and --a/--b-policy-sha: both may
+             differ. Report-only.
+  S3-FINAL   as S3-CYCLE on final-512 (partition final, seed 2026120701, 512
+             paired runs). Report-only.
 """
 
 from __future__ import annotations
@@ -49,10 +63,24 @@ R3_ALPHA = 0.05
 S2_FINAL_SEED = 2026120301
 PANEL_RUNS = 256
 FINAL_PANEL_RUNS = 512
-PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL")
+S3_FINAL_SEED = 2026120701
+S3_GATES = ("S3-COMBAT", "S3-RUN", "S3-CYCLE", "S3-FINAL")
+PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL", *S3_GATES)
 # Gates whose baseline policy can be pinned by its summary SHA-256 (--b-sha), and those that require it.
 PINNED_GATES = ("S2-ROUND", "S2-FINAL")
 REQUIRED_PIN_GATES = ("S2-FINAL",)
+# Stage-3 pins each mode requires (argparse dest names; the flags use dashes); any other S3 pin is refused.
+S3_PINS: dict[str, tuple[str, ...]] = {
+    "S3-COMBAT": ("a_checkpoint", "b_checkpoint", "policy_sha"),
+    "S3-RUN": ("checkpoint", "a_policy_sha", "b_policy_sha"),
+    "S3-CYCLE": ("a_checkpoint", "b_checkpoint", "a_policy_sha", "b_policy_sha"),
+    "S3-FINAL": ("a_checkpoint", "b_checkpoint", "a_policy_sha", "b_policy_sha"),
+}
+S3_PIN_NAMES = ("a_checkpoint", "b_checkpoint", "checkpoint", "policy_sha", "a_policy_sha", "b_policy_sha")
+# Report-only stage-3 modes never FAIL (the censor stop still applies).
+S3_REPORT_ONLY = ("S3-CYCLE", "S3-FINAL")
+# The combat identity: the only provenance key a mode with a checkpoint difference may differ in.
+S3_COMBAT_IDENTITY = ("checkpoint",)
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261129
 CENSOR_STOP_MARGIN = 3
@@ -211,11 +239,15 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
 
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
                  allow_learner_revision_difference: bool = False,
-                 partition: str = "selection", panel_name: str = "selection-256") -> dict:
+                 partition: str = "selection", panel_name: str = "selection-256",
+                 allow_differences: tuple[str, ...] = ()) -> dict:
+    """The arms' shared identity; keys allowed to differ are left out of the result."""
     names = list(arms)
     first = arms[names[0]]["identity"]
     if allow_learner_revision_difference:
         first = {k: v for k, v in first.items() if k != "learner_revision"}
+    if allow_differences:
+        first = {k: v for k, v in first.items() if k not in allow_differences}
     for name in names[1:]:
         other = arms[name]["identity"]
         diff = sorted(k for k in first if first[k] != other[k])
@@ -304,15 +336,27 @@ def _check_stage2(name: str, arm: dict, seed: int) -> None:
         raise GateInputError(f"arm {name} stage2.research_seed must be {seed}")
 
 
-def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: str | None = None) -> dict:
+def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: str | None = None,
+                  pins: dict[str, str | None] | None = None) -> dict:
     """Evaluate a paired result under the selected gate.
 
     ``b_sha`` is the summary SHA-256 that arm b's stage-2 (S2-ROUND) or stage-1 (S2-FINAL) policy
     must record. S2-FINAL requires it, S2-ROUND checks it when given (the stage2-round command
-    always passes it), and the other gates refuse it.
+    always passes it), and the other gates refuse it. ``pins`` holds the stage-3 pins (``S3_PINS``);
+    only the S3 modes take them.
     """
     if gate not in PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
+    given = {name: value for name, value in (pins or {}).items() if value is not None}
+    unknown = sorted(set(given) - set(S3_PIN_NAMES))
+    if unknown:
+        raise GateInputError(f"unknown pins {unknown}")
+    if gate in S3_GATES:
+        if b_sha is not None:
+            raise GateInputError(f"--b-sha applies only to {' and '.join(PINNED_GATES)}")
+        return _evaluate_s3(candidate, baseline, gate, given)
+    if given:
+        raise GateInputError(f"{', '.join(_flag(name) for name in sorted(given))} apply only to {', '.join(S3_GATES)}")
     if b_sha is None and gate in REQUIRED_PIN_GATES:
         raise GateInputError(f"--b-sha is required for {' and '.join(REQUIRED_PIN_GATES)}")
     if b_sha is not None and gate not in PINNED_GATES:
@@ -372,6 +416,89 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
     }
 
 
+def _flag(name: str) -> str:
+    return "--" + name.replace("_", "-")
+
+
+def _gym_v1_2_8() -> tuple[str, ...]:
+    from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
+
+    return tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
+
+
+def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str]) -> dict:
+    """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner revision."""
+    required = S3_PINS[gate]
+    extra = sorted(set(pins) - set(required))
+    if extra:
+        raise GateInputError(f"{gate} does not take {', '.join(_flag(name) for name in extra)}")
+    missing = [name for name in required if name not in pins]
+    if missing:
+        raise GateInputError(f"{gate} requires {', '.join(_flag(name) for name in missing)}")
+    final = gate == "S3-FINAL"
+    seed = S3_FINAL_SEED if final else R3_SEED
+    runs = FINAL_PANEL_RUNS if final else PANEL_RUNS
+    arms = {"a": candidate, "b": baseline}
+    for name, arm in arms.items():
+        _check_stage2(name, arm, seed)
+        identity = arm["identity"]
+        if identity["combat_player"] != "student":
+            raise GateInputError(f"arm {name} must record a student combat player "
+                                 f"(got {identity['combat_player']!r})")
+        if identity["gym_revision"] not in _gym_v1_2_8():
+            raise GateInputError(f"arm {name} was played on Gym {identity['gym_revision']!r}, not v1.2.8")
+        if len(arm["rows"]) != runs:
+            raise GateInputError(f"{gate} requires {runs} paired runs (arm {name} has {len(arm['rows'])})")
+    checkpoint_pins = ({"a": pins["checkpoint"], "b": pins["checkpoint"]} if "checkpoint" in pins
+                       else {"a": pins["a_checkpoint"], "b": pins["b_checkpoint"]})
+    policy_pins = ({"a": pins["policy_sha"], "b": pins["policy_sha"]} if "policy_sha" in pins
+                   else {"a": pins["a_policy_sha"], "b": pins["b_policy_sha"]})
+    stage2 = {name: arm["stage2"] for name, arm in arms.items()}
+    for name, arm in arms.items():
+        recorded = arm["identity"]["checkpoint"]
+        sha = recorded.get("sha256") if isinstance(recorded, dict) else None
+        if sha != checkpoint_pins[name]:
+            raise GateInputError(f"arm {name} checkpoint.sha256 {sha!r} is not the pinned {checkpoint_pins[name]!r}")
+        recorded = stage2[name].get("policy_summary_sha256")
+        if recorded != policy_pins[name]:
+            raise GateInputError(f"arm {name} stage2.policy_summary_sha256 {recorded!r} is not the pinned "
+                                 f"{policy_pins[name]!r}")
+    # The policy identity (summary SHA and its training round) may differ only where the policy pins differ.
+    policy_may_differ = "policy_sha" not in pins
+    exempt = {"policy_summary_sha256", "policy_round"} if policy_may_differ else set()
+    for field in sorted((stage2["a"].keys() | stage2["b"].keys()) - exempt):
+        if stage2["a"].get(field) != stage2["b"].get(field):
+            raise GateInputError(f"arm b differs from a in stage2.{field}")
+    shared = check_shared(
+        arms, seed=seed, partition="final" if final else "selection",
+        panel_name="final-512" if final else "selection-256",
+        allow_differences=S3_COMBAT_IDENTITY if "checkpoint" not in pins else (),
+    )
+    paired = compare(candidate["rows"], baseline["rows"])
+    if paired["n"] != runs:
+        raise GateInputError(f"{gate} requires {runs} paired runs (got {paired['n']})")
+    censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
+    margin = censoring["a"]["total"] - censoring["b"]["total"]
+    report_only = gate in S3_REPORT_ONLY
+    significant_loss = paired["lower"] > paired["higher"] and paired["p"] < R3_ALPHA
+    return {
+        "gate": gate, "verdict": _verdict(margin, report_only or not significant_loss), "alpha": R3_ALPHA,
+        **({"report_only": True} if report_only else {}),
+        "improves": paired["higher"] > paired["lower"] and paired["p"] < R3_ALPHA,
+        "pins": dict(sorted(pins.items())),
+        "rank_key": ["floors_reached", "heart_victory"],
+        "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
+        **paired,
+        "censoring": censoring,
+        "provenance": {
+            **shared,
+            "stage2": stage2,
+            "identities": {name: arm["identity"] for name, arm in arms.items()},
+            "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -387,6 +514,9 @@ def main(argv: list[str] | None = None) -> int:
     pair.add_argument("--gate", choices=PAIR_GATES, default="R3")
     pair.add_argument("--b-sha", help=f"baseline policy summary SHA-256; required for {', '.join(REQUIRED_PIN_GATES)}, "
                                       f"optional for the other gates in {', '.join(PINNED_GATES)}")
+    for name in S3_PIN_NAMES:
+        modes = [gate for gate, names in S3_PINS.items() if name in names]
+        pair.add_argument(_flag(name), dest=name, help=f"stage-3 pin; required for {', '.join(modes)}")
     round_gate = sub.add_parser("stage2-round")
     round_gate.add_argument("--candidate", nargs="+", required=True)
     for name in ("previous", "round0"):
@@ -396,10 +526,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.command == "pair":
-            panel_runs = FINAL_PANEL_RUNS if args.gate == "S2-FINAL" else PANEL_RUNS
+            panel_runs = FINAL_PANEL_RUNS if args.gate in ("S2-FINAL", "S3-FINAL") else PANEL_RUNS
             a = load_arm(args.a, "a", pair=True, panel_runs=panel_runs)
             b = load_arm(args.b, "b", pair=True, panel_runs=panel_runs)
-            result = evaluate_pair(a, b, gate=args.gate, b_sha=args.b_sha)
+            result = evaluate_pair(a, b, gate=args.gate, b_sha=args.b_sha,
+                                   pins={name: getattr(args, name) for name in S3_PIN_NAMES})
         elif args.command == "stage2-round":
             candidate = load_arm(args.candidate, "candidate", pair=True)
             pairs = {}
@@ -431,7 +562,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_STOP
         return EXIT_PASS if result["accepted"] else EXIT_FAIL
     print(f"{result['gate']} {result['verdict']}: higher={result['higher']} lower={result['lower']} "
-          f"ties={result['ties']} p={result['p']:.4g}")
+          f"ties={result['ties']} p={result['p']:.4g}"
+          + (f" improves={result['improves']}" if "improves" in result else ""))
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "STOP": EXIT_STOP}[result["verdict"]]
 
 

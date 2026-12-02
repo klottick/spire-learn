@@ -52,10 +52,12 @@ on selection-256. Every stage-3 precondition applies, with the checkpoint and po
 pinned alike for both arms. Every chunk of arm a records ``search_player``,
 ``search_kinds == ["elite", "boss"]`` and ``search_config_sha256`` equal to the pin;
 no chunk of arm b records any ``search_*`` key; the ``search_*`` keys are the only
-provenance the arms may differ in. PASS needs a mean per-run floor gain (a - b) of
+provenance the arms may differ in. Every run row of arm a carries the producer's
+``search_fights`` count and no run row of arm b does. PASS needs a mean per-run floor gain (a - b) of
 at least 1.0, higher > lower and p < 0.05; anything else is FAIL. The censor stop
 applies. ``--search-config-sha`` is refused on every other gate, and the other
-gates' pins on BOSS-SEARCH.
+gates' pins on BOSS-SEARCH. Every other gate (r2, stage2-round and every other pair
+mode) refuses an arm with search-player provenance or ``search_fights`` run rows.
 """
 
 from __future__ import annotations
@@ -100,6 +102,8 @@ PIN_NAMES = (*S3_PIN_NAMES, "search_config_sha")
 # The search-player provenance ``full_run_entry`` records with --search-player (and only then).
 SEARCH_PROVENANCE = ("search_player", "search_kinds", "search_config_sha256", "search_teacher_config",
                      "search_teachers_sha256", "search_calibrated")
+# The run-row marker ``full_run_entry`` writes on every run of a search-player chunk (zero included), and only then.
+SEARCH_ROW_MARKER = "search_fights"
 # Report-only stage-3 modes never FAIL (the censor stop still applies).
 S3_REPORT_ONLY = ("S3-CYCLE", "S3-FINAL")
 # The combat identity: the only provenance key a mode with a checkpoint difference may differ in.
@@ -274,6 +278,22 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             "stage1": stage1, "stage2": stage2, "provenances": provenances}
 
 
+def _refuse_search(arms: dict[str, dict], gate: str) -> None:
+    """Only BOSS-SEARCH compares a search player: every other gate refuses an arm whose chunks record one, in the
+    summary's provenance or in the run rows."""
+    for name, arm in arms.items():
+        for directory, provenance in arm["provenances"]:
+            keys = sorted(key for key in provenance if key.startswith("search_"))
+            if keys:
+                raise GateInputError(f"arm {name}: {directory} records search provenance {keys}; {gate} does not "
+                                     f"compare a search player (only {BOSS_SEARCH} does)")
+        marked = sorted(row["index"] for row in arm["rows"] if SEARCH_ROW_MARKER in row)
+        if marked:
+            raise GateInputError(f"arm {name}: {len(marked)} run rows (first index {marked[0]}) record "
+                                 f"{SEARCH_ROW_MARKER!r}; {gate} does not compare a search player "
+                                 f"(only {BOSS_SEARCH} does)")
+
+
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
                  allow_learner_revision_difference: bool = False,
                  partition: str = "selection", panel_name: str = "selection-256",
@@ -341,6 +361,7 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
     arms = {"stage1": stage1, "heuristic": heuristic, **extra}
     if len(arms) != 2 + len(extra):
         raise GateInputError("a --arm name collides with stage1 or heuristic")
+    _refuse_search(arms, "R2")
     check_roles(stage1, heuristic, extra)
     shared = check_shared(arms)
     cmp_main = compare(stage1["rows"], heuristic["rows"])
@@ -384,6 +405,8 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
     """
     if gate not in PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
+    if gate != BOSS_SEARCH:
+        _refuse_search({"a": candidate, "b": baseline}, gate)
     given = {name: value for name, value in (pins or {}).items() if value is not None}
     unknown = sorted(set(given) - set(PIN_NAMES))
     if unknown:
@@ -629,6 +652,7 @@ def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str
 
 def _check_search(arms: dict[str, dict], config_sha: str) -> dict:
     """Every chunk of arm a records the pinned search player on elite and boss fights; no chunk of b records one.
+    Likewise every run row of a carries the producer's ``search_fights`` count and no run row of b does.
 
     Returns arm a's search provenance (the within-arm play check makes it the same in every chunk)."""
     for directory, provenance in arms["a"]["provenances"]:
@@ -645,6 +669,16 @@ def _check_search(arms: dict[str, dict], config_sha: str) -> dict:
         keys = sorted(key for key in provenance if key.startswith("search_"))
         if keys:
             raise GateInputError(f"arm b: {directory} records search provenance {keys}; the baseline plays no search")
+    # The rows must come from the player the summaries record: the producer marks every search-player run.
+    for row in arms["a"]["rows"]:
+        count = row.get(SEARCH_ROW_MARKER)
+        if type(count) is not int or count < 0:
+            raise GateInputError(f"arm a: run {row['index']} lacks a {SEARCH_ROW_MARKER!r} count (got {count!r}); "
+                                 "its row was not played by the search player its summary records")
+    for row in arms["b"]["rows"]:
+        if SEARCH_ROW_MARKER in row:
+            raise GateInputError(f"arm b: run {row['index']} records {SEARCH_ROW_MARKER!r}; the baseline plays "
+                                 "no search")
     first = arms["a"]["provenances"][0][1]
     return {key: first.get(key) for key in SEARCH_PROVENANCE}
 

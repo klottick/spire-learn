@@ -60,13 +60,19 @@ def sample_train_cases(states, count, seed):
     ]
 
 
-def _vector_env(case, split):
+def _records_option(records):
+    """``{"records": [...]}`` for a reachable-recipe case's run records, else nothing (the Gym's default)."""
+    return {} if records is None else {"records": list(records)}
+
+
+def _vector_env(case, split, *, records=None):
+    """One compact vector env over ``case``; ``records`` (run-sourced recipes only) are Gym inputs, never logged."""
     from spire_lab.gymnasium import StandardCombatVectorEnv
 
     return StandardCombatVectorEnv(
         _catalog([case], native=True), 1, partition=split, workers=1,
         autoreset_mode="disabled", fault_policy="freeze",
-        observation="compact", capacity_preset=STANDARD_COMPACT_PRESET,
+        observation="compact", capacity_preset=STANDARD_COMPACT_PRESET, **_records_option(records),
     )
 
 
@@ -78,11 +84,16 @@ def _reset_vector(env, case):
     })
 
 
-def preflight(cases, split):
-    """Check every compact reset before executing any fights."""
+def preflight(cases, split, *, records=None):
+    """Check every compact reset before executing any fights.
+
+    ``records`` (run-sourced recipes) is one item per case: the ``records=`` sequence its env loads, or None.
+    """
+    if records is not None and len(records) != len(cases):
+        raise ValueError("preflight needs one records item per case")
     descriptor = None
-    for case in cases:
-        env = _vector_env(case, split)
+    for index, case in enumerate(cases):
+        env = _vector_env(case, split) if records is None else _vector_env(case, split, records=records[index])
         try:
             _reset_vector(env, case)
             if descriptor is None:
@@ -108,6 +119,7 @@ class _SearchFight:
     def __init__(self, vector, standalone):
         self.vector = vector
         self.standalone = standalone
+        self.reset_timing = None
 
     @staticmethod
     def _match(batch, single):
@@ -121,9 +133,12 @@ class _SearchFight:
         return row
 
     def reset(self, case):
+        cpu, wall = process_time(), perf_counter()
         batch, info = _reset_vector(self.vector, case)
         single, single_info = self.standalone.reset(
             seed=case["environment_seed"], options={"entry_id": case["entry"]["id"]})
+        # Both resets (vector and standalone), as plain numbers for the labeller's per-case timings.
+        self.reset_timing = {"cpu_seconds": process_time() - cpu, "wall_seconds": perf_counter() - wall}
         public = _vector_info(info)
         self._match_info(public, single_info)
         return self._match(batch, single), public
@@ -150,15 +165,16 @@ class _SearchFight:
 
 
 @contextmanager
-def _fight_env(case, split):
+def _fight_env(case, split, *, records=None):
+    """The vector and standalone envs of one fight; ``records`` (run-sourced recipes) reach both."""
     from spire_lab.gymnasium import StandardCombatEnv
 
     with ExitStack() as resources:
-        vector = _vector_env(case, split)
+        vector = _vector_env(case, split) if records is None else _vector_env(case, split, records=records)
         resources.callback(vector.close)
         standalone = StandardCombatEnv(
             _catalog([case], native=True), partition=split,
-            observation="compact", capacity_preset=STANDARD_COMPACT_PRESET,
+            observation="compact", capacity_preset=STANDARD_COMPACT_PRESET, **_records_option(records),
         )
         resources.callback(standalone.close)
         yield _SearchFight(vector, standalone), vector.observation_spec()

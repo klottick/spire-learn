@@ -34,14 +34,35 @@ any root refusal outside ``search_view.ROOT_REFUSAL_CLASSES``. ``chunk-manifest.
 measurements. A failed call leaves no chunk manifest; rerun the chunk into a fresh --output under
 ``artifacts/development/neural-combat/distill/``. ``verify_chunk`` (stdlib only) checks a finished
 chunk's files, counts and provenance against what the caller meant to produce.
+
+Run-sourced recipes (stage 3): ``--run-cases MANIFEST`` (a ``spire-learn-run-cases-v1`` manifest of role ``train``,
+``run_cases.load_shard``) replaces ``--recipe``. ``--shards FIRST:COUNT`` then names global shard indices
+(``10000*c + j``); every one must be in the manifest. A shard is wholly ``train`` or ``validation`` (the manifest's
+split), so its fights label into that series; the other series gets an empty shard of the same index. Jobs are ordered
+by (shard, local). Each fight's run record is passed to the Gym (``records=``) for its preflight and its fight, and is
+otherwise never read, logged or written: shard rows, labels, the report and the chunk manifest hold no record bytes,
+reset seed or record seed (only the manifest's SHA-256 and its shard descriptors, in the ``run_cases`` block and
+``provenance.run_cases_sha256``; the manifest identity is copied through an allowlist, ``RUN_CASES_IDENTITY``). The
+manifest is read once: its SHA, its content and every shard's load come from that byte snapshot. Each case is
+preflighted alone. Any error of a record-backed env (preflight, load, reset, steps, searches, close) keeps only its
+type, operation and the case's global shard, local index and case id (``RecordFault``), so the controller can exclude
+the shard. ``verify_chunk`` compares the chunk's shard descriptors with ``run_cases_expectation`` (trusted, from the
+pinned manifest). Records replay only on the Gym build that recorded them (v1.2.8). The mixed player is
+``--mixed-student DIR`` (the cycle's current student), resolved as ``student_eval_entry.load_student`` does (through
+``full_run_entry.resolve_student`` and its student-eval template) and played as a ``CheckpointPlayer`` that samples
+from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
+checkpoint SHA (``mixed_checkpoint_sha256``) plus a ``mixed_player`` block. ``report.json`` adds per-fight load (env
+construction, i.e. recipe admission and prefix replay), reset and fight CPU and wall seconds.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import math
@@ -49,9 +70,10 @@ import multiprocessing
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
-from time import perf_counter
+from time import perf_counter, process_time
 
 _ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
@@ -81,6 +103,9 @@ MIXED_MODEL_CONFIG = ModelConfig(embedding_width=16, hidden_width=64, max_parame
 CHUNK_SCHEMA = "spire-learn-distill-label-chunk-v1"
 CHUNK_MANIFEST = "chunk-manifest.json"
 REPORT = "report.json"
+# Per-fight phases beside the fight's own cpu/wall seconds (which include its reset): env construction (for a
+# run-sourced recipe, admission and prefix replay) and the reset (vector and standalone).
+_PHASE_TIMINGS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds")
 SERIES = ("train", "validation")
 FIGHT_TYPES = ("teacher", "mixed")
 CAPS = ("turn_cap", "step_cap")
@@ -90,8 +115,13 @@ OUTPUT_ROOT = Path("artifacts/development/neural-combat/distill")
 # What verify_chunk compares: the chunk range, then these provenance fields of the chunk and every shard.
 EXPECTED_PROVENANCE = ("seed", "teacher", "config_sha256", "recipe_sha256", "states_table_sha256",
                        "mixed_checkpoint_sha256", "mixed_every", "roundtrip_every", "case_limit",
-                       "gym_revision", "rules_epoch")
-EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE)
+                       "gym_revision", "rules_epoch", "run_cases_sha256")
+# Recipe chunks (dataset-v1, written before stage 3) carry no run_cases_sha256; absent reads as None.
+_OPTIONAL_PROVENANCE = ("run_cases_sha256",)
+# A run-sourced chunk is also checked against its trusted shard descriptors (``run_cases_expectation``).
+EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE, "run_cases_shards")
+# A run-sourced case id: ``s3-c<cycle>/run-NNN/fight-NNN`` (run_cases); the run id is its first two parts.
+_RUN_CASE_ID = re.compile(r"(s3-c[0-9]+/run-[0-9]{3,})/fight-[0-9]{3,}")
 
 
 class RoundTripError(RuntimeError):
@@ -100,6 +130,23 @@ class RoundTripError(RuntimeError):
 
 class ChunkError(ValueError):
     """A chunk directory is incomplete or fails its manifest."""
+
+
+class RecordFault(RuntimeError):
+    """An unexpected error while a run record was held (a preflight reset or a fight's env load).
+
+    The original text and traceback may carry record content, so only the operation, the case and the error type
+    survive; ``_guarded_label_job`` turns it into a ``WorkerFault`` with those fields alone.
+    """
+
+    def __init__(self, operation: str, error: BaseException, case_id: str | None = None, *,
+                 shard: int | str | None = None, local: int | None = None):
+        self.operation, self.case_id, self.shard, self.local = operation, case_id, shard, local
+        self.error_type = f"{type(error).__module__}.{type(error).__qualname__}"
+        where = f" at shard {shard} local {local}" if shard is not None else ""
+        if case_id:
+            where += f" ({case_id})" if where else f" at {case_id}"
+        super().__init__(f"{operation} failed with {self.error_type}{where} (message withheld: a run record was held)")
 
 
 def derive_seed(*parts) -> int:
@@ -133,6 +180,8 @@ class FightJob:
     mixed: bool
     research_seed: int
     mixed_seed: int
+    # A run-sourced recipe's run record: a Gym input only (never in repr, rows, reports or fault text).
+    record: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -144,6 +193,8 @@ class LabelContext:
     schema_fingerprint: str | None
     mixed_checkpoint: str | None
     mixed_mapping: str | None
+    mixed_kind: str | None = None  # "checkpoint" (the PPO r1 player) or "student" (--mixed-student)
+    student_template: str | None = None  # student: the template whose identity and model config it is built with
 
 
 # --- cases ---------------------------------------------------------------------------------
@@ -184,6 +235,135 @@ def plan_jobs(shards, holdout, *, seed: int, mixed_every: int, case_limit: int |
                 research_seed=research_seed(seed, shard.shard_index, local),
                 mixed_seed=mixed_seed(seed, shard.shard_index, local)))
     return jobs
+
+
+def plan_run_case_jobs(shards, *, seed: int, mixed_every: int, case_limit: int | None = None) -> list[FightJob]:
+    """One job per run-sourced case, ordered by (global shard index, local position).
+
+    ``shards`` holds ``(block, cases)`` pairs: a run-cases manifest's shard block and its ``load_shard`` cases. The
+    series is the block's split (a shard is wholly train or validation); each case passes plain values only (its id,
+    entry and reset seed, with the record on the job), since ``NeuralCase.entry`` does not pickle.
+    """
+    from spire_learn.neural import run_cases
+
+    jobs = []
+    for block, cases in shards:
+        index, series = block["index"], block["split"]
+        if series not in SERIES or type(index) is not int:
+            raise ValueError(f"shard {block.get('name')!r} has no train/validation split or global index")
+        cycle, j = divmod(index, run_cases.SHARD_INDEX_STRIDE)
+        for local, case in enumerate(cases[:case_limit] if case_limit else cases):
+            match = _RUN_CASE_ID.fullmatch(case.case_id)
+            if match is None or case.cohort != f"s3-{series}" or case.record is None:
+                raise ValueError(f"case {local} of shard {index} is not a run-sourced {series} recipe case")
+            if case.environment_seed != run_cases.train_reset_seed(cycle, j, local):
+                raise ValueError(f"case {local} of shard {index} does not carry its pinned reset seed")
+            jobs.append(FightJob(
+                case={"case_id": case.case_id, "entry": json_value(case.entry),
+                      "environment_seed": case.environment_seed},
+                run_id=match[1], shard=index, local=local, series=series,
+                mixed=is_mixed(index, local, mixed_every), research_seed=research_seed(seed, index, local),
+                mixed_seed=mixed_seed(seed, index, local), record=case.record))
+    return sorted(jobs, key=lambda job: (job.shard, job.local))
+
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_sha(value) -> bool:
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def _identity_checks() -> dict:
+    from spire_learn.neural.run_cases import RECIPE_GYM_REVISIONS
+
+    return {"gym_revision": lambda value: value in RECIPE_GYM_REVISIONS,
+            "character": lambda value: value in ("ironclad", "silent", "defect", "watcher"),
+            "ascension": lambda value: type(value) is int and 0 <= value <= 20,
+            "combat_player": lambda value: value == "student", "checkpoint_sha256": _is_sha,
+            "student_training_summary_sha256": _is_sha, "noncombat_player": lambda value: value == "stage2",
+            "policy_sample": lambda value: type(value) is bool, "policy_summary_sha256": _is_sha}
+
+
+# The run-cases manifest identity fields (``run_cases`` builds exactly these) that outputs may copy.
+RUN_CASES_IDENTITY = ("gym_revision", "character", "ascension", "combat_player", "checkpoint_sha256",
+                      "student_training_summary_sha256", "noncombat_player", "policy_sample", "policy_summary_sha256")
+
+
+def run_cases_identity(identity) -> dict:
+    """The manifest identity's allowlisted fields, each checked against its format; nothing else is ever copied.
+
+    A missing or malformed field is refused by name, never echoing its value (an unknown field may hold anything)."""
+    checks = _identity_checks()
+    result = {}
+    for key in RUN_CASES_IDENTITY:
+        value = identity.get(key) if isinstance(identity, Mapping) else None
+        if not checks[key](value):
+            raise ValueError(f"the run-cases manifest identity field {key} is missing or malformed")
+        result[key] = value
+    return result
+
+
+def _shard_blocks(data: dict, first: int, count: int) -> list[dict]:
+    blocks = {block["name"]: block for block in data["shards"]}
+    names = [shard_name(index) for index in range(first, first + count)]
+    missing = [name for name in names if name not in blocks]
+    if missing:
+        raise ValueError(f"the run-cases manifest has no {missing[0]} (FIRST:COUNT names global shard indices)")
+    return [blocks[name] for name in names]
+
+
+def _shard_descriptor(block: dict) -> dict:
+    """One labelled shard as the chunk records it: index, split, entries, cases SHA and the whole block's SHA."""
+    return {"index": block["index"], "split": block["split"], "entries": block["entries"],
+            "cases_sha256": block["cases_sha256"], "block_sha256": content_sha256(block)}
+
+
+def load_run_cases(path: Path, first: int, count: int) -> dict:
+    """The ``train`` run-cases manifest and its shards ``first .. first+count-1`` (global indices), all verified.
+
+    The manifest is read once: its SHA, its parsed content and every shard's load (``load_shard(manifest_bytes=)``)
+    come from that one byte snapshot. Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted
+    identity) and ``shards`` (``(block, cases)`` pairs in index order).
+    """
+    import hashlib
+
+    from spire_learn.neural import run_cases
+
+    path = Path(path).resolve()
+    raw = path.read_bytes()
+    data = run_cases.parse_manifest(raw, path, role=run_cases.TRAIN_ROLE)
+    identity = run_cases_identity(data["identity"])
+    shards = [(block, run_cases.load_shard(path, block["name"], role=run_cases.TRAIN_ROLE, manifest_bytes=raw))
+              for block in _shard_blocks(data, first, count)]
+    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "shards": shards}
+
+
+def run_cases_expectation(path: Path, first: int, count: int, *, sha256: str | None = None) -> dict:
+    """The trusted ``run_cases_sha256`` and ``run_cases_shards`` of a chunk over shards ``first .. first+count-1``,
+    from one byte snapshot of the pinned manifest (``sha256``, when given, must be its SHA-256); pass them to
+    ``chunk_expectation``."""
+    import hashlib
+
+    from spire_learn.neural import run_cases
+
+    path = Path(path).resolve()
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if sha256 is not None and digest != sha256:
+        raise ValueError("the run-cases manifest does not match its pinned SHA-256")
+    data = run_cases.parse_manifest(raw, path, role=run_cases.TRAIN_ROLE)
+    return {"run_cases_sha256": digest,
+            "run_cases_shards": {block["name"]: _shard_descriptor(block) for block in _shard_blocks(data, first, count)}}
+
+
+def run_cases_block(source: dict) -> dict:
+    """The chunk manifest's ``run_cases`` block: the manifest SHA, the allowlisted identity and each labelled shard's
+    descriptor (no seeds)."""
+    data = source["data"]
+    return {"manifest_sha256": source["sha256"], "role": data["role"], "cycle": data["cycle"], "round": data["round"],
+            "identity": dict(source["identity"]),
+            "shards": {block["name"]: _shard_descriptor(block) for block, _ in source["shards"]}}
 
 
 # --- one fight -----------------------------------------------------------------------------
@@ -332,13 +512,25 @@ def _schema_for(descriptor, revision, expected):
 
 
 def _player_for(context: LabelContext, schema):
+    """The mixed player (built once per process; ``label_fight`` reseeds it per fight).
+
+    ``student``: the cycle's current student, with the student-eval template's identity and model config; otherwise the
+    PPO r1 checkpoint, exactly as before. Both sample from their own generator (``deterministic`` False).
+    """
     from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
 
-    key = (context.mixed_checkpoint, schema.schema_fingerprint)
+    key = (context.mixed_kind, context.mixed_checkpoint, schema.schema_fingerprint)
     if key not in _PLAYERS:
-        _PLAYERS[key] = CheckpointPlayer(
-            context.mixed_checkpoint, schema, seed=0, model_config=MIXED_MODEL_CONFIG,
-            expected_identity=standard_ff_identity(MIXED_MODEL_CONFIG, context.mixed_mapping))
+        if context.mixed_kind == "student":
+            from scripts.neural import full_run_entry as full
+
+            identity, model_config = full.student_model(Path(context.student_template))
+            _PLAYERS[key] = CheckpointPlayer(context.mixed_checkpoint, schema, seed=0, model_config=model_config,
+                                             expected_identity=identity)
+        else:
+            _PLAYERS[key] = CheckpointPlayer(
+                context.mixed_checkpoint, schema, seed=0, model_config=MIXED_MODEL_CONFIG,
+                expected_identity=standard_ff_identity(MIXED_MODEL_CONFIG, context.mixed_mapping))
     return _PLAYERS[key]
 
 
@@ -347,19 +539,46 @@ def _turn_column(descriptor) -> int:
     return [column["field"] for column in player["columns"]].index("turn")
 
 
-def _label_job(item):
-    job, context = item
-    with entry._fight_env(job.case, "train") as (env, descriptor):
+def _play_label_job(job, context, record, phase: list) -> dict:
+    """One fight's env lifecycle; ``phase[0]`` names the stage in progress (load, fight, close)."""
+    with ExitStack() as stack:
+        cpu, wall = process_time(), perf_counter()
+        options = {} if record is None else {"records": [record]}
+        env, descriptor = stack.enter_context(entry._fight_env(job.case, "train", **options))
+        phase[0] = "fight"
+        load = {"load_cpu_seconds": process_time() - cpu, "load_wall_seconds": perf_counter() - wall}
         schema = _schema_for(descriptor, context.gym_revision, context.schema_fingerprint)
         player = _player_for(context, schema) if job.mixed else None
-        return label_fight(env, job, View(descriptor), schema, _turn_column(descriptor), context.teacher,
-                           player=player)
+        result = label_fight(env, job, View(descriptor), schema, _turn_column(descriptor), context.teacher,
+                             player=player)
+        reset = getattr(env, "reset_timing", None) or {}
+        phase[0] = "close"
+    result.update(load, reset_cpu_seconds=reset.get("cpu_seconds"), reset_wall_seconds=reset.get("wall_seconds"))
+    return result
+
+
+def _label_job(item):
+    job, context = item
+    record = getattr(job, "record", None)
+    phase = ["load"]
+    if record is None:
+        return _play_label_job(job, context, None, phase)
+    try:  # a record-backed env (load, reset, steps, searches, close) may echo record content in any error
+        return _play_label_job(job, context, record, phase)
+    except Exception as error:
+        raise RecordFault(phase[0], error, job.case["case_id"], shard=job.shard, local=job.local) from None
 
 
 def _guarded_label_job(item):
     """Run the job; re-raise any exception as a picklable WorkerFault naming the case."""
     try:
         return _label_job(item)
+    except RecordFault as error:
+        job = item[0]
+        case = {"shard": job.shard, "local": job.local, "run_id": job.run_id, "case_id": error.case_id,
+                "operation": error.operation}
+        raise WorkerFault("label", case, error.error_type, str(error),
+                          "withheld: the failing operation held a run record") from None
     except Exception as error:
         job = item[0]
         raise fault_from(error, "label", {"shard": job.shard, "local": job.local, "run_id": job.run_id}) from None
@@ -466,28 +685,71 @@ def _write_json_atomic(path: Path, document) -> None:
 
 
 def _check_gym(recipe, teacher):
-    """The live Gym's build, revision and contract, checked as the teacher entry checks them."""
+    """The live Gym's build, revision and contract, checked as the teacher entry checks them.
+
+    ``recipe`` is a Standard recipe (its table's revision or one in its rules epoch) or a run-cases manifest (a
+    mapping): run records replay only on the Gym build that recorded them, so the live revision must be the
+    manifest's, a v1.2.8 revision. ``teacher`` None (the recipe evaluator) skips the playout check.
+    """
     from spire_lab import _native
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_recorded_revision, contract_for_revision
     from spire_learn.neural.search_one_move import require_tiered_playouts
     from spire_learn.neural.standard_stream import StandardRecipe
 
-    if not isinstance(recipe, StandardRecipe):
+    if isinstance(recipe, Mapping):
+        from spire_learn.neural.run_cases import RECIPE_GYM_REVISIONS
+
+        recorded = (recipe.get("identity") or {}).get("gym_revision")
+        if recorded not in RECIPE_GYM_REVISIONS:
+            raise ValueError("Run-sourced recipes must be recorded on Gym v1.2.8")
+        gym_build = dict(_native.build_info())
+        live_revision = gym_build.get("revision")
+        if live_revision != recorded:
+            raise ValueError(f"Run-sourced recipes replay only on the Gym build that recorded them ({recorded})")
+    elif not isinstance(recipe, StandardRecipe):
         raise ValueError("Labelling requires a Standard recipe")
-    gym_build = dict(_native.build_info())
-    live_revision = gym_build.get("revision")
-    revision = contract_for_revision(recipe.gym_revision).source_revision
-    if not accepts_recorded_revision(live_revision, revision):
-        raise ValueError(f"Labelling requires Gym revision {revision} or one in its rules epoch")
+    else:
+        gym_build = dict(_native.build_info())
+        live_revision = gym_build.get("revision")
+        revision = contract_for_revision(recipe.gym_revision).source_revision
+        if not accepts_recorded_revision(live_revision, revision):
+            raise ValueError(f"Labelling requires Gym revision {revision} or one in its rules epoch")
     live = contract_for_revision(live_revision)
     if STANDARD_COMPACT_PRESET not in live.standard_compact_fingerprints:
         raise ValueError("Labelling requires a Gym with compact Standard views")
-    _, playout_policy = entry._value_options(teacher)
-    if entry._native_backend(teacher) and playout_policy != "uniform-v1":
-        require_tiered_playouts(live)
+    if teacher is not None:
+        _, playout_policy = entry._value_options(teacher)
+        if entry._native_backend(teacher) and playout_policy != "uniform-v1":
+            require_tiered_playouts(live)
     mapping = live.raw_mode_mappings_for_view(
         live.standard_compact_fingerprints[STANDARD_COMPACT_PRESET])["standard-standalone"]
     return gym_build, live_revision, live, mapping
+
+
+def mixed_player(args, mapping: str) -> dict | None:
+    """The mixed-fight player: ``kind``, checkpoint ``path``, its ``digest`` (``checkpoint_sha256``), the model
+    config, the student template (students only) and its provenance block; None when no fight is mixed."""
+    if not args.mixed_every:
+        return None
+    student_dir = getattr(args, "mixed_student", None)
+    if student_dir is None:
+        return {"kind": "checkpoint", "path": str(args.mixed_checkpoint),
+                "digest": checkpoint_sha256(args.mixed_checkpoint), "model_config": MIXED_MODEL_CONFIG,
+                "template": None, "provenance": None}
+    from scripts.neural import full_run_entry as full
+
+    student = full.resolve_student(str(student_dir))
+    identity, model_config = full.student_model()
+    if dict(identity.accepted_raw_mode_mappings).get("standard-standalone") != mapping:
+        raise ValueError("the mixed student's compact view mapping is not the live Gym's")
+    template = full.STUDENT_TEMPLATE
+    return {"kind": "student", "path": student["checkpoint"], "digest": checkpoint_sha256(Path(student["checkpoint"])),
+            "model_config": model_config, "template": str(template), "provenance": {
+                "kind": "student", "action_selection": "sample", "reseed": "per fight, from the mixed stream",
+                "training_summary_sha256": student["training_summary_sha256"], "chosen_step": student["chosen_step"],
+                "chosen_name": student["chosen_name"],
+                "template": str(template.relative_to(_ROOT)) if template.is_relative_to(_ROOT) else str(template),
+                "template_sha256": _file_sha256(template)}}
 
 
 def run_chunk(args, output: Path) -> dict:
@@ -504,40 +766,67 @@ def run_chunk(args, output: Path) -> dict:
     rule, playout_policy = entry._value_options(teacher)
     if rule.name != "resource-v2":
         raise ValueError("distillation labels need a resource-v2 teacher")
-    recipe = load_recipe(args.recipe)
-    gym_build, live_revision, live, mapping = _check_gym(recipe, teacher)
-    mixed = checkpoint_sha256(args.mixed_checkpoint) if args.mixed_every else None
-
     first, count = args.shards
-    holdout = validation_runs(state["run_id"] for state in recipe.states if run_split(state["run_id"]) == "train")
-    shards = [generate_standard_shard(recipe, split="train", shard_index=index,
-                                      validate=gym_validator(recipe=recipe) if max(levels_for_shard(recipe, index))
-                                      else None)
-              for index in range(first, first + count)]
-    jobs = plan_jobs(shards, holdout, seed=args.seed, mixed_every=args.mixed_every, case_limit=args.case_limit)
-    if not jobs:
-        raise ValueError("No fights selected")
-    descriptor = entry.preflight([job.case for job in jobs], "train")
+    run_cases_path = getattr(args, "run_cases", None)
+    if run_cases_path is not None:
+        source = load_run_cases(run_cases_path, first, count)
+        gym_build, live_revision, live, mapping = _check_gym(source["data"], teacher)
+        mixed = mixed_player(args, mapping)
+        jobs = plan_run_case_jobs(source["shards"], seed=args.seed, mixed_every=args.mixed_every,
+                                  case_limit=args.case_limit)
+        if not jobs:
+            raise ValueError("No fights selected")
+        descriptor = None
+        for job in jobs:  # one preflight per case, so a fault names its shard for the controller to exclude
+            try:  # each preflight env replays a record's prefix; its errors may echo record content
+                found = entry.preflight([job.case], "train", records=[[job.record]])
+            except Exception as error:
+                raise RecordFault("preflight", error, job.case["case_id"], shard=job.shard, local=job.local) from None
+            descriptor = descriptor if descriptor is not None else found
+        identity = source["identity"]
+        character, ascension = identity["character"], identity["ascension"]
+        origin = {"recipe_sha256": None, "states_table_sha256": None, "run_cases_sha256": source["sha256"],
+                  "holdout_runs": None, "holdout_sha256": None,
+                  "validation_rule": "the run-cases shard split: sha256('s3-val:' + record_sha256)[0] < 13"}
+    else:
+        recipe = load_recipe(args.recipe)
+        gym_build, live_revision, live, mapping = _check_gym(recipe, teacher)
+        mixed = mixed_player(args, mapping)
+        holdout = validation_runs(state["run_id"] for state in recipe.states if run_split(state["run_id"]) == "train")
+        shards = [generate_standard_shard(recipe, split="train", shard_index=index,
+                                          validate=gym_validator(recipe=recipe) if max(levels_for_shard(recipe, index))
+                                          else None)
+                  for index in range(first, first + count)]
+        jobs = plan_jobs(shards, holdout, seed=args.seed, mixed_every=args.mixed_every, case_limit=args.case_limit)
+        if not jobs:
+            raise ValueError("No fights selected")
+        descriptor = entry.preflight([job.case for job in jobs], "train")
+        character, ascension = recipe.character, recipe.ascension
+        origin = {"recipe_sha256": _file_sha256(args.recipe), "states_table_sha256": recipe.table_sha256,
+                  "holdout_runs": len(holdout), "holdout_sha256": content_sha256(sorted(holdout))}
     schema = parse_combat_descriptor(descriptor, revision=live_revision)
 
     provenance = {
         "label_schema": CHUNK_SCHEMA, "teacher": args.teacher, "config_sha256": teacher_sha,
         "teacher_config": entry._teacher_config(teacher), "teachers_sha256": _file_sha256(args.teachers),
         "calibrated": calibrated, **({"uncalibrated_allowed": True} if args.allow_uncalibrated else {}),
-        "recipe_sha256": _file_sha256(args.recipe), "states_table_sha256": recipe.table_sha256,
+        "recipe_sha256": origin["recipe_sha256"], "states_table_sha256": origin["states_table_sha256"],
         "gym_revision": live_revision, "rules_epoch": live.rules_epoch, "capacity_preset": STANDARD_COMPACT_PRESET,
         "seed": args.seed, "research_seed_rule": "H(seed, shard, local); decision: (fight seed * 1024 + step) mod 2**64",
         "mixed_seed_rule": "H(seed, 'mixed', shard, local)", "seed_hash": "first 16 hex digits of content_sha256",
         "mixed_every": args.mixed_every, "mixed_rule": "(shard * 256 + local) % mixed_every == mixed_every - 1",
-        "mixed_checkpoint_sha256": None if mixed is None else mixed["sha256"],
-        "mixed_model_config": None if mixed is None else model_config_hash_payload(MIXED_MODEL_CONFIG),
+        "mixed_checkpoint_sha256": None if mixed is None else mixed["digest"]["sha256"],
+        "mixed_model_config": None if mixed is None else model_config_hash_payload(mixed["model_config"]),
+        **({"mixed_player": mixed["provenance"]} if mixed is not None and mixed["provenance"] else {}),
         "turn_cap": TURN_CAP, "fight_cap": FIGHT_CAP, "kept_prefix_max": KEPT_PREFIX_MAX,
         "roundtrip_every": args.roundtrip_every, "case_limit": args.case_limit,
-        "holdout_runs": len(holdout), "holdout_sha256": content_sha256(sorted(holdout)),
+        "holdout_runs": origin["holdout_runs"], "holdout_sha256": origin["holdout_sha256"],
+        **({key: origin[key] for key in ("run_cases_sha256", "validation_rule")} if run_cases_path is not None else {}),
     }
     context = LabelContext(teacher=teacher, gym_revision=live_revision, schema_fingerprint=schema.schema_fingerprint,
-                           mixed_checkpoint=None if mixed is None else str(args.mixed_checkpoint),
-                           mixed_mapping=mapping if mixed else None)
+                           mixed_checkpoint=None if mixed is None else mixed["path"],
+                           mixed_mapping=mapping if mixed else None, mixed_kind=None if mixed is None else mixed["kind"],
+                           student_template=None if mixed is None else mixed["template"])
 
     output.mkdir(parents=True)
     remaining = Counter(job.shard for job in jobs)
@@ -545,6 +834,7 @@ def run_chunk(args, output: Path) -> dict:
     written = {series: {} for series in SERIES}
     counts = _empty_counts()
     fight_cpu = fight_wall = 0.0
+    phase_totals = dict.fromkeys(_PHASE_TIMINGS, 0.0)
     fight_timings = []
 
     def writers(index):
@@ -577,11 +867,14 @@ def run_chunk(args, output: Path) -> dict:
         _count(counts, result)
         fight_cpu += result["cpu_seconds"]
         fight_wall += result["wall_seconds"]
+        phases = {name: result.get(name) for name in _PHASE_TIMINGS}
+        for name, value in phases.items():
+            phase_totals[name] += value or 0.0
         fight_timings.append({
             "shard": result["shard"], "local": result["local"], "series": result["series"],
             "fight_type": result["fight_type"], "outcome": result["outcome"],
             "censor_reason": result["censor_reason"], "decisions": result["decisions"],
-            "cpu_seconds": result["cpu_seconds"], "wall_seconds": result["wall_seconds"]})
+            "cpu_seconds": result["cpu_seconds"], "wall_seconds": result["wall_seconds"], **phases})
         remaining[result["shard"]] -= 1
         while pending_close and remaining[pending_close[0]] == 0:
             close(pending_close.pop(0))
@@ -596,13 +889,16 @@ def run_chunk(args, output: Path) -> dict:
                         "descriptor_digest": schema.descriptor_digest, "gym_revision": schema.gym_revision},
         "shards": written, "counts": counts,
         "provenance": {**provenance, "gym_build": gym_build, "learner": _learner_state(),
-                       "mixed_checkpoint": mixed, "environment": "train", "split": "train",
-                       "character": recipe.character, "ascension": recipe.ascension,
+                       "mixed_checkpoint": None if mixed is None else mixed["digest"], "environment": "train",
+                       "split": "train", "character": character, "ascension": ascension,
                        "profile": descriptor["profile_id"]},
     }
+    if run_cases_path is not None:
+        manifest["run_cases"] = run_cases_block(source)
     _write_json_atomic(output / REPORT, {
         "schema": "spire-learn-distill-label-report-v2", "parallel": args.parallel,
         "fight_cpu_seconds": fight_cpu, "fight_wall_seconds": fight_wall,
+        **{f"total_{name}": value for name, value in phase_totals.items()},
         "run_wall_seconds": perf_counter() - wall_start, "gpu_seconds": 0,
         "searched_rows": searched, "fights": sum(counts["fights"].values()),
         "fight_timings": sorted(fight_timings, key=lambda row: (row["shard"], row["local"]))})
@@ -612,19 +908,52 @@ def run_chunk(args, output: Path) -> dict:
 
 def chunk_expectation(*, first_shard, shard_count, seed, teacher, config_sha256, recipe_sha256,
                       states_table_sha256, mixed_checkpoint_sha256, mixed_every, roundtrip_every,
-                      gym_revision, rules_epoch, case_limit=None) -> dict:
-    """What a driver means to produce for one chunk (``case_limit`` stays None for real labels)."""
+                      gym_revision, rules_epoch, case_limit=None, run_cases_sha256=None,
+                      run_cases_shards=None) -> dict:
+    """What a driver means to produce for one chunk (``case_limit`` stays None for real labels).
+
+    A run-sourced chunk names its run-cases manifest's ``run_cases_sha256`` and trusted ``run_cases_shards`` (both from
+    ``run_cases_expectation`` over the pinned manifest), with None recipe and table hashes."""
     return dict(first_shard=first_shard, shard_count=shard_count, seed=seed, teacher=teacher,
                 config_sha256=config_sha256, recipe_sha256=recipe_sha256, states_table_sha256=states_table_sha256,
                 mixed_checkpoint_sha256=mixed_checkpoint_sha256, mixed_every=mixed_every,
                 roundtrip_every=roundtrip_every, case_limit=case_limit, gym_revision=gym_revision,
-                rules_epoch=rules_epoch)
+                rules_epoch=rules_epoch, run_cases_sha256=run_cases_sha256, run_cases_shards=run_cases_shards)
 
 
 def _check_provenance(what, provenance, expected):
     for key in EXPECTED_PROVENANCE:
-        if key not in provenance or provenance[key] != expected[key]:
+        if (key not in provenance and key not in _OPTIONAL_PROVENANCE) or provenance.get(key) != expected[key]:
             raise ChunkError(f"{what} {key} is {provenance.get(key)!r}, expected {expected[key]!r}")
+
+
+def _check_run_cases(manifest, names, expected):
+    """A run-sourced chunk's ``run_cases`` block: the expected manifest, exactly the chunk's shards, each labelled
+    into its own split only, on the v1.2.8 build; a recipe chunk has no block."""
+    from spire_learn.neural.run_cases import RECIPE_GYM_REVISIONS
+
+    block = manifest.get("run_cases")
+    if expected["run_cases_sha256"] is None:
+        if block is not None:
+            raise ChunkError("a run-sourced chunk is verified as a recipe chunk")
+        return
+    if not isinstance(block, dict) or block.get("manifest_sha256") != expected["run_cases_sha256"]:
+        raise ChunkError("the chunk's run_cases block does not name the expected run-cases manifest")
+    shards = block.get("shards")
+    if not isinstance(shards, dict) or set(shards) != set(names):
+        raise ChunkError("the chunk's run_cases block does not list exactly the chunk's shards")
+    if shards != expected["run_cases_shards"]:
+        raise ChunkError("the chunk's run_cases shard descriptors differ from the pinned manifest's")
+    revision = manifest["observation"]["gym_revision"]
+    if revision not in RECIPE_GYM_REVISIONS or revision != expected["gym_revision"]:
+        raise ChunkError(f"a run-sourced chunk's observation gym_revision is {revision!r}, not v1.2.8")
+    for name in names:
+        split = shards[name].get("split")
+        if split not in SERIES:
+            raise ChunkError(f"run_cases shard {name} has no train/validation split")
+        other = next(series for series in SERIES if series != split)
+        if manifest["shards"][other][name]["rows"] != 0:
+            raise ChunkError(f"{other}/{name} holds rows of a {split} shard")
 
 
 def verify_chunk(path: Path, expected) -> dict:
@@ -637,6 +966,9 @@ def verify_chunk(path: Path, expected) -> dict:
     path = Path(path)
     if set(expected) != set(EXPECTED_KEYS):
         raise ValueError(f"expected must name exactly {sorted(EXPECTED_KEYS)}")
+    if (expected["run_cases_sha256"] is None) != (expected["run_cases_shards"] is None):
+        raise ValueError("a run-sourced expectation names both its manifest SHA and its trusted shard descriptors "
+                         "(run_cases_expectation); a recipe expectation names neither")
     try:
         manifest = json.loads((path / CHUNK_MANIFEST).read_text())
         if manifest.get("schema") != CHUNK_SCHEMA:
@@ -670,6 +1002,7 @@ def verify_chunk(path: Path, expected) -> dict:
                         raise ChunkError(f"{series}/{name}/{file} fails its sha256")
             if sum(shards[name]["rows"] for name in names) != counts["rows"][series]:
                 raise ChunkError(f"{series} shard rows disagree with the chunk's row count")
+        _check_run_cases(manifest, names, expected)
         total = sum(counts["rows"].values())
         if (sum(counts["rows_by_fight_type"].values()) != total or sum(counts["roots"].values()) != total
                 or counts["fights"] != {kind: counts["fights"][kind] for kind in FIGHT_TYPES}
@@ -702,14 +1035,20 @@ def _non_negative(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--recipe", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--recipe", type=Path)
+    source.add_argument("--run-cases", type=Path, metavar="MANIFEST",
+                        help="a train-role run-cases manifest (stage 3); --shards then names global shard indices")
     parser.add_argument("--teacher", required=True, help="a teacher name in --teachers (current-v2)")
     parser.add_argument("--teachers", type=Path, required=True)
     parser.add_argument("--allow-uncalibrated", action="store_true",
                         help="label with a teacher marked uncalibrated (recorded in provenance)")
     parser.add_argument("--shards", type=_shards, required=True, metavar="FIRST:COUNT")
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--mixed-checkpoint", type=Path, help="checkpoint directory of the mixed-fight player")
+    mixed = parser.add_mutually_exclusive_group()
+    mixed.add_argument("--mixed-checkpoint", type=Path, help="checkpoint directory of the mixed-fight player (--recipe)")
+    mixed.add_argument("--mixed-student", type=Path,
+                       help="distill_train output of the mixed-fight student (--run-cases; the cycle's current student)")
     parser.add_argument("--mixed-every", type=_non_negative, default=MIXED_EVERY)
     parser.add_argument("--output", type=Path, required=True, help=f"a fresh chunk directory under {OUTPUT_ROOT}/")
     parser.add_argument("--parallel", type=entry._positive, default=1)
@@ -728,13 +1067,25 @@ def main(argv=None):
         parser.error("--output already exists; each chunk is written to a fresh directory")
     if not 0 <= args.seed < 1 << 64:
         parser.error("--seed must be an unsigned 64-bit integer")
-    if args.mixed_every and args.mixed_checkpoint is None:
-        parser.error("--mixed-checkpoint is required when --mixed-every is positive")
-    if not args.mixed_every and args.mixed_checkpoint is not None:
-        parser.error("--mixed-checkpoint needs a positive --mixed-every")
-    args.recipe, args.teachers = _ROOT / args.recipe, _ROOT / args.teachers
+    if args.run_cases is not None and args.mixed_checkpoint is not None:
+        parser.error("--run-cases mixes with --mixed-student (the cycle's current student), not --mixed-checkpoint")
+    if args.recipe is not None and args.mixed_student is not None:
+        parser.error("--mixed-student is for --run-cases; --recipe mixes with --mixed-checkpoint")
+    player = "--mixed-student" if args.run_cases is not None else "--mixed-checkpoint"
+    given = args.mixed_student if args.run_cases is not None else args.mixed_checkpoint
+    if args.mixed_every and given is None:
+        parser.error(f"{player} is required when --mixed-every is positive")
+    if not args.mixed_every and given is not None:
+        parser.error(f"{player} needs a positive --mixed-every")
+    args.teachers = _ROOT / args.teachers
+    if args.recipe is not None:
+        args.recipe = _ROOT / args.recipe
+    else:
+        args.run_cases = (_ROOT / args.run_cases).resolve()
     if args.mixed_checkpoint is not None:
         args.mixed_checkpoint = (_ROOT / args.mixed_checkpoint).resolve()
+    if args.mixed_student is not None:
+        args.mixed_student = (_ROOT / args.mixed_student).resolve()
     # Spawned workers inherit these before any numeric library starts its thread pools.
     os.environ.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
     manifest = run_chunk(args, output)

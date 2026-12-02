@@ -215,6 +215,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--card-metadata-live": "tests.integration.test_card_metadata_live",
         # The S1 -> PPO export and the critic scale (numpy and torch); the module's refusal class is stdlib.
         "--distill-export": "tests.neural.test_distill_export.DistillExportTests",
+        # Stage 3: label run-sourced recipe shards (records, a whole Task 4 shard, current-v2, the S1 mixed player).
+        "--distill-runcases": "tests.neural.test_distill_label_runcases",
+        # Stage 3: the RS-256 recipe evaluator on a recorded selection-256 panel with S1.
+        "--recipe-eval": "tests.neural.test_recipe_eval",
     }
     if len(argv) == 1 and argv[0] in native_suites:
         if os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") != "1":

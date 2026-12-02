@@ -573,8 +573,7 @@ class PairGateTest(GateTestCase):
 
 
 V128 = "6062571f6023f14ba64276776e4a65f5967a0189"
-FINAL_OPTIONS = {"runs": 512, "partition": "final", "seed": 2026120701,
-                 "panel": {"identity": "final-pid", "name": "final-512"}}
+FINAL_OPTIONS = {"runs": 512, "partition": "final", "seed": 2026120701}
 # gate -> (pins that make a passing pair of the default arms, arm a overrides, arm b overrides)
 S3_CASES = {
     "S3-COMBAT": ({"--a-checkpoint": "ck-new", "--b-checkpoint": "ck-old", "--policy-sha": "pol-start"},
@@ -598,18 +597,38 @@ class S3GateTest(GateTestCase):
     stage2_arm = PairGateTest.stage2_arm
 
     def s3_arm(self, name, floors=lambda i: 20, *, checkpoint="ck-new", policy="pol-start", policy_round=8,
-               stage2=None, **over):
+               stage2=None, student=None, seeds=None, **over):
+        """A stage-3 arm as ``full_run_entry`` records it: the panel's own identity and per-index seeds."""
+        from scripts.neural import full_run_entry as full
+
         seed = over.get("seed", rg.R3_SEED)
+        panel = "final-512" if over.get("partition") == "final" else "selection-256"
         options = {"noncombat": {"kind": "stage2", "policy": f"/{policy}", "sample": False},
                    "seed": seed, "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "rules_epoch": "epoch",
-                   "config_sha256": None, "gym_revision": V128,
-                   "gym_build": {"revision": V128, "dirty": False, "profile": "release"},
+                   "config_sha256": None, "gym_revision": V128, "schema": "spire-learn-full-run-v1",
+                   "gym_build": {"revision": V128, "dirty": False, "profile": "release", "file_digest": "fd"},
+                   "panel": {"identity": full.panel_identity(panel), "name": panel, "size": full.panel_size(panel),
+                             "settings": full.panel_settings(panel)},
+                   "smoke": False, "capacity_preset": "standard-combat-compact-v1", "compact_fingerprint": "cf",
+                   "combat_view_fingerprint": "cv", "priority": {"id": "p", "sha256": "ps"},
+                   "thread_pin": {"OMP_NUM_THREADS": "1", "torch_threads": 1},
                    "checkpoint": {"sha256": checkpoint, "files": {"model": checkpoint}},
+                   "student": {"checkpoint": f"/students/{checkpoint}/checkpoint-best",
+                               "training_output": f"/students/{checkpoint}", "training_summary_sha256": f"t-{checkpoint}",
+                               "chosen_name": "checkpoint-best", "chosen_step": 1, "final_step": 2, "tied_steps": [1],
+                               "identity": {"model_id": "ff", "config_hashes": {"model": "m", "distill": f"d-{checkpoint}"}},
+                               "template": "template.toml", "template_sha256": "ts", **(student or {})},
                    "stage2": {"policy_summary_sha256": policy, "architecture": "s2", "round": 0,
                               "policy_round": policy_round, "sample": False, "research_seed": seed,
                               "mechanical_set_sha256": "mechanical", **(stage2 or {})},
                    **over}
-        return write_arm(self.root, name, floors, **options)
+        dirs = write_arm(self.root, name, floors, **options)
+        seed_of = seeds or (lambda i: full.run_seed(i, panel=panel))
+        for directory in dirs:
+            path = Path(directory) / "runs.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            path.write_text("".join(json.dumps({**r, "seed": seed_of(r["index"])}) + "\n" for r in rows))
+        return dirs
 
     def run_s3(self, gate, a, b, pins, name=None):
         name = name or f"{gate}-{len(list(self.root.iterdir()))}"
@@ -685,6 +704,78 @@ class S3GateTest(GateTestCase):
                 self.assertEqual(code, 2, err)
                 self.assertIsNone(doc)
                 self.assertIn(needle, err)
+
+    def test_s3_seeds_and_panel_pinned(self):
+        """The rows must carry the named panel's own per-index seeds and the panel its own identity."""
+        pins = S3_CASES["S3-COMBAT"][0]
+        common = {"seeds": lambda i: 123456789}
+        a, b = self.arms("S3-COMBAT", a_over=common, b_over=common, tag="common")
+        code, err, doc = self.run_s3("S3-COMBAT", a, b, pins)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("seed", err)
+        # S3-FINAL rows seeded as the selection panel (the final ordinal range is 2**34 + i on partition final).
+        from scripts.neural import full_run_entry as full
+        selection_seeds = {"seeds": lambda i: full.run_seed(i % 256, panel="selection-256") + i // 256}
+        a, b = self.arms("S3-FINAL", a_over=selection_seeds, b_over=selection_seeds, tag="selseeds")
+        code, err, _ = self.run_s3("S3-FINAL", a, b, S3_CASES["S3-FINAL"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("seed", err)
+        other_panel = {"panel": {"identity": "9" * 64, "name": "selection-256", "size": 256}}
+        a, b = self.arms("S3-RUN", a_over=other_panel, b_over=other_panel, tag="panel")
+        code, err, _ = self.run_s3("S3-RUN", a, b, S3_CASES["S3-RUN"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("panel", err)
+
+    def test_s3_compares_play_provenance(self):
+        """Every gameplay-relevant provenance field must match; only the mode's permitted differences may not."""
+        for label, gate, a_over, needle in (
+            ("capacity preset", "S3-COMBAT", {"capacity_preset": "standard-combat-dense"}, "capacity_preset"),
+            ("combat view", "S3-RUN", {"combat_view_fingerprint": "other"}, "combat_view_fingerprint"),
+            ("compact fingerprint", "S3-CYCLE", {"compact_fingerprint": "other"}, "compact_fingerprint"),
+            ("thread pin", "S3-COMBAT", {"thread_pin": {"OMP_NUM_THREADS": "8", "torch_threads": 1}}, "thread_pin"),
+            ("gym build digest", "S3-RUN", {"gym_build": {"revision": V128, "dirty": False, "profile": "release",
+                                                          "file_digest": "other"}}, "gym_build"),
+            ("priority list", "S3-CYCLE", {"priority": {"id": "p", "sha256": "other"}}, "priority"),
+            ("student template", "S3-COMBAT", {"student": {"template_sha256": "other"}}, "student"),
+            ("student model id", "S3-CYCLE", {"student": {"identity": {"model_id": "tx", "config_hashes": {
+                "model": "m", "distill": "d"}}}}, "student"),
+            ("run student differs", "S3-RUN", {"student": {"training_summary_sha256": "other"}}, "student"),
+            ("smoke", "S3-COMBAT", {"smoke": True}, "smoke"),
+        ):
+            with self.subTest(label):
+                a, b = self.arms(gate, a_over=a_over, tag=str(abs(hash(label))))
+                code, err, doc = self.run_s3(gate, a, b, S3_CASES[gate][0])
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+        # A chunk that differs from its own arm's first chunk is refused too.
+        a, b = self.arms("S3-COMBAT", tag="chunk")
+        path = Path(a[1]) / "summary.json"
+        data = json.loads(path.read_text())
+        data["provenance"]["capacity_preset"] = "other"
+        path.write_text(json.dumps(data))
+        code, err, _ = self.run_s3("S3-COMBAT", a, b, S3_CASES["S3-COMBAT"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("capacity_preset", err)
+        # Paths are not play: the same student and policy found at other paths still pass.
+        a, b = self.arms("S3-RUN", a_over={"student": {"training_output": "/elsewhere", "checkpoint": "/elsewhere/c"}},
+                         tag="paths")
+        self.assertEqual(self.run_s3("S3-RUN", a, b, S3_CASES["S3-RUN"][0])[0], 0)
+
+    def test_s3_malformed_rows_refused(self):
+        for label, bad in (("string index", lambda r: {**r, "index": "3"}), ("not an object", lambda r: [r]),
+                           ("boolean index", lambda r: {**r, "index": True})):
+            with self.subTest(label):
+                a, b = self.arms("S3-COMBAT", tag=label.replace(" ", "-"))
+                path = Path(a[0]) / "runs.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[3] = bad(rows[3])
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                code, err, doc = self.run_s3("S3-COMBAT", a, b, S3_CASES["S3-COMBAT"][0])
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn("index", err)
 
     def test_s3_improves_flag(self):
         better, tied = (lambda i: 20 + (i < 30)), (lambda i: 20 + (i < 3) - (3 <= i < 6))

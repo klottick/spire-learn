@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.neural import distill_gates as dg
 
@@ -95,6 +96,11 @@ class G5TestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
+        # The fixture panels stand in for the trusted pinned manifests (production pins the real ones).
+        patch = mock.patch.dict(dg.G5_PANEL_MANIFESTS, {panel: panel_file(panel)["manifest_sha256"]
+                                                        for panel in ("selection", "boss")})
+        patch.start()
+        self.addCleanup(patch.stop)
         self.cand_ckpt, self.cand_sha = checkpoint_dir(self.root, "cand")
         self.s1_ckpt, self.s1_sha = checkpoint_dir(self.root, "s1")
         self.count = 0
@@ -137,6 +143,17 @@ class G5TestCase(unittest.TestCase):
 
     def result(self, out: str = "g5.json") -> dict:
         return json.loads((self.root / out).read_text())
+
+
+class G5PinsTest(unittest.TestCase):
+    def test_production_pins_the_documented_panels(self) -> None:
+        """Unpatched, G5 trusts exactly the documented selection and boss panels and their manifests."""
+        self.assertEqual(dg.G5_PANEL_PINS, {
+            "selection": "338fcbef860cb83fc35251c10825280e19f257a025752bdbec60e2e84088e47a",
+            "boss": "5f9a0f41f77cb892c6913a105132846284e3fda8ae7276dcb50d7d0c231e4b7e"})
+        self.assertEqual(dg.G5_PANEL_MANIFESTS, {
+            "selection": "95727539babe276a115dd8ef03a735554bc2ef80e6c7fcd83d82558ab137298d",
+            "boss": "124f202e9c1f134498be71c775ca268b71bdafe5eff131a4e0fdc905700bdf57"})
 
 
 class G5Test(G5TestCase):
@@ -295,8 +312,30 @@ class G5Test(G5TestCase):
         self.assertEqual(self.run_g5(self.inputs())[0], 0)
         self.assertEqual(self.run_g5(self.inputs())[0], 2)
 
+    def test_g5_refuses_coordinated_omission(self) -> None:
+        """Both sides dropping the same case under a self-consistent 39-case manifest is refused."""
+        from spire_learn.neural.scenario_support import content_sha256
+
+        docs = self.inputs()
+        short = panel_file("selection")
+        dropped_id = short["manifest"]["cases"].pop(7)["case_id"]
+        short["manifest_sha256"] = content_sha256(short["manifest"])
+        for doc in docs["selection"]:
+            evaluation = doc["evaluations"]["final"]
+            del evaluation["cases"][dropped_id]
+            evaluation["cases_evaluated"] -= 1
+            evaluation["summary"]["total"]["scheduled"] -= 1
+            evaluation["summary"]["panel_manifest_sha256"] = short["manifest_sha256"]
+        paths = {panel: [self.write(doc, panel) for doc in pair] for panel, pair in docs.items()}
+        for path in paths["selection"]:
+            (Path(path).parent / dg.PANEL_FILES["selection"]).write_text(json.dumps(short))
+        code, err = self.run_g5(paths)
+        self.assertEqual(code, 2, err)
+        self.assertIn("pinned", err)
+        self.assertFalse((self.root / "g5.json").exists())
+
     def test_g5_refuses_different_seeds(self) -> None:
-        """Both sides must evaluate one panel manifest: the manifest binds every case's seed."""
+        """The manifest binds every case's seed: a side with other seeds, or a tampered panel file, is refused."""
         from spire_learn.neural.scenario_support import content_sha256
 
         docs = self.inputs()
@@ -308,10 +347,12 @@ class G5Test(G5TestCase):
         (Path(paths["selection"][1]).parent / dg.PANEL_FILES["selection"]).write_text(json.dumps(other))
         code, err = self.run_g5(paths)
         self.assertEqual(code, 2)
-        self.assertIn("different panel manifests", err)
-        # A panel file whose manifest does not hash to its recorded SHA is refused.
-        other["manifest"]["cases"][1]["environment_seed"] = 8
-        (Path(paths["selection"][1]).parent / dg.PANEL_FILES["selection"]).write_text(json.dumps(other))
+        self.assertIn("pinned selection manifest", err)
+        # The summary keeps the pinned manifest SHA, but the panel file beside it carries another seed.
+        paths = {panel: [self.write(doc, panel) for doc in pair] for panel, pair in self.inputs().items()}
+        tampered = panel_file("selection")
+        tampered["manifest"]["cases"][1]["environment_seed"] = 8
+        (Path(paths["selection"][0]).parent / dg.PANEL_FILES["selection"]).write_text(json.dumps(tampered))
         code, err = self.run_g5(paths, out="tampered.json")
         self.assertEqual(code, 2)
         self.assertIn("does not hash", err)

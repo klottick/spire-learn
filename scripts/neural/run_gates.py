@@ -81,6 +81,18 @@ S3_PIN_NAMES = ("a_checkpoint", "b_checkpoint", "checkpoint", "policy_sha", "a_p
 S3_REPORT_ONLY = ("S3-CYCLE", "S3-FINAL")
 # The combat identity: the only provenance key a mode with a checkpoint difference may differ in.
 S3_COMBAT_IDENTITY = ("checkpoint",)
+# Stage-3 modes compare every ``full_run_entry`` provenance field that affects play. Left out: per-chunk bookkeeping
+# (runs, run_seeds, records, gpu_seconds, parallel), the learner (its revision and dirty state are checked through the
+# identity), and the policy (noncombat_player holds a path; the stage2 block is compared under the mode's own rule).
+S3_NOT_PLAY = ("learner", "runs", "run_seeds", "records", "gpu_seconds", "parallel", "noncombat_player", "stage1",
+               "stage2")
+# Student fields that are file locations, not play; and those that identify the trained run (with the training
+# config hash), which may differ only where the checkpoint may.
+S3_STUDENT_PATHS = ("checkpoint", "training_output")
+S3_STUDENT_RUN = ("training_summary_sha256", "chosen_name", "chosen_step", "final_step", "tied_steps")
+S3_REQUIRED_PROVENANCE = ("schema", "capacity_preset", "compact_fingerprint", "combat_view_fingerprint", "gym_build",
+                          "panel", "priority", "student", "thread_pin", "smoke")
+FULL_RUN_SCHEMA = "spire-learn-full-run-v1"
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261129
 CENSOR_STOP_MARGIN = 3
@@ -191,6 +203,7 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
     if not dirs:
         raise GateInputError(f"arm {name} has no chunk directories")
     rows: list[dict] = []
+    provenances: list[tuple[str, dict]] = []
     identity = noncombat = stage1 = stage2 = None
     for d in dirs:
         root = Path(d)
@@ -207,6 +220,7 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             chunk_stage2 = summary["provenance"].get("stage2")
             lines = (root / "runs.jsonl").read_text().splitlines()
             rows.extend(json.loads(line) for line in lines if line.strip())
+            provenances.append((d, dict(summary["provenance"])))
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GateInputError(f"arm {name}: {d} is malformed ({exc!r})") from exc
         _check_clean(chunk_identity, name, d)
@@ -217,10 +231,10 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             identity, noncombat, stage1, stage2
         ):
             raise GateInputError(f"arm {name}: chunk {d} differs in provenance from the arm's first chunk")
-    try:
-        indices = sorted(row["index"] for row in rows)
-    except KeyError as exc:
-        raise GateInputError(f"arm {name}: a run row has no index") from exc
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("index")) is not int:
+            raise GateInputError(f"arm {name}: a run row is not an object with an integer index")
+    indices = sorted(row["index"] for row in rows)
     if indices != list(range(panel_runs)):
         raise GateInputError(f"arm {name} must cover indices 0-{panel_runs - 1} exactly once "
                              f"(got {len(indices)} rows, {len(set(indices))} distinct)")
@@ -234,7 +248,7 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             if type(row[field]) is not bool:
                 raise GateInputError(f"arm {name}: run {row['index']} {field} is not a boolean")
     return {"rows": rows, "identity": identity, "noncombat_player": noncombat,
-            "stage1": stage1, "stage2": stage2}
+            "stage1": stage1, "stage2": stage2, "provenances": provenances}
 
 
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
@@ -426,6 +440,56 @@ def _gym_v1_2_8() -> tuple[str, ...]:
     return tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
 
 
+def _play_identity(provenance: dict, *, combat_may_differ: bool) -> dict:
+    """The chunk's gameplay-relevant provenance, without the fields the mode may let differ."""
+    play = {key: value for key, value in provenance.items() if key not in S3_NOT_PLAY}
+    student = {key: value for key, value in (play.get("student") or {}).items() if key not in S3_STUDENT_PATHS}
+    if combat_may_differ:
+        play.pop("checkpoint", None)
+        student = {key: value for key, value in student.items() if key not in S3_STUDENT_RUN}
+        identity = dict(student.get("identity") or {})
+        identity["config_hashes"] = {key: value for key, value in (identity.get("config_hashes") or {}).items()
+                                     if key != "distill"}
+        student["identity"] = identity
+    play["student"] = student
+    return play
+
+
+def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ: bool) -> None:
+    """Every chunk of both arms: the producer's play provenance, the named panel's identity and per-index seeds."""
+    from scripts.neural import full_run_entry as full
+
+    reference = None
+    for name, arm in arms.items():
+        first = None
+        for directory, provenance in arm["provenances"]:
+            missing = [key for key in S3_REQUIRED_PROVENANCE if key not in provenance]
+            if missing or provenance["schema"] != FULL_RUN_SCHEMA or provenance["smoke"] is not False:
+                raise GateInputError(f"arm {name}: {directory} is not a full-run panel chunk "
+                                     f"(missing {missing}, schema {provenance.get('schema')!r}, "
+                                     f"smoke {provenance.get('smoke')!r})")
+            play = _play_identity(provenance, combat_may_differ=False)
+            if first is None:
+                first = play
+            elif play != first:
+                diff = sorted(key for key in first.keys() | play.keys() if first.get(key) != play.get(key))
+                raise GateInputError(f"arm {name}: chunk {directory} differs from the arm's first chunk in {diff}")
+        play = _play_identity(arm["provenances"][0][1], combat_may_differ=combat_may_differ)
+        if reference is None:
+            reference = play
+        elif play != reference:
+            diff = sorted(key for key in reference.keys() | play.keys() if reference.get(key) != play.get(key))
+            raise GateInputError(f"arm {name} differs from a in provenance {diff}")
+        character = arm["identity"]["character"]
+        expected_panel = full.panel_identity(panel_name, character)
+        if arm["identity"]["panel_identity"] != expected_panel:
+            raise GateInputError(f"arm {name}: panel identity {arm['identity']['panel_identity']!r} is not "
+                                 f"{panel_name}'s {expected_panel}")
+        for row in arm["rows"]:
+            if row["seed"] != full.run_seed(row["index"], panel=panel_name, character=character):
+                raise GateInputError(f"arm {name}: run {row['index']} seed is not {panel_name}'s seed for that index")
+
+
 def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str]) -> dict:
     """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner revision."""
     required = S3_PINS[gate]
@@ -469,11 +533,13 @@ def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str
     for field in sorted((stage2["a"].keys() | stage2["b"].keys()) - exempt):
         if stage2["a"].get(field) != stage2["b"].get(field):
             raise GateInputError(f"arm b differs from a in stage2.{field}")
+    combat_may_differ = "checkpoint" not in pins
+    panel_name = "final-512" if final else "selection-256"
     shared = check_shared(
-        arms, seed=seed, partition="final" if final else "selection",
-        panel_name="final-512" if final else "selection-256",
-        allow_differences=S3_COMBAT_IDENTITY if "checkpoint" not in pins else (),
+        arms, seed=seed, partition="final" if final else "selection", panel_name=panel_name,
+        allow_differences=S3_COMBAT_IDENTITY if combat_may_differ else (),
     )
+    _check_s3_play(arms, panel_name, combat_may_differ=combat_may_differ)
     paired = compare(candidate["rows"], baseline["rows"])
     if paired["n"] != runs:
         raise GateInputError(f"{gate} requires {runs} paired runs (got {paired['n']})")

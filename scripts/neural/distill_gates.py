@@ -28,9 +28,10 @@ non-inferiority test: exact two-sided McNemar per panel, FAIL if any panel has
 lower > higher and p < 0.05. It reports the discordant pairs and a paired 95%
 bootstrap interval of the win-rate difference (``run_gates.bootstrap_mean_ci``).
 The selection and boss panels are pinned by panel identity and paired on case
-id: the panel file beside each summary (``development-panel.json`` or
-``boss-panel.json``) must hash to the recorded manifest SHA, one manifest SHA on
-both sides (it binds every case's seed), and each side covers every manifest
+id: the recorded manifest SHA must be the pinned panel's trusted manifest
+(``G5_PANEL_MANIFESTS``), the panel file beside each summary
+(``development-panel.json`` or ``boss-panel.json``) must hash to it (so its cases
+and their seeds are the pinned panel's), and each side covers every manifest
 case exactly once. RS-256 is paired on case id under the pinned
 ``--rs-manifest``, every run index once per side (Ruling AD(4)). A duplicated
 key (case id) in any input is refused.
@@ -185,6 +186,12 @@ G5_ALPHA = 0.05
 G5_SELECTION_PANEL_SHA256 = "338fcbef860cb83fc35251c10825280e19f257a025752bdbec60e2e84088e47a"
 G5_BOSS_PANEL_SHA256 = "5f9a0f41f77cb892c6913a105132846284e3fda8ae7276dcb50d7d0c231e4b7e"
 G5_PANEL_PINS = {"selection": G5_SELECTION_PANEL_SHA256, "boss": G5_BOSS_PANEL_SHA256}
+# The trusted manifests of the pinned panels (docs/neural-distillation-gym-1.2.4.md; every recorded build of these
+# panels has had them). A panel file must hash to its pin, so its cases and their seeds are the pinned panel's.
+G5_PANEL_MANIFESTS = {
+    "selection": "95727539babe276a115dd8ef03a735554bc2ef80e6c7fcd83d82558ab137298d",
+    "boss": "124f202e9c1f134498be71c775ca268b71bdafe5eff131a4e0fdc905700bdf57",
+}
 STUDENT_EVAL_SCHEMA = "spire-learn-student-eval-summary-v1"
 RECIPE_EVAL_SCHEMA = "spire-learn-recipe-eval-v1"
 RUNNER_MANIFEST_SCHEMA = "spire-learn-runtime-container-manifest-v1"
@@ -310,8 +317,9 @@ def load_student_side(path: str, panel: str) -> dict:
             raise GateInputError(f"{path}: panel {panel_summary.get('panel_sha256')!r} is not the pinned {panel} "
                                  f"panel {G5_PANEL_PINS[panel]}")
         manifest = panel_summary.get("panel_manifest_sha256")
-        if not isinstance(manifest, str) or not manifest:
-            raise GateInputError(f"{path}: records no panel manifest SHA-256")
+        if manifest != G5_PANEL_MANIFESTS[panel]:
+            raise GateInputError(f"{path}: panel manifest {manifest!r} is not the pinned {panel} manifest "
+                                 f"{G5_PANEL_MANIFESTS[panel]}")
         if panel == "boss" and (summary.get("panel_sha256"), summary.get("manifest_sha256")) != (
                 G5_PANEL_PINS[panel], manifest):
             raise GateInputError(f"{path}: the boss panel identity differs from its evaluation summary")

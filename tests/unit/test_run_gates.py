@@ -571,5 +571,316 @@ class PairGateTest(GateTestCase):
                 self.assertEqual(result["a_minus_b_censored"], count - 2)
 
 
+
+V128 = "6062571f6023f14ba64276776e4a65f5967a0189"
+FINAL_OPTIONS = {"runs": 512, "partition": "final", "seed": 2026120701}
+# gate -> (pins that make a passing pair of the default arms, arm a overrides, arm b overrides)
+S3_CASES = {
+    "S3-COMBAT": ({"--a-checkpoint": "ck-new", "--b-checkpoint": "ck-old", "--policy-sha": "pol-start"},
+                  {"checkpoint": "ck-new", "policy": "pol-start"}, {"checkpoint": "ck-old", "policy": "pol-start"}),
+    "S3-RUN": ({"--checkpoint": "ck-new", "--a-policy-sha": "pol-end", "--b-policy-sha": "pol-start"},
+               {"checkpoint": "ck-new", "policy": "pol-end", "policy_round": 12},
+               {"checkpoint": "ck-new", "policy": "pol-start"}),
+    "S3-CYCLE": ({"--a-checkpoint": "ck-new", "--b-checkpoint": "ck-old", "--a-policy-sha": "pol-end",
+                  "--b-policy-sha": "pol-start"},
+                 {"checkpoint": "ck-new", "policy": "pol-end", "policy_round": 12},
+                 {"checkpoint": "ck-old", "policy": "pol-start"}),
+    "S3-FINAL": ({"--a-checkpoint": "ck-new", "--b-checkpoint": "ck-old", "--a-policy-sha": "pol-end",
+                  "--b-policy-sha": "pol-start"},
+                 {"checkpoint": "ck-new", "policy": "pol-end", "policy_round": 12, **FINAL_OPTIONS},
+                 {"checkpoint": "ck-old", "policy": "pol-start", **FINAL_OPTIONS}),
+}
+
+
+class S3GateTest(GateTestCase):
+    pair_arm = PairGateTest.pair_arm
+    stage2_arm = PairGateTest.stage2_arm
+
+    def s3_arm(self, name, floors=lambda i: 20, *, checkpoint="ck-new", policy="pol-start", policy_round=8,
+               stage2=None, student=None, seeds=None, **over):
+        """A stage-3 arm as ``full_run_entry`` records it: the panel's own identity and per-index seeds."""
+        from scripts.neural import full_run_entry as full
+
+        seed = over.get("seed", rg.R3_SEED)
+        panel = "final-512" if over.get("partition") == "final" else "selection-256"
+        options = {"noncombat": {"kind": "stage2", "policy": f"/{policy}", "sample": False},
+                   "seed": seed, "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "rules_epoch": "epoch",
+                   "config_sha256": None, "gym_revision": V128, "schema": "spire-learn-full-run-v1",
+                   "gym_build": {"revision": V128, "dirty": False, "profile": "release", "file_digest": "fd"},
+                   "panel": {"identity": full.panel_identity(panel), "name": panel, "size": full.panel_size(panel),
+                             "settings": full.panel_settings(panel)},
+                   "smoke": False, "capacity_preset": "standard-combat-compact-v1", "compact_fingerprint": "cf",
+                   "combat_view_fingerprint": "cv", "priority": {"id": "p", "sha256": "ps"},
+                   "thread_pin": {"OMP_NUM_THREADS": "1", "torch_threads": 1},
+                   "checkpoint": {"sha256": checkpoint, "files": {"model": checkpoint}},
+                   "student": student if isinstance(student, str) else {
+                               "checkpoint": f"/students/{checkpoint}/checkpoint-best",
+                               "training_output": f"/students/{checkpoint}", "training_summary_sha256": f"t-{checkpoint}",
+                               "chosen_name": "checkpoint-best", "chosen_step": 1, "final_step": 2, "tied_steps": [1],
+                               "identity": {"model_id": "ff", "config_hashes": {"model": "m", "distill": f"d-{checkpoint}"}},
+                               "template": "template.toml", "template_sha256": "ts", **(student or {})},
+                   "stage2": {"policy_summary_sha256": policy, "architecture": "s2", "round": 0,
+                              "policy_round": policy_round, "sample": False, "research_seed": seed,
+                              "mechanical_set_sha256": "mechanical", **(stage2 or {})},
+                   **over}
+        dirs = write_arm(self.root, name, floors, **options)
+        seed_of = seeds or (lambda i: full.run_seed(i, panel=panel))
+        for directory in dirs:
+            path = Path(directory) / "runs.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            path.write_text("".join(json.dumps({**r, "seed": seed_of(r["index"])}) + "\n" for r in rows))
+        return dirs
+
+    def run_s3(self, gate, a, b, pins, name=None):
+        name = name or f"{gate}-{len(list(self.root.iterdir()))}"
+        out = self.root / f"{name}.json"
+        argv = ["pair", "--gate", gate, "--a", *a, "--b", *b, "--out", str(out)]
+        for flag, value in pins.items():
+            argv += [flag, value]
+        code, err = self.run_cli(*argv)
+        return code, err, (json.loads(out.read_text()) if out.exists() else None)
+
+    def arms(self, gate, a_floors=lambda i: 20, b_floors=lambda i: 20, a_over=None, b_over=None, tag=""):
+        _, a_default, b_default = S3_CASES[gate]
+        a = self.s3_arm(f"{gate}-a{tag}", a_floors, **{**a_default, **(a_over or {})})
+        b = self.s3_arm(f"{gate}-b{tag}", b_floors, **{**b_default, **(b_over or {})})
+        return a, b
+
+    def test_s3_gates_pin_identities(self):
+        for gate, (pins, _, _) in S3_CASES.items():
+            with self.subTest(gate=gate, case="pass"):
+                a, b = self.arms(gate)
+                code, err, doc = self.run_s3(gate, a, b, pins)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(doc["gate"], gate)
+                self.assertEqual(doc["pins"], {flag[2:].replace("-", "_"): v for flag, v in pins.items()})
+                self.assertEqual(doc["provenance"]["learner_revision"], "a" * 40)
+            for flag in pins:
+                with self.subTest(gate=gate, wrong=flag):
+                    code, err, doc = self.run_s3(gate, a, b, {**pins, flag: "wrong"})
+                    self.assertEqual(code, 2)
+                    self.assertIsNone(doc)
+                    self.assertIn("wrong", err)
+                with self.subTest(gate=gate, missing=flag):
+                    code, err, doc = self.run_s3(gate, a, b, {k: v for k, v in pins.items() if k != flag})
+                    self.assertEqual(code, 2)
+                    self.assertIn(flag, err)
+            unused = [f for f in ("--a-checkpoint", "--b-checkpoint", "--checkpoint", "--policy-sha",
+                                  "--a-policy-sha", "--b-policy-sha", "--b-sha") if f not in pins]
+            for flag in unused:
+                with self.subTest(gate=gate, unused=flag):
+                    code, err, _ = self.run_s3(gate, a, b, {**pins, flag: "x"})
+                    self.assertEqual(code, 2)
+                    self.assertIn(flag, err)
+        # Unallowed differences.
+        combat_pins, run_pins, cycle_pins = (S3_CASES[g][0] for g in ("S3-COMBAT", "S3-RUN", "S3-CYCLE"))
+        for label, gate, pins, a_over, b_over, needle in (
+            ("combat: policy differs", "S3-COMBAT", {**combat_pins}, {}, {"policy": "pol-end"}, "policy_summary"),
+            ("combat: policy round differs", "S3-COMBAT", combat_pins, {"policy_round": 9}, {}, "policy_round"),
+            ("run: checkpoint differs", "S3-RUN", run_pins, {}, {"checkpoint": "ck-old"}, "checkpoint"),
+            ("run: architecture differs", "S3-RUN", run_pins, {"stage2": {"architecture": "x"}}, {}, "architecture"),
+            ("cycle: learner revision differs", "S3-CYCLE", cycle_pins,
+             {"learner": {"revision": "b" * 40, "dirty": False}}, {}, "learner_revision"),
+            ("cycle: model config differs", "S3-CYCLE", cycle_pins, {"checkpoint_model_config": {"m": 2}}, {},
+             "checkpoint_model_config"),
+            ("cycle: turn cap differs", "S3-CYCLE", cycle_pins, {"turn_cap": 501}, {}, "turn_cap"),
+            ("cycle: stage1 arm", "S3-CYCLE", cycle_pins, {}, {"noncombat": FULL}, "stage2"),
+            ("cycle: sampled play", "S3-CYCLE", cycle_pins, {"stage2": {"sample": True}}, {}, "argmax"),
+            ("combat: not v1.2.8", "S3-COMBAT", combat_pins, {"gym_revision": "rev"}, {"gym_revision": "rev"},
+             "v1.2.8"),
+            ("combat: not a student", "S3-COMBAT", combat_pins, {"combat_player": "checkpoint"},
+             {"combat_player": "checkpoint"}, "student"),
+            ("run: R2 seed", "S3-RUN", run_pins, {"seed": rg.R2_SEED}, {"seed": rg.R2_SEED}, "2026120101"),
+            ("final: selection panel", "S3-FINAL", S3_CASES["S3-FINAL"][0],
+             {"runs": 256, "partition": "selection", "seed": rg.R3_SEED, "panel": {"identity": "p", "name":
+                                                                                    "selection-256"}},
+             {"runs": 256, "partition": "selection", "seed": rg.R3_SEED, "panel": {"identity": "p", "name":
+                                                                                    "selection-256"}}, "0-511"),
+            ("final: R3 seed", "S3-FINAL", S3_CASES["S3-FINAL"][0], {"seed": rg.R3_SEED}, {"seed": rg.R3_SEED},
+             "2026120701"),
+        ):
+            with self.subTest(label):
+                a, b = self.arms(gate, a_over=a_over, b_over=b_over, tag=str(abs(hash(label))))
+                code, err, doc = self.run_s3(gate, a, b, pins)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+
+    def test_s3_seeds_and_panel_pinned(self):
+        """The rows must carry the named panel's own per-index seeds and the panel its own identity."""
+        pins = S3_CASES["S3-COMBAT"][0]
+        common = {"seeds": lambda i: 123456789}
+        a, b = self.arms("S3-COMBAT", a_over=common, b_over=common, tag="common")
+        code, err, doc = self.run_s3("S3-COMBAT", a, b, pins)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("seed", err)
+        # S3-FINAL rows seeded as the selection panel (the final ordinal range is 2**34 + i on partition final).
+        from scripts.neural import full_run_entry as full
+        selection_seeds = {"seeds": lambda i: full.run_seed(i % 256, panel="selection-256") + i // 256}
+        a, b = self.arms("S3-FINAL", a_over=selection_seeds, b_over=selection_seeds, tag="selseeds")
+        code, err, _ = self.run_s3("S3-FINAL", a, b, S3_CASES["S3-FINAL"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("seed", err)
+        other_panel = {"panel": {"identity": "9" * 64, "name": "selection-256", "size": 256}}
+        a, b = self.arms("S3-RUN", a_over=other_panel, b_over=other_panel, tag="panel")
+        code, err, _ = self.run_s3("S3-RUN", a, b, S3_CASES["S3-RUN"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("panel", err)
+
+    def test_s3_compares_play_provenance(self):
+        """Every gameplay-relevant provenance field must match; only the mode's permitted differences may not."""
+        for label, gate, a_over, needle in (
+            ("capacity preset", "S3-COMBAT", {"capacity_preset": "standard-combat-dense"}, "capacity_preset"),
+            ("combat view", "S3-RUN", {"combat_view_fingerprint": "other"}, "combat_view_fingerprint"),
+            ("compact fingerprint", "S3-CYCLE", {"compact_fingerprint": "other"}, "compact_fingerprint"),
+            ("thread pin", "S3-COMBAT", {"thread_pin": {"OMP_NUM_THREADS": "8", "torch_threads": 1}}, "thread_pin"),
+            ("gym build digest", "S3-RUN", {"gym_build": {"revision": V128, "dirty": False, "profile": "release",
+                                                          "file_digest": "other"}}, "gym_build"),
+            ("priority list", "S3-CYCLE", {"priority": {"id": "p", "sha256": "other"}}, "priority"),
+            ("student template", "S3-COMBAT", {"student": {"template_sha256": "other"}}, "student"),
+            ("student model id", "S3-CYCLE", {"student": {"identity": {"model_id": "tx", "config_hashes": {
+                "model": "m", "distill": "d"}}}}, "student"),
+            ("run student differs", "S3-RUN", {"student": {"training_summary_sha256": "other"}}, "student"),
+            ("smoke", "S3-COMBAT", {"smoke": True}, "smoke"),
+        ):
+            with self.subTest(label):
+                a, b = self.arms(gate, a_over=a_over, tag=str(abs(hash(label))))
+                code, err, doc = self.run_s3(gate, a, b, S3_CASES[gate][0])
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+        # A chunk that differs from its own arm's first chunk is refused too.
+        a, b = self.arms("S3-COMBAT", tag="chunk")
+        path = Path(a[1]) / "summary.json"
+        data = json.loads(path.read_text())
+        data["provenance"]["capacity_preset"] = "other"
+        path.write_text(json.dumps(data))
+        code, err, _ = self.run_s3("S3-COMBAT", a, b, S3_CASES["S3-COMBAT"][0])
+        self.assertEqual(code, 2, err)
+        self.assertIn("capacity_preset", err)
+        # Paths are not play: the same student and policy found at other paths still pass.
+        a, b = self.arms("S3-RUN", a_over={"student": {"training_output": "/elsewhere", "checkpoint": "/elsewhere/c"}},
+                         tag="paths")
+        self.assertEqual(self.run_s3("S3-RUN", a, b, S3_CASES["S3-RUN"][0])[0], 0)
+
+    def test_s3_malformed_provenance_refused(self):
+        """Malformed provenance the S3 checks read exits 2 (never a traceback), even when both arms share it."""
+        for label, over, needle in (
+            ("string student", {"student": "s1"}, "student"),
+            ("string student identity", {"student": {"identity": "ff"}}, "student"),
+            ("string config hashes", {"student": {"identity": {"model_id": "ff", "config_hashes": "m"}}}, "student"),
+            ("unknown character", {"character": "necromancer"}, "character"),
+            ("unhashable character", {"character": ["ironclad"]}, "character"),
+            ("string panel", {"panel": "selection-256"}, "malformed"),
+        ):
+            for gate in ("S3-COMBAT", "S3-RUN"):
+                with self.subTest(label, gate=gate):
+                    a, b = self.arms(gate, a_over=over, b_over=over, tag=f"{gate}-{abs(hash(label))}")
+                    code, err, doc = self.run_s3(gate, a, b, S3_CASES[gate][0])
+                    self.assertEqual(code, 2, err)
+                    self.assertTrue(err.startswith("error:"), err)
+                    self.assertIsNone(doc)
+                    self.assertIn(needle, err)
+
+    def test_s3_malformed_rows_refused(self):
+        for label, bad in (("string index", lambda r: {**r, "index": "3"}), ("not an object", lambda r: [r]),
+                           ("boolean index", lambda r: {**r, "index": True})):
+            with self.subTest(label):
+                a, b = self.arms("S3-COMBAT", tag=label.replace(" ", "-"))
+                path = Path(a[0]) / "runs.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[3] = bad(rows[3])
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                code, err, doc = self.run_s3("S3-COMBAT", a, b, S3_CASES["S3-COMBAT"][0])
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn("index", err)
+
+    def test_s3_improves_flag(self):
+        better, tied = (lambda i: 20 + (i < 30)), (lambda i: 20 + (i < 3) - (3 <= i < 6))
+        worse = lambda i: 20 - (i < 30)
+        for gate, (pins, _, _) in S3_CASES.items():
+            report_only = gate in ("S3-CYCLE", "S3-FINAL")
+            for label, floors, improves, code in (("better", better, True, 0), ("tied", tied, False, 0),
+                                                  ("worse", worse, False, 0 if report_only else 5)):
+                if label == "tied" and gate != "S3-COMBAT":
+                    continue  # one tie suffices: the flag is computed alike for every mode
+                with self.subTest(gate=gate, case=label):
+                    a, b = self.arms(gate, a_floors=floors, tag=label)
+                    got, err, doc = self.run_s3(gate, a, b, pins)
+                    self.assertEqual(got, code, err)
+                    self.assertIs(doc["improves"], improves)
+                    self.assertEqual(doc["verdict"], "FAIL" if code else "PASS")
+                    self.assertEqual(doc.get("report_only", False), report_only)
+                    if label == "tied":
+                        self.assertEqual((doc["higher"], doc["lower"]), (3, 3))
+                    if label == "better":
+                        self.assertLess(doc["p"], 0.05)
+
+    def test_s3_final_requires_512(self):
+        pins = S3_CASES["S3-FINAL"][0]
+        a, b = self.arms("S3-FINAL", a_over={"runs": 256}, b_over={"runs": 256})
+        code, err, doc = self.run_s3("S3-FINAL", a, b, pins)
+        self.assertEqual(code, 2)
+        self.assertIn("0-511", err)
+        # Loaded at 256 runs and handed to the evaluator directly, it is still refused.
+        arm_a, arm_b = rg.load_arm(a, "a", pair=True), rg.load_arm(b, "b", pair=True)
+        with self.assertRaisesRegex(rg.GateInputError, "512"):
+            rg.evaluate_pair(arm_a, arm_b, gate="S3-FINAL", pins={k[2:].replace("-", "_"): v for k, v in pins.items()})
+        a, b = self.arms("S3-FINAL", tag="full")
+        code, err, doc = self.run_s3("S3-FINAL", a, b, pins)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(doc["n"], 512)
+        self.assertIs(doc["report_only"], True)
+
+    def test_s3_censor_stop(self):
+        for gate, (pins, _, _) in S3_CASES.items():
+            with self.subTest(gate=gate):
+                a, b = self.arms(gate, a_floors=lambda i: 21, a_over={"capped": lambda i: i < 5},
+                                 b_over={"capped": lambda i: i < 2})
+                code, err, doc = self.run_s3(gate, a, b, pins)
+                self.assertEqual(code, 6, err)
+                self.assertEqual((doc["verdict"], doc["a_minus_b_censored"]), ("STOP", 3))
+                self.assertIs(doc["improves"], True)
+
+    def test_existing_gates_unchanged(self):
+        """R3, R4, S2-ROUND and S2-FINAL still refuse a checkpoint difference and take no S3 pin."""
+        stage1 = {"policy_summary_sha256": "baseline"}
+        pair, stage2 = S3GateTest.pair_arm, S3GateTest.stage2_arm
+        selection = {
+            "R3": (lambda n, **o: pair(self, n, **o), lambda n, **o: pair(self, n, stage1=stage1, **o), None),
+            "R4": (lambda n, **o: stage2(self, n, **o), lambda n, **o: pair(self, n, stage1=stage1, **o), None),
+            "S2-ROUND": (lambda n, **o: stage2(self, n, round_index=1, **o), lambda n, **o: stage2(self, n, **o), None),
+            "S2-FINAL": (lambda n, **o: stage2(self, n, **o, **FINAL_S2),
+                         lambda n, **o: pair(self, n, stage1=stage1, **o, **FINAL_S2), "baseline"),
+        }
+        for gate, (make_a, make_b, b_sha) in selection.items():
+            sha = ("--b-sha", b_sha) if b_sha else ()
+            with self.subTest(gate=gate, case="same checkpoint passes"):
+                a, b = make_a(f"{gate}-a"), make_b(f"{gate}-b")
+                code, err = self.run_cli("pair", "--gate", gate, "--a", *a, "--b", *b, *sha,
+                                         "--out", str(self.root / f"{gate}-ok.json"))
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("improves", json.loads((self.root / f"{gate}-ok.json").read_text()))
+            with self.subTest(gate=gate, case="checkpoint differs"):
+                other = make_a(f"{gate}-c", checkpoint="other")
+                code, err = self.run_cli("pair", "--gate", gate, "--a", *other, "--b", *b, *sha,
+                                         "--out", str(self.root / f"{gate}-ck.json"))
+                self.assertEqual(code, 2)
+                self.assertIn("checkpoint", err)
+            for flag in ("--a-checkpoint", "--b-checkpoint", "--checkpoint", "--policy-sha", "--a-policy-sha",
+                         "--b-policy-sha"):
+                with self.subTest(gate=gate, flag=flag):
+                    code, err = self.run_cli("pair", "--gate", gate, "--a", *a, "--b", *b, *sha, flag, "x",
+                                             "--out", str(self.root / f"{gate}-{flag}.json"))
+                    self.assertEqual(code, 2)
+                    self.assertIn(flag, err)
+
+
+FINAL_S2 = {"runs": 512, "partition": "final", "seed": 2026120301,
+            "panel": {"identity": "final-pid", "name": "final-512"}}
+
+
 if __name__ == "__main__":
     unittest.main()

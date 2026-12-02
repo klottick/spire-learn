@@ -30,7 +30,8 @@ The starting points are pinned by SHA-256 and checked by every loader:
   summary `a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc`
   ([stage-2 results](neural-run-decisions-stage2.md)).
 - **S1.** `artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train`,
-  checkpoint `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6`,
+  checkpoint (`checkpoint-best`)
+  `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6`,
   training summary `2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c`
   ([distillation results](neural-distillation-gym-1.2.4.md)).
 - **dataset-v1.** Manifest
@@ -127,8 +128,9 @@ p = 6.1 × 10⁻⁵), with mean floor difference +1.50 [+0.66, +2.35]. Fight win
 rates, teacher against S1, were 47% against 44% at the Act 1 boss, 88%
 against 83% at Act 1 elites, 94% against 88% in Act 2 hallways, 53% against
 55% at Act 2 elites, and 1 of 55 against 2 of 31 at the Act 2 boss. The
-teacher swap therefore put the ceiling for a perfect student at about +1.5
-floors, and the teacher itself loses about half of Act 1 bosses. On
++1.50 floors is the observed gain from swapping in the teacher on this panel.
+It is a reference point, not an upper bound for a learned combat player. The
+teacher itself loses about half of Act 1 bosses. On
 `final-512`, round 8 died most often at the Act 1 boss (244 deaths, 56% of
 those fights) and in Act 2 hallways (99, 13%).
 
@@ -140,8 +142,9 @@ Task 3 measured cost on 256 train runs (Ruling AA).
   with a maximum of 46,450, against an 8 MiB cap.
 - **Start classes.** All 2,269 starts were supported, with none unsupported,
   incompatible or censored.
-- **Micro-label (Ruling AF).** One full shard of 256 fights took 3.05 CPU-s
-  per fight and gave 18.3 rows per fight.
+- **Micro-label (Ruling AF).** One full shard of 256 fights took 3.005 CPU-s
+  of fight time per fight, or 3.05 CPU-s including recipe load and reset. It
+  gave 18.3 rows per fight.
 - **Projection.** About 36.6k fights, 31 core-hours of labelling, about 672k
   rows and about 3.5 GB of disk per cycle, against limits of 250 core-hours
   and 200 GiB. Every stop rule passed and the budget was GO. These measured
@@ -183,8 +186,9 @@ fight), of which 556,059 were searched rows. Of the 35,765 fights, 28,613 were
 teacher fights and 7,152 mixed. The teacher won 22,297 of its fights (77.9%),
 died in 6,176 and escaped 140. The mixed fights were won 5,211 times (72.9%).
 
-Fight CPU totalled 42.7 core-hours (4.29 CPU-s per fight), against the
-probe's projection of 31 core-hours (3.05 CPU-s per fight). It stayed well
+Fight CPU totalled 42.7 core-hours, against the adopted projection of 31
+core-hours. Comparing fight time only (excluding recipe load and reset), that
+is 4.29 CPU-s per fight against the probe shard's 3.005. It stayed well
 within the 250 core-hour limit.
 
 ### Training
@@ -240,38 +244,38 @@ are not gated or tested.
 
 | Arm | Mean floors | Act 1 boss clears | Act 2 boss clears | Act 1 boss entries (HP share) | Deaths, Act 1 / 2 / 3 | Ruby / sapphire / emerald keys | Rule-played | Fallbacks | CPU-s per run |
 |---|---:|---:|---:|---|---|---|---:|---:|---:|
-| Repaired policy + S3-C1 (`c1-combat`) | 19.945 | 114 | 1 | 220 (0.700) | 142 / 113 / 1 | 52 / 100 / 9 | 0 | 0 | ≤6.44 |
-| Repaired policy + S1 (`round8e-r`) | 19.406 | 97 | 2 | 221 (0.702) | 159 / 95 / 2 | 48 / 99 / 8 | 0 | 0 | ≤6.34 |
+| Repaired policy + S3-C1 (`c1-combat`) | 19.945 | 114 | 1 | 220 (0.700) | 142 / 113 / 1 | 52 / 100 / 9 | 0 | 0 | ≤6.45 |
+| Repaired policy + S1 (`round8e-r`) | 19.406 | 97 | 2 | 221 (0.702) | 159 / 95 / 2 | 48 / 99 / 8 | 0 | 0 | ≤6.35 |
 
 No run in either arm reached Act 4.
 
 ### Compute and disk
 
-CPU-s per run is an upper bound: 8 CPUs × summed chunk wall time ÷ runs,
-including container start-up.
+CPU-s per run is an upper bound on allocated CPU capacity, rounded up:
+8 CPUs × summed chunk wall time ÷ runs, including container start-up. It is
+not process CPU, which the Task 3 probe measured. Disk is allocated space.
 
 | Step | Cost |
 |---|---|
-| RS-256 source (256 runs, chunks of 8) | ≤14.3 CPU-s per run, ≤1.0 core-hours |
-| Cycle-1 collection (8,192 runs, three concurrent chains) | ≤4.15 CPU-s per run, ≤9.4 core-hours |
+| RS-256 source (256 runs, chunks of 8) | ≤14.29 CPU-s per run, ≤1.02 core-hours |
+| Cycle-1 collection (8,192 runs) | ≤4.15 CPU-s per run, ≤9.44 core-hours |
 | Labelling | 42.7 core-hours of fight CPU |
 | S3-C1 training | 1.12 GPU wall-hours (5,454 CPU-s) |
-| Disk | 3.0 GB of labels, 0.63 GB of collection output, 0.19 GB of cycle-1 run cases |
-
-The collection bound exceeds Task 3's 2.24 CPU-s per run because three
-8-CPU chains ran at once.
+| Disk (allocated) | 3.20 GB of labels, 0.66 GB of collection output, 0.20 GB of cycle-1 run cases |
 
 ## Interpretation
 
 These results come from one cycle and one training seed. The points below
 are hypotheses, not findings.
 
-- **Little headroom from the same teacher.** The teacher swap put the
-  ceiling at about +1.5 floors, and the teacher loses about half of Act 1
+- **The same teacher.** The observed gain from swapping in the teacher on
+  `selection-256` was +1.50 floors, and the teacher loses about half of Act 1
   bosses. On the combat selection panel S1 already matched the teacher on
-  v1.2.5 (233 wins each). More data from the same teacher did not help even
-  on the run-sourced fights it was meant for: on RS-256 S3-C1 won 126 against
-  S1's 130.
+  v1.2.5 (233 wins each). On RS-256, the run-sourced fights the new labels
+  target, there was no measured gain for this training run: S3-C1 won 126
+  against S1's 130, not a significant difference. That comparison cannot
+  separate the effect of the added labels from the change in the training
+  distribution.
 - **Distribution shift.** 29% of the training rows now come from our own
   runs, whose fight states may differ from the reconstructed states of the
   combat panels. The selection-panel loss may reflect that shift. RS-256,
@@ -350,9 +354,10 @@ User decisions during the stage:
 
 ## Limitations
 
-- **Simulator only.** These are simulator results. RNG-001 and TIME-001
-  qualify the simulator's random sequences, timing and turn-clock behaviour.
-  Transfer to the original game was not evaluated
+- **Simulator only.** These are simulator results. RNG-001: the Gym owns its
+  randomness, and its mapping from seeds to outcomes differs from the
+  original game's. TIME-001: the Secret Portal's playtime requirement is
+  assumed to be satisfied. Transfer to the original game was not evaluated
   ([intentional deviations](reference/spire-gym/docs/intentional-deviations.md)).
 - **Cross-build check not run.** The Ruling AK check was not run. It would
   have compared stored v1.2.5 first observations with rebuilt v1.2.8 ones on
@@ -360,8 +365,11 @@ User decisions during the stage:
   on those fights is therefore unmeasured.
 - **Panel reuse.** The combat selection and boss panels were used in earlier
   stages, including S1's own evaluations and gates G2–G4. `selection-256`
-  served 11 gate evaluations in stage 2 and served S3-COMBAT here. The
-  results on these panels are dependent and subject to selection bias.
+  served 11 gate evaluations in stage 2 and served S3-COMBAT here. RS-256 is
+  drawn from an S1 play of the same `selection-256` panel that the teacher
+  probe and S3-COMBAT used, so those results are not independent panel-level
+  confirmations of each other. The results on these panels are dependent and
+  subject to selection bias.
 - **One cycle.** Stage 3 stopped at the first screen. No PG round, S3-RUN or
   S3-CYCLE was run. S3-FINAL was not played: the stage-3 end arm is the
   stage-2 end arm, so it would compare an arm with itself. `final-512` stays
@@ -382,12 +390,12 @@ Paths are local and kept out of Git. Unless marked, they are under
 | Artifact | Path | SHA-256 |
 |---|---|---|
 | Stage-3 end policy (the stage-2 end policy, unchanged) | `run-decisions/s2-round8-emerald/train/summary.json` | `a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc` |
-| Stage-3 end student (S1, unchanged) checkpoint | `distill/train/s1-pilot/run-1/train` | `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6` |
+| Stage-3 end student (S1, unchanged) checkpoint | `distill/train/s1-pilot/run-1/train/checkpoint-best` | `dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6` |
 | Cycle-1 run cases | `run-cases/c1/manifest.json` | `55da35e09b23bc9ebb8eb8db49019d0cfef71e55c535b9b0784a13eb1e3f3b7d` |
 | RS-256 | `run-cases/rs-256/manifest.json` | `0d421a32f16d517da22e106e3ca1187fa195919ce85f954eb6956e672963ae30` |
 | Cycle-1 collection | `full-run/s3/train/c1/chunk-{0..31}` | |
 | RS-256 source runs | `full-run/s3/rs-source/chunk-{0..31}` | |
-| Cycle-1 labels | `distill/s3-label/c1/chunk-{10000..10136}` | |
+| Cycle-1 labels | `distill/s3-label/c1/chunk-N` for N = 10000, 10008, …, 10136 (step 8, 18 chunks) | |
 | Dataset manifest | `distill/dataset-s3-c1/dataset.json` | `dcfd71dd51188faaab1917c722df158ebf531d184f816d673244f7e7def0fd69` |
 | S3-C1 training summary | `distill/train/s3-c1/run-1/train/summary.json` | `600c2701987966736f905882f39ebacbe82515371ee5356883f9f441c766f6b8` |
 | S3-C1 chosen checkpoint | `distill/train/s3-c1/run-1/train/checkpoint-best` | `f687b019c7c0fa9de810df1c0e902978c187cd640c6ff3182abb5a2614bf50d3` |

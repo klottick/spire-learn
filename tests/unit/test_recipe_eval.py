@@ -44,10 +44,33 @@ TEACHERS_PROBE = recipe_eval._ROOT / "configs/neural/search-teacher-gym-1.2.4/te
 SEED = 2026120203
 
 
+CARDS = ["padding", "bash", "defend_r", "strike_r", "true_grit"]
+# Each panel index's deck as permanent_cards rows (card ids in CARDS), in a deliberately unsorted row order.
+DECKS = ([3, 2, 3, 1, 2, 3], [4, 3, 3], [1, 2], [2, 4, 4, 3])
+
+
 def spec():
     descriptor = fakes.descriptor()
     descriptor["tensors"][0]["columns"].append({"field": "turn"})
+    descriptor["tensors"].append({"key": "permanent_cards", "columns": [
+        {"field": "card_kind", "vocabulary": "card"}, {"field": "upgrades"}, {"field": "misc"}]})
+    descriptor["vocabularies"]["card"] = list(CARDS)
     return {**descriptor, "fingerprint": "fp", "profile_id": "standard-combat-v1"}
+
+
+def with_deck(observation, cards, *, capacity=8):
+    """``observation`` with a public ``permanent_cards`` group holding ``cards`` (then empty rows)."""
+    rows = [[card, 0, 0] for card in cards] + [[0, 0, 0]] * (capacity - len(cards))
+    return {**observation, "permanent_cards": fakes.Arr(rows),
+            "permanent_cards_known": fakes.Arr([[1, 1, 1]] * capacity),
+            "permanent_cards_occupied": fakes.Arr([1] * len(cards) + [0] * (capacity - len(cards)))}
+
+
+def deck_counts(index):
+    counts = {}
+    for card in DECKS[index]:
+        counts[CARDS[card]] = counts.get(CARDS[card], 0) + 1
+    return dict(sorted(counts.items()))
 
 
 class Env:
@@ -66,7 +89,8 @@ class Env:
 
     def reset(self, *, seed, options):
         self.reset_with = (seed, options)
-        return public(0, verbs=("play_card", "end_turn"), hp=60, potions=("fire_potion",)), {"phase": "combat"}
+        return (with_deck(public(0, verbs=("play_card", "end_turn"), hp=60, potions=("fire_potion",)),
+                          DECKS[self.index]), {"phase": "combat"})
 
     def step(self, action):
         self.actions.append(action)
@@ -451,6 +475,16 @@ class TeacherModeTests(PanelTestCase):
             self.assertEqual(timing["search_cpu_seconds"], 0.25 * rows[case_id]["searched_decisions"])
         timing = summary["timing"]
         self.assertEqual(timing["searched_decisions"], 2 * 3 + 333)
+        # The deck at the pinned reset, as card-id counts (never row order), for every case.
+        self.assertEqual([by_index[i]["deck_cards"] for i in range(PANEL)], [deck_counts(i) for i in range(PANEL)])
+        self.assertEqual(by_index[0]["deck_cards"], {"bash": 1, "defend_r": 2, "strike_r": 3})
+        self.assertEqual(list(by_index[0]["deck_cards"]), sorted(by_index[0]["deck_cards"]))
+        # CPU, each phase once: the case workers' load + fight (serial here, so inside the driver's process time).
+        self.assertNotIn("cpu_seconds", timing)
+        worker = sum(row["load_cpu_seconds"] + row["fight_cpu_seconds"] for row in summary["timings"].values())
+        self.assertAlmostEqual(timing["worker_cpu_seconds"], worker)
+        self.assertGreaterEqual(timing["driver_cpu_seconds"], 0)
+        self.assertAlmostEqual(timing["total_cpu_seconds"], timing["driver_cpu_seconds"] + timing["worker_cpu_seconds"])
         self.assertEqual(timing["search_cpu_seconds_per_searched_decision"], 0.25)
         self.assertEqual(timing["total_search_cpu_seconds"], 0.25 * 339)
         provenance = summary["provenance"]
@@ -497,16 +531,88 @@ class TeacherModeTests(PanelTestCase):
                          ("spire-learn-recipe-eval-v2", "student", ["boss"], 2))
         self.assertIn("checkpoint_sha256", student)
         self.assertEqual({(row["kind"], row["act"]) for row in student["cases"].values()}, {("boss", 1), ("boss", 2)})
+        self.assertEqual({row["panel_index"]: row["deck_cards"] for row in student["cases"].values()},
+                         {0: deck_counts(0), 3: deck_counts(3)})
+        self.assertNotIn("cpu_seconds", student["timing"])
+        self.assertAlmostEqual(student["timing"]["total_cpu_seconds"],
+                               student["timing"]["driver_cpu_seconds"] + student["timing"]["worker_cpu_seconds"])
         # Unfiltered, the student summary stays v1 exactly (no filter fields, no kind per case).
         plain = self.run_eval("student-plain")
         self.assertEqual(plain["schema"], "spire-learn-recipe-eval-v1")
         self.assertFalse({"player", "kinds", "panel_cases", "counts_by_kind"} & set(plain))
-        self.assertFalse(any("kind" in row for row in plain["cases"].values()))
+        self.assertFalse(any("kind" in row or "deck_cards" in row for row in plain["cases"].values()))
+        self.assertIn("cpu_seconds", plain["timing"])  # v1 timing semantics unchanged
+        self.assertFalse({"driver_cpu_seconds", "worker_cpu_seconds", "total_cpu_seconds"} & set(plain["timing"]))
 
         for kinds, message in ((("event",), "no RS-256 case"), (("boss", "nope"), "kinds must be"),
                                (("boss", "boss"), "kinds must be"), ((), "kinds must be")):
             with self.subTest(kinds=kinds), self.assertRaisesRegex(recipe_eval.RecipeEvalError, message):
                 recipe_eval.load_panel(self.manifest, kinds)
+
+    def test_v1_student_needs_no_kind_annotation(self):
+        """A panel whose verified annotations carry only what the base evaluator needs (case id and panel index, no
+        kind or act) still gives the unfiltered student its v1 summary; teacher mode and --kinds refuse it."""
+        data = json.loads(self.manifest.read_text())
+        for block in data["shards"]:
+            path = self.manifest.parent / "shards" / block["name"] / "annotations.json"
+            notes = {entry_id: {key: note[key] for key in ("case_id", "panel_index")}
+                     for entry_id, note in json.loads(path.read_text()).items()}
+            path.write_text(json.dumps(notes))
+            block["annotations_sha256"] = sha(path.read_bytes())
+        self.manifest.write_text(json.dumps(data))
+        summary = self.run_eval("v1-minimal")
+        self.assertEqual((summary["schema"], summary["counts"]["cases"]), ("spire-learn-recipe-eval-v1", PANEL))
+        self.assertEqual(summary["manifest_sha256"], sha(self.manifest.read_bytes()))
+        with self.assertRaisesRegex(recipe_eval.RecipeEvalError, "no public kind"):
+            self.run_eval("v1-filtered", kinds=["boss"])
+        with self.assertRaisesRegex(recipe_eval.RecipeEvalError, "no public kind"):
+            self.run_teacher("teacher-minimal")
+        self.assertFalse((self.root / "teacher-minimal").exists())
+
+    def test_deck_reader(self):
+        reader = recipe_eval.DeckReader(spec())
+        observation = with_deck(public(0), [3, 1, 3, 2])
+        self.assertEqual(reader(observation), {"bash": 1, "defend_r": 1, "strike_r": 2})
+        self.assertEqual(reader(with_deck(public(0), [2, 3, 3, 1])), reader(observation))  # order-free
+        unknown = {**observation, "permanent_cards_known": fakes.Arr([[0, 1, 1]] + [[1, 1, 1]] * 7)}
+        for bad, message in ((with_deck(public(0), [0, 3]), "row 0 has no public card kind"),
+                             (with_deck(public(0), [9]), "row 0 has no public card kind"),
+                             (unknown, "row 0 has no public card kind"),
+                             (with_deck(public(0), []), "empty permanent deck")):
+            with self.subTest(message=message), self.assertRaisesRegex(recipe_eval.PlayFault, message):
+                reader(bad)
+        no_vocabulary = {key: value for key, value in spec()["vocabularies"].items() if key != "card"}
+        for descriptor in ({**fakes.descriptor(), "fingerprint": "fp"}, {**spec(), "vocabularies": no_vocabulary}):
+            with self.assertRaises(recipe_eval.RecipeEvalError):
+                recipe_eval.DeckReader(descriptor)
+
+    def test_deck_is_read_at_the_reset(self):
+        """The deck comes from the reset observation as returned, not from a later (possibly reused) buffer."""
+        class ChangingDeck(TeacherFight):
+            def step(self, action):
+                observation, *rest = super().step(action)
+                return (with_deck(observation, [4, 4, 4, 4, 4]), *rest)
+
+        summary = self.run_teacher("changing", env=ChangingDeck)
+        for row in summary["cases"].values():
+            self.assertEqual(row["deck_cards"], deck_counts(row["panel_index"]))
+
+    def test_teachers_file_is_parsed_and_hashed_from_one_snapshot(self):
+        from tests.unit.test_distill_label_runcases import snapshot_reads
+
+        copy = self.root / "teachers.json"
+        original = TEACHERS_PROBE.read_bytes()
+        copy.write_bytes(original)
+        other = json.loads(original)
+        other["teachers"]["tree-10x-v2"]["config"]["simulations_per_action"] = 33
+        decisions = Decisions()
+        patcher, reads = snapshot_reads(self, copy, json.dumps(other).encode())
+        with patcher:
+            summary = self.run_teacher("snapshot", teacher="tree-10x-v2", teachers=copy, decisions=decisions)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(summary["teachers_sha256"], sha(original))
+        self.assertEqual(decisions.teacher.simulations_per_action, 220)
+        self.assertEqual(summary["teacher_config_sha256"], entry._teacher(TEACHERS_PROBE, "tree-10x-v2", None)[1])
 
     def test_kinds_come_from_the_verified_annotations(self):
         block = json.loads(self.manifest.read_text())["shards"][0]
@@ -524,7 +630,7 @@ class TeacherModeTests(PanelTestCase):
         self.run_teacher("b", decisions=second, kinds=("boss",))
         self.run_teacher("c", decisions=other, seed=SEED + 1)
         blocks = {block["name"]: block["index"] for block in json.loads(self.manifest.read_text())["shards"]}
-        jobs = {job["case_id"]: job for job in recipe_eval.load_panel(self.manifest)["jobs"]}
+        jobs = {job["case_id"]: job for job in recipe_eval.load_panel(self.manifest, annotate=True)["jobs"]}
         for case_id, seeds in first.seeds.items():
             job = jobs[case_id]
             fight = label.research_seed(SEED, blocks[job["shard"]], job["local"])

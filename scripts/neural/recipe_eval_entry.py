@@ -33,7 +33,16 @@ binds the panel's seeds and records.
 
 ``--kinds boss,elite`` plays only the cases whose public annotation kind (``annotations.json``, read once and checked
 against the manifest's ``annotations_sha256``) is listed; the whole panel is still loaded and verified. A filtered
-evaluation is not an RS-256 result for G5: its summary has schema ``spire-learn-recipe-eval-v2``.
+evaluation is not an RS-256 result for G5: its summary has schema ``spire-learn-recipe-eval-v2``. Kind and act are read
+and required only in teacher mode or with ``--kinds``; the unfiltered student path needs no more of the annotations
+than ``run_cases.load_shard`` checks.
+
+Every v2 row (teacher, or filtered student) adds ``deck_cards``: the player's permanent deck at the pinned reset, read
+from the public observation's ``permanent_cards`` rows (the Standard combat view's master deck) as ``{card id: count}``
+sorted by card id, never row order. v2 ``timing`` replaces v1's ``cpu_seconds`` (the driver process only, which with
+spawned workers excludes the fights) by ``driver_cpu_seconds`` (the driver outside the cases), ``worker_cpu_seconds``
+(each case's load and fight CPU, the fight including its reset and searches, summed over cases where they ran) and
+``total_cpu_seconds`` (their sum). v1 keeps its fields and their meaning.
 
 Search-teacher mode (the boss-wall probe, ``--teacher``): each selected case is played once by the named teacher of
 ``--teachers`` (``search_teacher_entry._teacher``; an uncalibrated teacher needs ``--allow-uncalibrated``), through the
@@ -46,9 +55,10 @@ reported as ``fight_cap``). A fault is an error, never a loss: a worker's failur
 naming the shard, local index and case id; for a Gym or teacher error the message is withheld (a run record was held),
 while the evaluator's own refusals keep their text. No summary is written. The summary (schema
 ``spire-learn-recipe-eval-v2``, ``player`` ``teacher``) records the teacher name, its config SHA-256, the teachers-file
-SHA-256 and ``--seed`` in place of the checkpoint SHA, with everything else of v1; each case adds its public kind and
-act, its searched, single-legal and refused decision counts, simulations and branch refusals, and its timings add the
-searched decisions' CPU seconds. No per-decision research seed is written.
+SHA-256 (of the one byte snapshot that was parsed) and ``--seed`` in place of the checkpoint SHA, with everything else
+of v1 but ``timing.cpu_seconds``; each case adds its public kind and act, ``deck_cards``, its searched, single-legal and
+refused decision counts, simulations and branch refusals, and its timings add the searched decisions' CPU seconds. No
+per-decision research seed is written.
 """
 
 from __future__ import annotations
@@ -141,17 +151,20 @@ def _public_kind(notes: Mapping, case, block_name: str, local: int, panel_index:
     return kind, act
 
 
-def load_panel(manifest: Path, kinds=None) -> dict:
+def load_panel(manifest: Path, kinds=None, *, annotate: bool = False) -> dict:
     """The ``rs-eval`` manifest and its cases as plain jobs in panel order, every shard verified by ``load_shard``.
 
     The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot.
     The whole panel is loaded and checked; ``kinds`` (``check_kinds``) then keeps only the cases of those public
-    annotation kinds. Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity),
-    ``panel_cases`` (the whole panel's case count), ``kinds`` and ``jobs``: ``case_id``, ``entry``,
-    ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index``,
-    ``kind`` and ``act``.
+    annotation kinds. Each case's public kind and act are read, and required, only when ``annotate`` (teacher mode) or
+    ``kinds`` is given: the unfiltered student path asks nothing more of the annotations than ``load_shard`` does.
+    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity), ``panel_cases`` (the whole
+    panel's case count), ``kinds``, ``annotated`` and ``jobs``: ``case_id``, ``entry``, ``environment_seed`` and
+    ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index`` and, when annotated, ``kind`` and
+    ``act``.
     """
     kinds = check_kinds(kinds)
+    annotate = bool(annotate) or kinds is not None
     manifest = Path(manifest).resolve()
     raw = manifest.read_bytes()
     data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE)
@@ -159,7 +172,7 @@ def load_panel(manifest: Path, kinds=None) -> dict:
     jobs = []
     for block in data["shards"]:
         cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, manifest_bytes=raw)
-        notes = _annotations(manifest, block)
+        notes = _annotations(manifest, block) if annotate else None
         for local, case in enumerate(cases):
             match = _RS_CASE_ID.fullmatch(case.case_id)
             if match is None or case.record is None:
@@ -167,11 +180,12 @@ def load_panel(manifest: Path, kinds=None) -> dict:
             panel_index = int(match[1])
             if case.environment_seed != run_cases.rs_reset_seed(panel_index):
                 raise RecipeEvalError(f"case {local} of {block['name']} does not carry its pinned reset seed")
-            kind, act = _public_kind(notes, case, block["name"], local, panel_index)
-            jobs.append({"case_id": case.case_id, "entry": json_value(case.entry),
-                         "environment_seed": case.environment_seed, "record": case.record,
-                         "shard": block["name"], "shard_index": block["index"], "local": local,
-                         "panel_index": panel_index, "kind": kind, "act": act})
+            job = {"case_id": case.case_id, "entry": json_value(case.entry),
+                   "environment_seed": case.environment_seed, "record": case.record,
+                   "shard": block["name"], "shard_index": block["index"], "local": local, "panel_index": panel_index}
+            if annotate:
+                job["kind"], job["act"] = _public_kind(notes, case, block["name"], local, panel_index)
+            jobs.append(job)
     indices = sorted(job["panel_index"] for job in jobs)
     if indices != list(range(run_cases.RS_PANEL_SIZE)) or len(jobs) != data["counts"]["fights"]["total"]:
         raise RecipeEvalError(f"the RS-256 manifest does not cover run indices 0..{run_cases.RS_PANEL_SIZE - 1} "
@@ -180,16 +194,68 @@ def load_panel(manifest: Path, kinds=None) -> dict:
     if not selected:
         raise RecipeEvalError(f"no RS-256 case has a kind in {', '.join(kinds)}")
     return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "panel_cases": len(jobs),
-            "kinds": kinds, "jobs": sorted(selected, key=lambda job: job["panel_index"])}
+            "kinds": kinds, "annotated": annotate, "jobs": sorted(selected, key=lambda job: job["panel_index"])}
+
+
+# --- the deck at the pinned reset ---------------------------------------------------------------------------------
+
+class DeckReader:
+    """The player's permanent deck at a public observation: the occupied ``permanent_cards`` rows (the public master
+    deck of the Standard combat view) as ``{card id: count}``, sorted by card id. Counts only, never row order."""
+
+    def __init__(self, descriptor: Mapping):
+        group = {tensor["key"]: tensor for tensor in descriptor["tensors"]}.get("permanent_cards")
+        fields = [column["field"] for column in group["columns"]] if group else []
+        if "card_kind" not in fields:
+            raise RecipeEvalError("the compact view publishes no permanent_cards card_kind column")
+        self.column = fields.index("card_kind")
+        name = group["columns"][self.column].get("vocabulary") or "card"
+        vocabulary = descriptor.get("vocabularies", {}).get(name)
+        if not vocabulary:
+            raise RecipeEvalError(f"the compact view publishes no {name} vocabulary for permanent cards")
+        self.vocabulary = tuple(vocabulary)
+
+    def __call__(self, observation) -> dict:
+        occupied, known = observation["permanent_cards_occupied"], observation["permanent_cards_known"]
+        rows, column, counts = observation["permanent_cards"], self.column, Counter()
+        for row in range(len(occupied)):
+            if not occupied[row]:
+                continue
+            value = int(rows[row][column]) if known[row][column] else -1
+            if not 0 <= value < len(self.vocabulary) or self.vocabulary[value] == "padding":
+                raise PlayFault(f"occupied permanent card row {row} has no public card kind")
+            counts[self.vocabulary[value]] += 1
+        if not counts:
+            raise PlayFault("the pinned reset publishes an empty permanent deck")
+        return dict(sorted(counts.items()))
+
+
+class _ResetCapture:
+    """``play_fight``'s env with the deck read from the reset observation as it is returned (a vector env may reuse
+    its buffers after the next step); everything else is the wrapped env's."""
+
+    def __init__(self, env, deck: DeckReader):
+        self.env, self.deck_reader, self.deck = env, deck, None
+
+    def reset(self, case):
+        observation, info = self.env.reset(case)
+        self.deck = self.deck_reader(observation)
+        return observation, info
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
 
 
 # --- one fight ---------------------------------------------------------------------------------------------------
 
-def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snapshot: Callable) -> tuple[dict, dict]:
-    """Play one case with the student's argmax; ``(row, timings)``. Errors raise (never a loss)."""
+def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snapshot: Callable,
+              deck: DeckReader | None = None) -> tuple[dict, dict]:
+    """Play one case with the student's argmax; ``(row, timings)``. Errors raise (never a loss). ``deck`` (v2 rows
+    only) adds ``deck_cards``, read from the reset observation."""
     cpu_start, wall_start = process_time(), perf_counter()
     observation, info = env.reset(seed=job["environment_seed"], options={"entry_id": job["entry"]["id"]})
     reset = {"reset_cpu_seconds": process_time() - cpu_start, "reset_wall_seconds": perf_counter() - wall_start}
+    deck_cards = None if deck is None else deck(observation)
     start = entry._resources(view, observation)
     steps = turn_actions = 0
     censor_reason = reward = None
@@ -224,6 +290,8 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
            "outcome": "incomplete" if censor_reason else OUTCOMES[terminal], "terminal_reason": terminal,
            "censor_reason": censor_reason, "steps": steps, "hp_end": int(end[0]),
            "hp_after_cleanup": None if hp is None else int(hp), **entry._resource_fields(view, start, end)}
+    if deck is not None:
+        row["deck_cards"] = deck_cards
     return row, {**reset, "fight_cpu_seconds": process_time() - cpu_start,
                  "fight_wall_seconds": perf_counter() - wall_start}
 
@@ -261,15 +329,18 @@ def teacher_jobs(jobs, seed: int) -> list[TeacherJob]:
             for job in jobs]
 
 
-def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher) -> tuple[dict, dict]:
-    """Play one case with the teacher's own move at every decision (``play_fight``); ``(row, timings)``."""
+def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, deck: DeckReader) -> tuple[dict, dict]:
+    """Play one case with the teacher's own move at every decision (``play_fight``); ``(row, timings)``. The row's
+    ``deck_cards`` is the permanent deck at the pinned reset."""
     end = {}
 
     def finisher(observation, info, outcome, censor_reason):
         end["hp"] = view.player_hp_now(observation)
 
-    fight, decisions = entry.play_fight(env, job.case, view, turn_column, teacher, research_seed=job.research_seed,
-                                        max_steps=FIGHT_CAP, max_turn_actions=TURN_CAP, finisher=finisher)
+    capture = _ResetCapture(env, deck)
+    fight, decisions = entry.play_fight(capture, job.case, view, turn_column, teacher,
+                                        research_seed=job.research_seed, max_steps=FIGHT_CAP,
+                                        max_turn_actions=TURN_CAP, finisher=finisher)
     roots = [label._root_kind(decision["root"]) for decision in decisions]
     kinds = Counter(roots)
     refusals = Counter(decision["root"] for decision, root in zip(decisions, roots) if root == "refused")
@@ -285,7 +356,8 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher) -> 
            "searched_decisions": kinds["searched"], "single_legal_decisions": kinds["single_legal"],
            "refused_decisions": kinds["refused"], "refusals": dict(sorted(refusals.items())),
            "simulations": sum(int(decision["simulations"]) for decision in searched),
-           "branch_refusals": sum(int(decision["branch_refusals"]) for decision in decisions)}
+           "branch_refusals": sum(int(decision["branch_refusals"]) for decision in decisions),
+           "deck_cards": capture.deck}
     return row, {"fight_cpu_seconds": float(fight["cpu_seconds"]), "fight_wall_seconds": float(fight["wall_seconds"]),
                  "search_cpu_seconds": float(sum(decision["cpu_seconds"] for decision in searched))}
 
@@ -299,7 +371,8 @@ def _play_teacher_job(job: TeacherJob, context: TeacherContext, phase: list) -> 
         load = {"load_cpu_seconds": process_time() - cpu, "load_wall_seconds": perf_counter() - wall}
         if descriptor.get("fingerprint") != context.expected_view:
             raise RecipeEvalError(f"{job.case['case_id']}: the compact view is not the live Gym's compact preset")
-        row, timing = play_teacher_case(env, job, View(descriptor), label._turn_column(descriptor), context.teacher)
+        row, timing = play_teacher_case(env, job, View(descriptor), label._turn_column(descriptor), context.teacher,
+                                        DeckReader(descriptor))
         reset = env.reset_timing
         if not isinstance(reset, dict):
             raise PlayFault("the fight env reported no reset timing")
@@ -379,8 +452,9 @@ def _evaluate_case(env, job, state: dict, deps, expected_view, live_revision, re
         state.update(descriptor=spec, schema=deps["parse_schema"](spec, live_revision), view=View(spec),
                      turn_column=label._turn_column(spec))
         state["player"] = deps["make_player"](record["checkpoint"], state["schema"], identity, model_config)
+        state["deck"] = DeckReader(spec) if state["deck_cards"] else None
     return play_case(env, job, state["view"], state["schema"], state["turn_column"], state["player"],
-                     snapshot=deps["snapshot"])
+                     snapshot=deps["snapshot"], deck=state["deck"])
 
 
 def _student_provenance(record: Mapping) -> dict:
@@ -389,6 +463,16 @@ def _student_provenance(record: Mapping) -> dict:
     return {**{key: record.get(key) for key in ("training_output", "training_summary_sha256", "chosen_step",
                                                "chosen_name", "checkpoint", "final_step")},
             "identity": {key: trained.get(key) for key in ("model_id", "features_id", "action_id", "objective_id")}}
+
+
+def _cpu_fields(cpu_start: float, timings: Mapping, *, in_driver: bool) -> dict:
+    """v2 CPU accounting, each phase counted once: the case workers' load and fight CPU (a fight includes its reset and
+    searches), summed over cases where they ran; the driver's own CPU outside them; and their total. ``in_driver``: the
+    cases ran in this process (serial), so its CPU includes theirs."""
+    worker = sum(row["load_cpu_seconds"] + row["fight_cpu_seconds"] for row in timings.values())
+    driver = process_time() - cpu_start - (worker if in_driver else 0.0)
+    driver = max(0.0, driver)
+    return {"driver_cpu_seconds": driver, "worker_cpu_seconds": worker, "total_cpu_seconds": driver + worker}
 
 
 def _kind_fields(panel: Mapping, cases: Mapping) -> dict:
@@ -406,7 +490,8 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     """Play every RS-256 case (of ``kinds``, when given) once with the student; writes ``summary.json`` last.
 
     Without ``kinds`` the summary is schema v1 exactly as G5 reads it; with ``kinds`` it is v2 (``player`` student,
-    the filter fields, each case's public kind and act)."""
+    the filter fields, each case's public kind, act and ``deck_cards``, and the v2 CPU fields in place of
+    ``timing.cpu_seconds``)."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
 
     deps = _default_dependencies() if dependencies is None else dict(dependencies)
@@ -426,7 +511,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     out.mkdir(parents=True)
 
     cases, timings = {}, {}
-    state = {"schema": None}
+    state = {"schema": None, "deck_cards": panel["kinds"] is not None}
     for job in panel["jobs"]:
         cpu, wall = process_time(), perf_counter()
 
@@ -487,6 +572,9 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     }
     if panel["kinds"] is not None:
         summary.update(schema=SCHEMA_V2, player="student", **_kind_fields(panel, cases))
+        timing = summary["timing"]
+        del timing["cpu_seconds"]
+        timing.update(_cpu_fields(cpu_start, timings, in_driver=True))
     label._write_json_atomic(out / SUMMARY, summary)
     return summary
 
@@ -517,11 +605,12 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
     if type(parallel) is not int or parallel < 1:
         raise RecipeEvalError("parallel must be a positive integer")
     teachers = Path(teachers)
-    config, config_sha, calibrated = entry._teacher(teachers, teacher, None)
+    teachers_bytes = teachers.read_bytes()  # one snapshot: parsed and hashed
+    teachers_sha = hashlib.sha256(teachers_bytes).hexdigest()
+    config, config_sha, calibrated = entry._teacher(teachers, teacher, None, data=teachers_bytes)
     if not calibrated and not allow_uncalibrated:
         raise RecipeEvalError(f"{teacher} is uncalibrated; pass --allow-uncalibrated")
-    teachers_sha = label._file_sha256(teachers)
-    panel = load_panel(manifest, kinds)
+    panel = load_panel(manifest, kinds, annotate=True)
     data = panel["data"]
     gym_build, live_revision, live, _ = deps["check_gym"](data, config)
     learner = deps["learner"]()
@@ -557,7 +646,8 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
         "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
         **_kind_fields(panel, cases),
         "cases": cases, "timings": timings,
-        "timing": {"wall_seconds": perf_counter() - wall_start, "cpu_seconds": process_time() - cpu_start,
+        "timing": {"wall_seconds": perf_counter() - wall_start,
+                   **_cpu_fields(cpu_start, timings, in_driver=parallel == 1),
                    **{f"total_{name}": sum(row[name] for row in timings.values()) for name in TEACHER_TIMING_FIELDS},
                    "searched_decisions": searched,
                    "search_cpu_seconds_per_searched_decision": search_cpu / searched if searched else None,

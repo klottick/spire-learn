@@ -32,15 +32,20 @@ id: the recorded manifest SHA must be the pinned panel's trusted manifest
 (``G5_PANEL_MANIFESTS``), the panel file beside each summary
 (``development-panel.json`` or ``boss-panel.json``) must hash to it (so its cases
 and their seeds are the pinned panel's), and each side covers every manifest
-case exactly once. RS-256 is paired on case id under the pinned
-``--rs-manifest``, every run index once per side (Ruling AD(4)). A duplicated
-key (case id) in any input is refused.
+case exactly once. RS-256 is paired on case id under the pinned manifest
+``G5_RS_MANIFEST`` (``--rs-manifest`` must equal it), every run index once per
+side (Ruling AD(4)). A duplicated key (case id) in any input is refused. Both
+sides of a panel must share the evaluation plan, recipe and template.
+Censored (incomplete) and escaped cases are dropped from the pairs and counted
+per side. As in run_gates, a panel whose sides' censored counts differ by at
+least ``CENSOR_STOP_MARGIN`` (3), either way, is a censor STOP (exit 6), and a
+panel with no settled pair is invalid input.
 Every summary must be complete and unfaulted, on Gym v1.2.8, at one clean
 learner revision, and of the pinned checkpoint (a student-eval summary's
 checkpoint directory is hashed as the full-run harness does). A student-eval
 summary that records no git state takes the learner revision from the runtime
-runner's ``manifest.json`` beside it. Exit 0 PASS, 5 FAIL, 2 input error; the
-output must be a new file.
+runner's ``manifest.json`` beside it. Exit 0 PASS, 5 FAIL, 6 STOP, 2 input error
+(precedence: input error, STOP, FAIL, PASS); the output must be a new file.
 """
 
 from __future__ import annotations
@@ -52,7 +57,7 @@ import re
 import sys
 from pathlib import Path
 
-from scripts.neural.run_gates import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, bootstrap_mean_ci
+from scripts.neural.run_gates import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, CENSOR_STOP_MARGIN, bootstrap_mean_ci
 from scripts.neural.standard_results import load_outcomes, mcnemar_exact
 
 LABEL = "final"
@@ -192,6 +197,11 @@ G5_PANEL_MANIFESTS = {
     "selection": "95727539babe276a115dd8ef03a735554bc2ef80e6c7fcd83d82558ab137298d",
     "boss": "124f202e9c1f134498be71c775ca268b71bdafe5eff131a4e0fdc905700bdf57",
 }
+# RS-256, built once in stage-3 Task 8 and never rebuilt: its run-cases manifest SHA-256. ``--rs-manifest`` must be it.
+G5_RS_MANIFEST = "0d421a32f16d517da22e106e3ca1187fa195919ce85f954eb6956e672963ae30"
+# The censor STOP: a panel whose two sides' censored (incomplete) case counts differ by at least the run gates' margin
+# stops the gate (exit 6), whichever side censored more. It is the run gates' constant, not a copy.
+G5_CENSOR_STOP_MARGIN = CENSOR_STOP_MARGIN
 STUDENT_EVAL_SCHEMA = "spire-learn-student-eval-summary-v1"
 RECIPE_EVAL_SCHEMA = "spire-learn-recipe-eval-v1"
 RUNNER_MANIFEST_SCHEMA = "spire-learn-runtime-container-manifest-v1"
@@ -356,7 +366,8 @@ def load_student_side(path: str, panel: str) -> dict:
             "gym_revision": _check_build(path, build.get("revision"), build.get("dirty")),
             "learner_revision": _student_learner(path, summary),
             "training_summary_sha256": student["training_summary_sha256"],
-            "evaluation": {"recipe_sha256": summary["inputs"]["recipe_sha256"],
+            "evaluation": {"plan_sha256": summary["inputs"]["plan_sha256"],
+                           "recipe_sha256": summary["inputs"]["recipe_sha256"],
                            "template_sha256": summary["inputs"]["template_sha256"]},
         }
     except GateInputError:
@@ -413,9 +424,21 @@ def load_rs_side(path: str, rs_manifest: str) -> dict:
     return side
 
 
+def _censoring(outcomes: dict[str, str]) -> dict[str, int]:
+    values = list(outcomes.values())
+    return {"censored": values.count("incomplete"), "escaped": values.count("escaped")}
+
+
 def panel_result(candidate: dict[str, str], baseline: dict[str, str]) -> dict:
-    """Discordant pairs, exact McNemar and the paired bootstrap interval of the win-rate difference."""
+    """Discordant pairs, exact McNemar, the paired bootstrap interval of the win-rate difference and censoring.
+
+    A panel with no settled pair (win or loss on both sides) is invalid input: it has no comparison to report.
+    """
     stats = pair_stats(candidate, baseline)
+    if stats["paired"] == 0:
+        raise GateInputError("no settled pairs: every case is censored or escaped on at least one side")
+    censoring = {"candidate": _censoring(candidate), "s1": _censoring(baseline)}
+    censored_difference = censoring["candidate"]["censored"] - censoring["s1"]["censored"]
     settled = ("win", "loss")
     diffs = [int(candidate[c] == "win") - int(baseline[c] == "win") for c in sorted(candidate)
              if candidate[c] in settled and baseline[c] in settled]
@@ -429,6 +452,8 @@ def panel_result(candidate: dict[str, str], baseline: dict[str, str]) -> dict:
         "dropped_censored_sides": stats["dropped_censored_sides"],
         "p": stats["p"], "win_rate_diff": stats["win_rate_diff"], "win_rate_diff_ci95": [lo, hi],
         "significant_loss": lower > higher and stats["p"] < G5_ALPHA,
+        "censoring": censoring, "censored_difference": censored_difference,
+        "censor_stop": abs(censored_difference) >= G5_CENSOR_STOP_MARGIN,
     }
 
 
@@ -437,6 +462,8 @@ def evaluate_g5(paths: dict[str, tuple[str, str]], *, candidate_checkpoint: str,
     """``paths`` maps selection, boss and rs to (candidate summary, S1 summary). Returns the verdict document."""
     if candidate_checkpoint == s1_checkpoint:
         raise GateInputError("the candidate and S1 checkpoint pins are the same checkpoint")
+    if rs_manifest != G5_RS_MANIFEST:
+        raise GateInputError(f"--rs-manifest {rs_manifest!r} is not the pinned RS-256 manifest {G5_RS_MANIFEST}")
     pins = dict(zip(SIDES, (candidate_checkpoint, s1_checkpoint)))
     sides: dict[str, dict[str, dict]] = {}
     for panel, pair in paths.items():
@@ -464,15 +491,24 @@ def evaluate_g5(paths: dict[str, tuple[str, str]], *, candidate_checkpoint: str,
         if set(a["outcomes"]) != set(b["outcomes"]):
             raise GateInputError(f"{panel}: the two sides cover different case ids")
         if a["evaluation"] != b["evaluation"]:
-            raise GateInputError(f"{panel}: the two sides used a different recipe or template")
+            raise GateInputError(f"{panel}: the two sides used a different evaluation plan, recipe or template")
         name = "rs256" if panel == "rs" else panel
-        panels[name] = {**panel_result(a["outcomes"], b["outcomes"]),
+        try:
+            result = panel_result(a["outcomes"], b["outcomes"])
+        except GateInputError as exc:
+            raise GateInputError(f"{panel}: {exc}") from exc
+        panels[name] = {**result,
                         **({"panel_sha256": a["panel_sha256"]} if panel != "rs" else {}),
                         "manifest_sha256": a["manifest_sha256"], "cases": len(a["outcomes"])}
+    # As in run_gates: invalid input (raised above) before the censor STOP, before FAIL, before PASS.
+    stop = any(r["censor_stop"] for r in panels.values())
     fail = any(r["significant_loss"] for r in panels.values())
     return {
-        "gate": "G5", "verdict": "FAIL" if fail else "PASS", "alpha": G5_ALPHA,
+        "gate": "G5", "verdict": "STOP" if stop else "FAIL" if fail else "PASS", "alpha": G5_ALPHA,
         "rule": "regression screen: FAIL if any panel has lower > higher and exact two-sided McNemar p < alpha",
+        "censor_stop_margin": G5_CENSOR_STOP_MARGIN,
+        "censor_rule": "STOP if any panel's censored case counts differ between the sides by at least the margin; "
+                       "censored and escaped cases are dropped from the pairs",
         "interval": {"method": "paired bootstrap of per-case win differences (run_gates.bootstrap_mean_ci)",
                      "resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED, "level": 0.95},
         "panels": panels,
@@ -496,7 +532,7 @@ def main_g5(argv: list[str]) -> int:
     for panel in ("selection", "boss", "rs"):
         ap.add_argument(f"--{panel}", nargs=2, required=True, metavar=("A", "B"),
                         help="candidate summary, then baseline summary")
-    ap.add_argument("--rs-manifest", required=True, help="the RS-256 manifest SHA-256")
+    ap.add_argument("--rs-manifest", required=True, help=f"the RS-256 manifest SHA-256 (must be {G5_RS_MANIFEST})")
     ap.add_argument("--out", type=Path, required=True, help="a new output file")
     args = ap.parse_args(argv)
     try:
@@ -510,7 +546,7 @@ def main_g5(argv: list[str]) -> int:
         return 2
     print(f"G5 {verdict['verdict']}: " + " ".join(
         f"{name}={r['higher']}/{r['lower']} p={r['p']:.4g}" for name, r in verdict["panels"].items()))
-    return 0 if verdict["verdict"] == "PASS" else 5
+    return {"PASS": 0, "FAIL": 5, "STOP": 6}[verdict["verdict"]]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -19,7 +19,7 @@ from spire_learn.neural.cases import (
     validate_neural_case_lineage,
 )
 from spire_learn.neural.contracts import ModelConfig, NeuralIdentity, PPOConfig
-from spire_learn.neural.gym_contracts import GymContract, RUNTIME_REVISIONS, contract_for_revision
+from spire_learn.neural.gym_contracts import GymContract, RUNTIME_REVISIONS, contract_for_revision, same_rules_epoch
 from spire_learn.neural.modes import NEURAL_MODES
 
 
@@ -948,6 +948,11 @@ class DistillConfig:
     The shards come from a dataset manifest given to the trainer (``distill_train_entry.py
     --dataset``). The shards, ``seed`` and ``eval_every`` are run metadata, outside every
     identity hash.
+
+    ``accepted_gym_revisions`` (optional ``[environment]`` key) lists the Gym revisions whose
+    labelled chunks the trainer accepts: drop-in releases of the configured revision's rules epoch,
+    the configured revision included, each with the same compact view fingerprint. None (the
+    default) is exact matching on the configured revision.
     """
 
     source: Path
@@ -967,6 +972,24 @@ class DistillConfig:
     identity: NeuralIdentity
     # The TOML table the student came from: "model" (the FF student) or "transformer".
     model_table: str = "model"
+    accepted_gym_revisions: tuple[str, ...] | None = None
+
+
+def _accepted_gym_revisions(value: object, *, revision: str, preset: str, fingerprint: str) -> tuple[str, ...]:
+    """``[environment] accepted_gym_revisions``: registered, distinct, one rules epoch, one fingerprint."""
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) for item in value):
+        raise ValueError("environment.accepted_gym_revisions must be a non-empty list of Gym revisions")
+    if len(set(value)) != len(value):
+        raise ValueError("environment.accepted_gym_revisions lists a revision twice")
+    if revision not in value:
+        raise ValueError("environment.accepted_gym_revisions must include environment.gym_revision")
+    for item in value:
+        contract = contract_for_revision(item)
+        if not same_rules_epoch(revision, item):
+            raise ValueError(f"accepted Gym revision {item} is not in the rules epoch of {revision}")
+        if contract.standard_compact_fingerprints.get(preset) != fingerprint:
+            raise ValueError(f"accepted Gym revision {item} has a different compact view fingerprint")
+    return tuple(value)
 
 
 def _resolve(source: Path, value: object, name: str) -> Path:
@@ -1014,9 +1037,10 @@ def load_distill_config(path: Path) -> DistillConfig:
         raise ValueError("seed must be a non-negative uint64 integer")
     eval_every = _positive_int(raw["eval_every"], "eval_every")
 
-    environment = _exact_keys(raw["environment"], {
-        "gym_revision", "standard_view_layout", "standard_view_preset", "standard_view_fingerprint",
-    }, "environment")
+    environment_fields = {"gym_revision", "standard_view_layout", "standard_view_preset", "standard_view_fingerprint"}
+    if isinstance(raw["environment"], dict) and "accepted_gym_revisions" in raw["environment"]:
+        environment_fields.add("accepted_gym_revisions")
+    environment = _exact_keys(raw["environment"], environment_fields, "environment")
     contract = contract_for_revision(environment["gym_revision"])
     if environment["standard_view_layout"] != "compact":
         raise ValueError("distillation shards hold the compact Standard combat layout")
@@ -1027,6 +1051,11 @@ def load_distill_config(path: Path) -> DistillConfig:
     fingerprint = environment["standard_view_fingerprint"]
     if fingerprint != presets[preset]:
         raise ValueError("the compact Standard layout requires its preset's compact view fingerprint")
+    accepted_gym_revisions = None
+    if "accepted_gym_revisions" in environment:
+        accepted_gym_revisions = _accepted_gym_revisions(
+            environment["accepted_gym_revisions"], revision=environment["gym_revision"], preset=preset,
+            fingerprint=fingerprint)
 
     if model_table == "model":
         model_fields = {"embedding_width", "hidden_width", "max_parameters", "value_heads"}
@@ -1066,7 +1095,7 @@ def load_distill_config(path: Path) -> DistillConfig:
         standard_view_preset=preset, standard_view_fingerprint=fingerprint, output_root=output_root,
         device=device, runtime_gpu_uuid=runtime_gpu_uuid, seed=seed, eval_every=eval_every,
         model=model, distill=hyperparameters,
-        identity=identity, model_table=model_table,
+        identity=identity, model_table=model_table, accepted_gym_revisions=accepted_gym_revisions,
     )
 
 

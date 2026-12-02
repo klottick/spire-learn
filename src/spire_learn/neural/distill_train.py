@@ -36,6 +36,12 @@ hash is checked and ``verify_dataset`` runs ``ShardReader.verify`` on every shar
 file hashes: one read of the data); any mismatch refuses the run. The manifest's own sha256 is
 run metadata.
 
+**Revision policy.** By default every chunk and shard must record exactly the live observation
+schema: schema ID, fingerprint, descriptor digest and Gym revision. A config's
+``accepted_gym_revisions`` (drop-in releases of one rules epoch) relaxes only the revision: each
+chunk's ``gym_revision`` must be listed, the live schema's own revision among them, while the other
+three fields still match exactly. The summary records rows by revision and split.
+
 **RNG layout.** A distillation checkpoint keeps the four standard training-state RNG domains
 (``policy``, ``minibatch``, ``curriculum``, ``controller``) but uses them differently from PPO:
 ``policy`` seeds the model initialisation (no action is ever sampled), ``minibatch`` is the
@@ -110,6 +116,7 @@ class ShardRef:
     path: Path
     rows: int
     manifest_sha256: str
+    gym_revision: str | None = None  # the chunk's recorded observation.gym_revision
 
 
 @dataclass(frozen=True)
@@ -140,7 +147,59 @@ class Dataset:
             "validation_shards": [ref.index for ref in self.validation],
             "train_rows": sum(ref.rows for ref in self.train),
             "validation_rows": sum(ref.rows for ref in self.validation),
+            "rows_by_gym_revision": rows_by_gym_revision(self.train, self.validation),
         }
+
+
+def rows_by_gym_revision(train: Sequence[ShardRef], validation: Sequence[ShardRef] = ()) -> list[dict[str, object]]:
+    """``[{gym_revision, train, validation}]`` row counts, one entry per recorded revision, sorted."""
+    counts: dict[str | None, dict[str, int]] = {}
+    for series, refs in (("train", train), ("validation", validation)):
+        for ref in refs:
+            counts.setdefault(ref.gym_revision, {"train": 0, "validation": 0})[series] += ref.rows
+    order = sorted(counts, key=lambda revision: (revision is not None, revision or ""))
+    return [{"gym_revision": revision, **counts[revision]} for revision in order]
+
+
+# --- observation revision policy (stdlib) ----------------------------------------------------
+
+_OBSERVATION_FIELDS = ("schema_id", "schema_fingerprint", "descriptor_digest", "gym_revision")
+
+
+def _policy(accepted_gym_revisions: tuple[str, ...] | None) -> frozenset[str] | None:
+    """The accepted revisions as a set, or None for exact matching; a malformed policy is refused."""
+    if accepted_gym_revisions is None:
+        return None
+    if (not isinstance(accepted_gym_revisions, tuple) or not accepted_gym_revisions
+            or not all(isinstance(item, str) and item for item in accepted_gym_revisions)
+            or len(set(accepted_gym_revisions)) != len(accepted_gym_revisions)):
+        raise DistillError("accepted_gym_revisions must be a non-empty tuple of distinct revisions")
+    return frozenset(accepted_gym_revisions)
+
+
+def observation_matches(observation: object, schema, accepted_gym_revisions: tuple[str, ...] | None = None) -> bool:
+    """Whether a chunk's or shard's recorded observation identity is accepted for the live ``schema``.
+
+    Without a policy it must equal the schema's identity exactly (the established rule). With
+    ``accepted_gym_revisions`` the schema ID, fingerprint and descriptor digest still match exactly
+    and the recorded ``gym_revision`` must be listed. The live schema's own revision must be listed
+    (``DistillError`` otherwise): a policy never excludes the build it runs on.
+    """
+    expected = {name: getattr(schema, name) for name in _OBSERVATION_FIELDS}
+    accepted = _policy(accepted_gym_revisions)
+    if accepted is None:
+        return observation == expected
+    if expected["gym_revision"] not in accepted:
+        raise DistillError(f"the live Gym revision {expected['gym_revision']} is not in accepted_gym_revisions")
+    return (isinstance(observation, dict) and set(observation) == set(expected)
+            and all(observation[name] == expected[name] for name in _OBSERVATION_FIELDS if name != "gym_revision")
+            and observation["gym_revision"] in accepted)
+
+
+def _without_revision(observation: object) -> object:
+    if isinstance(observation, dict):
+        return {name: value for name, value in observation.items() if name != "gym_revision"}
+    return observation
 
 
 def _canonical_sha256(value: object) -> str:
@@ -218,21 +277,26 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
     return tuple(chunks), hashlib.sha256(raw).hexdigest()
 
 
-def open_dataset(path: Path | str) -> Dataset:
+def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | None = None) -> Dataset:
     """Load a dataset manifest, check its chunk hashes and discover the shards (stdlib only)."""
     chunks, digest = load_dataset_manifest(path)
-    dataset = discover_dataset(chunks)
+    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions)
     return Dataset(dataset.chunks, dataset.chunk_manifest_sha256, dataset.train, dataset.validation,
                    manifest_sha256=digest)
 
 
-def discover_dataset(chunks: Sequence[Path]) -> Dataset:
+def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[str, ...] | None = None) -> Dataset:
     """Finished chunks' train and validation shards, sorted by shard index (stdlib only).
 
     Each chunk must hold its ``chunk-manifest.json`` (written last by the labeller); every shard
     directory must match it, and each shard manifest must have the recorded sha256 and rows.
     File hashes are the labeller's ``verify_chunk``; this does not re-hash the arrays.
+
+    Every chunk records the same observation schema. With ``accepted_gym_revisions`` the chunks
+    may differ in ``gym_revision`` only, and each recorded revision must be listed; the live
+    schema is checked later (``observation_matches``).
     """
+    accepted = _policy(accepted_gym_revisions)
     shards: dict[str, dict[int, ShardRef]] = {series: {} for series in SERIES}
     manifests: dict[str, str] = {}
     observation = None
@@ -245,10 +309,24 @@ def discover_dataset(chunks: Sequence[Path]) -> Dataset:
             raise DistillError(f"{chunk} is not a finished label chunk: {error}") from None
         if not isinstance(manifest, dict) or manifest.get("schema") != CHUNK_SCHEMA:
             raise DistillError(f"{chunk} is not a distillation label chunk")
-        if observation is None:
-            observation = manifest.get("observation")
-        elif manifest.get("observation") != observation:
-            raise DistillError("chunks record different observation schemas")
+        recorded = manifest.get("observation")
+        if accepted is None:
+            if observation is None:
+                observation = recorded
+            elif recorded != observation:
+                raise DistillError("chunks record different observation schemas")
+        else:
+            if (not isinstance(recorded, dict) or set(recorded) != set(_OBSERVATION_FIELDS)
+                    or not all(isinstance(recorded[name], str) for name in _OBSERVATION_FIELDS)):
+                raise DistillError(f"{chunk} records no complete observation schema")
+            if observation is None:
+                observation = recorded
+            elif _without_revision(recorded) != _without_revision(observation):
+                raise DistillError("chunks record different observation schemas")
+            if recorded["gym_revision"] not in accepted:
+                raise DistillError(f"{chunk} gym_revision {recorded['gym_revision']} is not an accepted Gym revision")
+        revision = recorded.get("gym_revision") if isinstance(recorded, dict) else None
+        revision = revision if isinstance(revision, str) else None
         manifests[str(chunk)] = _file_sha256(path)
         for series in SERIES:
             listed = manifest["shards"][series]
@@ -268,7 +346,8 @@ def discover_dataset(chunks: Sequence[Path]) -> Dataset:
                     raise DistillError(f"{shard_path} rows differ from its chunk manifest")
                 if index in shards[series]:
                     raise DistillError(f"shard {index} appears in two chunks")
-                shards[series][index] = ShardRef(series, index, shard_path, rows, entry["manifest_sha256"])
+                shards[series][index] = ShardRef(series, index, shard_path, rows, entry["manifest_sha256"],
+                                                 revision)
     if not shards["train"]:
         raise DistillError("the dataset has no training shard")
     return Dataset(
@@ -355,20 +434,42 @@ def label_codes() -> tuple[int, dict[int, float]]:
     return ROOT_KINDS.index("searched"), {OUTCOMES.index(name): value for name, value in OUTCOME_TARGETS.items()}
 
 
-def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES) -> int:
+def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | None = None):
+    """A ``ShardReader`` for ``ref`` whose observation identity is accepted for ``schema``.
+
+    Without a policy this is ``ShardReader(path, schema)`` (exact identity). With one, the shard's
+    identity passes ``observation_matches`` and its revision is the one its chunk recorded;
+    ``ShardError`` otherwise.
+    """
+    from spire_learn.neural.distill_data import ShardError, ShardReader
+
+    if accepted_gym_revisions is None:
+        return ShardReader(ref.path, schema)
+    reader = ShardReader(ref.path)
+    recorded = reader.manifest.get("observation")
+    if (not observation_matches(recorded, schema, accepted_gym_revisions)
+            or recorded["gym_revision"] != ref.gym_revision):
+        reader.close()
+        raise ShardError("shard observation schema is not accepted for the given CombatSchema")
+    reader.schema = schema
+    return reader
+
+
+def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES,
+                   accepted_gym_revisions: tuple[str, ...] | None = None) -> int:
     """``ShardReader.verify`` on every shard (structure and every file hash); returns the rows checked.
 
     Refuses (``DistillError``) on any mismatch, including a shard manifest that differs from the one
-    its chunk recorded.
+    its chunk recorded, or a shard observation schema the revision policy does not accept.
     """
-    from spire_learn.neural.distill_data import ShardError, ShardReader
+    from spire_learn.neural.distill_data import ShardError
 
     rows = 0
     for ref in (ref for name in series for ref in getattr(dataset, name)):
         if _file_sha256(ref.path / "manifest.json") != ref.manifest_sha256:
             raise DistillError(f"{ref.path} manifest differs from its chunk manifest")
         try:
-            with ShardReader(ref.path, schema) as reader:
+            with open_shard(ref, schema, accepted_gym_revisions) as reader:
                 reader.verify(schema)
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
@@ -433,20 +534,24 @@ class ShardLabels:
 
 
 class ShardSet:
-    """Labels of every shard in RAM; observation files mapped lazily, at most ``open_limit`` shards."""
+    """Labels of every shard in RAM; observation files mapped lazily, at most ``open_limit`` shards.
 
-    def __init__(self, refs: Sequence[ShardRef], schema, *, open_limit: int = OPEN_SHARD_LIMIT):
-        from spire_learn.neural.distill_data import ShardReader
+    Every shard's observation identity is checked against ``schema`` under ``accepted_gym_revisions``
+    (``open_shard``; exact when None).
+    """
 
+    def __init__(self, refs: Sequence[ShardRef], schema, *, open_limit: int = OPEN_SHARD_LIMIT,
+                 accepted_gym_revisions: tuple[str, ...] | None = None):
         if open_limit < 1:
             raise ValueError("open_limit must be positive")
         self.refs = tuple(refs)
         self.schema = schema
+        self.accepted_gym_revisions = accepted_gym_revisions
         self._open_limit = open_limit
         self._readers: OrderedDict[int, Any] = OrderedDict()
         self.labels: list[ShardLabels] = []
         for ref in self.refs:
-            with ShardReader(ref.path, schema) as reader:
+            with open_shard(ref, schema, accepted_gym_revisions) as reader:
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
                 self.labels.append(ShardLabels.read(reader) if reader.rows else None)
@@ -454,11 +559,9 @@ class ShardSet:
         self.peak_open = 0
 
     def reader(self, position: int):
-        from spire_learn.neural.distill_data import ShardReader
-
         reader = self._readers.pop(position, None)
         if reader is None:
-            reader = ShardReader(self.refs[position].path, self.schema)
+            reader = open_shard(self.refs[position], self.schema, self.accepted_gym_revisions)
             while len(self._readers) >= self._open_limit:
                 _, oldest = self._readers.popitem(last=False)
                 oldest.close()
@@ -1039,8 +1142,9 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
     train_refs = dataset.train_prefix(hyper.data_fraction)
     if not dataset.validation or not any(ref.rows for ref in dataset.validation):
         raise DistillError("the dataset has no validation rows")
-    train_set = ShardSet(train_refs, schema)
-    validation_set = ShardSet(dataset.validation, schema)
+    accepted = config.accepted_gym_revisions
+    train_set = ShardSet(train_refs, schema, accepted_gym_revisions=accepted)
+    validation_set = ShardSet(dataset.validation, schema, accepted_gym_revisions=accepted)
     run_metadata = {
         "operation": "distill-train",
         "config_sha256": config.config_sha256,
@@ -1056,6 +1160,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
         "dataset_sha256": dataset.identity()["dataset_sha256"],
         "dataset_manifest_sha256": dataset.manifest_sha256,
     }
+    if accepted is not None:  # absent without a policy, so default runs record exactly what they did
+        run_metadata["accepted_gym_revisions"] = list(accepted)
     summary: dict[str, object] = {
         "schema": "spire-learn-distill-train-summary-v1",
         "identity": {"model_id": config.identity.model_id, "features_id": config.identity.features_id,
@@ -1066,7 +1172,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
         "optimizer": {"name": "adam", "learning_rate": hyper.learning_rate, "eps": ADAM_EPS,
                       "max_grad_norm": MAX_GRAD_NORM},
         "run_metadata": run_metadata,
-        "dataset": {**dataset.identity(), "train_prefix_rows": sum(ref.rows for ref in train_refs)},
+        "dataset": {**dataset.identity(), "train_prefix_rows": sum(ref.rows for ref in train_refs),
+                    "train_prefix_rows_by_gym_revision": rows_by_gym_revision(train_refs)},
         "seeds": {domain: domain_seed(config.seed, domain) for domain in RNG_DOMAINS},
         "provenance": dict(provenance or {}),
     }
@@ -1179,6 +1286,6 @@ __all__ = [
     "DistillError", "EvalRecord", "LossTerms", "ShardLabels", "ShardRef", "ShardSet", "ValidationResult",
     "batch_targets", "build_student", "choose_checkpoint", "collate_observations",
     "build_dataset_manifest", "timing_summary", "label_codes", "load_dataset_manifest", "open_dataset", "verify_dataset", "OUTCOME_TARGETS",
-    "discover_dataset", "domain_seed", "evaluate", "loss_terms", "run_level_se", "train_step",
-    "train_student",
+    "discover_dataset", "domain_seed", "evaluate", "loss_terms", "observation_matches", "open_shard",
+    "rows_by_gym_revision", "run_level_se", "train_step", "train_student",
 ]

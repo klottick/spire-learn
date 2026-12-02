@@ -13,7 +13,9 @@ verified (structure and file hashes); any mismatch refuses the run before traini
 sha256 is run metadata. ``OUTPUT`` is a fresh (or empty) directory under the config's ``output_root``; when
 ``SPIRE_LEARN_RUNNER_OUTPUT`` is set it must be inside that directory. The compact combat descriptor comes
 from ``--descriptor`` (a captured descriptor JSON) or, by default, from the installed Gym without a
-reset; either way it must match the config's fingerprint and every chunk's observation schema.
+reset; either way it must match the config's fingerprint and every chunk's observation schema. A config's
+``[environment] accepted_gym_revisions`` lets chunks record any listed revision of the epoch; the schema ID,
+fingerprint and descriptor digest still match exactly (``distill_train.observation_matches``).
 
 ``gpu_wait`` yields the shared GPU and is required for a CUDA config: before qualification,
 before training and at every validation interval the entry waits until ``MIN_FREE_BYTES`` are free,
@@ -164,13 +166,16 @@ def load_schema(config, descriptor_path: Path | None):
     return schema
 
 
-def check_observation(dataset, schema) -> None:
-    """Every chunk records the observation schema the student is built for."""
-    expected = {"schema_id": schema.schema_id, "schema_fingerprint": schema.schema_fingerprint,
-                "descriptor_digest": schema.descriptor_digest, "gym_revision": schema.gym_revision}
+def check_observation(dataset, schema, accepted_gym_revisions=None) -> None:
+    """Every chunk records the observation schema the student is built for.
+
+    Exact by default; with ``accepted_gym_revisions`` the chunk's Gym revision may be any listed one.
+    """
+    from spire_learn.neural.distill_train import observation_matches
+
     for chunk in dataset.chunks:
         manifest = json.loads((Path(chunk) / "chunk-manifest.json").read_text())
-        if manifest.get("observation") != expected:
+        if not observation_matches(manifest.get("observation"), schema, accepted_gym_revisions):
             raise ValueError(f"{chunk} was labelled under a different observation schema")
 
 
@@ -248,10 +253,11 @@ def main(argv=None) -> int:
     require_runtime_execution_gate(plan)
     started = time.monotonic()
     cpu_started = time.process_time()
-    dataset = open_dataset(args.dataset)
+    accepted = config.accepted_gym_revisions
+    dataset = open_dataset(args.dataset, accepted_gym_revisions=accepted)
     schema = load_schema(config, args.descriptor)
-    check_observation(dataset, schema)
-    verified_rows = verify_dataset(dataset, schema)
+    check_observation(dataset, schema, accepted)
+    verified_rows = verify_dataset(dataset, schema, accepted_gym_revisions=accepted)
 
     import torch
 

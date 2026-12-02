@@ -4,9 +4,9 @@
 #
 # Dataset: dataset-v1 (labelled on v1.2.5) plus cycle 1's run-sourced chunks (labelled on v1.2.8), both in
 # rules epoch gym-1.2.4, so accepted_gym_revisions lists both; schema ID, fingerprint and descriptor digest
-# must still match exactly. Task 8 sets gradient_steps = round(17120 * train_rows / 1460864) from the
-# cycle's dataset manifest and the identity's distill hash together; until then the placeholders below
-# (steps 0, hash TASK-8-PLACEHOLDER) make load_distill_config refuse this file.
+# must still match exactly. Task 8 (2026-12-02) set gradient_steps = round(17120 * 2067151 / 1460864) = 24225
+# from the dataset manifest distill/dataset-s3-c1/dataset.json (SHA-256 dcfd71dd…; train rows 1,460,864 from
+# dataset-v1 plus 606,287 from cycle 1), and the identity's distill hash with it.
 schema = "spire-learn-distill-config-v1"
 mode = "standard-standalone"
 output_root = "../../../artifacts/development/neural-combat/distill/train/s3-c1"
@@ -34,7 +34,7 @@ value_heads = 3
 tau = 0.021474358974358898  # S1's middle tau (delta 11), from distill/tau-dataset-v1/tau.json
 learning_rate = 0.0003
 batch_rows = 512
-gradient_steps = 0  # placeholder: Task 8 sets round(17120 * train_rows / 1460864)
+gradient_steps = 24225  # round(17120 * 2067151 / 1460864)
 data_fraction = 1.0
 
 [identity]
@@ -48,7 +48,7 @@ standard-standalone = "spire-learn-standard-combat-compact-v1@49cd162afb9710bc6a
 
 [identity.config_hashes]
 model = "70e30870de99753f202861dee764bfd1a27d9c9e1fc216e5ac4db055ebfe33d8"
-distill = "TASK-8-PLACEHOLDER"  # Task 8: distill_config_hash of [distill] with the filled gradient_steps
+distill = "07d9300fb03c6828a52a20a18bcc526481e05b9c8e985d5753d67b64a5b6ce85"
 
 [runtime]
 gpu_uuid = "GPU-c05e0ce3-c1c2-0c54-14e6-8a4a2eccaa1d"

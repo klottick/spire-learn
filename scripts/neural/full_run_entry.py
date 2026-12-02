@@ -33,7 +33,21 @@ Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: c
   ``student_eval_entry.load_student`` does (``summary.json``'s ``chosen.checkpoint``, delta 12), against the
   identity and model config (three value heads) of ``STUDENT_TEMPLATE``, the student-eval template; any
   difference, a missing summary, an unknown family or a non-finite legal logit raises. ``--teachers`` is
-  refused. ``summary.json`` records the resolved checkpoint, its file hashes and the training summary sha256.
+  refused without ``--search-player``. ``summary.json`` records the resolved checkpoint, its file hashes and the
+  training summary sha256.
+
+``--search-player teacher:<name> --search-kinds K[,K...]`` (K from ``SEARCH_KINDS``: hallway, elite, boss, event;
+distinct, at least one) hands whole fights of a ``checkpoint:`` or ``student:`` run to a search teacher, loaded from
+``--teachers`` with ``allow_uncalibrated=True``. A fight whose ``kind`` (read from the public map node at its first
+combat decision, as in ``fight_starts.jsonl``) is listed is played, every decision, through the ``teacher:`` branch
+above with the search teacher: the same refusal counting, faults, research seeds and run Random. Every other fight is
+the combat player's; a fight that directly follows another is routed by its own kind. Refused: either flag without
+the other, a search player that is not ``teacher:``, no ``--teachers``, a ``teacher:`` combat player, a ``stage1``
+non-combat player and ``--record-replay``. The Gym check reads the search teacher. With a search player the summary
+provenance adds ``search_player``, ``search_kinds`` (in ``SEARCH_KINDS`` order), ``search_config_sha256``,
+``search_teacher_config``, ``search_teachers_sha256`` and ``search_calibrated``; each fight row adds ``player``
+(``search`` or ``combat``) and each run row ``search_fights``. Without it the outputs are unchanged except that every
+fight row carries the fight's ``kind`` (``hallway``, ``elite``, ``boss``, ``event`` or ``other``).
 
 Caps: ``TURN_CAP`` actions in one public turn and ``FIGHT_CAP`` actions in one fight, ``RUN_CAP``
 decisions in one run. A cap censors the run (its floors and the reason are kept). Gym faults,
@@ -45,7 +59,7 @@ Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex 
 ``content_sha256(list(parts))``: results do not depend on chunking or scheduling.
 
 Outputs: ``runs.jsonl`` (one deterministic row per run), ``fights.jsonl`` (the teacher entry's fight
-rows plus the run, act, floor and root counts), ``report.json`` (CPU and wall time per run, host) and
+rows plus the run, act, floor, kind and root counts), ``report.json`` (CPU and wall time per run, host) and
 ``summary.json`` (aggregates and provenance; written last). Stage 1, Stage 2 and train chunks also write
 ``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
 Stage 1 also writes ``clone_decisions.jsonl`` for rule-played decisions.
@@ -119,6 +133,8 @@ STAGE2_TRAIN_ROUND_SIZE = 2 ** 16
 RECORD_REPLAY_PANELS = (STAGE2_TRAIN_PANEL, "selection-256")
 # The public map node kind of a fight's room (the resolved room of a "?" node) -> the fight start's ``kind``.
 FIGHT_KINDS = {"monster": "hallway", "elite": "elite", "boss": "boss", "question": "event", "event": "event"}
+# --search-kinds: the fight kinds a --search-player may be given, in their recorded order.
+SEARCH_KINDS = ("hallway", "elite", "boss", "event")
 _TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision cap, censored as run_cap; never set by the CLI
 
 SCHEMA = "spire-learn-full-run-v1"
@@ -359,6 +375,40 @@ def parse_player(text: str) -> tuple[str, str]:
     return kind, value
 
 
+def parse_search_kinds(text: str) -> tuple[str, ...]:
+    """``K[,K...]`` with each K in ``SEARCH_KINDS``, distinct and at least one; returned in ``SEARCH_KINDS`` order."""
+    kinds = text.split(",") if text else []
+    if not kinds or "" in kinds:
+        raise argparse.ArgumentTypeError(
+            f"list at least one fight kind, comma-separated, from {', '.join(SEARCH_KINDS)}")
+    for kind in kinds:
+        if kind not in SEARCH_KINDS:
+            raise argparse.ArgumentTypeError(f"unknown fight kind {kind!r}; use {', '.join(SEARCH_KINDS)}")
+        if kinds.count(kind) > 1:
+            raise argparse.ArgumentTypeError(f"repeated fight kind {kind!r}")
+    return tuple(kind for kind in SEARCH_KINDS if kind in kinds)
+
+
+def search_request_error(combat_kind: str, search_player, search_kinds, teachers, noncombat: NoncombatSpec,
+                         record_replay: bool) -> str | None:
+    """Why a ``--search-player``/``--search-kinds`` request is refused, or None when it is valid (or absent)."""
+    if search_player is None:
+        return "--search-kinds needs --search-player" if search_kinds is not None else None
+    if search_kinds is None:
+        return "--search-player needs --search-kinds"
+    if search_player[0] != "teacher":
+        return "--search-player must be teacher:<name>"
+    if teachers is None:
+        return "--search-player needs --teachers"
+    if combat_kind == "teacher":
+        return "--search-player is for a checkpoint: or student: combat player, not teacher:"
+    if noncombat.kind == "stage1":
+        return "--search-player is not for a stage1 non-combat player (its elite probe plays the combat player)"
+    if record_replay:
+        return "--search-player is not for --record-replay"
+    return None
+
+
 def student_model(template: Path = STUDENT_TEMPLATE):
     """``(NeuralIdentity, ModelConfig)`` a student must declare: the student-eval template's own."""
     import tomllib
@@ -422,6 +472,8 @@ class PlayContext:
     round_index: int | None = None
     policy_summary_sha256: str | None = None
     record_replay: bool = False  # --record-replay: the RunEnv records and the result carries fight starts
+    search_teacher: object = None  # --search-player: the teacher that plays fights of the kinds below
+    search_kinds: tuple[str, ...] = ()  # --search-kinds, in SEARCH_KINDS order
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -601,6 +653,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                                  research_seed=job.research_seed, run_index=job.index)
     stage1 = noncombat if context.noncombat.kind == "stage1" else None
     stage2 = noncombat if context.noncombat.kind == "stage2" else None
+    searched_run = context.search_teacher is not None
     heuristic_reader = None
     if context.panel == STAGE2_TRAIN_PANEL and context.noncombat.kind == "heuristic":
         from spire_learn.neural.run_record import RunObservationReader
@@ -657,7 +710,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                        "censored": censor_reason is not None})
         fights.append({
             "case_id": case_id, "run": job.index, "run_id": job.run_id,
-            "act": fight["act"], "floor": fight["floor"], "boss": fight["boss"],
+            "act": fight["act"], "floor": fight["floor"], "boss": fight["boss"], "kind": fight["kind"],
+            **({"player": "search" if fight["kind"] in context.search_kinds else "combat"} if searched_run else {}),
             "encounter": None if censor_reason else last_exit.get("encounter"),
             "outcome": outcome, "censor_reason": censor_reason, "steps": fight["steps"],
             "hp_after_cleanup": None if hp is None else int(hp),
@@ -699,12 +753,13 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                 censor = "turn_cap" if fight["turn_actions"] == TURN_CAP else "fight_cap"
                 finish_fight(lifecycle, combat["obs"], censor)
                 break
-            if player is not None:
+            searched = fight["kind"] in context.search_kinds
+            if player is not None and not searched:
                 action, root = player.act(frame, legal), "policy"
             else:
                 seed = label.derive_seed(job.research_seed, job.index, decisions)
-                root, action, _, _, refused, _ = entry._decision(search, compact, legal, view, context.teacher,
-                                                                 rng, seed)
+                teacher = context.search_teacher if searched else context.teacher
+                root, action, _, _, refused, _ = entry._decision(search, compact, legal, view, teacher, rng, seed)
                 branch_refusals += refused
                 if root not in ("searched", "single_legal"):
                     refusals[root] += 1
@@ -801,6 +856,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     timing = {"index": job.index, "run_id": job.run_id, "cpu_seconds": process_time() - cpu_start,
               "wall_seconds": perf_counter() - wall_start, "decisions": decisions}
     result = {"run": run, "fights": fights, "timing": timing}
+    if searched_run:
+        run["search_fights"] = sum(row["player"] == "search" for row in fights)
     if stage1 is not None:
         run["stage1"] = {**stage1.summary(), "rule_counts": dict(rules)}
         run["stage1"]["policy_summary_sha256"] = context.policy_summary_sha256
@@ -1032,6 +1089,11 @@ def run_chunk(args, output: Path) -> dict:
     record_replay = bool(getattr(args, "record_replay", False))
     if record_replay and panel not in RECORD_REPLAY_PANELS:
         raise ValueError(f"--record-replay is only for --panel {' or '.join(RECORD_REPLAY_PANELS)}")
+    search_player, search_kinds = getattr(args, "search_player", None), getattr(args, "search_kinds", None)
+    refusal = search_request_error(kind, search_player, search_kinds, getattr(args, "teachers", None), noncombat,
+                                   record_replay)
+    if refusal:
+        raise ValueError(refusal)
     relaxed = args.smoke or panel == "smoke"  # smoke runs admit another priority list and any character
     if noncombat.kind == "stage1" and kind == "teacher":
         raise ValueError("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
@@ -1052,7 +1114,17 @@ def run_chunk(args, output: Path) -> dict:
         teacher, teacher_sha, calibrated = entry._teacher(args.teachers, value, None, allow_uncalibrated=True)
     else:
         checkpoint = label.checkpoint_sha256(Path(value))
-    gym_build, live_revision, live, mapping = _check_gym(teacher)
+    search_teacher = None
+    search_provenance = {}
+    if search_player is not None:
+        search_teacher, search_sha, search_calibrated = entry._teacher(args.teachers, search_player[1], None,
+                                                                       allow_uncalibrated=True)
+        search_provenance = {
+            "search_player": f"teacher:{search_player[1]}", "search_kinds": list(search_kinds),
+            "search_config_sha256": search_sha, "search_teacher_config": entry._teacher_config(search_teacher),
+            "search_teachers_sha256": label._file_sha256(args.teachers), "search_calibrated": search_calibrated}
+    # A teacher combat player and a search player are never both set (search_request_error).
+    gym_build, live_revision, live, mapping = _check_gym(teacher if search_teacher is None else search_teacher)
     priority = CardPriority.load(args.priority)
     if not relaxed and priority.sha256 != PRIORITY_SHA256:
         raise ValueError("--priority is not the pre-registered priority list (only --smoke may use another)")
@@ -1073,7 +1145,8 @@ def run_chunk(args, output: Path) -> dict:
                           character=character, noncombat=noncombat, panel=panel,
                           round_index=stage2_provenance["round"] if stage2_provenance else round_index,
                           policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None,
-                          record_replay=record_replay)
+                          record_replay=record_replay, search_teacher=search_teacher,
+                          search_kinds=tuple(search_kinds or ()))
     panel_provenance = None
     if not args.smoke:
         settings = panel_settings(panel, character, round_index=round_index)
@@ -1094,6 +1167,7 @@ def run_chunk(args, output: Path) -> dict:
                                                   "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
+        **search_provenance,
         **({"stage1": stage1_provenance} if stage1_provenance else {}),
         **({"stage2": stage2_provenance} if stage2_provenance else {}),
         "priority": {"id": priority.id, "path": str(args.priority.relative_to(_ROOT)) if args.priority.is_relative_to(_ROOT)
@@ -1196,7 +1270,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--combat-player", type=parse_player, required=True,
                         help="teacher:<name> (from --teachers), checkpoint:<directory> or student:<absolute distill_train output directory>")
-    parser.add_argument("--teachers", type=Path, help="teacher configs for teacher:<name>")
+    parser.add_argument("--teachers", type=Path, help="teacher configs for teacher:<name> and --search-player")
+    parser.add_argument("--search-player", type=parse_player, metavar="teacher:<name>",
+                        help="a teacher from --teachers that plays the --search-kinds fights of a checkpoint: or "
+                             "student: combat player")
+    parser.add_argument("--search-kinds", type=parse_search_kinds, metavar="K[,K...]",
+                        help=f"the fight kinds --search-player plays: distinct, from {', '.join(SEARCH_KINDS)}")
     parser.add_argument("--runs", type=_runs, required=True, metavar="FIRST:COUNT",
                         help=f"panel indices to play (up to {TRAIN_CHUNK_RUNS} for stage2-train, {CHUNK_RUNS} otherwise)")
     parser.add_argument("--smoke", action="store_true", help="play the indices on ordinals past the panel")
@@ -1233,8 +1312,12 @@ def main(argv=None):
     kind, value = args.combat_player
     if kind == "teacher" and args.teachers is None:
         parser.error("teacher:<name> needs --teachers")
-    if kind in ("checkpoint", "student") and args.teachers is not None:
-        parser.error("--teachers is only for teacher:<name>")
+    if kind in ("checkpoint", "student") and args.teachers is not None and args.search_player is None:
+        parser.error("--teachers is only for teacher:<name> or --search-player")
+    refusal = search_request_error(kind, args.search_player, args.search_kinds, args.teachers, args.noncombat_player,
+                                   args.record_replay)
+    if refusal:
+        parser.error(refusal)
     if args.parallel > CHUNK_RUNS:
         parser.error(f"--parallel must be at most {CHUNK_RUNS}")
     if args.smoke and args.panel != LEGACY_PANEL:

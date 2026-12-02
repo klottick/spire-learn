@@ -6,6 +6,8 @@
 - The curse list of the committed priority file matches the Gym's card metadata.
 - A two-run smoke (``--smoke``: ordinals past the panel, never panel runs) with teacher ``current-v2``,
   and a one-run smoke with a fixture checkpoint player, write complete, consistent outputs.
+- Boss-time search: a one-run S1 ``--smoke`` whose hallway fights go to ``--search-player teacher:current-v2``
+  (``--search-kinds hallway``, capped at ``OTHER_CHARACTER_DECISION_CAP`` decisions); a repeat call is identical.
 - Stage-1 (Task 10): the log vocabularies are in the live Run descriptor; an 8-run Ironclad ``--panel smoke`` with the
   S1 student and the trained policy exercises policy, path rules and probe; one capped run per other character.
 - Stage-1 state parity (final review I3, Ruling X): a few in-process stage-1 runs traced at every non-combat boundary;
@@ -308,6 +310,45 @@ class SmokeTests(unittest.TestCase):
                          full.label.checkpoint_sha256(train / "checkpoint-best")["sha256"])
         self.assertEqual(provenance["student"]["checkpoint"], str(train / "checkpoint-best"))
         self.assertEqual(len(provenance["student"]["training_summary_sha256"]), 64)
+
+    def test_search_player_plays_chosen_kinds(self):
+        """S1 plays every fight but the hallway ones, which go to the search teacher; hallway fights come first,
+        so a capped run reaches a searched fight quickly. A second identical call gives identical outputs."""
+        full = self.full
+        _require_inputs(self, S1_STUDENT)
+        outputs = [self.parent / "search-hallway", self.parent / "search-hallway-again"]
+        for output in outputs:
+            argv = ["--combat-player", f"student:{ROOT / S1_STUDENT}", "--teachers", str(TEACHERS),
+                    "--search-player", "teacher:current-v2", "--search-kinds", "hallway", "--smoke", "--runs", "0:1",
+                    "--seed", "2026120204", "--parallel", "1", "--output", str(output)]
+            with patch.object(full, "_TEST_DECISION_CAP", OTHER_CHARACTER_DECISION_CAP):  # in-process: parallel 1
+                self.assertEqual(full.main(argv), 0)
+        rows, summary = self._check_outputs(outputs[0], 1, "student")
+        fights = _read_jsonl(outputs[0] / "fights.jsonl")
+        for fight in fights:
+            self.assertEqual(fight["kind"] == "hallway", fight["player"] == "search", fight["case_id"])
+            if fight["player"] == "search":
+                self.assertTrue(set(fight["roots"]) <= {"searched", "single_legal", "refused"}, fight["roots"])
+            else:
+                self.assertEqual(set(fight["roots"]) - {"policy"}, set(), fight["roots"])
+        searched = sum(fight["player"] == "search" for fight in fights)
+        self.assertGreater(searched, 0, "no fight was searched")
+        self.assertEqual(rows[0]["search_fights"], searched)
+        provenance = summary["provenance"]
+        self.assertEqual({key for key in provenance if key.startswith("search_")},
+                         {"search_player", "search_kinds", "search_config_sha256", "search_teacher_config",
+                          "search_teachers_sha256", "search_calibrated"})
+        self.assertEqual((provenance["search_player"], provenance["search_kinds"]),
+                         ("teacher:current-v2", ["hallway"]))
+        self.assertEqual(provenance["search_teachers_sha256"], hashlib.sha256(TEACHERS.read_bytes()).hexdigest())
+        # Fight rows carry per-fight CPU and wall seconds, so the repeat is compared byte for byte without them.
+        self.assertEqual((outputs[0] / "runs.jsonl").read_bytes(), (outputs[1] / "runs.jsonl").read_bytes())
+        untimed = [[{key: value for key, value in row.items() if key not in ("cpu_seconds", "wall_seconds")}
+                    for row in _read_jsonl(output / "fights.jsonl")] for output in outputs]
+        self.assertEqual(*(json.dumps(run_fights, sort_keys=True) for run_fights in untimed))
+        print(json.dumps({"search_smoke": {"fights": len(fights), "searched": searched,
+                                           "floors_reached": rows[0]["floors_reached"],
+                                           "censored": rows[0]["censored"]}}, sort_keys=True))
 
 
 S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"

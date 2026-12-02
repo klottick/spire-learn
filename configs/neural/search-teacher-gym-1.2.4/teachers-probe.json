@@ -1,10 +1,27 @@
 {
-  "note": "Uncalibrated boss-wall probe teachers (pre-registered 2026-12-02; Part A, search headroom on RS-256 boss and elite cases) for Gym v1.2.8 native tiered playouts. Run them with --allow-uncalibrated. onemove-10x-v2 is current-v2 (teachers-v2.json) with 320 samples per legal action instead of 32; tree-10x-v2 is tree-1x-v2 (teachers-v2.json) with simulations_per_action 220 instead of 22 and target_cost_multiple 10. Every other field is copied unchanged; neither budget was cost-verified, so 10x is the nominal multiple, not a measured one.",
+  "note": "Uncalibrated boss-wall probe teachers (pre-registered 2026-12-02; Part A, search headroom on RS-256 boss and elite cases) for Gym v1.2.8 native tiered playouts. Run them with --allow-uncalibrated. onemove-10x-v2 is current-v2 (teachers-v2.json) with 320 samples per legal action instead of 32; tree-10x-v2 is tree-1x-v2 (teachers-v2.json) with simulations_per_action 220 instead of 22 and target_cost_multiple 10. onemove-32x-v2 (added 2026-12-02 as the boss-time search scaling point) is onemove-10x-v2 with 1024 samples per legal action, the scaled-sample cap. Every other field is copied unchanged; no budget was cost-verified, so 10x and 32x are nominal multiples, not measured ones.",
   "teachers": {
     "onemove-10x-v2": {
       "kind": "one-move",
       "calibrated": false,
       "samples": 320,
+      "playout_steps": 80,
+      "playout_backend": "native",
+      "value_rule": {
+        "name": "resource-v2",
+        "potion_hp": 12,
+        "potion_overrides": {
+          "fairy_potion": 30,
+          "fruit_juice": 7.5
+        },
+        "hp_curve": "linear"
+      },
+      "playout_policy": "no-potions-v2"
+    },
+    "onemove-32x-v2": {
+      "kind": "one-move",
+      "calibrated": false,
+      "samples": 1024,
       "playout_steps": 80,
       "playout_backend": "native",
       "value_rule": {

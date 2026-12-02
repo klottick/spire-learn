@@ -1,0 +1,54 @@
+# Stage-3 cycle-1 student (S3-C1): S1's FF network, spire-learn-combat-ff-standard-v1, with S1's model
+# and distill settings (s1-pilot.toml), trained from scratch with seed 1 on Gym v1.2.8. This file grants
+# no execution authority.
+#
+# Dataset: dataset-v1 (labelled on v1.2.5) plus cycle 1's run-sourced chunks (labelled on v1.2.8), both in
+# rules epoch gym-1.2.4, so accepted_gym_revisions lists both; schema ID, fingerprint and descriptor digest
+# must still match exactly. Task 8 sets gradient_steps = round(17120 * train_rows / 1460864) from the
+# cycle's dataset manifest and the identity's distill hash together; until then the placeholders below
+# (steps 0, hash TASK-8-PLACEHOLDER) make load_distill_config refuse this file.
+schema = "spire-learn-distill-config-v1"
+mode = "standard-standalone"
+output_root = "../../../artifacts/development/neural-combat/distill/train/s3-c1"
+device = "cuda:0"
+seed = 1
+eval_every = 1000
+
+[environment]
+gym_revision = "6062571f6023f14ba64276776e4a65f5967a0189"
+accepted_gym_revisions = [
+  "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1",  # v1.2.5: dataset-v1
+  "6062571f6023f14ba64276776e4a65f5967a0189",  # v1.2.8: stage-3 run-sourced chunks
+]
+standard_view_layout = "compact"
+standard_view_preset = "standard-combat-compact-v1"
+standard_view_fingerprint = "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"
+
+[model]
+embedding_width = 16
+hidden_width = 64
+max_parameters = 10000000
+value_heads = 3
+
+[distill]
+tau = 0.021474358974358898  # S1's middle tau (delta 11), from distill/tau-dataset-v1/tau.json
+learning_rate = 0.0003
+batch_rows = 512
+gradient_steps = 0  # placeholder: Task 8 sets round(17120 * train_rows / 1460864)
+data_fraction = 1.0
+
+[identity]
+model_id = "spire-learn-combat-ff-standard-v1"
+features_id = "spire-learn-combat-features-standard-v1"
+action_id = "spire-learn-combat-dispatch-v1"
+objective_id = "spire-learn-combat-distill-v1"
+
+[identity.accepted_raw_mode_mappings]
+standard-standalone = "spire-learn-standard-combat-compact-v1@49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8+gym-1.2.4"
+
+[identity.config_hashes]
+model = "70e30870de99753f202861dee764bfd1a27d9c9e1fc216e5ac4db055ebfe33d8"
+distill = "TASK-8-PLACEHOLDER"  # Task 8: distill_config_hash of [distill] with the filled gradient_steps
+
+[runtime]
+gpu_uuid = "GPU-c05e0ce3-c1c2-0c54-14e6-8a4a2eccaa1d"

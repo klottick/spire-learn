@@ -497,6 +497,73 @@ class DistillTrainTests(unittest.TestCase):
         with self.assertRaisesRegex(self.train.DistillError, "manifest differs"):
             self.train.verify_dataset(stale, self.schema)
 
+    def test_shard_revision_policy(self):
+        """A shard from another listed revision loads under the policy only; nothing else is relaxed."""
+        import dataclasses
+        import shutil
+
+        from spire_learn.neural.distill_data import ShardError
+
+        live = self.schema.gym_revision
+        other = "6062571f6023f14ba64276776e4a65f5967a0189"
+        accepted = (live, other)
+
+        def copy_with(name: str, **observation):
+            copy = self.root / "policy" / name
+            shutil.copytree(self.shard_a.path, copy)
+            manifest = json.loads((copy / "manifest.json").read_text())
+            manifest["observation"].update(observation)
+            (copy / "manifest.json").write_text(json.dumps(manifest))
+            return self.train.ShardRef("train", 1000, copy, self.shard_a.rows,
+                                       self.train._file_sha256(copy / "manifest.json"),
+                                       observation.get("gym_revision", live))
+
+        ref = copy_with("other", gym_revision=other)
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(ref,), validation=())
+        # Exact by default: the other revision is refused.
+        with self.assertRaisesRegex(self.train.DistillError, "fails verification"):
+            self.train.verify_dataset(dataset, self.schema)
+        with self.assertRaises(ShardError):
+            self.train.ShardSet((ref,), self.schema)
+        # Listed: verified and read, with the same labels as the original shard.
+        self.assertEqual(self.train.verify_dataset(dataset, self.schema, accepted_gym_revisions=accepted),
+                         self.shard_a.rows)
+        with self.train.ShardSet((ref,), self.schema, accepted_gym_revisions=accepted) as shards:
+            original = self.train.ShardSet((self.shard_a,), self.schema).labels[0]
+            self.np.testing.assert_array_equal(shards.labels[0].values, original.values)
+            self.assertEqual(shards.reader(0).rows, self.shard_a.rows)
+        # Unlisted, a chunk that recorded another revision, or a fingerprint or digest mismatch: refused.
+        refusals = {
+            "unlisted": (ref, (live,)),
+            "chunk revision differs": (dataclasses.replace(ref, gym_revision=live), accepted),
+            "fingerprint": (copy_with("fingerprint", gym_revision=other, schema_fingerprint="0" * 64), accepted),
+            "descriptor digest": (copy_with("digest", descriptor_digest="0" * 64), accepted),
+        }
+        for name, (bad, policy) in refusals.items():
+            with self.subTest(refusal=name):
+                bad_dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(bad,), validation=())
+                with self.assertRaisesRegex(self.train.DistillError, "fails verification"):
+                    self.train.verify_dataset(bad_dataset, self.schema, accepted_gym_revisions=policy)
+                with self.assertRaises(ShardError):
+                    self.train.ShardSet((bad,), self.schema, accepted_gym_revisions=policy)
+        # A run on mixed revisions records the policy and the rows by revision and split.
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=1e-3, batch_rows=4, gradient_steps=2,
+                                       data_fraction=1.0)
+        config = dataclasses.replace(distill_config(hyper, eval_every=2), accepted_gym_revisions=accepted)
+        mixed = self.train.Dataset(
+            chunks=(), chunk_manifest_sha256={}, train=(ref, dataclasses.replace(self.shard_b, gym_revision=live)),
+            validation=(dataclasses.replace(self.validation, gym_revision=live),))
+        summary = self.train.train_student(config, self.schema, mixed, self.root / "policy-run", log_every=1)
+        self.assertEqual(summary["run_metadata"]["accepted_gym_revisions"], list(accepted))
+        expected = sorted([{"gym_revision": other, "train": self.shard_a.rows, "validation": 0},
+                           {"gym_revision": live, "train": self.shard_b.rows, "validation": self.validation.rows}],
+                          key=lambda item: item["gym_revision"])
+        self.assertEqual(summary["dataset"]["rows_by_gym_revision"], expected)
+        # Without a policy the same mixed dataset is refused before training.
+        with self.assertRaises(ShardError):
+            self.train.train_student(distill_config(hyper, eval_every=2), self.schema, mixed,
+                                     self.root / "exact-run", log_every=1)
+
     # --- training run ------------------------------------------------------------------------
 
     def test_final_step_evaluated(self):

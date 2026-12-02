@@ -8,6 +8,7 @@
   and a one-run smoke with a fixture checkpoint player, write complete, consistent outputs.
 - Boss-time search: a one-run S1 ``--smoke`` whose hallway fights go to ``--search-player teacher:current-v2``
   (``--search-kinds hallway``, capped at ``OTHER_CHARACTER_DECISION_CAP`` decisions); a repeat call is identical.
+  Four uncapped hybrid smoke runs give the same rows with ``--parallel 1`` and ``--parallel 2`` (spawned workers).
 - Stage-1 (Task 10): the log vocabularies are in the live Run descriptor; an 8-run Ironclad ``--panel smoke`` with the
   S1 student and the trained policy exercises policy, path rules and probe; one capped run per other character.
 - Stage-1 state parity (final review I3, Ruling X): a few in-process stage-1 runs traced at every non-combat boundary;
@@ -333,6 +334,8 @@ class SmokeTests(unittest.TestCase):
                 self.assertEqual(set(fight["roots"]) - {"policy"}, set(), fight["roots"])
         searched = sum(fight["player"] == "search" for fight in fights)
         self.assertGreater(searched, 0, "no fight was searched")
+        self.assertTrue(any(fight["player"] == "search" and fight["roots"].get("searched", 0) >= 1 for fight in fights),
+                        "no search-played fight searched a multi-action root")
         self.assertEqual(rows[0]["search_fights"], searched)
         provenance = summary["provenance"]
         self.assertEqual({key for key in provenance if key.startswith("search_")},
@@ -350,6 +353,37 @@ class SmokeTests(unittest.TestCase):
                                            "floors_reached": rows[0]["floors_reached"],
                                            "censored": rows[0]["censored"]}}, sort_keys=True))
 
+
+    def test_search_player_parallel_parity(self):
+        """Spawned workers play a hybrid chunk exactly as the serial worker does: the same off-panel smoke runs with
+        --parallel 1 and --parallel 2 (no decision cap, so every run plays to its end) give byte-identical runs.jsonl
+        and equal fight rows once the timing fields are dropped. Both players really play: some search-played fight
+        searched a multi-action root and some S1-played fight made a policy decision. Indices 0-3, so a run that ends
+        before any non-hallway fight cannot leave S1 unexercised."""
+        full = self.full
+        _require_inputs(self, S1_STUDENT)
+        runs = 4
+        outputs = {parallel: self.parent / f"search-parity-p{parallel}" for parallel in (1, 2)}
+        for parallel, output in outputs.items():
+            argv = ["--combat-player", f"student:{ROOT / S1_STUDENT}", "--teachers", str(TEACHERS),
+                    "--search-player", "teacher:current-v2", "--search-kinds", "hallway", "--smoke", "--runs",
+                    f"0:{runs}", "--seed", "2026120205", "--parallel", str(parallel), "--output", str(output)]
+            self.assertEqual(full.main(argv), 0)
+        rows, _ = self._check_outputs(outputs[2], runs, "student")
+        self.assertEqual((outputs[1] / "runs.jsonl").read_bytes(), (outputs[2] / "runs.jsonl").read_bytes())
+        untimed = {parallel: [{key: value for key, value in row.items() if key not in ("cpu_seconds", "wall_seconds")}
+                              for row in _read_jsonl(output / "fights.jsonl")] for parallel, output in outputs.items()}
+        self.assertEqual(untimed[1], untimed[2])
+        fights = untimed[2]
+        self.assertTrue(any(fight["player"] == "search" and fight["roots"].get("searched", 0) >= 1 for fight in fights),
+                        "no search-played fight searched a multi-action root")
+        self.assertTrue(any(fight["player"] == "combat" and fight["roots"].get("policy", 0) >= 1 for fight in fights),
+                        "no S1-played fight made a policy decision")
+        print(json.dumps({"search_parity": {
+            "fights": len(fights), "by_player_kind": sorted({(f["player"], f["kind"]) for f in fights}),
+            "searched_roots": sum(f["roots"].get("searched", 0) for f in fights),
+            "refused_roots": sum(row["refused_roots"] for row in rows),
+            "floors_reached": [row["floors_reached"] for row in rows]}}, sort_keys=True))
 
 S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"
 POLICY = "artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train"

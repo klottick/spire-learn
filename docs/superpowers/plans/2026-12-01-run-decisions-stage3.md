@@ -1,5 +1,9 @@
 # Run Decisions: Stage 3 Implementation Plan
 
+**Status (2026-12-02):** closed after cycle 1. S3-C1 failed G5 (selection regression), and by user decision Tasks 10–11's cycle steps, S3-FINAL and the cross-build check were not run. Results: docs/neural-run-decisions-stage3.md.
+
+**Budget amendment (2026-12-02, Ruling AF):** measured per cycle at about 36.6k fights, 5.1 core-hours of collection, 31 core-hours of labelling (3.05 CPU-s and 18.3 rows per fight), about 672k rows and about 3.5 GB of disk; GO for cycle 1.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Retrain the Ironclad combat student on fights that come from our own runs, labelled by `current-v2`. Re-measure whole runs with it, then alternate run-policy learning and combat retraining while both improve.

@@ -183,9 +183,9 @@ fight), of which 556,059 were searched rows. Of the 35,765 fights, 28,613 were
 teacher fights and 7,152 mixed. The teacher won 22,297 of its fights (77.9%),
 died in 6,176 and escaped 140. The mixed fights were won 5,211 times (72.9%).
 
-Fight CPU totalled 42.7 core-hours (4.29 CPU-s per fight). That is above the
-31 core-hour projection from the probe shard and well under the 250
-core-hour limit.
+Fight CPU totalled 42.7 core-hours (4.29 CPU-s per fight), against the
+probe's projection of 31 core-hours (3.05 CPU-s per fight). It stayed well
+within the 250 core-hour limit.
 
 ### Training
 

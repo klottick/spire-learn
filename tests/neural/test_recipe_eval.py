@@ -13,6 +13,12 @@ The boss-wall probe's teacher mode: on its own ``TEACHER_RUNS``-run panel, ``cur
 serially; the v2 summary names the teacher, its config and file SHAs and the seed, every case has its decision counts,
 the two plays agree case for case, and the summary holds no record bytes, reset, run or research seed.
 
+The probe's scaled teachers on native decisions (teachers-probe.json): on Standard training fights (the Baalorlord
+recipe, no records) a cheap heuristic steps until a decision with more than 12 legal actions (more than one 320-sample
+action batch). There ``onemove-10x-v2`` decides twice with the same research seed (identical root, choice and values; every
+action's 320 samples; ``320 * legal`` branches created over the arena's batches, none left live) and ``tree-10x-v2``
+decides once (``220 * legal`` simulations). Wall and CPU seconds per decision and the peak RSS are printed.
+
 numpy, torch and the Gym are imported lazily, never at discovery. Outputs go under ``SPIRE_LEARN_RUNNER_OUTPUT``.
 """
 
@@ -33,6 +39,34 @@ from tests.neural.test_distill_label_runcases import (
 RUNS = 4
 TEACHER_RUNS = 2
 TEACHER_SEED = 2026120203
+SCAN_CASES, SCAN_STEPS, SCAN_SEED = 16, 200, 2026120204  # where to look for a wide decision
+
+
+class CountingArena:
+    """A public-search arena that records its counters when it is closed (branches created, live, total steps)."""
+
+    def __init__(self, arena, log):
+        self.arena, self.log = arena, log
+
+    def close(self):
+        self.log.append(dict(self.arena.counters()))
+        return self.arena.close()
+
+    def __getattr__(self, name):
+        return getattr(self.arena, name)
+
+
+class CountingEnv:
+    """A fight env whose arenas are ``CountingArena``s; everything else is the env's."""
+
+    def __init__(self, env):
+        self.env, self.arenas = env, []
+
+    def public_search(self, research_seed, **options):
+        return CountingArena(self.env.public_search(research_seed, **options), self.arenas)
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
 
 
 @unittest.skipUnless(_native_ready(), "requires the pinned Gym native runtime")
@@ -140,6 +174,9 @@ class RecipeEvalNativeTests(unittest.TestCase):
                 self.assertEqual(row["searched_decisions"] + row["single_legal_decisions"] + row["refused_decisions"],
                                  row["steps"])
                 self.assertGreater(row["searched_decisions"], 0)
+                deck = row["deck_cards"]  # the public permanent deck at the pinned reset, as counts
+                self.assertTrue(deck and list(deck) == sorted(deck))
+                self.assertTrue(all(type(count) is int and count > 0 for count in deck.values()))
                 self.assertLessEqual(row["hp_end"], row["max_hp_end"])
                 if row["outcome"] == "loss":
                     self.assertEqual(row["hp_end"], 0)
@@ -147,6 +184,11 @@ class RecipeEvalNativeTests(unittest.TestCase):
                 self.assertEqual(set(timing), set(recipe_eval.TEACHER_TIMING_FIELDS))
                 self.assertTrue(all(type(value) is float and value >= 0 for value in timing.values()))
                 self.assertLessEqual(timing["search_cpu_seconds"], timing["fight_cpu_seconds"])
+        timing = summary["timing"]
+        self.assertNotIn("cpu_seconds", timing)
+        self.assertAlmostEqual(timing["total_cpu_seconds"], timing["driver_cpu_seconds"] + timing["worker_cpu_seconds"])
+        self.assertAlmostEqual(timing["worker_cpu_seconds"], sum(
+            row["load_cpu_seconds"] + row["fight_cpu_seconds"] for row in summary["timings"].values()))
         # Research seeds per case and decision: the play is the same with spawned workers and serially.
         self.assertEqual(summaries[1]["cases"], summary["cases"])
         runs = [json.loads(line) for line in (chunk / "runs.jsonl").read_text().splitlines()]
@@ -160,6 +202,73 @@ class RecipeEvalNativeTests(unittest.TestCase):
             assert_no_privileged(self, np, parent / name, records={case.record for case in cases}, seeds=seeds)
         print(json.dumps({"rs_eval_teacher": {"counts": summary["counts"], "timing": summary["timing"]}},
                          sort_keys=True))
+
+    def test_scaled_probe_teachers_on_native_decisions(self):
+        import random
+        import resource
+        from time import perf_counter, process_time
+
+        from scripts.neural import search_teacher_entry as entry
+        from spire_learn.neural.recipes import load_recipe
+        from spire_learn.neural.search_view import View
+
+        teachers = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json"
+        onemove = entry._teacher(teachers, "onemove-10x-v2", None)[0]
+        tree = entry._teacher(teachers, "tree-10x-v2", None)[0]
+        self.assertEqual((onemove["samples"], tree.simulations_per_action), (320, 220))
+        batch = entry._action_batch(onemove["samples"])
+        recipe = load_recipe(ROOT / "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json")
+        cases = entry.sample_train_cases(recipe.states_for("train"), SCAN_CASES, SCAN_SEED)
+
+        def timed(env, observation, legal, view, teacher):
+            wall, cpu = perf_counter(), process_time()
+            result = entry._decision(env, observation, legal, view, teacher, random.Random(7), TEACHER_SEED)
+            return result, {"wall_seconds": perf_counter() - wall, "cpu_seconds": process_time() - cpu}
+
+        measured = None
+        for case in cases:
+            with entry._fight_env(case, "train") as (fight, descriptor):
+                view, rng = View(descriptor), random.Random(0)
+                observation, info = fight.reset(case)
+                for _ in range(SCAN_STEPS):
+                    if info.get("phase") == "terminal":
+                        break
+                    legal = view.legal(observation)
+                    if len(legal) > batch:
+                        env = CountingEnv(fight)
+                        first, first_time = timed(env, observation, legal, view, onemove)
+                        if first[0] == "searched":
+                            second, second_time = timed(env, observation, legal, view, onemove)
+                            scaled, tree_time = timed(env, observation, legal, view, tree)
+                            measured = (legal, first, second, scaled, env.arenas,
+                                        {"onemove": [first_time, second_time], "tree": tree_time})
+                            break
+                    observation, _, done, _, info = fight.step(view.heuristic_choice(observation, rng))
+                    if done:
+                        break
+            if measured:
+                break
+        self.assertIsNotNone(measured, f"no searchable decision with more than {batch} legal actions in "
+                                       f"{SCAN_CASES} training fights")
+        legal, first, second, scaled, arenas, timing = measured
+        width = len(legal)
+        # The scaled one-move decision: deterministic, every action at 320 samples over ceil(width / 12) batches.
+        self.assertEqual(first[:3], second[:3])
+        self.assertEqual(first[5], 320 * width)
+        self.assertEqual(sorted(int(action) for action in first[2]), legal)
+        self.assertTrue(all(visits == 320 for _, visits in first[2].values()))
+        for counters in arenas[:2]:
+            self.assertEqual(counters["branches_created"], 320 * width)
+            self.assertEqual(counters["live_branches"], 0)
+        # The tree teacher at 220 simulations per legal action.
+        self.assertEqual(scaled[0], "searched")
+        self.assertEqual(scaled[5], tree.decision_simulations(width))
+        self.assertEqual(scaled[5], 220 * width)
+        self.assertIn(scaled[1], legal)
+        print(json.dumps({"scaled_probe_decisions": {
+            "legal": width, "batches": -(-width // batch), "onemove_10x": timing["onemove"],
+            "tree_10x": timing["tree"], "arena_counters": arenas,
+            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}}, sort_keys=True))
 
 
 if __name__ == "__main__":

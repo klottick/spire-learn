@@ -617,6 +617,21 @@ class ScaledOneMoveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncalibrated"):
             entry._teacher(self.PROBE, "onemove-10x-v2", "selection")
 
+    def test_probe_teacher_32x_loads(self):
+        """The scaling point: onemove-10x-v2 at the 1,024-sample cap, every other field unchanged."""
+        rows = json.loads(self.PROBE.read_text())["teachers"]
+        self.assertEqual(rows["onemove-32x-v2"], {**rows["onemove-10x-v2"], "samples": 1024})
+        teacher, sha, calibrated = entry._teacher(self.PROBE, "onemove-32x-v2", None, allow_uncalibrated=True)
+        ten, ten_sha, _ = entry._teacher(self.PROBE, "onemove-10x-v2", None, allow_uncalibrated=True)
+        self.assertEqual(teacher, {**ten, "samples": 1024})
+        self.assertFalse(calibrated)
+        self.assertNotEqual(sha, ten_sha)
+        self.assertEqual(teacher["samples"], entry._MAX_SCALED_SAMPLES)
+        self.assertEqual(entry._VALIDATED_LEGAL_WIDTH, 257)
+        self.assertTrue(entry._scaled_one_move_fits(teacher["samples"], teacher["playout_steps"]))
+        with self.assertRaisesRegex(ValueError, "uncalibrated"):
+            entry._teacher(self.PROBE, "onemove-32x-v2", "selection")
+
     def test_only_an_uncalibrated_row_scales_its_samples(self):
         row = json.loads(self.PROBE.read_text())["teachers"]["onemove-10x-v2"]
         bad = {"calibrated-320": {**row, "calibrated": True},

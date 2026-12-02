@@ -46,6 +46,21 @@ def write_arm(root: Path, name: str, floors, chunks: int = 4, noncombat="noncomb
     return dirs
 
 
+def mark_search(dirs, *, summary=True, rows=True) -> list[str]:
+    """Give chunks the producer's search-player markers: the summary's search keys and run rows' search_fights."""
+    for directory in dirs:
+        if summary:
+            path = Path(directory) / "summary.json"
+            data = json.loads(path.read_text())
+            data["provenance"].update(SEARCH)
+            path.write_text(json.dumps(data))
+        if rows:
+            path = Path(directory) / "runs.jsonl"
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+            path.write_text("".join(json.dumps({**r, "search_fights": 1}) + "\n" for r in lines))
+    return dirs
+
+
 class GateTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -597,8 +612,12 @@ class S3GateTest(GateTestCase):
     stage2_arm = PairGateTest.stage2_arm
 
     def s3_arm(self, name, floors=lambda i: 20, *, checkpoint="ck-new", policy="pol-start", policy_round=8,
-               stage2=None, student=None, seeds=None, **over):
-        """A stage-3 arm as ``full_run_entry`` records it: the panel's own identity and per-index seeds."""
+               stage2=None, student=None, seeds=None, search=None, **over):
+        """A stage-3 arm as ``full_run_entry`` records it: the panel's own identity and per-index seeds.
+
+        ``search`` adds the search-player provenance keys (``SEARCH``) to every chunk and, as the producer does,
+        a ``search_fights`` count (zero included) to every run row.
+        """
         from scripts.neural import full_run_entry as full
 
         seed = over.get("seed", rg.R3_SEED)
@@ -622,13 +641,15 @@ class S3GateTest(GateTestCase):
                    "stage2": {"policy_summary_sha256": policy, "architecture": "s2", "round": 0,
                               "policy_round": policy_round, "sample": False, "research_seed": seed,
                               "mechanical_set_sha256": "mechanical", **(stage2 or {})},
-                   **over}
+                   **(search or {}), **over}
         dirs = write_arm(self.root, name, floors, **options)
         seed_of = seeds or (lambda i: full.run_seed(i, panel=panel))
         for directory in dirs:
             path = Path(directory) / "runs.jsonl"
             rows = [json.loads(line) for line in path.read_text().splitlines()]
-            path.write_text("".join(json.dumps({**r, "seed": seed_of(r["index"])}) + "\n" for r in rows))
+            path.write_text("".join(json.dumps({**r, "seed": seed_of(r["index"]),
+                                                **({"search_fights": r["index"] % 3} if search else {})}) + "\n"
+                                    for r in rows))
         return dirs
 
     def run_s3(self, gate, a, b, pins, name=None):
@@ -876,6 +897,299 @@ class S3GateTest(GateTestCase):
                                              "--out", str(self.root / f"{gate}-{flag}.json"))
                     self.assertEqual(code, 2)
                     self.assertIn(flag, err)
+
+
+# Arm a's search-player provenance as full_run_entry records it for --search-player teacher:onemove-10x-v2
+# --search-kinds elite,boss.
+SEARCH = {"search_player": "teacher:onemove-10x-v2", "search_kinds": ["elite", "boss"],
+          "search_config_sha256": "search-sha", "search_teacher_config": {"kind": "onemove", "samples": 320},
+          "search_teachers_sha256": "teachers-sha", "search_calibrated": False}
+BOSS_PINS = {"--checkpoint": "ck-new", "--policy-sha": "pol-start", "--search-config-sha": "search-sha"}
+
+
+class BossSearchGateTest(GateTestCase):
+    pair_arm = PairGateTest.pair_arm
+    stage2_arm = PairGateTest.stage2_arm
+    s3_arm = S3GateTest.s3_arm
+    run_s3 = S3GateTest.run_s3
+
+    def boss_arms(self, a_floors=lambda i: 20, b_floors=lambda i: 20, a_over=None, b_over=None, tag=""):
+        """Arm a: S1 with the search player on elite and boss fights; arm b: S1 only. One checkpoint and policy."""
+        a = self.s3_arm(f"bs-a{tag}", a_floors, **{"search": SEARCH, **(a_over or {})})
+        b = self.s3_arm(f"bs-b{tag}", b_floors, **(b_over or {}))
+        return a, b
+
+    def run_boss(self, a, b, pins=None):
+        return self.run_s3("BOSS-SEARCH", a, b, BOSS_PINS if pins is None else pins)
+
+    def edit_chunk(self, directory, edit):
+        path = Path(directory) / "summary.json"
+        data = json.loads(path.read_text())
+        edit(data["provenance"])
+        path.write_text(json.dumps(data))
+
+    def test_boss_search_passes_on_material_gain(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21, a_over={"heart": lambda i: i < 2})
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((doc["gate"], doc["verdict"]), ("BOSS-SEARCH", "PASS"))
+        self.assertEqual((doc["higher"], doc["lower"], doc["ties"]), (256, 0, 0))
+        self.assertEqual(doc["mean_floor_diff"], 1.0)
+        self.assertEqual(len(doc["mean_floor_diff_ci95"]), 2)
+        self.assertLess(doc["p"], 0.05)
+        self.assertEqual(doc["min_mean_floor_diff"], 1.0)
+        self.assertEqual(doc["mean_floors"], {"a": 21.0, "b": 20.0})
+        self.assertEqual(doc["heart_victory"], {"a": 2, "b": 0})
+        self.assertEqual((doc["censoring"]["a"]["total"], doc["censoring"]["b"]["total"]), (0, 0))
+        self.assertEqual(doc["pins"], {"checkpoint": "ck-new", "policy_sha": "pol-start",
+                                       "search_config_sha": "search-sha"})
+        self.assertEqual(doc["provenance"]["search"], SEARCH)
+        self.assertEqual(doc["provenance"]["learner_revision"], "a" * 40)
+
+    def test_boss_search_fails_below_margin(self):
+        a, b = self.boss_arms(a_floors=lambda i: 20 + (i % 2))
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 5, err)
+        self.assertEqual(doc["verdict"], "FAIL")
+        self.assertEqual(doc["mean_floor_diff"], 0.5)
+        self.assertEqual((doc["higher"], doc["lower"]), (128, 0))
+        self.assertLess(doc["p"], 0.05)
+
+    def test_boss_search_fails_without_significance(self):
+        for label, floors in (
+            # higher > lower, but 11 vs 9 is far from significant.
+            ("few large gains, few losses", lambda i: 20 + 30 * (i < 11) - (11 <= i < 20)),
+            # the brief's example: a few large gains and many small losses (lower > higher).
+            ("few large gains, many losses", lambda i: 20 + 20 * (i < 20) - (20 <= i < 120)),
+        ):
+            with self.subTest(label):
+                a, b = self.boss_arms(a_floors=floors, tag=str(abs(hash(label))))
+                code, err, doc = self.run_boss(a, b)
+                self.assertEqual(code, 5, err)
+                self.assertEqual(doc["verdict"], "FAIL")
+                self.assertGreaterEqual(doc["mean_floor_diff"], 1.0)
+                if doc["higher"] > doc["lower"]:
+                    self.assertGreaterEqual(doc["p"], 0.05)
+
+    def test_boss_search_refuses_b_with_search(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21, b_over={"search": SEARCH})
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("search", err)
+
+    def test_boss_search_refuses_teacher_pin_mismatch(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21)
+        code, err, doc = self.run_boss(a, b, {**BOSS_PINS, "--search-config-sha": "wrong"})
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("wrong", err)
+        # Missing pins are refused too.
+        for flag in BOSS_PINS:
+            with self.subTest(missing=flag):
+                code, err, doc = self.run_boss(a, b, {k: v for k, v in BOSS_PINS.items() if k != flag})
+                self.assertEqual(code, 2, err)
+                self.assertIn(flag, err)
+
+    def test_boss_search_refuses_other_differences(self):
+        for label, b_over, pins, needle in (
+            ("checkpoint", {"checkpoint": "ck-old"}, BOSS_PINS, "checkpoint"),
+            ("checkpoint pinned wrong", {}, {**BOSS_PINS, "--checkpoint": "wrong"}, "checkpoint"),
+            ("policy sha", {"policy": "pol-end"}, BOSS_PINS, "policy_summary"),
+            ("policy round", {"policy_round": 9}, BOSS_PINS, "policy_round"),
+            ("panel", {"panel": {"identity": "9" * 64, "name": "selection-256", "size": 256}}, BOSS_PINS, "panel"),
+            ("research seed", {"seed": rg.R2_SEED}, BOSS_PINS, "research_seed"),
+            ("turn cap", {"turn_cap": 501}, BOSS_PINS, "turn_cap"),
+            ("capacity preset", {"capacity_preset": "other"}, BOSS_PINS, "capacity_preset"),
+            ("not a student", {"combat_player": "checkpoint"}, BOSS_PINS, "student"),
+        ):
+            with self.subTest(label):
+                a, b = self.boss_arms(a_floors=lambda i: 21, b_over=b_over, tag=str(abs(hash(label))))
+                code, err, doc = self.run_boss(a, b, pins)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+        # The shared S3 preconditions apply to both arms alike.
+        for label, over, needle in (("not v1.2.8", {"gym_revision": "rev"}, "v1.2.8"),
+                                    ("sampled play", {"stage2": {"sample": True}}, "argmax"),
+                                    ("stage1 arm", {"noncombat": FULL}, "stage2")):
+            with self.subTest(label):
+                a, b = self.boss_arms(a_over=over, b_over=over, tag=str(abs(hash(label))))
+                code, err, doc = self.run_boss(a, b)
+                self.assertEqual(code, 2, err)
+                self.assertIn(needle, err)
+
+    def test_boss_search_censor_stop(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21, a_over={"capped": lambda i: i < 5},
+                              b_over={"capped": lambda i: i < 2})
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 6, err)
+        self.assertEqual((doc["verdict"], doc["a_minus_b_censored"]), ("STOP", 3))
+        self.assertEqual((doc["censoring"]["a"]["total"], doc["censoring"]["b"]["total"]), (5, 2))
+        # One fewer capped run is no stop.
+        a, b = self.boss_arms(a_floors=lambda i: 21, a_over={"capped": lambda i: i < 4},
+                              b_over={"capped": lambda i: i < 2}, tag="two")
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 0, err)
+
+    def test_boss_search_refuses_mixed_chunks(self):
+        for label, arm, edit, needle in (
+            ("a chunk lacks search_player", "a", lambda p: p.pop("search_player"), "search_player"),
+            ("a chunk lacks every search key", "a", lambda p: [p.pop(k) for k in SEARCH], "search"),
+            ("a chunk has another config sha", "a", lambda p: p.update(search_config_sha256="other"),
+             "search_config_sha256"),
+            ("a chunk has other kinds", "a", lambda p: p.update(search_kinds=["boss"]), "search_kinds"),
+            ("a chunk has another teacher config", "a",
+             lambda p: p.update(search_teacher_config={"kind": "onemove", "samples": 1024}), "search_teacher_config"),
+            ("b chunk has search_player", "b", lambda p: p.update(search_player="teacher:onemove-10x-v2"),
+             "search_player"),
+            ("b chunk has every search key", "b", lambda p: p.update(SEARCH), "search"),
+        ):
+            with self.subTest(label):
+                a, b = self.boss_arms(a_floors=lambda i: 21, tag=str(abs(hash(label))))
+                self.edit_chunk((a if arm == "a" else b)[1], edit)
+                code, err, doc = self.run_boss(a, b)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+
+    def test_boss_search_refuses_rows_of_another_player(self):
+        """The run rows must come from the player the summaries record (the producer's search_fights marker)."""
+        def rows(directory):
+            return (Path(directory) / "runs.jsonl").read_text()
+
+        def edit_rows(directory, edit):
+            path = Path(directory) / "runs.jsonl"
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+            path.write_text("".join(json.dumps(r) + "\n" for r in edit(lines)))
+
+        for label, change, needle in (
+            ("a rows from a student-only chunk", lambda a, b: (Path(a[1]) / "runs.jsonl").write_text(rows(b[1])),
+             "arm a: run 64"),
+            ("b rows from a hybrid chunk", lambda a, b: (Path(b[2]) / "runs.jsonl").write_text(rows(a[2])),
+             "arm b: run 128"),
+            ("swapped row files", lambda a, b: [((Path(x) / "runs.jsonl").write_text(rows(y)),
+                                                 (Path(y) / "runs.jsonl").write_text(text))
+                                                for x, y in zip(a, b) for text in [rows(x)]], "search_fights"),
+            ("one a row unmarked", lambda a, b: edit_rows(a[0], lambda rs: [
+                {k: v for k, v in r.items() if k != "search_fights" or r["index"] != 5} for r in rs]), "arm a: run 5"),
+            ("one a row null count", lambda a, b: edit_rows(a[3], lambda rs: [
+                {**r, "search_fights": None} if r["index"] == 200 else r for r in rs]), "arm a: run 200"),
+            ("one a row boolean count", lambda a, b: edit_rows(a[3], lambda rs: [
+                {**r, "search_fights": True} if r["index"] == 201 else r for r in rs]), "arm a: run 201"),
+            ("one b row marked", lambda a, b: edit_rows(b[0], lambda rs: [
+                {**r, "search_fights": 0} if r["index"] == 7 else r for r in rs]), "arm b: run 7"),
+        ):
+            with self.subTest(label):
+                a, b = self.boss_arms(a_floors=lambda i: 21, tag=str(abs(hash(label))))
+                change(a, b)
+                code, err, doc = self.run_boss(a, b)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(needle, err)
+
+    def test_boss_search_refuses_other_kinds(self):
+        for kinds in (["boss"], ["hallway", "elite", "boss"], ["elite"], ["boss", "elite"]):
+            with self.subTest(kinds=kinds):
+                a, b = self.boss_arms(a_floors=lambda i: 21, a_over={"search": {**SEARCH, "search_kinds": kinds}},
+                                      tag="-".join(kinds))
+                code, err, doc = self.run_boss(a, b)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn("search_kinds", err)
+        # Arm a without any search player is refused as well.
+        a, b = self.boss_arms(a_floors=lambda i: 21, a_over={"search": {}}, tag="none")
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 2, err)
+        self.assertIn("search_player", err)
+
+    def test_boss_search_pin_flags_are_per_gate(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21)
+        for flag in ("--b-sha", "--a-checkpoint", "--b-checkpoint", "--a-policy-sha", "--b-policy-sha"):
+            with self.subTest(gate="BOSS-SEARCH", flag=flag):
+                code, err, doc = self.run_boss(a, b, {**BOSS_PINS, flag: "x"})
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(flag, err)
+        # --search-config-sha belongs to BOSS-SEARCH alone.
+        combat_a, combat_b = (self.s3_arm(f"sc-{side}", **over) for side, over in
+                              (("a", S3_CASES["S3-COMBAT"][1]), ("b", S3_CASES["S3-COMBAT"][2])))
+        code, err, _ = self.run_s3("S3-COMBAT", combat_a, combat_b,
+                                   {**S3_CASES["S3-COMBAT"][0], "--search-config-sha": "search-sha"})
+        self.assertEqual(code, 2, err)
+        self.assertIn("--search-config-sha", err)
+        r3_a, r3_b = S3GateTest.pair_arm(self, "r3-a"), S3GateTest.pair_arm(self, "r3-b")
+        code, err = self.run_cli("pair", "--gate", "R3", "--a", *r3_a, "--b", *r3_b, "--search-config-sha", "s",
+                                 "--out", str(self.root / "r3.json"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("--search-config-sha", err)
+
+    def test_other_gates_refuse_search(self):
+        """Only BOSS-SEARCH compares a search player: every other gate refuses search summaries or rows."""
+        pair, stage2 = BossSearchGateTest.pair_arm, BossSearchGateTest.stage2_arm
+        stage1 = {"policy_summary_sha256": "baseline"}
+        cases = []
+        # S2-ROUND: a hybrid candidate (same checkpoint, new policy) against a student-only baseline.
+        cases.append(("S2-ROUND one-sided", ["pair", "--gate", "S2-ROUND"],
+                      mark_search(stage2(self, "s2r-a", round_index=1)), stage2(self, "s2r-b"), ()))
+        # S2-FINAL: a hybrid stage-2 arm against the stage-1 baseline.
+        cases.append(("S2-FINAL one-sided", ["pair", "--gate", "S2-FINAL"],
+                      mark_search(stage2(self, "s2f-a", **FINAL_S2)),
+                      pair(self, "s2f-b", stage1=stage1, **FINAL_S2), ("--b-sha", "baseline")))
+        cases.append(("R3 one-sided", ["pair", "--gate", "R3"], mark_search(pair(self, "r3-a")), pair(self, "r3-b"),
+                      ()))
+        cases.append(("R4 one-sided", ["pair", "--gate", "R4"], mark_search(stage2(self, "r4-a")),
+                      pair(self, "r4-b", stage1=stage1), ()))
+        # Every S3 mode: identical search provenance on both arms.
+        for gate, (pins, a_over, b_over) in S3_CASES.items():
+            cases.append((f"{gate} both arms", ["pair", "--gate", gate],
+                          self.s3_arm(f"{gate}-sa", search=SEARCH, **a_over),
+                          self.s3_arm(f"{gate}-sb", search=SEARCH, **b_over),
+                          tuple(x for flag, value in pins.items() for x in (flag, value))))
+        # Rows-only and summary-only markers are refused too.
+        combat_pins = tuple(x for flag, value in S3_CASES["S3-COMBAT"][0].items() for x in (flag, value))
+        cases.append(("S3-COMBAT rows only", ["pair", "--gate", "S3-COMBAT"],
+                      mark_search(self.s3_arm("rows-a", **S3_CASES["S3-COMBAT"][1]), summary=False),
+                      self.s3_arm("rows-b", **S3_CASES["S3-COMBAT"][2]), combat_pins))
+        cases.append(("S3-COMBAT summary only", ["pair", "--gate", "S3-COMBAT"],
+                      self.s3_arm("summ-a", **S3_CASES["S3-COMBAT"][1]),
+                      mark_search(self.s3_arm("summ-b", **S3_CASES["S3-COMBAT"][2]), rows=False), combat_pins))
+        for n, (label, command, a, b, extra) in enumerate(cases):
+            with self.subTest(label):
+                out = self.root / f"refuse-{n}.json"
+                code, err = self.run_cli(*command, "--a", *a, "--b", *b, *extra, "--out", str(out))
+                self.assertEqual(code, 2, err)
+                self.assertFalse(out.exists())
+                self.assertIn("search", err)
+        # stage2-round: a hybrid candidate against plain previous and round-0 policies.
+        candidate = mark_search(stage2(self, "round-a", round_index=1))
+        previous, round0 = stage2(self, "round-prev"), stage2(self, "round-0")
+        out = self.root / "round.json"
+        code, err = self.run_cli("stage2-round", "--candidate", *candidate, "--previous", *previous,
+                                 "--previous-sha", "round-prev", "--round0", *round0, "--round0-sha", "round-0",
+                                 "--out", str(out))
+        self.assertEqual(code, 2, err)
+        self.assertIn("search", err)
+        # R2: a hybrid stage-1 arm against the heuristic.
+        heuristic = write_arm(self.root, "r2-h", lambda i: 20)
+        hybrid = mark_search(write_arm(self.root, "r2-s", lambda i: 21, noncombat=FULL))
+        code, err = self.run_cli("r2", "--stage1", *hybrid, "--heuristic", *heuristic,
+                                 "--out", str(self.root / "r2.json"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("search", err)
+        # The unmarked controls still pass (so the refusals above are the search markers, not the fixtures).
+        self.assertEqual(self.run_cli("pair", "--gate", "R3", "--a", *pair(self, "ok-a"), "--b", *pair(self, "ok-b"),
+                                      "--out", str(self.root / "ok-r3.json"))[0], 0)
+        self.assertEqual(self.run_cli("stage2-round", "--candidate", *stage2(self, "ok-c", round_index=1),
+                                      "--previous", *previous, "--previous-sha", "round-prev", "--round0", *round0,
+                                      "--round0-sha", "round-0", "--out", str(self.root / "ok-round.json"))[0], 0)
+
+    def test_boss_search_refuses_learner_revision_difference(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21, b_over={"learner": {"revision": "b" * 40, "dirty": False}})
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("learner_revision", err)
 
 
 FINAL_S2 = {"runs": 512, "partition": "final", "seed": 2026120301,

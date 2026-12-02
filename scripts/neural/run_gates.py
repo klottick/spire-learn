@@ -44,6 +44,20 @@ Checkpoints are pinned by ``provenance.checkpoint.sha256`` and policies by
              differ. Report-only.
   S3-FINAL   as S3-CYCLE on final-512 (partition final, seed 2026120701, 512
              paired runs). Report-only.
+
+BOSS-SEARCH (``pair --gate BOSS-SEARCH --checkpoint SHA --policy-sha SHA
+--search-config-sha SHA``) compares a hybrid arm a, whose ``full_run_entry`` search
+player plays the elite and boss fights, with the same player without search (arm b)
+on selection-256. Every stage-3 precondition applies, with the checkpoint and policy
+pinned alike for both arms. Every chunk of arm a records ``search_player``,
+``search_kinds == ["elite", "boss"]`` and ``search_config_sha256`` equal to the pin;
+no chunk of arm b records any ``search_*`` key; the ``search_*`` keys are the only
+provenance the arms may differ in. Every run row of arm a carries the producer's
+``search_fights`` count and no run row of arm b does. PASS needs a mean per-run floor gain (a - b) of
+at least 1.0, higher > lower and p < 0.05; anything else is FAIL. The censor stop
+applies. ``--search-config-sha`` is refused on every other gate, and the other
+gates' pins on BOSS-SEARCH. Every other gate (r2, stage2-round and every other pair
+mode) refuses an arm with search-player provenance or ``search_fights`` run rows.
 """
 
 from __future__ import annotations
@@ -65,7 +79,8 @@ PANEL_RUNS = 256
 FINAL_PANEL_RUNS = 512
 S3_FINAL_SEED = 2026120701
 S3_GATES = ("S3-COMBAT", "S3-RUN", "S3-CYCLE", "S3-FINAL")
-PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL", *S3_GATES)
+BOSS_SEARCH = "BOSS-SEARCH"
+PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL", *S3_GATES, BOSS_SEARCH)
 # Gates whose baseline policy can be pinned by its summary SHA-256 (--b-sha), and those that require it.
 PINNED_GATES = ("S2-ROUND", "S2-FINAL")
 REQUIRED_PIN_GATES = ("S2-FINAL",)
@@ -77,6 +92,18 @@ S3_PINS: dict[str, tuple[str, ...]] = {
     "S3-FINAL": ("a_checkpoint", "b_checkpoint", "a_policy_sha", "b_policy_sha"),
 }
 S3_PIN_NAMES = ("a_checkpoint", "b_checkpoint", "checkpoint", "policy_sha", "a_policy_sha", "b_policy_sha")
+# BOSS-SEARCH plays one checkpoint and one policy in both arms and pins arm a's search teacher config.
+BOSS_SEARCH_PINS = ("checkpoint", "policy_sha", "search_config_sha")
+BOSS_SEARCH_KINDS = ["elite", "boss"]
+BOSS_SEARCH_MIN_MEAN = 1.0
+# The pins each pin-taking mode requires; every pin a mode does not list is refused.
+GATE_PINS: dict[str, tuple[str, ...]] = {**S3_PINS, BOSS_SEARCH: BOSS_SEARCH_PINS}
+PIN_NAMES = (*S3_PIN_NAMES, "search_config_sha")
+# The search-player provenance ``full_run_entry`` records with --search-player (and only then).
+SEARCH_PROVENANCE = ("search_player", "search_kinds", "search_config_sha256", "search_teacher_config",
+                     "search_teachers_sha256", "search_calibrated")
+# The run-row marker ``full_run_entry`` writes on every run of a search-player chunk (zero included), and only then.
+SEARCH_ROW_MARKER = "search_fights"
 # Report-only stage-3 modes never FAIL (the censor stop still applies).
 S3_REPORT_ONLY = ("S3-CYCLE", "S3-FINAL")
 # The combat identity: the only provenance key a mode with a checkpoint difference may differ in.
@@ -251,6 +278,22 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             "stage1": stage1, "stage2": stage2, "provenances": provenances}
 
 
+def _refuse_search(arms: dict[str, dict], gate: str) -> None:
+    """Only BOSS-SEARCH compares a search player: every other gate refuses an arm whose chunks record one, in the
+    summary's provenance or in the run rows."""
+    for name, arm in arms.items():
+        for directory, provenance in arm["provenances"]:
+            keys = sorted(key for key in provenance if key.startswith("search_"))
+            if keys:
+                raise GateInputError(f"arm {name}: {directory} records search provenance {keys}; {gate} does not "
+                                     f"compare a search player (only {BOSS_SEARCH} does)")
+        marked = sorted(row["index"] for row in arm["rows"] if SEARCH_ROW_MARKER in row)
+        if marked:
+            raise GateInputError(f"arm {name}: {len(marked)} run rows (first index {marked[0]}) record "
+                                 f"{SEARCH_ROW_MARKER!r}; {gate} does not compare a search player "
+                                 f"(only {BOSS_SEARCH} does)")
+
+
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
                  allow_learner_revision_difference: bool = False,
                  partition: str = "selection", panel_name: str = "selection-256",
@@ -318,6 +361,7 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
     arms = {"stage1": stage1, "heuristic": heuristic, **extra}
     if len(arms) != 2 + len(extra):
         raise GateInputError("a --arm name collides with stage1 or heuristic")
+    _refuse_search(arms, "R2")
     check_roles(stage1, heuristic, extra)
     shared = check_shared(arms)
     cmp_main = compare(stage1["rows"], heuristic["rows"])
@@ -356,21 +400,26 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
 
     ``b_sha`` is the summary SHA-256 that arm b's stage-2 (S2-ROUND) or stage-1 (S2-FINAL) policy
     must record. S2-FINAL requires it, S2-ROUND checks it when given (the stage2-round command
-    always passes it), and the other gates refuse it. ``pins`` holds the stage-3 pins (``S3_PINS``);
-    only the S3 modes take them.
+    always passes it), and the other gates refuse it. ``pins`` holds the stage-3 and BOSS-SEARCH pins
+    (``GATE_PINS``); only those modes take them.
     """
     if gate not in PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
+    if gate != BOSS_SEARCH:
+        _refuse_search({"a": candidate, "b": baseline}, gate)
     given = {name: value for name, value in (pins or {}).items() if value is not None}
-    unknown = sorted(set(given) - set(S3_PIN_NAMES))
+    unknown = sorted(set(given) - set(PIN_NAMES))
     if unknown:
         raise GateInputError(f"unknown pins {unknown}")
-    if gate in S3_GATES:
+    if gate in GATE_PINS:
         if b_sha is not None:
             raise GateInputError(f"--b-sha applies only to {' and '.join(PINNED_GATES)}")
+        if gate == BOSS_SEARCH:
+            return _evaluate_boss_search(candidate, baseline, given)
         return _evaluate_s3(candidate, baseline, gate, given)
     if given:
-        raise GateInputError(f"{', '.join(_flag(name) for name in sorted(given))} apply only to {', '.join(S3_GATES)}")
+        raise GateInputError(f"{', '.join(_flag(name) for name in sorted(given))} apply only to "
+                             f"{', '.join(GATE_PINS)}")
     if b_sha is None and gate in REQUIRED_PIN_GATES:
         raise GateInputError(f"--b-sha is required for {' and '.join(REQUIRED_PIN_GATES)}")
     if b_sha is not None and gate not in PINNED_GATES:
@@ -440,9 +489,10 @@ def _gym_v1_2_8() -> tuple[str, ...]:
     return tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
 
 
-def _play_identity(provenance: dict, *, combat_may_differ: bool) -> dict:
+def _play_identity(provenance: dict, *, combat_may_differ: bool, search_may_differ: bool = False) -> dict:
     """The chunk's gameplay-relevant provenance, without the fields the mode may let differ."""
-    play = {key: value for key, value in provenance.items() if key not in S3_NOT_PLAY}
+    skip = S3_NOT_PLAY + (SEARCH_PROVENANCE if search_may_differ else ())
+    play = {key: value for key, value in provenance.items() if key not in skip}
     student = {key: value for key, value in (play.get("student") or {}).items() if key not in S3_STUDENT_PATHS}
     if combat_may_differ:
         play.pop("checkpoint", None)
@@ -474,8 +524,13 @@ def _validate_s3_provenance(name: str, directory: str, provenance: dict) -> None
         raise GateInputError(f"arm {name}: {directory} records an unknown character {character!r}")
 
 
-def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ: bool) -> None:
-    """Every chunk of both arms: the producer's play provenance, the named panel's identity and per-index seeds."""
+def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ: bool,
+                   search_may_differ: bool = False) -> None:
+    """Every chunk of both arms: the producer's play provenance, the named panel's identity and per-index seeds.
+
+    Within an arm every play field, the search-player keys included, must agree; ``search_may_differ`` lets
+    only the across-arm comparison leave the search-player keys out.
+    """
     from scripts.neural import full_run_entry as full
 
     reference = None
@@ -489,7 +544,8 @@ def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ:
             elif play != first:
                 diff = sorted(key for key in first.keys() | play.keys() if first.get(key) != play.get(key))
                 raise GateInputError(f"arm {name}: chunk {directory} differs from the arm's first chunk in {diff}")
-        play = _play_identity(arm["provenances"][0][1], combat_may_differ=combat_may_differ)
+        play = _play_identity(arm["provenances"][0][1], combat_may_differ=combat_may_differ,
+                              search_may_differ=search_may_differ)
         if reference is None:
             reference = play
         elif play != reference:
@@ -510,9 +566,11 @@ def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ:
                 raise GateInputError(f"arm {name}: run {row['index']} seed is not {panel_name}'s seed for that index")
 
 
-def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str]) -> dict:
-    """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner revision."""
-    required = S3_PINS[gate]
+def _check_stage3_pair(candidate: dict, baseline: dict, gate: str, pins: dict[str, str], *,
+                       search_may_differ: bool = False) -> tuple[dict, dict, dict]:
+    """The stage-3 preconditions: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner
+    revision, with the same play provenance. Returns the shared identity, the stage2 blocks and the paired compare."""
+    required = GATE_PINS[gate]
     extra = sorted(set(pins) - set(required))
     if extra:
         raise GateInputError(f"{gate} does not take {', '.join(_flag(name) for name in extra)}")
@@ -559,10 +617,17 @@ def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str
         arms, seed=seed, partition="final" if final else "selection", panel_name=panel_name,
         allow_differences=S3_COMBAT_IDENTITY if combat_may_differ else (),
     )
-    _check_s3_play(arms, panel_name, combat_may_differ=combat_may_differ)
+    _check_s3_play(arms, panel_name, combat_may_differ=combat_may_differ, search_may_differ=search_may_differ)
     paired = compare(candidate["rows"], baseline["rows"])
     if paired["n"] != runs:
         raise GateInputError(f"{gate} requires {runs} paired runs (got {paired['n']})")
+    return shared, stage2, paired
+
+
+def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str]) -> dict:
+    """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner revision."""
+    shared, stage2, paired = _check_stage3_pair(candidate, baseline, gate, pins)
+    arms = {"a": candidate, "b": baseline}
     censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
     margin = censoring["a"]["total"] - censoring["b"]["total"]
     report_only = gate in S3_REPORT_ONLY
@@ -585,6 +650,69 @@ def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str
     }
 
 
+def _check_search(arms: dict[str, dict], config_sha: str) -> dict:
+    """Every chunk of arm a records the pinned search player on elite and boss fights; no chunk of b records one.
+    Likewise every run row of a carries the producer's ``search_fights`` count and no run row of b does.
+
+    Returns arm a's search provenance (the within-arm play check makes it the same in every chunk)."""
+    for directory, provenance in arms["a"]["provenances"]:
+        player = provenance.get("search_player")
+        if not isinstance(player, str) or not player.startswith("teacher:"):
+            raise GateInputError(f"arm a: {directory} records no teacher search_player (got {player!r})")
+        if provenance.get("search_kinds") != BOSS_SEARCH_KINDS:
+            raise GateInputError(f"arm a: {directory} search_kinds {provenance.get('search_kinds')!r} is not "
+                                 f"{BOSS_SEARCH_KINDS!r}")
+        if provenance.get("search_config_sha256") != config_sha:
+            raise GateInputError(f"arm a: {directory} search_config_sha256 {provenance.get('search_config_sha256')!r} "
+                                 f"is not the pinned {config_sha!r}")
+    for directory, provenance in arms["b"]["provenances"]:
+        keys = sorted(key for key in provenance if key.startswith("search_"))
+        if keys:
+            raise GateInputError(f"arm b: {directory} records search provenance {keys}; the baseline plays no search")
+    # The rows must come from the player the summaries record: the producer marks every search-player run.
+    for row in arms["a"]["rows"]:
+        count = row.get(SEARCH_ROW_MARKER)
+        if type(count) is not int or count < 0:
+            raise GateInputError(f"arm a: run {row['index']} lacks a {SEARCH_ROW_MARKER!r} count (got {count!r}); "
+                                 "its row was not played by the search player its summary records")
+    for row in arms["b"]["rows"]:
+        if SEARCH_ROW_MARKER in row:
+            raise GateInputError(f"arm b: run {row['index']} records {SEARCH_ROW_MARKER!r}; the baseline plays "
+                                 "no search")
+    first = arms["a"]["provenances"][0][1]
+    return {key: first.get(key) for key in SEARCH_PROVENANCE}
+
+
+def _evaluate_boss_search(candidate: dict, baseline: dict, pins: dict[str, str]) -> dict:
+    """BOSS-SEARCH: arm a's search player on elite and boss fights against the same S1 player without it."""
+    arms = {"a": candidate, "b": baseline}
+    shared, stage2, paired = _check_stage3_pair(candidate, baseline, BOSS_SEARCH, pins, search_may_differ=True)
+    search = _check_search(arms, pins["search_config_sha"])
+    censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
+    margin = censoring["a"]["total"] - censoring["b"]["total"]
+    material = (paired["mean_floor_diff"] >= BOSS_SEARCH_MIN_MEAN and paired["higher"] > paired["lower"]
+                and paired["p"] < R3_ALPHA)
+    return {
+        "gate": BOSS_SEARCH, "verdict": _verdict(margin, material), "alpha": R3_ALPHA,
+        "min_mean_floor_diff": BOSS_SEARCH_MIN_MEAN,
+        "pins": dict(sorted(pins.items())),
+        "rank_key": ["floors_reached", "heart_victory"],
+        "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
+        **paired,
+        "mean_floors": {name: sum(row["floors_reached"] for row in arm["rows"]) / len(arm["rows"])
+                        for name, arm in arms.items()},
+        "heart_victory": {name: sum(row["heart_victory"] for row in arm["rows"]) for name, arm in arms.items()},
+        "censoring": censoring,
+        "provenance": {
+            **shared,
+            "search": search,
+            "stage2": stage2,
+            "identities": {name: arm["identity"] for name, arm in arms.items()},
+            "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -600,9 +728,9 @@ def main(argv: list[str] | None = None) -> int:
     pair.add_argument("--gate", choices=PAIR_GATES, default="R3")
     pair.add_argument("--b-sha", help=f"baseline policy summary SHA-256; required for {', '.join(REQUIRED_PIN_GATES)}, "
                                       f"optional for the other gates in {', '.join(PINNED_GATES)}")
-    for name in S3_PIN_NAMES:
-        modes = [gate for gate, names in S3_PINS.items() if name in names]
-        pair.add_argument(_flag(name), dest=name, help=f"stage-3 pin; required for {', '.join(modes)}")
+    for name in PIN_NAMES:
+        modes = [gate for gate, names in GATE_PINS.items() if name in names]
+        pair.add_argument(_flag(name), dest=name, help=f"pin; required for {', '.join(modes)}")
     round_gate = sub.add_parser("stage2-round")
     round_gate.add_argument("--candidate", nargs="+", required=True)
     for name in ("previous", "round0"):
@@ -616,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             a = load_arm(args.a, "a", pair=True, panel_runs=panel_runs)
             b = load_arm(args.b, "b", pair=True, panel_runs=panel_runs)
             result = evaluate_pair(a, b, gate=args.gate, b_sha=args.b_sha,
-                                   pins={name: getattr(args, name) for name in S3_PIN_NAMES})
+                                   pins={name: getattr(args, name) for name in PIN_NAMES})
         elif args.command == "stage2-round":
             candidate = load_arm(args.candidate, "candidate", pair=True)
             pairs = {}
@@ -649,7 +777,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_PASS if result["accepted"] else EXIT_FAIL
     print(f"{result['gate']} {result['verdict']}: higher={result['higher']} lower={result['lower']} "
           f"ties={result['ties']} p={result['p']:.4g}"
-          + (f" improves={result['improves']}" if "improves" in result else ""))
+          + (f" improves={result['improves']}" if "improves" in result else "")
+          + (f" mean_floor_diff={result['mean_floor_diff']:+.3f}" if result["gate"] == BOSS_SEARCH else ""))
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "STOP": EXIT_STOP}[result["verdict"]]
 
 

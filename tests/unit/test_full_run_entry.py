@@ -9,11 +9,12 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.neural import full_run_entry as full
 from spire_learn.neural import search_view
@@ -21,7 +22,7 @@ from spire_learn.neural.config import model_config_hash
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural.standard_stream import PANEL_SEED_OFFSET
-from tests.unit.test_noncombat_heuristic import DESCRIPTOR, Boundary
+from tests.unit.test_noncombat_heuristic import DESCRIPTOR, VOCAB, Boundary
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -360,6 +361,48 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("--teachers is only for teacher",
                       self._main("--combat-player", "student:/abs/train", "--teachers", "t.json", *common))
         self.assertEqual(full.parse_player("student:/abs/train"), ("student", "/abs/train"))
+
+    def test_search_player_flags_parse_and_validate(self):
+        out = str(self.root / "out")
+        search = ("--search-player", "teacher:onemove-10x-v2", "--search-kinds", "elite,boss")
+        student = ("--combat-player", "student:/abs/train", "--teachers", str(PROBE_TEACHERS))
+        common = ("--runs", "0:1", "--seed", "1", "--output", out)
+        seen = []
+        def chunk(args, output):
+            seen.append(args)
+            return {"aggregates": {}}
+
+        with patch.object(full, "run_chunk", side_effect=chunk), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(full.main([*student, *search, *common]), 0)
+            self.assertEqual(full.main(["--combat-player", "checkpoint:/abs/c", "--teachers", str(PROBE_TEACHERS),
+                                        "--search-player", "teacher:onemove-10x-v2", "--search-kinds", "boss,elite",
+                                        "--runs", "0:1", "--seed", "1", "--output", str(self.root / "two")]), 0)
+        self.assertEqual([(args.search_player, args.search_kinds) for args in seen],
+                         [(("teacher", "onemove-10x-v2"), ("elite", "boss"))] * 2)
+        self.assertEqual(full.SEARCH_KINDS, ("hallway", "elite", "boss", "event"))
+        refused = {
+            "--search-kinds needs --search-player": (*student[:2], "--search-kinds", "elite", *common),
+            "--search-player needs --search-kinds": (*student, "--search-player", "teacher:onemove-10x-v2", *common),
+            "--search-player must be teacher:<name>": (*student, "--search-player", "student:/abs/other",
+                                                       "--search-kinds", "boss", *common),
+            "--search-player needs --teachers": ("--combat-player", "student:/abs/train", *search, *common),
+            "unknown fight kind 'miniboss'": (*student, "--search-player", "teacher:t", "--search-kinds",
+                                              "elite,miniboss", *common),
+            "repeated fight kind 'elite'": (*student, "--search-player", "teacher:t", "--search-kinds", "elite,elite",
+                                            *common),
+            "at least one fight kind": (*student, "--search-player", "teacher:t", "--search-kinds", "", *common),
+            "--search-player is for a checkpoint: or student: combat player": (
+                "--combat-player", "teacher:current-v2", "--teachers", str(PROBE_TEACHERS), *search, *common),
+            "--search-player is not for a stage1 non-combat player": (
+                *student, *search, "--panel", "smoke", "--noncombat-player", "stage1:/abs/policy", *common),
+            "--search-player is not for --record-replay": (*student, *search, "--panel", "selection-256",
+                                                           "--record-replay", *common),
+            "--teachers is only for teacher": (*student, *common),
+        }
+        for message, argv in refused.items():
+            with self.subTest(message=message):
+                self.assertIn(message, self._main(*argv))
 
 
 class HarnessPanelTests(unittest.TestCase):
@@ -738,6 +781,324 @@ class RootRefusalTextTests(unittest.TestCase):
                          "public roots exist only on the Standard surface"):
                 with self.subTest(text=text), self.assertRaises(full.RunFault):
                     full.RunSearchRoot(FakeRun(FakeUnsupported(text))).public_search(1)
+
+
+PROBE_TEACHERS = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json"
+TIMING = ("cpu_seconds", "wall_seconds")
+
+
+def _fight_room(node_kind, *, floor):
+    """A combat Run observation (legal 0 and 1) whose current map node has kind ``node_kind``."""
+    boundary = Boundary("combat", floor=floor)
+    for index in (0, 1):
+        boundary.obs["action_mask"][index] = 1
+    boundary.obs["current_node"][0], boundary.obs["current_node_known"][0] = 0, 1  # the current node's row
+    boundary.set("map_nodes", 0, kind=VOCAB["map_kind"].index(node_kind))
+    return boundary.obs
+
+
+def _room_after(floor):
+    boundary = Boundary("rewards", floor=floor)
+    boundary.choose("proceed")
+    return boundary.obs
+
+
+def _fights_scenario(fights, *, adjacent=False):
+    """Boundaries for ``fights`` ((map node kind, combat decisions) each): a room, then each fight followed by a
+    room (none between fights when ``adjacent``; always one after the last). Returns the boundaries and, for each
+    combat decision index, the index of its fight (one boundary is one decision)."""
+    boundaries = [(_room_after(1), {"obs": _combat_frame(50, 80), "info": _lifecycle(active=False, entered=0,
+                                                                                  settled=0)})]
+    owner, last_exit = {}, None
+    for visit, (node, steps) in enumerate(fights):
+        floor = 2 + visit
+        for _ in range(steps):
+            owner[len(boundaries)] = visit
+            boundaries.append((_fight_room(node, floor=floor), {
+                "obs": _combat_frame(50, 80), "info": _lifecycle(active=True, visit=visit, entered=visit + 1,
+                                                                 settled=visit, last_exit=last_exit)}))
+        last_exit = _exit(visit, 45)
+        if not adjacent or visit == len(fights) - 1:
+            boundaries.append((_room_after(floor), {"obs": _combat_frame(45, 80), "info": _lifecycle(
+                active=False, entered=visit + 1, settled=visit + 1, last_exit=last_exit)}))
+    return boundaries, owner
+
+
+FOUR_KINDS = (("monster", 2), ("event", 1), ("elite", 2), ("boss", 2))
+
+
+class SearchRun(ScriptedRun):
+    """A ``ScriptedRun`` a worker can close, whose public search root raises ``refusal`` when one is given."""
+
+    def __init__(self, boundaries, terminal, refusal=None):
+        super().__init__(boundaries, terminal)
+        self.refusal, self.closed = refusal, False
+
+    def public_search(self, research_seed, **options):
+        raise self.refusal
+
+    def close(self):
+        self.closed = True
+
+
+class RecordingPlayer(FakePlayer):
+    """The fast combat player: plays action 0 and counts its calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def act(self, frame, legal):
+        self.calls += 1
+        return super().act(frame, legal)
+
+
+class SearchHarness:
+    """Plays fake chunks through ``run_chunk`` (``--parallel 1``, so the patches reach the worker).
+
+    ``decision`` replaces ``entry._decision`` unless None (then the real one runs against ``SearchRun``); the default
+    fake records each call's teacher and research seed and plays action 1, so a searched decision is visible in the
+    Run's accepted actions next to the fast player's action 0.
+    """
+
+    def __init__(self, fights=FOUR_KINDS, *, adjacent=False, refusal=None, decision="fake"):
+        self.fights, self.adjacent, self.refusal = fights, adjacent, refusal
+        self.decision = self._fake_decision if decision == "fake" else decision
+        self.envs, self.calls, self.player = [], [], RecordingPlayer()
+        self.check_gym = None
+
+    def _fake_decision(self, search, compact, legal, view, teacher, rng, seed):
+        self.calls.append((teacher, seed))
+        return "searched", 1, None, None, 0, None
+
+    def open_env(self, context):
+        boundaries, self.owner = _fights_scenario(self.fights, adjacent=self.adjacent)
+        env = SearchRun(boundaries, (Boundary("map", floor=9).obs, "death"), self.refusal)
+        self.envs.append(env)
+        return env
+
+    @staticmethod
+    def args(*, search=("teacher", "onemove-10x-v2"), kinds=("elite", "boss"), **overrides):
+        values = {"panel": "selection-256", "character": "ironclad", "smoke": False, "runs": (0, 1), "seed": 7,
+                  "parallel": 1, "combat_player": ("checkpoint", "/fake"), "noncombat_player": full.NoncombatSpec(),
+                  "priority": ROOT / full.PRIORITY_PATH, "teachers": PROBE_TEACHERS if search else None,
+                  "record_replay": False}
+        if search is not None:
+            values.update(search_player=search, search_kinds=kinds)
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def run(self, output, args):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        live = types.SimpleNamespace(rules_epoch="fake", standard_combat_fingerprint="fake")
+        compact = {"fingerprint": "fake", "semantics": {"capacity_preset": "fake"}}
+        view = FakeView()
+        view.playout_choice = lambda observation, rng, policy: 1
+        self.check_gym = Mock(return_value=({}, "fake", live, None))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(full, "_check_gym", self.check_gym))
+            stack.enter_context(patch.object(full, "compact_descriptor", return_value=compact))
+            stack.enter_context(patch.object(full.label, "checkpoint_sha256", return_value="fake"))
+            stack.enter_context(patch.object(full.label, "_learner_state", return_value={"revision": "fake"}))
+            player = None if args.combat_player[0] == "teacher" else self.player
+            stack.enter_context(patch.object(full, "_resources", return_value=(FakeBridge(), view, heuristic,
+                                                                                 player, 6)))
+            stack.enter_context(patch.object(full, "_open_run_env", side_effect=self.open_env))
+            stack.enter_context(patch.object(search_view, "_native_errors",
+                                             return_value=(FakeUnsupported, FakeState, FakeFault)))
+            if self.decision is not None:
+                stack.enter_context(patch.object(full.entry, "_decision", side_effect=self.decision))
+            return full.run_chunk(args, output)
+
+
+def _jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _untimed(rows):
+    return [{key: value for key, value in row.items() if key not in TIMING} for row in rows]
+
+
+class NoSearchPlayerTests(unittest.TestCase):
+    """Without ``--search-player`` a chunk's outputs are the base revision's, plus each fight row's ``kind``."""
+
+    # The base revision's (3cbdc9c) outputs for this chunk: the run row, the fight rows (timing aside), the
+    # aggregates and the provenance (learner, thread pins, Gym build, panel and run seeds aside).
+    BASE_RUN = {
+        "act3_cleared": False, "act_reached": 1, "boss_entries": [{"act": 1, "floor": 5, "hp": 50, "max_hp": 80}],
+        "branch_refusals": 0, "censor_at": None, "censor_reason": None, "censored": False, "combat_decisions": 7,
+        "death": {"act": 1, "floor": 9}, "decisions": 12, "episode_return": 0.0, "fallback_total": 0,
+        "fallbacks": {}, "fight_outcomes": {"victory": 4}, "fights": 4, "floors_reached": 9, "heart_victory": False,
+        "heuristic_rules": {"rewards:proceed": 5}, "index": 0, "keys": [False, False, False],
+        "noncombat_decisions": 5, "potions_discarded": 0, "potions_used": 0, "refusal_classes": {},
+        "refused_roots": 0, "reward_events": {}, "roots": {"policy": 7}, "run_id": "run-000", "seed": 1116691496960,
+        "terminal_reason": "death", "victory": False}
+    BASE_FIGHTS = [
+        {"act": 1, "boss": boss, "case_id": f"run-000/fight-{index:03d}", "censor_reason": None, "encounter": "cultist",
+         "end_state": "settled", "floor": 2 + index, "hp_after_cleanup": 45, "hp_start": 50, "max_hp_end": 80,
+         "max_hp_start": 80, "outcome": "victory", "potion_hp_spent": 0.0, "potions_end": 0, "potions_start": 0,
+         "roots": {"policy": steps}, "run": 0, "run_id": "run-000", "steps": steps}
+        for index, (boss, steps) in enumerate(((False, 2), (False, 1), (False, 2), (True, 2)))]
+    BASE_AGGREGATES = {
+        "censored": {}, "death_acts": {"1": 1}, "deaths": 1, "fallback_rules": {}, "floors_max": 9,
+        "floors_mean": 9.0, "floors_median": 9, "floors_min": 9, "refusal_classes": {}, "runs": 1,
+        "terminal_reasons": {"death": 1}, "victories": 0,
+        "totals": {"branch_refusals": 0, "combat_decisions": 7, "decisions": 12, "fallbacks": 0, "fights": 4,
+                   "potions_used": 0, "refused_roots": 0}}
+    BASE_PROVENANCE = {
+        "ascension": 20, "calibrated": None, "capacity_preset": "fake", "character": "ironclad", "checkpoint": "fake",
+        "checkpoint_deterministic": True,
+        "checkpoint_model_config": {"embedding_width": 16, "hidden_width": 64, "max_parameters": 10000000},
+        "combat_player": "checkpoint", "combat_view_fingerprint": "fake", "compact_fingerprint": "fake",
+        "config_sha256": None, "creation": "experienced", "fight_cap": 1024, "gpu_seconds": 0, "gym_revision": "fake",
+        "neow": "full", "noncombat_player": "noncombat-heuristic-v1", "parallel": 1, "partition": "selection",
+        "priority": {"id": "ironclad-priority-v1", "path": "configs/neural/full-run/ironclad-priority-v1.json",
+                     "sha256": "9dd28b208c16e6fb05daced54ca264d287c9437c95d8aad4500e861448f36548"},
+        "priority_preregistered": True, "record_replay": False, "records": None,
+        "research_seed_rule": "decision d of run i: H(seed, i, d); teacher Random: H(seed, 'run', i)",
+        "rules_epoch": "fake", "run_cap": 10000, "runs": [0, 1], "schema": "spire-learn-full-run-v1", "seed": 7,
+        "seed_hash": "first 16 hex digits of content_sha256", "smoke": False, "student": None, "teacher": None,
+        "teacher_config": None, "teachers_sha256": None, "turn_cap": 500, "uncalibrated_allowed": None,
+        "victory_terminals": ["heart_victory"]}
+    UNPINNED = ("learner", "thread_pin", "gym_build", "panel", "run_seeds")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name) / "chunk"
+
+    def test_no_search_player_outputs_unchanged(self):
+        harness = SearchHarness()
+        summary = harness.run(self.output, SearchHarness.args(search=None))
+        runs, fights = _jsonl(self.output / "runs.jsonl"), _untimed(_jsonl(self.output / "fights.jsonl"))
+        self.assertEqual(runs, [self.BASE_RUN])
+        self.assertEqual([{key: value for key, value in row.items() if key != "kind"} for row in fights],
+                         self.BASE_FIGHTS)
+        self.assertEqual([row["kind"] for row in fights], ["hallway", "event", "elite", "boss"])
+        self.assertEqual(summary["aggregates"], self.BASE_AGGREGATES)
+        provenance = summary["provenance"]
+        self.assertEqual({key: value for key, value in provenance.items() if key not in self.UNPINNED},
+                         self.BASE_PROVENANCE)
+        self.assertEqual(provenance["panel"]["identity"], full.panel_identity("selection-256"))
+        self.assertEqual(set(provenance), set(self.BASE_PROVENANCE) | set(self.UNPINNED))
+        self.assertTrue(all(not key.startswith("search_") for key in [*provenance, *summary["aggregates"]]))
+        self.assertTrue(all("player" not in row for row in fights))
+        self.assertNotIn("search_fights", runs[0])
+        self.assertEqual((harness.calls, harness.player.calls), ([], 7))
+        harness.check_gym.assert_called_once_with(None)
+
+
+class SearchPlayerTests(unittest.TestCase):
+    """``--search-player teacher:<name> --search-kinds K,...``: the search teacher plays the listed fight kinds."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def _searched(self, harness, env, searched_fights):
+        """Every combat decision of a searched fight was the teacher's (action 1), every other the player's (0)."""
+        for decision, fight in harness.owner.items():
+            self.assertEqual(env.actions[decision], 1 if fight in searched_fights else 0, (decision, fight))
+
+    def test_search_kinds_route_by_fight_kind(self):
+        harness = SearchHarness()
+        summary = harness.run(self.root / "chunk", SearchHarness.args())
+        env = harness.envs[0]
+        self._searched(harness, env, {2, 3})
+        teacher = full.entry._teacher(PROBE_TEACHERS, "onemove-10x-v2", None, allow_uncalibrated=True)[0]
+        self.assertEqual(len(harness.calls), 4)  # the elite's two decisions and the boss's two
+        self.assertTrue(all(called == teacher for called, _ in harness.calls))
+        self.assertEqual(harness.player.calls, 3)  # the hallway's two and the event's one
+        fights, runs = _jsonl(self.root / "chunk/fights.jsonl"), _jsonl(self.root / "chunk/runs.jsonl")
+        self.assertEqual([(row["kind"], row["player"]) for row in fights],
+                         [("hallway", "combat"), ("event", "combat"), ("elite", "search"), ("boss", "search")])
+        self.assertEqual([row["roots"] for row in fights],
+                         [{"policy": 2}, {"policy": 1}, {"searched": 2}, {"searched": 2}])
+        self.assertEqual(runs[0]["search_fights"], 2)
+        self.assertEqual(runs[0]["roots"], {"policy": 3, "searched": 4})
+        provenance = summary["provenance"]
+        _, sha, calibrated = full.entry._teacher(PROBE_TEACHERS, "onemove-10x-v2", None, allow_uncalibrated=True)
+        self.assertEqual({key: provenance[key] for key in provenance if key.startswith("search_")}, {
+            "search_player": "teacher:onemove-10x-v2", "search_kinds": ["elite", "boss"],
+            "search_config_sha256": sha, "search_teacher_config": full.entry._teacher_config(teacher),
+            "search_teachers_sha256": hashlib.sha256(PROBE_TEACHERS.read_bytes()).hexdigest(),
+            "search_calibrated": calibrated})
+        self.assertIs(calibrated, False)
+        # The combat player's own provenance is unchanged: the fast player, no combat teacher.
+        self.assertEqual((provenance["combat_player"], provenance["teacher"], provenance["teachers_sha256"],
+                          provenance["config_sha256"]), ("checkpoint", None, None, None))
+        # The Gym check sees the search teacher (its native tiered playouts need the contract's support).
+        harness.check_gym.assert_called_once_with(teacher)
+        # Kinds are recorded in SEARCH_KINDS order whatever the order given on the command line.
+        reordered = SearchHarness().run(self.root / "reordered",
+                                        SearchHarness.args(kinds=full.parse_search_kinds("boss,elite")))
+        self.assertEqual(reordered["provenance"]["search_kinds"], ["elite", "boss"])
+
+    def test_back_to_back_fights_route_by_their_own_kind(self):
+        harness = SearchHarness((("elite", 2), ("monster", 2)), adjacent=True)
+        harness.run(self.root / "chunk", SearchHarness.args())
+        env = harness.envs[0]
+        # The hallway fight starts straight after the elite (no non-combat boundary between them).
+        self.assertEqual(sorted(harness.owner), [1, 2, 3, 4])
+        self._searched(harness, env, {0})
+        fights = _jsonl(self.root / "chunk/fights.jsonl")
+        self.assertEqual([(row["kind"], row["player"], row["end_state"]) for row in fights],
+                         [("elite", "search", "unavailable"), ("hallway", "combat", "settled")])
+        self.assertEqual(_jsonl(self.root / "chunk/runs.jsonl")[0]["search_fights"], 1)
+
+    def test_search_fight_refusal_and_fault_match_teacher_mode(self):
+        documented = "hidden intents are not modelled"
+        self.assertIn(documented, search_view.ROOT_REFUSAL_CLASSES)
+        # The real _decision against the Run root: a documented refusal plays the fallback (action 1) and is counted.
+        harness = SearchHarness(refusal=FakeUnsupported(documented), decision=None)
+        summary = harness.run(self.root / "documented", SearchHarness.args())
+        self._searched(harness, harness.envs[0], {2, 3})
+        run = _jsonl(self.root / "documented/runs.jsonl")[0]
+        self.assertEqual((run["refused_roots"], run["refusal_classes"]), (4, {documented: 4}))
+        self.assertEqual(run["roots"], {"policy": 3, "refused": 4})
+        self.assertEqual(summary["aggregates"]["refusal_classes"], {documented: 4})
+        # An undocumented refusal is a fault, exactly as in teacher mode: the worker raises and no summary is written.
+        for name, args in (("search", SearchHarness.args()),
+                           ("teacher", SearchHarness.args(search=None, combat_player=("teacher", "onemove-10x-v2"),
+                                                          teachers=PROBE_TEACHERS))):
+            with self.subTest(mode=name):
+                harness = SearchHarness(refusal=FakeUnsupported("a brand new refusal class"), decision=None)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(full.WorkerFault) as raised:
+                    harness.run(self.root / f"undocumented-{name}", args)
+                self.assertEqual(raised.exception.error_type, "scripts.neural.full_run_entry.RunFault")
+                self.assertFalse((self.root / f"undocumented-{name}/summary.json").exists())
+
+    def test_run_chunk_refuses_invalid_search_requests(self):
+        """run_chunk refuses what main refuses, before it loads a teacher or a student or reaches the Gym."""
+        base = dict(panel="selection-256", character="ironclad", smoke=False, runs=(0, 1), seed=1, parallel=1,
+                    combat_player=("student", "/abs/train"), noncombat_player=full.NoncombatSpec(),
+                    teachers=PROBE_TEACHERS, record_replay=False, search_player=("teacher", "t"),
+                    search_kinds=("boss",))
+        for message, change in (("checkpoint: or student:", {"combat_player": ("teacher", "t")}),
+                                ("stage1", {"panel": "smoke",
+                                            "noncombat_player": full.parse_noncombat_player("stage1:/abs/p")}),
+                                ("--record-replay", {"record_replay": True}),
+                                ("--search-kinds", {"search_kinds": None}),
+                                ("--search-player needs --teachers", {"teachers": None})):
+            with self.subTest(chunk=message), \
+                    patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                    patch.object(full.entry, "_teacher", side_effect=AssertionError("teacher loaded")), \
+                    patch.object(full, "resolve_student", side_effect=AssertionError("student loaded")), \
+                    self.assertRaisesRegex(ValueError, re.escape(message)):
+                full.run_chunk(argparse.Namespace(**{**base, **change}), Path("/nonexistent/never-created"))
+
+    def test_search_decisions_use_the_teacher_seed_rule(self):
+        harness = SearchHarness()
+        harness.run(self.root / "pair", SearchHarness.args(runs=(0, 2), seed=11))
+        searched = [decision for decision, fight in harness.owner.items() if fight in (2, 3)]
+        expected = [full.label.derive_seed(11, index, decision) for index in (0, 1) for decision in searched]
+        self.assertEqual([seed for _, seed in harness.calls], expected)
+        alone = SearchHarness()
+        alone.run(self.root / "alone", SearchHarness.args(runs=(1, 1), seed=11))
+        self.assertEqual([seed for _, seed in alone.calls], expected[len(searched):])
+        self.assertEqual(_jsonl(self.root / "alone/runs.jsonl"), _jsonl(self.root / "pair/runs.jsonl")[1:])
+        self.assertEqual(_untimed(_jsonl(self.root / "alone/fights.jsonl")),
+                         _untimed(_jsonl(self.root / "pair/fights.jsonl"))[4:])
 
 
 if __name__ == "__main__":

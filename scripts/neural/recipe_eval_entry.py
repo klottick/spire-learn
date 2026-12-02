@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Evaluate one distilled student on the run-sourced RS-256 panel (stage 3; Gym v1.2.8, CPU; torch).
+"""Evaluate one distilled student, or one search teacher, on the run-sourced RS-256 panel (Gym v1.2.8, CPU).
 
-    recipe_eval_entry.py --manifest RS_MANIFEST --student DIR --out DIR
+    recipe_eval_entry.py --manifest RS_MANIFEST --student DIR --out DIR [--kinds K,...]
+    recipe_eval_entry.py --manifest RS_MANIFEST --teacher NAME --teachers FILE [--allow-uncalibrated] --seed N
+                         --out DIR [--parallel N] [--kinds K,...]
 
 ``RS_MANIFEST`` is the ``rs-eval`` run-cases manifest (``run_cases.build_rs_panel``); every shard is loaded with
 ``run_cases.load_shard(..., role="rs-eval")``, which verifies every file and record SHA and each case's pinned identity
@@ -28,15 +30,48 @@ outcome, terminal and censor reasons, steps and HP and potion fields; per case `
 i.e. recipe admission and prefix replay; reset; fight, which includes its reset; CPU and wall seconds as plain
 numbers); and provenance. It never holds a reset seed, record bytes, a record seed or a run seed: the manifest SHA
 binds the panel's seeds and records.
+
+``--kinds boss,elite`` plays only the cases whose public annotation kind (``annotations.json``, read once and checked
+against the manifest's ``annotations_sha256``) is listed; the whole panel is still loaded and verified. A filtered
+evaluation is not an RS-256 result for G5: its summary has schema ``spire-learn-recipe-eval-v2``. Kind and act are read
+and required only in teacher mode or with ``--kinds``; the unfiltered student path needs no more of the annotations
+than ``run_cases.load_shard`` checks.
+
+Every v2 row (teacher, or filtered student) adds ``deck_cards``: the player's permanent deck at the pinned reset, read
+from the public observation's ``permanent_cards`` rows (the Standard combat view's master deck) as ``{card id: count}``
+sorted by card id, never row order. v2 ``timing`` replaces v1's ``cpu_seconds`` (the driver process only, which with
+spawned workers excludes the fights) by ``driver_cpu_seconds`` (the driver outside the cases), ``worker_cpu_seconds``
+(each case's load and fight CPU, the fight including its reset and searches, summed over cases where they ran) and
+``total_cpu_seconds`` (their sum). v1 keeps its fields and their meaning.
+
+Search-teacher mode (the boss-wall probe, ``--teacher``): each selected case is played once by the named teacher of
+``--teachers`` (``search_teacher_entry._teacher``; an uncalibrated teacher needs ``--allow-uncalibrated``), through the
+labeller's machinery: ``search_teacher_entry._fight_env(records=)`` (the vector and standalone envs, both loading the
+case's record) and ``search_teacher_entry.play_fight`` with the teacher's own move at every decision. Research seeds
+follow ``distill_label_entry``: the fight's seed is ``research_seed(seed, shard index, local)`` and decision ``k``'s is
+``(fight seed * FIGHT_CAP + k) mod 2**64``, so a case's moves do not depend on the filter, the order or ``--parallel``
+(spawned worker processes, as the labeller). Caps and outcome words are the student's (``play_fight``'s ``step_cap`` is
+reported as ``fight_cap``). A fault is an error, never a loss: a worker's failure stops the call as a ``WorkerFault``
+naming the shard, local index and case id; for a Gym or teacher error the message is withheld (a run record was held),
+while the evaluator's own refusals keep their text. No summary is written. The summary (schema
+``spire-learn-recipe-eval-v2``, ``player`` ``teacher``) records the teacher name, its config SHA-256, the teachers-file
+SHA-256 (of the one byte snapshot that was parsed) and ``--seed`` in place of the checkpoint SHA, with everything else
+of v1 but ``timing.cpu_seconds``; each case adds its public kind and act, ``deck_cards``, its searched, single-legal and
+refused decision counts, simulations and branch refusals, and its timings add the searched decisions' CPU seconds. No
+per-decision research seed is written.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 import hashlib
 from collections.abc import Callable, Mapping
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -53,8 +88,10 @@ from spire_learn.neural import run_cases
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.scenario_support import json_value
 from spire_learn.neural.search_view import View
+from spire_learn.neural.worker_faults import WorkerFault
 
-SCHEMA = "spire-learn-recipe-eval-v1"
+SCHEMA = "spire-learn-recipe-eval-v1"  # a student over the whole panel (G5's RS-256 input), unchanged
+SCHEMA_V2 = "spire-learn-recipe-eval-v2"  # a search teacher, or any kinds-filtered evaluation
 SUMMARY = "summary.json"
 FIGHT_CAP = 1024  # actions in one fight (student_eval_entry.FIGHT_CAP)
 TURN_CAP = 500  # actions in one public turn (student_eval_entry.TURN_CAP)
@@ -64,6 +101,10 @@ OUTCOME_WORDS = ("win", "loss", "escaped", "incomplete")
 _RS_CASE_ID = re.compile(r"rs256/run-([0-9]{3,})/fight-[0-9]{3,}")
 TIMING_FIELDS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds",
                  "fight_cpu_seconds", "fight_wall_seconds")
+TEACHER_TIMING_FIELDS = (*TIMING_FIELDS, "search_cpu_seconds")
+_CENSORS = {"step_cap": "fight_cap", "turn_cap": "turn_cap"}  # play_fight's censor reasons in this evaluator's words
+RESEARCH_SEED_RULE = ("fight: distill_label_entry.research_seed(seed, shard index, local) = H(seed, shard index, "
+                      "local); decision k: (fight seed * fight_cap + k) mod 2**64")
 
 
 class RecipeEvalError(ValueError):
@@ -76,45 +117,145 @@ class PlayFault(RuntimeError):
 
 # --- the panel ---------------------------------------------------------------------------------------------------
 
-def load_panel(manifest: Path) -> dict:
+def check_kinds(kinds) -> tuple[str, ...] | None:
+    """A kinds filter as a sorted tuple of distinct ``run_cases.FIGHT_KINDS`` (None: no filter)."""
+    if kinds is None:
+        return None
+    kinds = tuple(kinds)
+    if not kinds or len(set(kinds)) != len(kinds) or any(kind not in run_cases.FIGHT_KINDS for kind in kinds):
+        raise RecipeEvalError(f"kinds must be distinct names from {', '.join(run_cases.FIGHT_KINDS)}")
+    return tuple(sorted(kinds))
+
+
+def _annotations(manifest: Path, block: Mapping) -> dict:
+    """A shard's ``annotations.json``, read once and checked against the manifest's ``annotations_sha256``."""
+    path = manifest.parent / "shards" / block["name"] / "annotations.json"
+    data = run_cases._read_verified(path, block.get("annotations_sha256"), "annotations.json")
+    try:
+        notes = json.loads(data)
+    except ValueError:
+        raise RecipeEvalError(f"the annotations of {block['name']} are not JSON") from None
+    if not isinstance(notes, dict):
+        raise RecipeEvalError(f"the annotations of {block['name']} are not an object")
+    return notes
+
+
+def _public_kind(notes: Mapping, case, block_name: str, local: int, panel_index: int) -> tuple[str, int]:
+    """The case's public annotation kind and act (refused by position, never echoing a value)."""
+    note = notes.get(case.entry_id)
+    kind = note.get("kind") if isinstance(note, dict) else None
+    act = note.get("act") if isinstance(note, dict) else None
+    if (kind not in run_cases.FIGHT_KINDS or type(act) is not int or not 1 <= act <= 4
+            or note.get("panel_index") != panel_index):
+        raise RecipeEvalError(f"case {local} of {block_name} has no public kind, act and panel index annotation")
+    return kind, act
+
+
+def load_panel(manifest: Path, kinds=None, *, annotate: bool = False) -> dict:
     """The ``rs-eval`` manifest and its cases as plain jobs in panel order, every shard verified by ``load_shard``.
 
     The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot.
-    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity) and ``jobs``: ``case_id``,
-    ``entry``, ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``local``, ``panel_index``.
+    The whole panel is loaded and checked; ``kinds`` (``check_kinds``) then keeps only the cases of those public
+    annotation kinds. Each case's public kind and act are read, and required, only when ``annotate`` (teacher mode) or
+    ``kinds`` is given: the unfiltered student path asks nothing more of the annotations than ``load_shard`` does.
+    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity), ``panel_cases`` (the whole
+    panel's case count), ``kinds``, ``annotated`` and ``jobs``: ``case_id``, ``entry``, ``environment_seed`` and
+    ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index`` and, when annotated, ``kind`` and
+    ``act``.
     """
+    kinds = check_kinds(kinds)
+    annotate = bool(annotate) or kinds is not None
     manifest = Path(manifest).resolve()
     raw = manifest.read_bytes()
     data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE)
     identity = label.run_cases_identity(data["identity"])
     jobs = []
     for block in data["shards"]:
-        for local, case in enumerate(run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE,
-                                                          manifest_bytes=raw)):
+        cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, manifest_bytes=raw)
+        notes = _annotations(manifest, block) if annotate else None
+        for local, case in enumerate(cases):
             match = _RS_CASE_ID.fullmatch(case.case_id)
             if match is None or case.record is None:
                 raise RecipeEvalError(f"case {local} of {block['name']} is not an RS-256 recipe case")
             panel_index = int(match[1])
             if case.environment_seed != run_cases.rs_reset_seed(panel_index):
                 raise RecipeEvalError(f"case {local} of {block['name']} does not carry its pinned reset seed")
-            jobs.append({"case_id": case.case_id, "entry": json_value(case.entry),
-                         "environment_seed": case.environment_seed, "record": case.record,
-                         "shard": block["name"], "local": local, "panel_index": panel_index})
+            job = {"case_id": case.case_id, "entry": json_value(case.entry),
+                   "environment_seed": case.environment_seed, "record": case.record,
+                   "shard": block["name"], "shard_index": block["index"], "local": local, "panel_index": panel_index}
+            if annotate:
+                job["kind"], job["act"] = _public_kind(notes, case, block["name"], local, panel_index)
+            jobs.append(job)
     indices = sorted(job["panel_index"] for job in jobs)
     if indices != list(range(run_cases.RS_PANEL_SIZE)) or len(jobs) != data["counts"]["fights"]["total"]:
         raise RecipeEvalError(f"the RS-256 manifest does not cover run indices 0..{run_cases.RS_PANEL_SIZE - 1} "
                               "exactly once")
-    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity,
-            "jobs": sorted(jobs, key=lambda job: job["panel_index"])}
+    selected = [job for job in jobs if kinds is None or job["kind"] in kinds]
+    if not selected:
+        raise RecipeEvalError(f"no RS-256 case has a kind in {', '.join(kinds)}")
+    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "panel_cases": len(jobs),
+            "kinds": kinds, "annotated": annotate, "jobs": sorted(selected, key=lambda job: job["panel_index"])}
+
+
+# --- the deck at the pinned reset ---------------------------------------------------------------------------------
+
+class DeckReader:
+    """The player's permanent deck at a public observation: the occupied ``permanent_cards`` rows (the public master
+    deck of the Standard combat view) as ``{card id: count}``, sorted by card id. Counts only, never row order."""
+
+    def __init__(self, descriptor: Mapping):
+        group = {tensor["key"]: tensor for tensor in descriptor["tensors"]}.get("permanent_cards")
+        fields = [column["field"] for column in group["columns"]] if group else []
+        if "card_kind" not in fields:
+            raise RecipeEvalError("the compact view publishes no permanent_cards card_kind column")
+        self.column = fields.index("card_kind")
+        name = group["columns"][self.column].get("vocabulary") or "card"
+        vocabulary = descriptor.get("vocabularies", {}).get(name)
+        if not vocabulary:
+            raise RecipeEvalError(f"the compact view publishes no {name} vocabulary for permanent cards")
+        self.vocabulary = tuple(vocabulary)
+
+    def __call__(self, observation) -> dict:
+        occupied, known = observation["permanent_cards_occupied"], observation["permanent_cards_known"]
+        rows, column, counts = observation["permanent_cards"], self.column, Counter()
+        for row in range(len(occupied)):
+            if not occupied[row]:
+                continue
+            value = int(rows[row][column]) if known[row][column] else -1
+            if not 0 <= value < len(self.vocabulary) or self.vocabulary[value] == "padding":
+                raise PlayFault(f"occupied permanent card row {row} has no public card kind")
+            counts[self.vocabulary[value]] += 1
+        if not counts:
+            raise PlayFault("the pinned reset publishes an empty permanent deck")
+        return dict(sorted(counts.items()))
+
+
+class _ResetCapture:
+    """``play_fight``'s env with the deck read from the reset observation as it is returned (a vector env may reuse
+    its buffers after the next step); everything else is the wrapped env's."""
+
+    def __init__(self, env, deck: DeckReader):
+        self.env, self.deck_reader, self.deck = env, deck, None
+
+    def reset(self, case):
+        observation, info = self.env.reset(case)
+        self.deck = self.deck_reader(observation)
+        return observation, info
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
 
 
 # --- one fight ---------------------------------------------------------------------------------------------------
 
-def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snapshot: Callable) -> tuple[dict, dict]:
-    """Play one case with the student's argmax; ``(row, timings)``. Errors raise (never a loss)."""
+def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snapshot: Callable,
+              deck: DeckReader | None = None) -> tuple[dict, dict]:
+    """Play one case with the student's argmax; ``(row, timings)``. Errors raise (never a loss). ``deck`` (v2 rows
+    only) adds ``deck_cards``, read from the reset observation."""
     cpu_start, wall_start = process_time(), perf_counter()
     observation, info = env.reset(seed=job["environment_seed"], options={"entry_id": job["entry"]["id"]})
     reset = {"reset_cpu_seconds": process_time() - cpu_start, "reset_wall_seconds": perf_counter() - wall_start}
+    deck_cards = None if deck is None else deck(observation)
     start = entry._resources(view, observation)
     steps = turn_actions = 0
     censor_reason = reward = None
@@ -149,8 +290,125 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
            "outcome": "incomplete" if censor_reason else OUTCOMES[terminal], "terminal_reason": terminal,
            "censor_reason": censor_reason, "steps": steps, "hp_end": int(end[0]),
            "hp_after_cleanup": None if hp is None else int(hp), **entry._resource_fields(view, start, end)}
+    if deck is not None:
+        row["deck_cards"] = deck_cards
     return row, {**reset, "fight_cpu_seconds": process_time() - cpu_start,
                  "fight_wall_seconds": perf_counter() - wall_start}
+
+
+# --- one fight with a search teacher -----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TeacherJob:
+    """One case for a search teacher (plain, picklable values)."""
+
+    case: dict  # case_id, entry and environment_seed: play_fight's case
+    shard: str
+    local: int
+    panel_index: int
+    research_seed: int
+    # The case's run record: a Gym input only (never in repr, rows, the summary or fault text).
+    record: bytes = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class TeacherContext:
+    """What every worker needs besides the case."""
+
+    teacher: object
+    expected_view: str
+    split: str
+
+
+def teacher_jobs(jobs, seed: int) -> list[TeacherJob]:
+    """The panel's jobs for a teacher; each fight's research seed is the labeller's ``H(seed, shard index, local)``."""
+    return [TeacherJob(case={"case_id": job["case_id"], "entry": job["entry"],
+                             "environment_seed": job["environment_seed"]},
+                       shard=job["shard"], local=job["local"], panel_index=job["panel_index"],
+                       research_seed=label.research_seed(seed, job["shard_index"], job["local"]), record=job["record"])
+            for job in jobs]
+
+
+def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, deck: DeckReader) -> tuple[dict, dict]:
+    """Play one case with the teacher's own move at every decision (``play_fight``); ``(row, timings)``. The row's
+    ``deck_cards`` is the permanent deck at the pinned reset."""
+    end = {}
+
+    def finisher(observation, info, outcome, censor_reason):
+        end["hp"] = view.player_hp_now(observation)
+
+    capture = _ResetCapture(env, deck)
+    fight, decisions = entry.play_fight(capture, job.case, view, turn_column, teacher,
+                                        research_seed=job.research_seed, max_steps=FIGHT_CAP,
+                                        max_turn_actions=TURN_CAP, finisher=finisher)
+    roots = [label._root_kind(decision["root"]) for decision in decisions]
+    kinds = Counter(roots)
+    refusals = Counter(decision["root"] for decision, root in zip(decisions, roots) if root == "refused")
+    searched = [decision for decision, root in zip(decisions, roots) if root == "searched"]
+    censor = _CENSORS[fight["censor_reason"]] if fight["censor_reason"] else None
+    terminal = None if censor else fight["outcome"]
+    row = {"panel_index": job.panel_index, "shard": job.shard, "local": job.local,
+           "outcome": "incomplete" if censor else OUTCOMES[terminal], "terminal_reason": terminal,
+           "censor_reason": censor, "steps": fight["steps"], "hp_end": int(end["hp"]),
+           "hp_after_cleanup": fight["hp_after_cleanup"],
+           **{key: fight[key] for key in ("hp_start", "max_hp_start", "max_hp_end", "potions_start", "potions_end",
+                                          "potion_hp_spent")},
+           "searched_decisions": kinds["searched"], "single_legal_decisions": kinds["single_legal"],
+           "refused_decisions": kinds["refused"], "refusals": dict(sorted(refusals.items())),
+           "simulations": sum(int(decision["simulations"]) for decision in searched),
+           "branch_refusals": sum(int(decision["branch_refusals"]) for decision in decisions),
+           "deck_cards": capture.deck}
+    return row, {"fight_cpu_seconds": float(fight["cpu_seconds"]), "fight_wall_seconds": float(fight["wall_seconds"]),
+                 "search_cpu_seconds": float(sum(decision["cpu_seconds"] for decision in searched))}
+
+
+def _play_teacher_job(job: TeacherJob, context: TeacherContext, phase: list) -> dict:
+    """One case's env lifecycle; ``phase[0]`` names the stage in progress (load, fight, close)."""
+    with ExitStack() as stack:
+        cpu, wall = process_time(), perf_counter()
+        env, descriptor = stack.enter_context(entry._fight_env(job.case, context.split, records=[job.record]))
+        phase[0] = "fight"
+        load = {"load_cpu_seconds": process_time() - cpu, "load_wall_seconds": perf_counter() - wall}
+        if descriptor.get("fingerprint") != context.expected_view:
+            raise RecipeEvalError(f"{job.case['case_id']}: the compact view is not the live Gym's compact preset")
+        row, timing = play_teacher_case(env, job, View(descriptor), label._turn_column(descriptor), context.teacher,
+                                        DeckReader(descriptor))
+        reset = env.reset_timing
+        if not isinstance(reset, dict):
+            raise PlayFault("the fight env reported no reset timing")
+        phase[0] = "close"
+    return {"case_id": job.case["case_id"], "row": row, "descriptor": descriptor,
+            "timing": {**load, "reset_cpu_seconds": float(reset["cpu_seconds"]),
+                       "reset_wall_seconds": float(reset["wall_seconds"]), **timing}}
+
+
+def _guarded_teacher_job(item) -> dict:
+    """Play one case; any failure is a picklable ``WorkerFault`` naming the case. A record-backed env (load, reset,
+    steps, searches, close) may echo record content in any error, so only the evaluator's own refusals keep text."""
+    job, context = item
+    phase = ["load"]
+    where = {"shard": job.shard, "local": job.local, "case_id": job.case["case_id"]}
+    try:
+        return _play_teacher_job(job, context, phase)
+    except (RecipeEvalError, PlayFault) as error:
+        raise WorkerFault("recipe-eval", where, f"{type(error).__module__}.{type(error).__qualname__}", str(error),
+                          "omitted") from None
+    except Exception as error:
+        fault = label.RecordFault(phase[0], error, job.case["case_id"], shard=job.shard, local=job.local)
+        raise WorkerFault("recipe-eval", {**where, "operation": phase[0]}, fault.error_type, str(fault),
+                          "withheld: the failing operation held a run record") from None
+
+
+def _teacher_results(items, parallel: int):
+    """Each case's result in submission order (``pool.map`` surfaces the first failing case in that order)."""
+    if parallel == 1:
+        yield from map(_guarded_teacher_job, items)
+        return
+    pool = ProcessPoolExecutor(max_workers=parallel, mp_context=multiprocessing.get_context("spawn"))
+    try:
+        yield from pool.map(_guarded_teacher_job, items)
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 # --- dependencies (Gym, torch) -----------------------------------------------------------------------------------
@@ -177,7 +435,7 @@ def _default_dependencies() -> dict:
     from spire_learn.neural.schema import parse_combat_descriptor
     from spire_learn.neural.snapshot import snapshot_common
 
-    return {"check_gym": lambda data: label._check_gym(data, None), "resolve_student": full.resolve_student,
+    return {"check_gym": label._check_gym, "resolve_student": full.resolve_student,
             "student_model": full.student_model, "template": full.STUDENT_TEMPLATE, "open_env": _open_env,
             "parse_schema": lambda descriptor, revision: parse_combat_descriptor(descriptor, revision=revision),
             "make_player": _make_player, "snapshot": snapshot_common, "learner": label._learner_state}
@@ -194,8 +452,9 @@ def _evaluate_case(env, job, state: dict, deps, expected_view, live_revision, re
         state.update(descriptor=spec, schema=deps["parse_schema"](spec, live_revision), view=View(spec),
                      turn_column=label._turn_column(spec))
         state["player"] = deps["make_player"](record["checkpoint"], state["schema"], identity, model_config)
+        state["deck"] = DeckReader(spec) if state["deck_cards"] else None
     return play_case(env, job, state["view"], state["schema"], state["turn_column"], state["player"],
-                     snapshot=deps["snapshot"])
+                     snapshot=deps["snapshot"], deck=state["deck"])
 
 
 def _student_provenance(record: Mapping) -> dict:
@@ -206,15 +465,40 @@ def _student_provenance(record: Mapping) -> dict:
             "identity": {key: trained.get(key) for key in ("model_id", "features_id", "action_id", "objective_id")}}
 
 
-def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping | None = None) -> dict:
-    """Play every RS-256 case once with the student; writes ``summary.json`` last and returns it."""
+def _cpu_fields(cpu_start: float, timings: Mapping, *, in_driver: bool) -> dict:
+    """v2 CPU accounting, each phase counted once: the case workers' load and fight CPU (a fight includes its reset and
+    searches), summed over cases where they ran; the driver's own CPU outside them; and their total. ``in_driver``: the
+    cases ran in this process (serial), so its CPU includes theirs."""
+    worker = sum(row["load_cpu_seconds"] + row["fight_cpu_seconds"] for row in timings.values())
+    driver = process_time() - cpu_start - (worker if in_driver else 0.0)
+    driver = max(0.0, driver)
+    return {"driver_cpu_seconds": driver, "worker_cpu_seconds": worker, "total_cpu_seconds": driver + worker}
+
+
+def _kind_fields(panel: Mapping, cases: Mapping) -> dict:
+    """The v2 summary's filter fields: the kinds filter, the whole panel's size and outcome counts by public kind."""
+    by_kind: dict = {}
+    for row in cases.values():
+        cell = by_kind.setdefault(row["kind"], {"cases": 0, **dict.fromkeys(OUTCOME_WORDS, 0)})
+        cell["cases"] += 1
+        cell[row["outcome"]] += 1
+    return {"kinds": None if panel["kinds"] is None else list(panel["kinds"]), "panel_cases": panel["panel_cases"],
+            "counts_by_kind": dict(sorted(by_kind.items()))}
+
+
+def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None) -> dict:
+    """Play every RS-256 case (of ``kinds``, when given) once with the student; writes ``summary.json`` last.
+
+    Without ``kinds`` the summary is schema v1 exactly as G5 reads it; with ``kinds`` it is v2 (``player`` student,
+    the filter fields, each case's public kind, act and ``deck_cards``, and the v2 CPU fields in place of
+    ``timing.cpu_seconds``)."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
 
     deps = _default_dependencies() if dependencies is None else dict(dependencies)
     wall_start, cpu_start = perf_counter(), process_time()
-    panel = load_panel(manifest)
+    panel = load_panel(manifest, kinds)
     data = panel["data"]
-    gym_build, live_revision, live, mapping = deps["check_gym"](data)
+    gym_build, live_revision, live, mapping = deps["check_gym"](data, None)
     record = deps["resolve_student"](str(student))
     identity, model_config = deps["student_model"]()
     if dict(identity.accepted_raw_mode_mappings).get("standard-standalone") != mapping:
@@ -227,7 +511,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
     out.mkdir(parents=True)
 
     cases, timings = {}, {}
-    state = {"schema": None}
+    state = {"schema": None, "deck_cards": panel["kinds"] is not None}
     for job in panel["jobs"]:
         cpu, wall = process_time(), perf_counter()
 
@@ -255,7 +539,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
             failure = failure or fault("close", error)
         if failure is not None:
             raise failure from None
-        cases[job["case_id"]] = row
+        cases[job["case_id"]] = row if panel["kinds"] is None else {**row, "kind": job["kind"], "act": job["act"]}
         timings[job["case_id"]] = {**load, **timing}
     schema, descriptor = state["schema"], state["descriptor"]
 
@@ -286,18 +570,144 @@ def run_eval(manifest: Path, student: Path, out: Path, *, dependencies: Mapping 
             "thread_pin": {name: os.environ.get(name) for name in label._THREAD_VARIABLES},
         },
     }
+    if panel["kinds"] is not None:
+        summary.update(schema=SCHEMA_V2, player="student", **_kind_fields(panel, cases))
+        timing = summary["timing"]
+        del timing["cpu_seconds"]
+        timing.update(_cpu_fields(cpu_start, timings, in_driver=True))
     label._write_json_atomic(out / SUMMARY, summary)
     return summary
+
+
+def _teacher_dependencies() -> dict:
+    from spire_learn.neural.schema import parse_combat_descriptor
+
+    return {"check_gym": label._check_gym, "learner": label._learner_state,
+            "parse_schema": lambda descriptor, revision: parse_combat_descriptor(descriptor, revision=revision)}
+
+
+def _relative(path: Path) -> str:
+    return str(path.relative_to(_ROOT)) if path.is_relative_to(_ROOT) else str(path)
+
+
+def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path, seed: int,
+                     allow_uncalibrated: bool = False, parallel: int = 1, kinds=None,
+                     dependencies: Mapping | None = None) -> dict:
+    """Play every selected RS-256 case once with the search teacher ``teacher`` of ``teachers``; writes
+    ``summary.json`` (schema v2) last and returns it."""
+    from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
+    from spire_learn.neural.search_one_move import playout_rule_id
+
+    deps = _teacher_dependencies() if dependencies is None else dict(dependencies)
+    wall_start, cpu_start = perf_counter(), process_time()
+    if type(seed) is not int or not 0 <= seed < 1 << 64:
+        raise RecipeEvalError("the research seed must be an unsigned 64-bit integer")
+    if type(parallel) is not int or parallel < 1:
+        raise RecipeEvalError("parallel must be a positive integer")
+    teachers = Path(teachers)
+    teachers_bytes = teachers.read_bytes()  # one snapshot: parsed and hashed
+    teachers_sha = hashlib.sha256(teachers_bytes).hexdigest()
+    config, config_sha, calibrated = entry._teacher(teachers, teacher, None, data=teachers_bytes)
+    if not calibrated and not allow_uncalibrated:
+        raise RecipeEvalError(f"{teacher} is uncalibrated; pass --allow-uncalibrated")
+    panel = load_panel(manifest, kinds, annotate=True)
+    data = panel["data"]
+    gym_build, live_revision, live, _ = deps["check_gym"](data, config)
+    learner = deps["learner"]()
+    split = run_cases.ROLE_SPLITS[run_cases.RS_ROLE]
+    context = TeacherContext(teacher=config, expected_view=live.standard_compact_fingerprints[STANDARD_COMPACT_PRESET],
+                             split=split)
+    jobs = teacher_jobs(panel["jobs"], seed)
+    out = Path(out)
+    out.mkdir(parents=True)
+
+    cases, timings, descriptor = {}, {}, None
+    for job, result in zip(panel["jobs"], _teacher_results([(item, context) for item in jobs], parallel),
+                           strict=True):
+        if result["case_id"] != job["case_id"]:
+            raise PlayFault("a worker returned another case's result")
+        if descriptor is None:
+            descriptor = result["descriptor"]
+        elif result["descriptor"] != descriptor:
+            raise RecipeEvalError(f"{job['case_id']}: the compact descriptor differs from the first case's")
+        cases[job["case_id"]] = {**result["row"], "kind": job["kind"], "act": job["act"]}
+        timings[job["case_id"]] = result["timing"]
+    schema = deps["parse_schema"](descriptor, live_revision)
+
+    counts = Counter(row["outcome"] for row in cases.values())
+    searched = sum(row["searched_decisions"] for row in cases.values())
+    search_cpu = sum(row["search_cpu_seconds"] for row in timings.values())
+    _, playout_policy = entry._value_options(config)
+    summary = {
+        "schema": SCHEMA_V2, "result": "complete", "panel": "RS-256", "player": "teacher",
+        "manifest_sha256": panel["sha256"], "teacher": teacher, "teacher_config_sha256": config_sha,
+        "teachers_sha256": teachers_sha, "seed": seed,
+        "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
+        "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
+        **_kind_fields(panel, cases),
+        "cases": cases, "timings": timings,
+        "timing": {"wall_seconds": perf_counter() - wall_start,
+                   **_cpu_fields(cpu_start, timings, in_driver=parallel == 1),
+                   **{f"total_{name}": sum(row[name] for row in timings.values()) for name in TEACHER_TIMING_FIELDS},
+                   "searched_decisions": searched,
+                   "search_cpu_seconds_per_searched_decision": search_cpu / searched if searched else None,
+                   "gpu_seconds": 0},
+        "provenance": {
+            "manifest": str(Path(manifest).resolve()), "role": data["role"], "panel_identity": dict(panel["identity"]),
+            "panel_size": run_cases.RS_PANEL_SIZE,
+            "teacher": {"name": teacher, "calibrated": calibrated,
+                        **({"uncalibrated_allowed": True} if allow_uncalibrated else {}),
+                        "config": entry._teacher_config(config), "config_sha256": config_sha,
+                        "teachers": _relative(teachers),
+                        "teachers_sha256": teachers_sha,
+                        **({"playout_backend": "native", "playout_rule_id": playout_rule_id(playout_policy)}
+                           if entry._native_backend(config) else {})},
+            "seed": seed, "research_seed_rule": RESEARCH_SEED_RULE,
+            "learner": learner, "gym_build": gym_build, "rules_epoch": live.rules_epoch,
+            "observation": {"schema_id": schema.schema_id, "schema_fingerprint": schema.schema_fingerprint,
+                            "descriptor_digest": schema.descriptor_digest, "gym_revision": schema.gym_revision},
+            "profile": descriptor.get("profile_id"), "capacity_preset": STANDARD_COMPACT_PRESET,
+            "partition": split, "action_selection": "search-teacher", "parallel": parallel,
+            "fight_cap": FIGHT_CAP, "turn_cap": TURN_CAP, "reward": dict(entry.TERMINAL_REWARDS),
+            "character": panel["identity"]["character"], "ascension": panel["identity"]["ascension"],
+            "thread_pin": {name: os.environ.get(name) for name in label._THREAD_VARIABLES},
+        },
+    }
+    label._write_json_atomic(out / SUMMARY, summary)
+    return summary
+
+
+def _kinds(text: str) -> tuple[str, ...]:
+    try:
+        return check_kinds(part.strip() for part in text.split(","))
+    except RecipeEvalError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", type=Path, required=True, help="the rs-eval run-cases manifest (RS-256)")
-    parser.add_argument("--student", type=Path, required=True, help="an absolute finished distill_train output")
+    player = parser.add_mutually_exclusive_group(required=True)
+    player.add_argument("--student", type=Path, help="an absolute finished distill_train output")
+    player.add_argument("--teacher", help="a search teacher name in --teachers (teacher mode)")
+    parser.add_argument("--teachers", type=Path, help="the teachers file (teacher mode)")
+    parser.add_argument("--allow-uncalibrated", action="store_true",
+                        help="play a teacher marked uncalibrated (teacher mode; recorded)")
+    parser.add_argument("--seed", type=int, help="the research seed (teacher mode)")
+    parser.add_argument("--parallel", type=entry._positive, help="worker processes (teacher mode; default 1)")
+    parser.add_argument("--kinds", type=_kinds, help="play only cases of these public kinds, e.g. boss,elite")
     parser.add_argument("--out", type=Path, required=True, help=f"a fresh directory under {OUTPUT_ROOT}/")
     args = parser.parse_args(argv)
-    if not args.student.is_absolute():
-        parser.error("--student must be an absolute path")
+    if args.student is not None:
+        if not args.student.is_absolute():
+            parser.error("--student must be an absolute path")
+        if args.teachers is not None or args.allow_uncalibrated or args.seed is not None or args.parallel is not None:
+            parser.error("--teachers, --allow-uncalibrated, --seed and --parallel go with --teacher, not --student")
+    else:
+        if args.teachers is None or args.seed is None:
+            parser.error("--teacher needs --teachers and --seed")
+        if not 0 <= args.seed < 1 << 64:
+            parser.error("--seed must be an unsigned 64-bit integer")
     out = (_ROOT / args.out).resolve()
     if not out.is_relative_to((_ROOT / OUTPUT_ROOT).resolve()):
         parser.error(f"--out must resolve under {OUTPUT_ROOT}/")
@@ -306,8 +716,15 @@ def main(argv=None) -> int:
         parser.error("--out must be inside SPIRE_LEARN_RUNNER_OUTPUT")
     if out.exists() or out.is_symlink():
         parser.error("--out already exists; each evaluation is written to a fresh directory")
+    # Spawned workers inherit these before any numeric library starts its thread pools.
     os.environ.update(dict.fromkeys(label._THREAD_VARIABLES, "1"))
-    summary = run_eval((_ROOT / args.manifest).resolve(), args.student, out)
+    manifest = (_ROOT / args.manifest).resolve()
+    if args.student is not None:
+        summary = run_eval(manifest, args.student, out, kinds=args.kinds)
+    else:
+        summary = run_teacher_eval(manifest, out, teacher=args.teacher, teachers=(_ROOT / args.teachers).resolve(),
+                                   seed=args.seed, allow_uncalibrated=args.allow_uncalibrated,
+                                   parallel=args.parallel or 1, kinds=args.kinds)
     print(json.dumps({"out": str(out), "result": summary["result"], "counts": summary["counts"]}, sort_keys=True))
     return 0
 

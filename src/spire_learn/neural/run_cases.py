@@ -46,7 +46,7 @@ import re
 import shutil
 
 from spire_learn.neural import run_recipes
-from spire_learn.neural.cases import NeuralCase, environment_seed_for, load_neural_cases
+from spire_learn.neural.cases import NeuralCase, environment_seed_for, load_neural_cases, parse_neural_cases
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
 
 SCHEMA = "spire-learn-run-cases-v1"
@@ -71,9 +71,12 @@ RS_PANEL, RS_PARTITION, RS_PANEL_SIZE = "selection-256", "selection", 256
 R3_SEED = 2026120101
 RS_ORDINAL_BASE = 2**33 + 2**20
 RS_PREFERRED_KINDS = frozenset({"boss", "elite"})
-# RS-256 is recorded with the repaired policy (s2-round8-emerald/train summary) and S1 (its training summary).
+# RS-256 is recorded with the repaired policy (s2-round8-emerald/train summary) and S1: its training summary and its
+# checkpoint digest. The chunk records the digest as ``provenance.checkpoint.sha256``, ``label.checkpoint_sha256`` of
+# the chosen checkpoint directory (content_sha256 of its file listing); for S1's checkpoint-best that is dc05eaf0...
 REPAIRED_POLICY_SHA256 = "a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"
 S1_TRAINING_SUMMARY_SHA256 = "2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c"
+S1_CHECKPOINT_SHA256 = "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6"
 # Records and recipes exist only on Gym v1.2.8; a recipe replays only on the build that recorded it.
 RECIPE_GYM_REVISIONS = tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
 
@@ -93,6 +96,15 @@ _START_KEYS = frozenset({"case_id", "entry_id", "run_id", "record_sha256", "step
                          "encounter", "partition", "start_class"})
 _SHARD_NAME = re.compile(r"(shard-[0-9]{6}|rs-[0-9]{3})")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# The producer's public formats, so copied metadata cannot smuggle a seed: Gym encounter ids are lowercase words
+# joined by underscores (spire-core content/ids/encounters.rs); learner revisions are git object names.
+_ENCOUNTER = re.compile(r"[a-z]+(_[a-z]+)*")
+_GIT_REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CHARACTERS = ("ironclad", "silent", "defect", "watcher")
+_PANEL_SIZES = {TRAIN_PANEL: 2**16, RS_PANEL: RS_PANEL_SIZE}  # full_run_entry's run indices per panel (per round)
+MAX_ACT = 4
+MAX_FLOOR = 64
+MAX_STEPS = 10_000  # full_run_entry.RUN_CAP: a run's accepted actions
 _RULES = {
     "selection": "supported starts; Act 1 hallway kept iff sha256('s3-hallway:' + case_id)[0] < 64",
     "validation": "run to validation iff sha256('s3-val:' + record_sha256)[0] < 13",
@@ -208,12 +220,31 @@ def _reject_constant(value):
     raise ValueError(f"non-finite JSON number: {value}")
 
 
-def _load_json(path: Path, what: str):
+def _read_bytes(path: Path, what: str) -> bytes:
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object,
-                          parse_constant=_reject_constant)
-    except (OSError, UnicodeError, ValueError) as error:
+        return path.read_bytes()
+    except OSError as error:
         raise RunCasesError(f"cannot read {what} {path}: {type(error).__name__}") from None
+
+
+def _parse_json(data: bytes, path: Path, what: str):
+    """Parse exactly ``data`` (the bytes already read, and verified where a SHA is known); messages name no content."""
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (UnicodeError, ValueError) as error:
+        raise RunCasesError(f"cannot parse {what} {path}: {type(error).__name__}") from None
+
+
+def _load_json(path: Path, what: str):
+    return _parse_json(_read_bytes(path, what), path, what)
+
+
+def _read_verified(path: Path, digest: object, what: str) -> bytes:
+    """``path``'s bytes, read once and checked against ``digest``; callers use these bytes, never a second read."""
+    data = _read_bytes(path, what)
+    if not isinstance(digest, str) or hashlib.sha256(data).hexdigest() != digest:
+        raise RunCasesError(f"{path}: {what} does not match the manifest's SHA-256")
+    return data
 
 
 def _file_sha256(path: Path) -> str:
@@ -232,61 +263,125 @@ def _fight_number(case_id: str) -> int:
     return int(case_id.rsplit("fight-", 1)[1])
 
 
+def _is_sha(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _is_int(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
 @dataclass(frozen=True)
 class _Chunk:
+    """A validated chunk. Only checked, format-constrained values are kept: nothing unchecked is ever copied."""
+
     path: Path
     summary_sha256: str
-    provenance: dict
+    identity: dict
+    panel_identity: str
+    round: int | None
+    runs: tuple[int, int]
+    learner: dict
     run_ids: tuple[str, ...]
     records: dict  # run_id -> record SHA-256
     record_sizes: dict  # run_id -> bytes
     starts: tuple[dict, ...]
 
-    def identity(self) -> dict:
-        """What every chunk of one build must share: the Gym, the character and both players."""
-        provenance = self.provenance
-        noncombat = provenance.get("noncombat_player")
-        return {
-            "gym_revision": provenance.get("gym_revision"), "character": provenance.get("character"),
-            "ascension": provenance.get("ascension"), "combat_player": provenance.get("combat_player"),
-            "checkpoint_sha256": (provenance.get("checkpoint") or {}).get("sha256"),
-            "student_training_summary_sha256": (provenance.get("student") or {}).get("training_summary_sha256"),
-            "noncombat_player": noncombat.get("kind") if isinstance(noncombat, Mapping) else noncombat,
-            "policy_sample": noncombat.get("sample") if isinstance(noncombat, Mapping) else None,
-            "policy_summary_sha256": (provenance.get("stage2") or {}).get("policy_summary_sha256"),
-        }
-
     def source(self) -> dict:
-        learner = self.provenance.get("learner") or {}
-        return {"chunk": str(self.path), "summary_sha256": self.summary_sha256,
-                "panel_identity": (self.provenance.get("panel") or {}).get("identity"),
-                "runs": list(self.provenance["runs"]),
-                "learner": {"revision": learner.get("revision"), "dirty": learner.get("dirty")}}
+        return {"chunk": str(self.path), "summary_sha256": self.summary_sha256, "panel_identity": self.panel_identity,
+                "runs": list(self.runs), "learner": dict(self.learner)}
 
 
-def _check_start(row: object, chunk: Path, records: Mapping, partition: str) -> dict:
-    if not isinstance(row, dict) or set(row) != _START_KEYS:
-        raise RunCasesError(f"{chunk}: a fight_starts row has missing or unknown fields")
-    case_id = row["case_id"]
-    match = run_recipes.CASE_ID.fullmatch(case_id) if isinstance(case_id, str) else None
-    if match is None or match[1] != row["run_id"] or row["run_id"] not in records:
-        raise RunCasesError(f"{chunk}: fight start {case_id!r} does not name one of the chunk's runs")
-    if row["entry_id"] != run_recipes.recipe_entry_id(case_id):
-        raise RunCasesError(f"{chunk}: {case_id} has a foreign entry id")
-    if row["record_sha256"] != records[row["run_id"]]:
-        raise RunCasesError(f"{chunk}: {case_id} does not name its run's record")
-    if row["partition"] != partition:
-        raise RunCasesError(f"{chunk}: {case_id} is not from partition {partition}")
-    if row["start_class"] not in run_recipes.START_CLASSES:
-        raise RunCasesError(f"{chunk}: {case_id} has an unknown start class")
-    if row["kind"] not in FIGHT_KINDS:
-        raise RunCasesError(f"{chunk}: {case_id} has an unknown fight kind")
-    if type(row["steps"]) is not int or row["steps"] < 0 or type(row["act"]) is not int or row["act"] < 0:
-        raise RunCasesError(f"{chunk}: {case_id} needs integer steps and act")
-    if row["floor"] is not None and type(row["floor"]) is not int:
-        raise RunCasesError(f"{chunk}: {case_id} has a non-integer floor")
-    if type(row["boss"]) is not bool or not (row["encounter"] is None or isinstance(row["encounter"], str)):
-        raise RunCasesError(f"{chunk}: {case_id} has a malformed boss flag or encounter")
+def _check_provenance(path: Path, summary: object, *, panel: str, partition: str, seed: int) -> dict:
+    """The summary fields a build reads, each checked against the producer's type and format.
+
+    Refusals name the field, never its value: a malformed field may hold anything, a run seed included."""
+    def require(condition: bool, field: str) -> None:
+        if not condition:
+            raise RunCasesError(f"{path}: summary field {field} is missing or malformed")
+
+    require(isinstance(summary, dict) and summary.get("schema") == CHUNK_SCHEMA, "schema")
+    provenance, aggregates = summary.get("provenance"), summary.get("aggregates")
+    require(isinstance(provenance, dict), "provenance")
+    require(isinstance(aggregates, dict), "aggregates")
+    block = provenance.get("panel")
+    if not isinstance(block, dict) or block.get("name") != panel or provenance.get("partition") != partition:
+        raise RunCasesError(f"{path}: not a {panel} chunk (partition {partition})")
+    require(_is_sha(block.get("identity")), "provenance.panel.identity")
+    round_index = None
+    if panel == TRAIN_PANEL:
+        require(block.get("partition") == TRAIN_PARTITION and block.get("replica") == TRAIN_REPLICA,
+                "provenance.panel partition/replica")
+        round_index = block.get("round")
+        require(_is_int(round_index, 0, 63), "provenance.panel.round")
+    if provenance.get("smoke") is not False:
+        raise RunCasesError(f"{path}: a smoke chunk is never a recipe source")
+    if provenance.get("record_replay") is not True:
+        raise RunCasesError(f"{path}: not a recording chunk (record_replay is not true)")
+    # The research seed is compared, never copied or printed.
+    if provenance.get("seed") != seed or type(provenance.get("seed")) is not int:
+        raise RunCasesError(f"{path}: the chunk's research seed is not the pinned one for {panel}")
+    if provenance.get("gym_revision") not in RECIPE_GYM_REVISIONS:
+        raise RunCasesError(f"{path}: not recorded on Gym v1.2.8")
+    require(provenance.get("character") in _CHARACTERS, "provenance.character")
+    require(_is_int(provenance.get("ascension"), 0, 20), "provenance.ascension")
+    # COLLECT_RUNS and RS-256 are both a stage-2 run policy with a student combat player.
+    if provenance.get("combat_player") != "student":
+        raise RunCasesError(f"{path}: the combat player is not a student")
+    checkpoint, student = provenance.get("checkpoint"), provenance.get("student")
+    require(isinstance(checkpoint, dict) and _is_sha(checkpoint.get("sha256")), "provenance.checkpoint.sha256")
+    require(isinstance(student, dict) and _is_sha(student.get("training_summary_sha256")),
+            "provenance.student.training_summary_sha256")
+    noncombat, stage2 = provenance.get("noncombat_player"), provenance.get("stage2")
+    if not isinstance(noncombat, dict) or noncombat.get("kind") != "stage2":
+        raise RunCasesError(f"{path}: the run policy is not a stage-2 policy")
+    require(type(noncombat.get("sample")) is bool, "provenance.noncombat_player.sample")
+    require(isinstance(stage2, dict) and _is_sha(stage2.get("policy_summary_sha256")),
+            "provenance.stage2.policy_summary_sha256")
+    learner = provenance.get("learner")
+    require(isinstance(learner, dict) and isinstance(learner.get("revision"), str)
+            and _GIT_REVISION.fullmatch(learner["revision"]) is not None, "provenance.learner.revision")
+    require(type(learner.get("dirty")) is bool, "provenance.learner.dirty")
+    runs = provenance.get("runs")
+    require(isinstance(runs, list) and len(runs) == 2 and _is_int(runs[0], 0, _PANEL_SIZES[panel] - 1)
+            and _is_int(runs[1], 1, _PANEL_SIZES[panel] - runs[0]), "provenance.runs")
+    require(aggregates.get("runs") == runs[1] and type(aggregates.get("runs")) is int, "aggregates.runs")
+    return {
+        "identity": {
+            "gym_revision": provenance["gym_revision"], "character": provenance["character"],
+            "ascension": provenance["ascension"], "combat_player": "student",
+            "checkpoint_sha256": checkpoint["sha256"],
+            "student_training_summary_sha256": student["training_summary_sha256"],
+            "noncombat_player": "stage2", "policy_sample": noncombat["sample"],
+            "policy_summary_sha256": stage2["policy_summary_sha256"]},
+        "panel_identity": block["identity"], "round": round_index, "runs": (runs[0], runs[1]),
+        "learner": {"revision": learner["revision"], "dirty": learner["dirty"]},
+        "records": provenance.get("records"), "start_classes": aggregates.get("start_classes"),
+    }
+
+
+def _check_start(row: object, number: int, chunk: Path, records: Mapping, partition: str) -> dict:
+    """One ``fight_starts`` row against the producer's schema; refusals name the row number, never a value."""
+    def require(condition: bool, what: str) -> None:
+        if not condition:
+            raise RunCasesError(f"{chunk}: fight_starts row {number} has {what}")
+
+    require(isinstance(row, dict) and set(row) == _START_KEYS, "missing or unknown fields")
+    require(isinstance(row["run_id"], str) and row["run_id"] in records, "a run id that is not the chunk's")
+    match = run_recipes.CASE_ID.fullmatch(row["case_id"]) if isinstance(row["case_id"], str) else None
+    require(match is not None and match[1] == row["run_id"], "a malformed case id")
+    require(row["entry_id"] == run_recipes.recipe_entry_id(row["case_id"]), "a foreign entry id")
+    require(row["record_sha256"] == records[row["run_id"]], "a record SHA-256 that is not its run's")
+    require(row["partition"] == partition, f"a partition other than {partition}")
+    require(row["start_class"] in run_recipes.START_CLASSES, "an unknown start class")
+    require(row["kind"] in FIGHT_KINDS, "an unknown fight kind")
+    require(_is_int(row["steps"], 0, MAX_STEPS), "malformed steps")
+    require(_is_int(row["act"], 1, MAX_ACT), "a malformed act")
+    require(row["floor"] is None or _is_int(row["floor"], 0, MAX_FLOOR), "a malformed floor")
+    require(type(row["boss"]) is bool, "a malformed boss flag")
+    require(row["encounter"] is None or (isinstance(row["encounter"], str) and len(row["encounter"]) <= 64
+                                         and _ENCOUNTER.fullmatch(row["encounter"]) is not None),
+            "a malformed encounter")
     return row
 
 
@@ -298,35 +393,15 @@ def _read_chunk(path: Path, *, panel: str, partition: str, seed: int) -> _Chunk:
         raise RunCasesError(f"{path}: no summary.json (a faulted or unfinished chunk is never a recipe source)")
     if (path / "records.partial").exists():
         raise RunCasesError(f"{path}: records.partial is present (an unfinished chunk)")
-    summary = _load_json(summary_path, "chunk summary")
-    if not isinstance(summary, dict) or summary.get("schema") != CHUNK_SCHEMA:
-        raise RunCasesError(f"{path}: summary.json is not a {CHUNK_SCHEMA} summary")
-    provenance, aggregates = summary.get("provenance"), summary.get("aggregates")
-    if not isinstance(provenance, dict) or not isinstance(aggregates, dict):
-        raise RunCasesError(f"{path}: summary.json lacks provenance or aggregates")
-    block = provenance.get("panel")
-    if not isinstance(block, dict) or block.get("name") != panel or provenance.get("partition") != partition:
-        raise RunCasesError(f"{path}: not a {panel} chunk (partition {partition})")
-    if provenance.get("smoke") is not False:
-        raise RunCasesError(f"{path}: a smoke chunk is never a recipe source")
-    if provenance.get("record_replay") is not True:
-        raise RunCasesError(f"{path}: not a recording chunk (record_replay is not true)")
-    # The research seed is compared, never copied or printed.
-    if provenance.get("seed") != seed:
-        raise RunCasesError(f"{path}: the chunk's research seed is not the pinned one for {panel}")
-    if provenance.get("gym_revision") not in RECIPE_GYM_REVISIONS:
-        raise RunCasesError(f"{path}: recorded on Gym {provenance.get('gym_revision')!r}, not v1.2.8")
-    runs = provenance.get("runs")
-    if (not isinstance(runs, list) or len(runs) != 2 or any(type(value) is not int for value in runs)
-            or runs[0] < 0 or runs[1] < 1):
-        raise RunCasesError(f"{path}: provenance.runs must be [first, count]")
-    first, count = runs
-    if aggregates.get("runs") != count:
-        raise RunCasesError(f"{path}: the summary counts {aggregates.get('runs')!r} runs, not {count}")
+    summary_bytes = _read_bytes(summary_path, "chunk summary")  # hashed and parsed from the same bytes
+    checked = _check_provenance(path, _parse_json(summary_bytes, summary_path, "chunk summary"),
+                                panel=panel, partition=partition, seed=seed)
+    first, count = checked["runs"]
     run_ids = tuple(f"run-{index:03d}" for index in range(first, first + count))
-    records = provenance.get("records")
-    if not isinstance(records, dict) or set(records) != set(run_ids):
-        raise RunCasesError(f"{path}: provenance.records does not name exactly the chunk's runs")
+    records = checked["records"]
+    if (not isinstance(records, dict) or set(records) != set(run_ids)
+            or not all(_is_sha(digest) for digest in records.values())):
+        raise RunCasesError(f"{path}: provenance.records does not name exactly the chunk's runs by SHA-256")
     record_dir = path / "records"
     present = {child.name for child in record_dir.iterdir()} if record_dir.is_dir() else set()
     if present != {f"{run_id}.record" for run_id in run_ids}:
@@ -334,25 +409,29 @@ def _read_chunk(path: Path, *, panel: str, partition: str, seed: int) -> _Chunk:
     sizes = {}
     for run_id in run_ids:
         record_path = record_dir / f"{run_id}.record"
-        if not isinstance(records[run_id], str) or _file_sha256(record_path) != records[run_id]:
+        if _file_sha256(record_path) != records[run_id]:
             raise RunCasesError(f"{path}: {run_id}'s record does not match its SHA-256 in the summary")
         sizes[run_id] = record_path.stat().st_size
     starts_path = path / "fight_starts.jsonl"
     try:
-        lines = starts_path.read_text(encoding="utf-8").splitlines()
         rows = [json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-                for line in lines]
-    except (OSError, UnicodeError, ValueError) as error:
-        raise RunCasesError(f"{path}: cannot read fight_starts.jsonl: {type(error).__name__}") from None
-    starts = tuple(_check_start(row, path, records, partition) for row in rows)
-    if len({row["case_id"] for row in starts}) != len(starts):
-        raise RunCasesError(f"{path}: duplicate fight start case ids")
+                for line in _read_bytes(starts_path, "fight starts").decode("utf-8").splitlines()]
+    except (UnicodeError, ValueError) as error:
+        raise RunCasesError(f"{path}: cannot parse fight_starts.jsonl: {type(error).__name__}") from None
+    starts = tuple(_check_start(row, number, path, records, partition) for number, row in enumerate(rows))
+    # The producer numbers each run's fights 0, 1, ... in play order; any other number is refused.
+    seen = Counter()
+    for number, row in enumerate(starts):
+        if _fight_number(row["case_id"]) != seen[row["run_id"]]:
+            raise RunCasesError(f"{path}: fight_starts row {number} is out of its run's fight order")
+        seen[row["run_id"]] += 1
     classes = Counter(row["start_class"] for row in starts)
-    declared = aggregates.get("start_classes")
+    declared = checked["start_classes"]
     if (not isinstance(declared, dict)
             or any(declared.get(name, 0) != classes.get(name, 0) for name in run_recipes.START_CLASSES)):
         raise RunCasesError(f"{path}: fight_starts.jsonl does not match the summary's start classes")
-    return _Chunk(path, _file_sha256(summary_path), provenance, run_ids, dict(records), sizes, starts)
+    return _Chunk(path, hashlib.sha256(summary_bytes).hexdigest(), checked["identity"], checked["panel_identity"],
+                  checked["round"], checked["runs"], checked["learner"], run_ids, dict(records), sizes, starts)
 
 
 def _read_chunks(chunks: Sequence[Path], *, panel: str, partition: str, seed: int) -> list[_Chunk]:
@@ -368,13 +447,11 @@ def _read_chunks(chunks: Sequence[Path], *, panel: str, partition: str, seed: in
             if run_id in owner:
                 raise RunCasesError(f"{run_id} is in both {owner[run_id]} and {chunk.path} (duplicate run indices)")
             owner[run_id] = chunk.path
-    identity = read[0].identity()
+    identity = read[0].identity
     for chunk in read[1:]:
-        differs = sorted(key for key, value in chunk.identity().items() if identity[key] != value)
+        differs = sorted(key for key, value in chunk.identity.items() if identity[key] != value)
         if differs:
             raise RunCasesError(f"{chunk.path} differs from {read[0].path} in {', '.join(differs)}")
-    if identity["character"] not in ("ironclad", "silent", "defect", "watcher") or type(identity["ascension"]) is not int:
-        raise RunCasesError("chunks must record a Standard character and ascension")
     return sorted(read, key=lambda chunk: _run_index(chunk.run_ids[0]))
 
 
@@ -494,16 +571,12 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
     ``builder`` (optional) is recorded as is, for the build's own learner revision and dirty state."""
     round_index = collect_round(cycle)
     read = _read_chunks(chunks, panel=TRAIN_PANEL, partition=TRAIN_PARTITION, seed=S2_TRAIN_SEED)
-    for chunk in read:
-        block = chunk.provenance["panel"]
-        if block.get("round") != round_index or block.get("replica") != TRAIN_REPLICA \
-                or block.get("partition") != TRAIN_PARTITION:
-            raise RunCasesError(f"{chunk.path}: not stage2-train round {round_index} (COLLECT_ROUND({cycle})), "
-                                f"replica {TRAIN_REPLICA}")
-    identity = read[0].identity()
-    # COLLECT_RUNS: the cycle-start (stage-2) run policy with the cycle's current student; the hashes are recorded.
-    if identity["noncombat_player"] != "stage2" or identity["combat_player"] != "student":
-        raise RunCasesError("training chunks must be played by a stage-2 run policy with a student combat player")
+    for chunk in read:  # partition and replica 200 are checked with the summary
+        if chunk.round != round_index:
+            raise RunCasesError(f"{chunk.path}: not stage2-train round {round_index} (COLLECT_ROUND({cycle}))")
+    # COLLECT_RUNS: the cycle-start (stage-2) run policy with the cycle's current student (both checked with the
+    # summary); their hashes are recorded in the identity.
+    identity = read[0].identity
     excluded = Counter(dict.fromkeys(EXCLUSION_REASONS, 0))
     selected = []
     for fight in _fights(read, lambda chunk: chunk.starts):
@@ -515,6 +588,11 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
             excluded[OVER_CAP] += 1
             continue
         selected.append(fight)
+    if not selected:
+        # A collection failure, never an empty manifest (read_manifest refuses one). Counts only.
+        counts = ", ".join(f"{reason} {count}" for reason, count in excluded.items())
+        raise RunCasesError(f"no fight start was selected from {sum(len(chunk.starts) for chunk in read)} starts "
+                            f"in {len(read)} chunks (exclusions: {counts}); nothing is published")
     split_of = lambda fight: validation_split(fight.start["record_sha256"])  # noqa: E731
     selected.sort(key=lambda fight: fight.key)
     packed = ([("train", shard) for shard in _pack([fight for fight in selected if split_of(fight) == "train"])]
@@ -560,11 +638,13 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
 def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None = None) -> dict:
     """RS-256 from the recorded ``selection-256`` chunks (the repaired policy, S1, ``R3_SEED``): one fight per run."""
     read = _read_chunks(chunks, panel=RS_PANEL, partition=RS_PARTITION, seed=R3_SEED)
-    identity = read[0].identity()
+    identity = read[0].identity
     if identity["noncombat_player"] != "stage2" or identity["policy_summary_sha256"] != REPAIRED_POLICY_SHA256:
         raise RunCasesError("RS-256 chunks must be played by the repaired policy (summary a0710439...)")
     if identity["combat_player"] != "student" or identity["student_training_summary_sha256"] != S1_TRAINING_SUMMARY_SHA256:
         raise RunCasesError("RS-256 chunks must be played by S1 (training summary 2140e04d...)")
+    if identity["checkpoint_sha256"] != S1_CHECKPOINT_SHA256:
+        raise RunCasesError("RS-256 chunks must be played by S1's checkpoint (provenance.checkpoint.sha256 dc05eaf0...)")
     run_ids = sorted((run_id for chunk in read for run_id in chunk.run_ids), key=_run_index)
     if run_ids != [f"run-{index:03d}" for index in range(RS_PANEL_SIZE)]:
         raise RunCasesError(f"RS-256 needs exactly the {RS_PANEL_SIZE} selection-256 runs, not {len(run_ids)}")
@@ -634,7 +714,7 @@ def read_manifest(manifest: Path, *, role: str) -> dict:
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise RunCasesError(f"{manifest} is not a {SCHEMA} manifest")
     if data.get("role") != role:
-        raise RunCasesError(f"{manifest} has role {data.get('role')!r}, not {role!r}")
+        raise RunCasesError(f"{manifest} is not a {role!r} manifest")
     shards = data.get("shards")
     if not isinstance(shards, list) or not shards or any(not isinstance(shard, dict) for shard in shards):
         raise RunCasesError(f"{manifest} lists no shards")
@@ -652,55 +732,66 @@ def read_manifest(manifest: Path, *, role: str) -> dict:
     return data
 
 
-def _verify_shard_files(directory: Path, shard: dict) -> None:
-    for name, key in (("catalog.json", "catalog_sha256"), ("cases.json", "cases_sha256"),
-                      ("annotations.json", "annotations_sha256")):
-        path = directory / name
-        if not path.is_file() or _file_sha256(path) != shard.get(key):
-            raise RunCasesError(f"{directory}: {name} does not match the manifest's SHA-256")
+def _read_shard_files(directory: Path, shard: dict) -> tuple[bytes, bytes, bytes, dict]:
+    """Every shard file read exactly once and checked against the manifest: the three JSON payloads and the records
+    (SHA-256 -> bytes). Callers parse and return these bytes, never a second read, so a file replaced after its check
+    cannot reach them."""
+    payloads = [_read_verified(directory / name, shard.get(key), name)
+                for name, key in (("catalog.json", "catalog_sha256"), ("cases.json", "cases_sha256"),
+                                  ("annotations.json", "annotations_sha256"))]
     digests = shard.get("records")
     if (not isinstance(digests, list) or not digests or len(set(digests)) != len(digests)
-            or any(not isinstance(digest, str) or not _SHA256.fullmatch(digest) for digest in digests)):
+            or any(not _is_sha(digest) for digest in digests)):
         raise RunCasesError(f"{directory}: the manifest's record list is malformed")
     record_dir = directory / "records"
     present = {child.name for child in record_dir.iterdir()} if record_dir.is_dir() else set()
     if present != {f"{digest}.record" for digest in digests}:
         raise RunCasesError(f"{directory}: records/ does not hold exactly the manifest's records")
-    total = 0
+    records = {}
     for digest in digests:
         path = record_dir / f"{digest}.record"
-        size = path.stat().st_size
-        if size > MAX_RECORD_BYTES or _file_sha256(path) != digest:
-            raise RunCasesError(f"{directory}: record {digest} is substituted or over the 8 MiB cap")
-        total += size
+        try:
+            if path.stat().st_size > MAX_RECORD_BYTES:  # never read past the Gym's cap
+                raise RunCasesError(f"{directory}: record {digest} is over the 8 MiB cap")
+        except OSError as error:
+            raise RunCasesError(f"cannot read record {path}: {type(error).__name__}") from None
+        data = _read_verified(path, digest, f"record {digest}")
+        if len(data) > MAX_RECORD_BYTES:
+            raise RunCasesError(f"{directory}: record {digest} is over the 8 MiB cap")
+        records[digest] = data
+    total = sum(len(data) for data in records.values())
     if total != shard.get("record_bytes") or total > MAX_SHARD_RECORD_BYTES:
         raise RunCasesError(f"{directory}: the records' size does not match the manifest or exceeds 64 MiB")
+    catalog, cases, annotations = payloads
+    return catalog, cases, annotations, records
 
 
 def load_shard(manifest: Path, shard: str, *, role: str) -> list[NeuralCase]:
     """One shard's cases, each carrying its run record, after every SHA and the pinned identity are verified.
 
     Refuses a role mismatch (the labeller loads ``train``, the recipe evaluator ``rs-eval``), an unknown shard, a
-    substituted, missing or extra record, and any edited catalog, cases or annotations file."""
+    substituted, missing or extra record, and any edited catalog, cases or annotations file. Each file is read once;
+    the bytes that were verified are the bytes parsed and returned."""
     manifest = Path(manifest).resolve()
     data = read_manifest(manifest, role=role)
     matches = [block for block in data["shards"] if block["name"] == shard]
     if not isinstance(shard, str) or len(matches) != 1:
-        raise RunCasesError(f"{manifest} has no shard {shard!r}")
+        raise RunCasesError(f"{manifest} has no such shard")
     (block,) = matches
     directory = manifest.parent / "shards" / shard
-    _verify_shard_files(directory, block)
+    catalog_bytes, cases_bytes, annotations_bytes, records = _read_shard_files(directory, block)
     try:
-        loaded = load_neural_cases(directory / "cases.json")
+        loaded = parse_neural_cases(cases_bytes, source=directory / "cases.json")
     except ValueError as error:
-        raise RunCasesError(f"{directory}: cases.json is not a valid neural case manifest: {error}") from None
+        raise RunCasesError(f"{directory}: cases.json is not a valid neural case manifest "
+                            f"({type(error).__name__})") from None
     split = ROLE_SPLITS[role]
     if loaded.split != split:
         raise RunCasesError(f"{directory}: cases are split {loaded.split!r}, not {split!r} for role {role!r}")
     cases = loaded.cases
     if len(cases) != block.get("entries") or len(cases) > MAX_SHARD_ENTRIES:
         raise RunCasesError(f"{directory}: the case count does not match the manifest")
-    catalog = _load_json(directory / "catalog.json", "shard catalog")
+    catalog = _parse_json(catalog_bytes, directory / "catalog.json", "shard catalog")
     try:
         expected = run_recipes.recipe_catalog([{"id": case.entry_id, "recipe": dict(case.entry["recipe"])}
                                                if case.entry is not None and "recipe" in case.entry else {}
@@ -709,7 +800,7 @@ def load_shard(manifest: Path, shard: str, *, role: str) -> list[NeuralCase]:
         raise RunCasesError(f"{directory}: cases are not recipe cases") from None
     if catalog != expected:
         raise RunCasesError(f"{directory}: catalog.json does not hold exactly the cases' recipe entries")
-    annotations = _load_json(directory / "annotations.json", "shard annotations")
+    annotations = _parse_json(annotations_bytes, directory / "annotations.json", "shard annotations")
     if not isinstance(annotations, dict) or list(annotations) != [case.entry_id for case in cases]:
         raise RunCasesError(f"{directory}: annotations.json does not annotate exactly the cases")
     if {case.entry["recipe"]["record_sha256"] for case in cases} != set(block["records"]):
@@ -745,12 +836,11 @@ def load_shard(manifest: Path, shard: str, *, role: str) -> list[NeuralCase]:
                 or case.entry_id != entry_id
                 or (case.character, case.ascension) != (identity.get("character"), identity.get("ascension"))):
             raise RunCasesError(f"{directory}: case {local} does not carry its pinned identity and reset seed")
-    records = {digest: (directory / "records" / f"{digest}.record").read_bytes() for digest in block["records"]}
+    # ``records`` holds the bytes that were hashed; replace() checks each against its entry once more.
     try:
         return [replace(case, record=records[case.entry["recipe"]["record_sha256"]]) for case in cases]
     except ValueError:
-        # The record changed between verification and reading.
-        raise RunCasesError(f"{directory}: a record no longer matches its SHA-256") from None
+        raise RunCasesError(f"{directory}: a record does not match its entry's SHA-256") from None
 
 
 __all__ = [

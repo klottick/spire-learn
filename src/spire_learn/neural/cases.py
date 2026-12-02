@@ -393,13 +393,23 @@ def load_neural_cases(path: Path) -> NeuralCases:
     """Load and strictly validate a versioned, explicit neural case manifest."""
     source = Path(path).resolve()
     try:
-        with source.open(encoding="utf-8") as stream:
-            raw = json.load(
-                stream,
-                object_pairs_hook=_unique_object,
-                parse_constant=_reject_json_constant,
-            )
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read neural cases {source}: {exc}") from exc
+    return parse_neural_cases(data, source=source)
+
+
+def parse_neural_cases(data: bytes, *, source: Path) -> NeuralCases:
+    """Strictly validate a neural case manifest from exactly ``data`` (bytes a caller has already read and,
+    where it holds a SHA-256, verified); ``source`` names it."""
+    source = Path(source).resolve()
+    try:
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read neural cases {source}: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) != {"schema", "split", "partition", "cases"}:
         raise ValueError("neural cases root must contain only schema, split, partition, and cases")
@@ -462,5 +472,6 @@ __all__ = [
     "NeuralCases",
     "environment_seed_for",
     "load_neural_cases",
+    "parse_neural_cases",
     "validate_neural_case_lineage",
 ]

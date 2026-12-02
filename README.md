@@ -22,7 +22,7 @@ requirement is assumed met (TIME-001).
 | Combat player | **S1**, a small network distilled from a public-information search teacher. On the selection fight panel the adopted S1 wins as often as the teacher (233 of 256). On the boss panel it wins slightly less often (172 against 180). |
 | Run player | Learned heads make every real non-combat choice: map, cards, campfires, shops, events, Neow, boss relics and keys. Only forced or mechanical actions, such as routine relic pickups, are handled directly. It was trained by imitation, then by 8 rounds of reinforcement learning on simulated runs. |
 | Best result | Stage-2 round 8 averaged 19.1 floors on the 512-run final panel, against 14.6 for the stage-1 player. It cleared the Act 1 boss in 191 of 512 runs. Zero Act 3 clears and zero Heart wins. |
-| Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only that head; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel, and it is the stage-3 starting policy. |
+| Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only the two new emerald embedding rows, with every other weight frozen; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel, and it is the stage-3 starting policy. |
 | Main wall | Bosses. Most runs die at the Act 1 boss or in Act 2. In a selection-panel probe, even the search teacher lost 53% of the Act 1 boss fights it entered. |
 | In progress | Stage 3 is underway: its goal is to retrain the combat student on fights reached in the agent's own runs. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
 
@@ -44,7 +44,7 @@ A run is played by two models.
    retrained on them. The run policy is then updated against the new student.
 
 Every candidate must pass a pre-registered gate on a fixed panel before it is
-adopted. In stage 2, each arm was played on the final panel once. Stage 3 will
+adopted. In stage 2, the final panel was played once each by round 8 and the stage-1 baseline. Stage 3 will
 reuse the same final panel. Its report will say the comparison is on a
 previously examined panel.
 

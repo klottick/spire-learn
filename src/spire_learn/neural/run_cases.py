@@ -247,6 +247,18 @@ def _read_verified(path: Path, digest: object, what: str) -> bytes:
     return data
 
 
+def _read_bounded(path: Path, limit: int, what: str) -> bytes:
+    """``path``'s bytes from one open, reading at most ``limit + 1`` bytes: a file over ``limit`` is refused unread."""
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as error:
+        raise RunCasesError(f"cannot read {what} {path}: {type(error).__name__}") from None
+    if len(data) > limit:
+        raise RunCasesError(f"{path}: {what} is over its {limit}-byte cap")
+    return data
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -747,21 +759,32 @@ def _read_shard_files(directory: Path, shard: dict) -> tuple[bytes, bytes, bytes
     present = {child.name for child in record_dir.iterdir()} if record_dir.is_dir() else set()
     if present != {f"{digest}.record" for digest in digests}:
         raise RunCasesError(f"{directory}: records/ does not hold exactly the manifest's records")
-    records = {}
+    # The caps are enforced as records accumulate: each record's size is checked (stat) before it is read, the
+    # running total before it is retained, and each read is bounded, so a refused shard never holds more than the
+    # 64 MiB shard cap (or the manifest's smaller declared total) in records.
+    declared = shard.get("record_bytes")
+    if type(declared) is not int or not 0 < declared <= MAX_SHARD_RECORD_BYTES:
+        raise RunCasesError(f"{directory}: the manifest's record bytes are malformed or exceed the 64 MiB shard cap")
+    records, total = {}, 0
     for digest in digests:
         path = record_dir / f"{digest}.record"
         try:
-            if path.stat().st_size > MAX_RECORD_BYTES:  # never read past the Gym's cap
-                raise RunCasesError(f"{directory}: record {digest} is over the 8 MiB cap")
+            size = path.stat().st_size
         except OSError as error:
             raise RunCasesError(f"cannot read record {path}: {type(error).__name__}") from None
-        data = _read_verified(path, digest, f"record {digest}")
-        if len(data) > MAX_RECORD_BYTES:
-            raise RunCasesError(f"{directory}: record {digest} is over the 8 MiB cap")
+        if size > MAX_RECORD_BYTES:
+            raise RunCasesError(f"{directory}: record {digest} is over the 8 MiB record cap")
+        if total + size > declared:
+            raise RunCasesError(f"{directory}: the records exceed the manifest's record bytes (64 MiB shard cap)")
+        data = _read_bounded(path, MAX_RECORD_BYTES, f"record {digest}")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RunCasesError(f"{directory}: record {digest} does not match the manifest's SHA-256")
+        if total + len(data) > declared:  # the file grew after its stat
+            raise RunCasesError(f"{directory}: the records exceed the manifest's record bytes (64 MiB shard cap)")
         records[digest] = data
-    total = sum(len(data) for data in records.values())
-    if total != shard.get("record_bytes") or total > MAX_SHARD_RECORD_BYTES:
-        raise RunCasesError(f"{directory}: the records' size does not match the manifest or exceeds 64 MiB")
+        total += len(data)
+    if total != declared:
+        raise RunCasesError(f"{directory}: the records' size does not match the manifest")
     catalog, cases, annotations = payloads
     return catalog, cases, annotations, records
 

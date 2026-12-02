@@ -694,6 +694,55 @@ class EmptySelectionTests(unittest.TestCase):
             self.assertFalse(any(path.name.endswith(".partial") for path in root.iterdir()))
 
 
+class LoaderCapTests(unittest.TestCase):
+    """The loader enforces the Gym's caps as it reads: it never holds more than the caps allow before refusing."""
+
+    def test_caps_enforced_while_reading(self):
+        with scratch() as directory:
+            root = Path(directory)
+            one = lambda index: [{"kind": "elite", "act": 2}]  # noqa: E731
+            chunk = write_chunk(root, "c", first=0, count=6, fights=one, record_size=1000)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            (shard,) = manifest["shards"]
+            self.assertEqual((shard["entries"], shard["record_bytes"]), (6, 6000))
+            real_open = Path.open
+            opened = []
+
+            def counting_open(path, *args, **kwargs):
+                if Path(path).suffix == ".record":
+                    opened.append(Path(path).name)
+                return real_open(path, *args, **kwargs)
+
+            def load(manifest_path):
+                opened.clear()
+                with mock.patch.object(Path, "open", counting_open), \
+                        self.assertRaisesRegex(run_cases.RunCasesError, "cap|64 MiB|exceeds"):
+                    run_cases.load_shard(manifest_path, shard["name"], role="train")
+                return list(opened)
+
+            manifest_path = root / "out" / "manifest.json"
+            with mock.patch.object(run_cases, "MAX_SHARD_RECORD_BYTES", 2500):
+                # The manifest declares 6000 bytes: refused before any record is read.
+                self.assertEqual(load(manifest_path), [])
+                # A forged manifest declaring 2000 bytes: the third record would pass the cap, so the loader
+                # refuses before opening it, holding at most the two records that fit.
+                forged = root / "forged"
+                shutil.copytree(root / "out", forged)
+                data = json.loads((forged / "manifest.json").read_text())
+                data["shards"][0]["record_bytes"] = 2000
+                (forged / "manifest.json").write_text(json.dumps(data))
+                self.assertEqual(len(load(forged / "manifest.json")), 2)
+            # A record over the per-record cap is refused from its size, before it is read.
+            with mock.patch.object(run_cases, "MAX_RECORD_BYTES", 999):
+                self.assertEqual(load(manifest_path), [])
+            # Within the caps the shard loads, every record read once.
+            opened.clear()
+            with mock.patch.object(Path, "open", counting_open):
+                cases = run_cases.load_shard(manifest_path, shard["name"], role="train")
+            self.assertEqual(len(cases), 6)
+            self.assertEqual(len(opened), 6)
+
+
 class EntryTests(unittest.TestCase):
     def test_entry_builds_under_artifacts_only(self):
         from scripts.neural import run_cases_entry

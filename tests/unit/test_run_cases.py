@@ -1,0 +1,774 @@
+"""Run-sourced recipe manifests, training shards and the RS-256 panel (stage 3, Task 4).
+
+Chunks are fakes with Task 2's published layout (``summary.json``, ``records/<run_id>.record``,
+``fight_starts.jsonl``); nothing here imports the Gym.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from spire_learn.neural import run_cases
+from spire_learn.neural.cases import environment_seed_for
+from spire_learn.neural.run_recipes import recipe_entry_id
+
+GYM = "6062571f6023f14ba64276776e4a65f5967a0189"
+MIB = 2**20
+CHECKPOINT = "c" * 64
+POLICY = "d" * 64
+STUDENT = "e" * 64
+
+
+def scratch():
+    root = Path(os.environ.get("TMPDIR") or Path.home() / "scratch" / "spire-learn")
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=root)
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_record(tag: str, *, split: str = "train", size: int = 0) -> bytes:
+    """A fake record (``"seed": 424242`` marks privileged content) whose SHA puts its run in ``split``."""
+    for salt in range(10_000):
+        head = json.dumps({"seed": 424242, "steps": [0, 1], "tag": tag, "salt": salt}).encode()
+        record = head + b" " * max(0, size - len(head))
+        is_validation = hashlib.sha256(b"s3-val:" + sha(record).encode()).digest()[0] < 13
+        if is_validation == (split == "validation"):
+            return record
+    raise AssertionError("no salt found")
+
+
+def default_fights(index: int) -> list[dict]:
+    return [{"kind": "hallway", "act": 2}, {"kind": "elite", "act": 1}, {"kind": "event", "act": 1}]
+
+
+def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "stage2-train",
+                round_index: int | None = 33, seed: int | None = None, record_replay: bool = True,
+                fights=default_fights, splits=None, record_size: int = 0, gym: str = GYM,
+                policy: str = POLICY, student: str = STUDENT, checkpoint: str = CHECKPOINT,
+                summary: bool = True) -> Path:
+    """One successful recording chunk (``summary=False``: a faulted one, which publishes no summary)."""
+    chunk = root / name
+    (chunk / "records").mkdir(parents=True)
+    partition = "train" if panel == "stage2-train" else "selection"
+    if seed is None:
+        seed = run_cases.S2_TRAIN_SEED if panel == "stage2-train" else run_cases.R3_SEED
+    records, rows, classes, sizes = {}, [], Counter(), []
+    for index in range(first, first + count):
+        run_id = f"run-{index:03d}"
+        split = splits(index) if splits else "train"
+        record = make_record(f"{name}:{run_id}", split=split, size=record_size)
+        (chunk / "records" / f"{run_id}.record").write_bytes(record)
+        records[run_id] = sha(record)
+        sizes.append(len(record))
+        for number, fight in enumerate(fights(index)):
+            case_id = f"{run_id}/fight-{number:03d}"
+            start_class = fight.get("start_class", "supported")
+            classes[start_class] += 1
+            rows.append({"case_id": case_id, "entry_id": recipe_entry_id(case_id), "run_id": run_id,
+                         "record_sha256": sha(record), "steps": 10 * number + 3, "act": fight["act"],
+                         "floor": 3 * number + 1, "boss": fight["kind"] == "boss", "kind": fight["kind"],
+                         "encounter": None if start_class == "censored" else "cultist", "partition": partition,
+                         "start_class": start_class})
+    (chunk / "fight_starts.jsonl").write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    panel_block = {"name": panel, "identity": "f" * 64, "size": 65536 if panel == "stage2-train" else 256}
+    if panel == "stage2-train":
+        panel_block.update(partition="train", round=round_index, replica=200)
+    provenance = {
+        "schema": "spire-learn-full-run-v1", "gym_revision": gym, "learner": {"revision": "a" * 40, "dirty": False},
+        "combat_player": "student", "checkpoint": {"sha256": checkpoint, "files": {}},
+        "student": {"training_summary_sha256": student}, "noncombat_player": {"kind": "stage2", "policy": "/p", "sample": False},
+        "stage2": {"policy_summary_sha256": policy}, "panel": panel_block, "smoke": False, "partition": partition,
+        "runs": [first, count], "run_seeds": [10**12 + 77 + index for index in range(count)], "seed": seed,
+        "character": "ironclad", "ascension": 20, "record_replay": record_replay,
+        "records": dict(sorted(records.items())) if record_replay else None}
+    aggregates = {"runs": count, "start_classes": {key: classes.get(key, 0) for key in
+                                                    ("supported", "unsupported_boundary", "incompatible_replay",
+                                                     "censored")},
+                  "record_bytes": {"total": sum(sizes), "max": max(sizes), "records": count}}
+    if summary:
+        (chunk / "summary.json").write_text(json.dumps({"schema": "spire-learn-full-run-v1",
+                                                        "aggregates": aggregates, "provenance": provenance}))
+    return chunk
+
+
+def manifest_of(out: Path) -> dict:
+    return json.loads((out / "manifest.json").read_text())
+
+
+def all_cases(out: Path, role: str = "train") -> list:
+    return [case for shard in manifest_of(out)["shards"] for case in run_cases.load_shard(
+        out / "manifest.json", shard["name"], role=role)]
+
+
+class SelectionTests(unittest.TestCase):
+    def test_select_fights_rule(self):
+        rows = []
+        for index in range(800):
+            for number, (kind, act, start_class) in enumerate([
+                    ("hallway", 1, "supported"), ("hallway", 2, "supported"), ("elite", 1, "supported"),
+                    ("event", 1, "supported"), ("boss", 1, "supported"), ("other", 1, "supported"),
+                    ("hallway", 3, "unsupported_boundary"), ("elite", 2, "incompatible_replay"),
+                    ("boss", 3, "censored")]):
+                rows.append({"case_id": f"run-{index:03d}/fight-{number:03d}", "kind": kind, "act": act,
+                             "start_class": start_class})
+        chosen = run_cases.select_fights(rows)
+        self.assertTrue(all(row["start_class"] == "supported" for row in chosen))
+        ids = {row["case_id"] for row in chosen}
+        act1_hallways = [row for row in rows if row["kind"] == "hallway" and row["act"] == 1]
+        for row in rows:
+            if row["start_class"] != "supported":
+                self.assertNotIn(row["case_id"], ids)
+            elif row["kind"] == "hallway" and row["act"] == 1:
+                keep = hashlib.sha256(("s3-hallway:" + row["case_id"]).encode()).digest()[0] < 64
+                self.assertEqual(row["case_id"] in ids, keep)
+            else:
+                self.assertIn(row["case_id"], ids)  # events, elites, bosses and later hallways are kept in full
+        kept = sum(row["case_id"] in ids for row in act1_hallways)
+        self.assertTrue(0.20 < kept / len(act1_hallways) < 0.30, kept)
+        # Input order is kept and the rows are copies.
+        self.assertEqual([row["case_id"] for row in chosen],
+                         [row["case_id"] for row in rows if row["case_id"] in ids])
+        chosen[0]["kind"] = "changed"
+        self.assertNotEqual(rows[0]["kind"], "changed")
+
+    def test_validation_split_by_record(self):
+        with scratch() as directory:
+            root = Path(directory)
+            splits = lambda index: "validation" if index % 4 == 0 else "train"  # noqa: E731
+            chunk = write_chunk(root, "c0", first=0, count=40, splits=splits)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            records = json.loads((chunk / "summary.json").read_text())["provenance"]["records"]
+            for run_id, digest in records.items():
+                self.assertEqual(run_cases.validation_split(digest), splits(int(run_id[4:])))
+            seen = {}
+            shard_splits = [shard["split"] for shard in manifest["shards"]]
+            self.assertEqual(shard_splits, sorted(shard_splits))  # train shards first, then validation shards
+            for shard in manifest["shards"]:
+                annotations = json.loads((root / "out" / "shards" / shard["name"] / "annotations.json").read_text())
+                for entry_id, note in annotations.items():
+                    expected = run_cases.validation_split(records[note["run_id"]])
+                    self.assertEqual(shard["split"], expected)
+                    seen.setdefault(note["run_id"], set()).add(shard["split"])
+            self.assertEqual(len(seen), 40)
+            self.assertTrue(all(len(value) == 1 for value in seen.values()))  # a run's fights stay in one split
+            self.assertEqual(manifest["counts"]["runs"], {"train": 30, "validation": 10})
+            self.assertEqual(manifest["counts"]["fights"]["by_split"], {"train": 90, "validation": 30})
+            cohorts = {case.cohort for case in all_cases(root / "out")}
+            self.assertEqual(cohorts, {"s3-train", "s3-validation"})
+
+
+class TrainManifestTests(unittest.TestCase):
+    def test_manifest_roles_and_binding(self):
+        with scratch() as directory:
+            root = Path(directory)
+            good = write_chunk(root, "good", first=0, count=4)
+            selection = write_chunk(root, "selection", first=0, count=4, panel="selection-256", round_index=None)
+            wrong_round = write_chunk(root, "round34", first=4, count=4, round_index=34)
+            overlap = write_chunk(root, "overlap", first=2, count=4)
+            unrecorded = write_chunk(root, "unrecorded", first=8, count=4, record_replay=False)
+            wrong_seed = write_chunk(root, "seed", first=8, count=4, seed=7)
+            other_gym = write_chunk(root, "gym", first=8, count=4, gym="731fca0e0341d80e7cf08a8be7a03be1fa32c3f1")
+            other_student = write_chunk(root, "student", first=8, count=4, student="9" * 64)
+            for name, chunks in (("selection chunk", [good, selection]), ("wrong round", [wrong_round]),
+                                 ("duplicate run indices", [good, overlap]), ("not recorded", [unrecorded]),
+                                 ("wrong research seed", [wrong_seed]), ("another Gym", [other_gym]),
+                                 ("mixed players", [good, other_student]), ("same chunk twice", [good, good])):
+                with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_train_shards(chunks, cycle=1, out=root / f"out-{name.replace(' ', '-')}")
+                self.assertFalse((root / f"out-{name.replace(' ', '-')}").exists())
+            self.assertFalse(any(path.name.endswith(".partial") for path in root.iterdir()))
+            # Round 33 is cycle 1's collection round; the same chunk is refused for cycle 2 (round 34).
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([good], cycle=2, out=root / "out-cycle2")
+            for cycle in (0, 4, True):
+                with self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_train_shards([good], cycle=cycle, out=root / "out-bad-cycle")
+
+            # A record that does not match its fight starts is refused at build.
+            tampered = write_chunk(root, "tampered", first=20, count=2)
+            (tampered / "records" / "run-020.record").write_bytes(b'{"seed": 1, "steps": []}')
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([tampered], cycle=1, out=root / "out-tampered")
+
+            out = root / "out"
+            manifest = run_cases.build_train_shards([good], cycle=1, out=out)
+            self.assertEqual(manifest, manifest_of(out))
+            self.assertEqual((manifest["schema"], manifest["role"], manifest["cycle"], manifest["round"]),
+                             ("spire-learn-run-cases-v1", "train", 1, 33))
+            self.assertEqual(manifest["sources"][0]["summary_sha256"], sha((good / "summary.json").read_bytes()))
+            with self.assertRaises(FileExistsError):
+                run_cases.build_train_shards([good], cycle=1, out=out)
+            (shard,) = manifest["shards"]
+            self.assertEqual(shard["name"], "shard-010000")
+            files = out / "shards" / shard["name"]
+            self.assertEqual(shard["catalog_sha256"], sha((files / "catalog.json").read_bytes()))
+            self.assertEqual(shard["cases_sha256"], sha((files / "cases.json").read_bytes()))
+            self.assertEqual(sorted(shard["records"]), sorted(path.stem for path in (files / "records").iterdir()))
+            cases = run_cases.load_shard(out / "manifest.json", shard["name"], role="train")
+            self.assertEqual(len(cases), 12)
+            self.assertTrue(all(sha(case.record) == case.entry["recipe"]["record_sha256"] for case in cases))
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(out / "manifest.json", shard["name"], role="rs-eval")
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(out / "manifest.json", "shard-010001", role="train")
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(out / "manifest.json", "../shard-010000", role="train")
+
+            def refused_after(edit):
+                copy = root / "copy"
+                shutil.rmtree(copy, ignore_errors=True)
+                shutil.copytree(out, copy)
+                edit(copy / "shards" / shard["name"], copy / "manifest.json")
+                with self.assertRaises(run_cases.RunCasesError):
+                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+
+            first_record = shard["records"][0]
+            # A substituted record: different bytes under the same name.
+            refused_after(lambda files, _: (files / "records" / f"{first_record}.record").write_bytes(b"other"))
+            # A missing record and an extra record.
+            refused_after(lambda files, _: (files / "records" / f"{first_record}.record").unlink())
+            refused_after(lambda files, _: (files / "records" / f"{'0' * 64}.record").write_bytes(b"extra"))
+            # An edited cases.json (a reset seed moved by one), annotations or catalog.
+            refused_after(lambda files, _: (files / "cases.json").write_text(
+                (files / "cases.json").read_text().replace('"environment_seed": ', '"environment_seed": 1', 1)))
+            refused_after(lambda files, _: (files / "annotations.json").write_text("{}"))
+            refused_after(lambda files, _: (files / "catalog.json").write_text(
+                (files / "catalog.json").read_text().replace('"steps": 3', '"steps": 4', 1)))
+
+            # A manifest relabelled as an RS panel, and an edited manifest whose shard SHAs match a forged
+            # cases.json: still refused, because the reset seeds and the catalog no longer agree.
+            def relabel(files, manifest_path):
+                data = json.loads(manifest_path.read_text())
+                data["role"] = "rs-eval"
+                manifest_path.write_text(json.dumps(data))
+            copy = root / "copy"
+            shutil.rmtree(copy, ignore_errors=True)
+            shutil.copytree(out, copy)
+            relabel(None, copy / "manifest.json")
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(copy / "manifest.json", shard["name"], role="rs-eval")
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+
+            def forge(field):
+                def edit(files, manifest_path):
+                    # Swap two cases' in-domain values and re-pin the manifest: only the pinned identity catches it.
+                    cases_path = files / "cases.json"
+                    data = json.loads(cases_path.read_text())
+                    first, second = data["cases"][0], data["cases"][1]
+                    first[field], second[field] = second[field], first[field]
+                    cases_path.write_text(json.dumps(data))
+                    manifest = json.loads(manifest_path.read_text())
+                    manifest["shards"][0]["cases_sha256"] = sha(cases_path.read_bytes())
+                    manifest_path.write_text(json.dumps(manifest))
+                return edit
+            for field in ("environment_seed", "lineage_id", "case_id"):
+                with self.subTest(forged=field):
+                    refused_after(forge(field))
+
+    def test_shards_respect_gym_caps(self):
+        with scratch() as directory:
+            root = Path(directory)
+            # 300 entries: 20 runs of 15 fights (no act-1 hallway, so none is thinned).
+            fights = lambda index: [{"kind": "elite", "act": 2}] * 15  # noqa: E731
+            chunk = write_chunk(root, "many", first=0, count=20, fights=fights)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "many-out")
+            self.assertEqual([shard["entries"] for shard in manifest["shards"]], [256, 44])
+            self.assertEqual([shard["index"] for shard in manifest["shards"]], [10000, 10001])
+            cases = all_cases(root / "many-out")
+            starts = [json.loads(line) for line in (chunk / "fight_starts.jsonl").read_text().splitlines()]
+            self.assertEqual(sorted(case.case_id for case in cases),
+                             sorted(f"s3-c1/{row['case_id']}" for row in starts))
+            # A run split across two shards carries its record in both.
+            straddling = {case.entry["recipe"]["record_sha256"] for case in cases[250:260]}
+            self.assertTrue(all(any(digest in shard["records"] for digest in straddling)
+                                for shard in manifest["shards"]))
+
+            # 70 MiB of records: ten runs of one fight with 7 MiB records -> 63 MiB + 7 MiB.
+            one = lambda index: [{"kind": "boss", "act": 1}]  # noqa: E731
+            big = write_chunk(root, "big", first=0, count=10, fights=one, record_size=7 * MIB, round_index=34)
+            manifest = run_cases.build_train_shards([big], cycle=2, out=root / "big-out")
+            self.assertEqual([shard["entries"] for shard in manifest["shards"]], [9, 1])
+            for shard in manifest["shards"]:
+                self.assertLessEqual(shard["record_bytes"], 64 * MIB)
+                self.assertEqual(shard["record_bytes"],
+                                 sum(path.stat().st_size for path in
+                                     (root / "big-out" / "shards" / shard["name"] / "records").iterdir()))
+            self.assertEqual(len(all_cases(root / "big-out")), 10)
+            self.assertEqual([shard["name"] for shard in manifest["shards"]], ["shard-020000", "shard-020001"])
+
+            # A record over the Gym's 8 MiB cap is excluded with a counted reason, never truncated or loaded.
+            huge = write_chunk(root, "huge", first=0, count=2, fights=one, record_size=8 * MIB + 1, round_index=35)
+            small = write_chunk(root, "small", first=2, count=1, fights=one, round_index=35)
+            manifest = run_cases.build_train_shards([huge, small], cycle=3, out=root / "huge-out")
+            self.assertEqual(manifest["exclusions"]["record_over_cap"], 2)
+            self.assertEqual(len(all_cases(root / "huge-out")), 1)
+
+    def test_refused_recipe_excluded(self):
+        with scratch() as directory:
+            root = Path(directory)
+
+            def fights(index):
+                if index:
+                    return default_fights(index)
+                return [{"kind": "elite", "act": 1}, {"kind": "hallway", "act": 2, "start_class": "unsupported_boundary"},
+                        {"kind": "boss", "act": 1, "start_class": "incompatible_replay"},
+                        {"kind": "elite", "act": 2, "start_class": "censored"}, {"kind": "event", "act": 2}]
+            chunk = write_chunk(root, "c", first=0, count=3, fights=fights)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            self.assertEqual(manifest["exclusions"]["unsupported_boundary"], 1)
+            self.assertEqual(manifest["exclusions"]["incompatible_replay"], 1)
+            self.assertEqual(manifest["exclusions"]["censored"], 1)
+            ids = {case.case_id for case in all_cases(root / "out")}
+            # The run's other fights still load.
+            self.assertTrue({"s3-c1/run-000/fight-000", "s3-c1/run-000/fight-004"} <= ids)
+            self.assertFalse(ids & {"s3-c1/run-000/fight-001", "s3-c1/run-000/fight-002", "s3-c1/run-000/fight-003"})
+            self.assertEqual(manifest["counts"]["starts"], 11)
+            self.assertEqual(manifest["counts"]["fights"]["total"] + sum(manifest["exclusions"].values()), 11)
+
+    def test_faulted_chunk_refused(self):
+        with scratch() as directory:
+            root = Path(directory)
+            faulted = write_chunk(root, "faulted", first=0, count=2, summary=False)
+            with self.assertRaisesRegex(run_cases.RunCasesError, "summary"):
+                run_cases.build_train_shards([faulted], cycle=1, out=root / "out")
+            staged = write_chunk(root, "staged", first=0, count=2)
+            (staged / "records.partial").mkdir()
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([staged], cycle=1, out=root / "out")
+            short = write_chunk(root, "short", first=0, count=2)
+            summary = json.loads((short / "summary.json").read_text())
+            summary["aggregates"]["runs"] = 1
+            (short / "summary.json").write_text(json.dumps(summary))
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([short], cycle=1, out=root / "out")
+            missing = write_chunk(root, "missing", first=0, count=2)
+            (missing / "records" / "run-001.record").unlink()
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([missing], cycle=1, out=root / "out")
+            self.assertFalse((root / "out").exists())
+
+    def test_shard_identity_ranges(self):
+        indices = {cycle: {run_cases.shard_index(cycle, j) for j in range(4096)} for cycle in (1, 2, 3)}
+        dataset_v1 = set(range(1000, 1264))
+        for cycle, values in indices.items():
+            self.assertFalse(values & dataset_v1)
+            for other, others in indices.items():
+                if other != cycle:
+                    self.assertFalse(values & others)
+        for bad in ((1, 4096), (1, -1), (0, 0), (4, 0)):
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.shard_index(*bad)
+
+        def seed_range(cycle):
+            return (run_cases.train_reset_seed(cycle, 0, 0), run_cases.train_reset_seed(cycle, 4095, 255))
+
+        ranges = [seed_range(cycle) for cycle in (1, 2, 3)]
+        for low, high in ranges:
+            self.assertEqual(high - low, 4096 * 256 - 1)  # contiguous: j * 256 + local
+        for (low, high), (other_low, other_high) in zip(ranges, ranges[1:]):
+            self.assertLess(high, other_low)
+        train_low, train_high = ranges[0][0], ranges[-1][1]
+        # dataset-v1: replica 0, ordinals shard * 256 + local < 2**32; stage2-train runs: replica 200.
+        self.assertGreater(train_low, environment_seed_for("train", replica=0, ordinal=2**32 - 1))
+        self.assertGreater(train_low, environment_seed_for("train", replica=200, ordinal=2**32 - 1))
+        self.assertLess(train_high, environment_seed_for("train", replica=202, ordinal=0))
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.train_reset_seed(1, 0, 256)
+        rs = [run_cases.rs_reset_seed(i) for i in range(256)]
+        combat_panels = {environment_seed_for("selection", replica=0, ordinal=2**33 + i) for i in range(4096)}
+        run_panels = {environment_seed_for("selection", replica=0, ordinal=2**34 + block * 2**22 + i)
+                      for block in range(4) for i in range(256)}
+        self.assertFalse(set(rs) & combat_panels)
+        self.assertFalse(set(rs) & run_panels)
+        self.assertEqual(len(set(rs)), 256)
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.rs_reset_seed(256)
+
+
+class RsPanelTests(unittest.TestCase):
+    def rs_chunks(self, root: Path, fights, **options) -> list[Path]:
+        return [write_chunk(root, f"rs-{first:03d}", first=first, count=8, panel="selection-256", round_index=None,
+                            fights=fights, policy=run_cases.REPAIRED_POLICY_SHA256,
+                            student=run_cases.S1_TRAINING_SUMMARY_SHA256,
+                            checkpoint=run_cases.S1_CHECKPOINT_SHA256, **options)
+                for first in range(0, 256, 8)]
+
+    def test_rs_panel_one_per_run(self):
+        def fights(index):
+            if index % 3 == 0:  # no boss or elite: the smallest hash over all supported starts
+                return [{"kind": "hallway", "act": 1}, {"kind": "event", "act": 2},
+                        {"kind": "elite", "act": 2, "start_class": "censored"}]
+            return [{"kind": "hallway", "act": 1}, {"kind": "elite", "act": 1}, {"kind": "boss", "act": 1},
+                    {"kind": "elite", "act": 2}, {"kind": "boss", "act": 2, "start_class": "unsupported_boundary"}]
+
+        with scratch() as directory:
+            root = Path(directory)
+            chunks = self.rs_chunks(root, fights)
+            manifest = run_cases.build_rs_panel(chunks, out=root / "rs")
+            self.assertEqual((manifest["schema"], manifest["role"]), ("spire-learn-run-cases-v1", "rs-eval"))
+            cases = all_cases(root / "rs", role="rs-eval")
+            self.assertEqual(len(cases), 256)
+            starts = [json.loads(line) for chunk in chunks
+                      for line in (chunk / "fight_starts.jsonl").read_text().splitlines()]
+            by_run = {}
+            for row in starts:
+                by_run.setdefault(row["run_id"], []).append(row)
+            for i, case in enumerate(sorted(cases, key=lambda case: case.case_id)):
+                run_id = f"run-{i:03d}"
+                rank = lambda row: hashlib.sha256(("rs256:" + row["case_id"]).encode()).hexdigest()  # noqa: E731
+                supported = [row for row in by_run[run_id] if row["start_class"] == "supported"]
+                preferred = [row for row in supported if row["kind"] in ("boss", "elite")]
+                expected = min(preferred or supported, key=rank)
+                self.assertEqual(case.case_id, f"rs256/{expected['case_id']}")
+                self.assertEqual(case.environment_seed,
+                                 environment_seed_for("selection", replica=0, ordinal=2**33 + 2**20 + i))
+            self.assertEqual(len({case.case_id.split("/")[1] for case in cases}), 256)  # one per run
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(root / "rs" / "manifest.json", manifest["shards"][0]["name"], role="train")
+
+    def test_rs_pins_s1_checkpoint(self):
+        self.assertEqual(run_cases.S1_CHECKPOINT_SHA256,
+                         "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6")
+        with scratch() as directory:
+            root = Path(directory)
+            chunks = self.rs_chunks(root / "good", default_fights)
+            # Every chunk agrees on the wrong value, so only the pin (not the cross-chunk identity check) can refuse.
+            for name, options, message in (("checkpoint", {"checkpoint": "0" * 64}, "S1's checkpoint"),
+                                           ("student", {"student": "1" * 64}, "training summary"),
+                                           ("policy", {"policy": "2" * 64}, "repaired policy")):
+                with self.subTest(name):
+                    wrong = [write_chunk(root / name, f"rs-{first:03d}", first=first, count=8, panel="selection-256",
+                                         round_index=None, **{"policy": run_cases.REPAIRED_POLICY_SHA256,
+                                                              "student": run_cases.S1_TRAINING_SUMMARY_SHA256,
+                                                              "checkpoint": run_cases.S1_CHECKPOINT_SHA256,
+                                                              **options})
+                             for first in range(0, 256, 8)]
+                    with self.assertRaisesRegex(run_cases.RunCasesError, message):
+                        run_cases.build_rs_panel(wrong, out=root / "out")
+                    self.assertFalse((root / "out").exists())
+            manifest = run_cases.build_rs_panel(chunks, out=root / "rs")
+            self.assertEqual(manifest["identity"]["checkpoint_sha256"], run_cases.S1_CHECKPOINT_SHA256)
+
+    def test_rs_panel_refusals(self):
+        with scratch() as directory:
+            root = Path(directory)
+            # A run with no supported start stops the build for a ruling.
+            none = lambda index: ([{"kind": "elite", "act": 1, "start_class": "censored"}]  # noqa: E731
+                                  if index == 17 else default_fights(index))
+            with self.assertRaisesRegex(run_cases.RunCasesError, "run-017"):
+                run_cases.build_rs_panel(self.rs_chunks(root / "none", none), out=root / "out")
+            chunks = self.rs_chunks(root / "good", default_fights)
+            with self.assertRaises(run_cases.RunCasesError):  # 248 runs, not 256
+                run_cases.build_rs_panel(chunks[1:], out=root / "out")
+            train = write_chunk(root, "train", first=0, count=8)
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_rs_panel([train, *chunks[1:]], out=root / "out")
+            for name, options in (("seed", {"seed": run_cases.S2_TRAIN_SEED}), ("unrecorded", {"record_replay": False})):
+                bad = write_chunk(root / name, "rs-000", first=0, count=8, panel="selection-256", round_index=None,
+                                  policy=run_cases.REPAIRED_POLICY_SHA256,
+                                  student=run_cases.S1_TRAINING_SUMMARY_SHA256,
+                                  checkpoint=run_cases.S1_CHECKPOINT_SHA256, **options)
+                with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_rs_panel([bad, *chunks[1:]], out=root / "out")
+            # S1 is pinned by both its training summary and its checkpoint digest (provenance.checkpoint.sha256).
+            for name, options in (("policy", {"policy": POLICY}), ("student", {"student": STUDENT}),
+                                  ("checkpoint", {"checkpoint": CHECKPOINT})):
+                bad = write_chunk(root / name, "rs-000", first=0, count=8, panel="selection-256", round_index=None,
+                                  **{"policy": run_cases.REPAIRED_POLICY_SHA256,
+                                     "student": run_cases.S1_TRAINING_SUMMARY_SHA256,
+                                     "checkpoint": run_cases.S1_CHECKPOINT_SHA256, **options})
+                with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_rs_panel([bad, *chunks[1:]], out=root / "out")
+            self.assertFalse((root / "out").exists())
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_outputs_hold_no_record_bytes_or_run_seeds(self):
+        with scratch() as directory:
+            root = Path(directory)
+            chunk = write_chunk(root, "c", first=0, count=6)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            run_seeds = json.loads((chunk / "summary.json").read_text())["provenance"]["run_seeds"]
+            for path in (root / "out").rglob("*.json"):
+                text = path.read_text()
+                self.assertNotIn("424242", text, path)  # the fake record's seed
+                self.assertNotIn('"tag"', text, path)
+                self.assertNotIn(str(run_cases.S2_TRAIN_SEED), text, path)
+                for run_seed in run_seeds:
+                    self.assertNotIn(str(run_seed), text, path)
+            self.assertNotIn("424242", json.dumps(manifest))
+            for case in all_cases(root / "out"):
+                self.assertNotIn("424242", repr(case))
+
+
+SEED = 10**12 + 77  # a synthetic run seed (the fake chunk's first run_seeds value)
+SEED_TEXT = str(SEED)
+
+
+def edit_summary(chunk: Path, edit) -> None:
+    summary = json.loads((chunk / "summary.json").read_text())
+    edit(summary)
+    (chunk / "summary.json").write_text(json.dumps(summary))
+
+
+def edit_starts(chunk: Path, edit) -> None:
+    rows = [json.loads(line) for line in (chunk / "fight_starts.jsonl").read_text().splitlines()]
+    edit(rows)
+    (chunk / "fight_starts.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _set(path, value):
+    def edit(summary):
+        target = summary
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+    return edit
+
+
+def _row(key, value, index=0):
+    def edit(rows):
+        rows[index][key] = value
+    return edit
+
+
+def _fight_number(rows):
+    rows[0]["case_id"] = f"run-000/fight-{SEED}"
+    rows[0]["entry_id"] = f"run-000_fight-{SEED}"
+
+
+class MetadataTests(unittest.TestCase):
+    """Copied chunk metadata is checked against the producer's formats; refusals never echo field contents."""
+
+    SUMMARY_EDITS = {
+        "panel identity (int)": _set(("provenance", "panel", "identity"), SEED),
+        "panel identity (text)": _set(("provenance", "panel", "identity"), SEED_TEXT),
+        "aggregates.runs": _set(("aggregates", "runs"), SEED),
+        "learner revision": _set(("provenance", "learner", "revision"), SEED_TEXT),
+        "learner dirty": _set(("provenance", "learner", "dirty"), SEED),
+        "checkpoint sha": _set(("provenance", "checkpoint", "sha256"), SEED_TEXT),
+        "student sha": _set(("provenance", "student", "training_summary_sha256"), SEED),
+        "policy sha": _set(("provenance", "stage2", "policy_summary_sha256"), SEED_TEXT),
+        "policy sample": _set(("provenance", "noncombat_player", "sample"), SEED),
+        "noncombat kind": _set(("provenance", "noncombat_player", "kind"), SEED_TEXT),
+        "combat player": _set(("provenance", "combat_player"), SEED_TEXT),
+        "gym revision": _set(("provenance", "gym_revision"), SEED_TEXT),
+        "character": _set(("provenance", "character"), SEED_TEXT),
+        "ascension": _set(("provenance", "ascension"), SEED),
+        "runs": _set(("provenance", "runs"), [SEED, 2]),
+        "panel round": _set(("provenance", "panel", "round"), SEED),
+        "schema": _set(("schema",), SEED_TEXT),
+    }
+    START_EDITS = {
+        "encounter": _row("encounter", SEED_TEXT),
+        "encounter (digits inside)": _row("encounter", f"cultist_{SEED}"),
+        "floor": _row("floor", SEED),
+        "steps": _row("steps", SEED),
+        "act": _row("act", SEED),
+        "kind": _row("kind", SEED_TEXT),
+        "boss": _row("boss", SEED),
+        "start class": _row("start_class", SEED_TEXT),
+        "extra field": _row("seed", SEED),
+        "fight number": _fight_number,
+    }
+
+    def test_malformed_metadata_refused_without_echo(self):
+        with scratch() as directory:
+            root = Path(directory)
+            for edits, editor in ((self.SUMMARY_EDITS, edit_summary), (self.START_EDITS, edit_starts)):
+                for name, edit in edits.items():
+                    with self.subTest(name):
+                        chunk = write_chunk(root, name.replace(" ", "-"), first=0, count=2)
+                        editor(chunk, edit)
+                        with self.assertRaises(run_cases.RunCasesError) as caught:
+                            run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+                        self.assertNotIn(SEED_TEXT, str(caught.exception))
+                        self.assertFalse((root / "out").exists())
+
+    def test_entry_refusal_does_not_echo(self):
+        from scripts.neural import run_cases_entry
+
+        with scratch() as directory:
+            root = Path(directory)
+            chunk = write_chunk(root, "c", first=0, count=2)
+            edit_summary(chunk, _set(("aggregates", "runs"), SEED))
+            original = run_cases_entry.ARTIFACTS
+            run_cases_entry.ARTIFACTS = root
+            try:
+                with contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                        contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    code = run_cases_entry.main(["train", "--cycle", "1", "--chunks", str(chunk),
+                                                 "--out", str(root / "out")])
+            finally:
+                run_cases_entry.ARTIFACTS = original
+            self.assertEqual(code, 2)
+            self.assertIn("refused", stderr.getvalue())
+            self.assertNotIn(SEED_TEXT, stderr.getvalue() + stdout.getvalue())
+
+    def test_annotations_hold_only_the_public_schema(self):
+        with scratch() as directory:
+            root = Path(directory)
+            chunk = write_chunk(root, "c", first=0, count=3)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            for shard in manifest["shards"]:
+                notes = json.loads((root / "out" / "shards" / shard["name"] / "annotations.json").read_text())
+                for note in notes.values():
+                    self.assertEqual(set(note), {"case_id", "run_id", "act", "floor", "kind", "boss", "encounter",
+                                                 "steps", "source"})
+            source = manifest["sources"][0]
+            self.assertEqual(set(source), {"chunk", "summary_sha256", "panel_identity", "runs", "learner"})
+            self.assertEqual(set(source["learner"]), {"revision", "dirty"})
+
+
+class ReadOnceTests(unittest.TestCase):
+    """load_shard parses and returns exactly the bytes it verified, however the files change afterwards."""
+
+    def test_files_replaced_after_reading_do_not_change_the_load(self):
+        with scratch() as directory:
+            root = Path(directory)
+            chunk = write_chunk(root, "c", first=0, count=3)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            (shard,) = manifest["shards"]
+            files = root / "out" / "shards" / shard["name"]
+            expected = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+            originals = {path: path.read_bytes() for path in files.rglob("*") if path.is_file()}
+            opened = Counter()
+            real_open = Path.open
+
+            def replacing_open(path, *args, **kwargs):
+                handle = real_open(path, *args, **kwargs)
+                resolved = Path(path).resolve()
+                if resolved in originals:
+                    opened[resolved] += 1
+                    # Replace the file (a new inode) as soon as it is opened: a second read would see the forgery.
+                    forged = resolved.with_name(resolved.name + ".forged")
+                    data = originals[resolved]
+                    if resolved.suffix == ".json":
+                        data = data.replace(b'"steps": 3', b'"steps": 4').replace(b'"cohort": "s3-train"',
+                                                                                  b'"cohort": "s3-forged"')
+                    else:
+                        data = b"forged record bytes"
+                    with real_open(forged, "wb") as out:
+                        out.write(data)
+                    os.replace(forged, resolved)
+                return handle
+
+            with mock.patch.object(Path, "open", replacing_open):
+                cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+            self.assertEqual(cases, expected)
+            self.assertTrue(all(sha(case.record) == case.entry["recipe"]["record_sha256"] for case in cases))
+            # Every shard file is read exactly once.
+            self.assertEqual(set(opened), set(originals))
+            self.assertTrue(all(count == 1 for count in opened.values()), opened)
+
+
+class EmptySelectionTests(unittest.TestCase):
+    def test_empty_selection_refused_before_publishing(self):
+        with scratch() as directory:
+            root = Path(directory)
+            only_refused = lambda index: [{"kind": "elite", "act": 2, "start_class": "censored"},  # noqa: E731
+                                          {"kind": "hallway", "act": 2, "start_class": "unsupported_boundary"}]
+            chunk = write_chunk(root, "refused", first=0, count=2, fights=only_refused)
+            with self.assertRaisesRegex(run_cases.RunCasesError, "no fight") as caught:
+                run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            self.assertIn("censored", str(caught.exception))
+            self.assertIn("unsupported_boundary", str(caught.exception))
+            no_starts = write_chunk(root, "empty", first=0, count=2, fights=lambda index: [])
+            with self.assertRaises(run_cases.RunCasesError):
+                run_cases.build_train_shards([no_starts], cycle=1, out=root / "out")
+            self.assertFalse((root / "out").exists())
+            self.assertFalse(any(path.name.endswith(".partial") for path in root.iterdir()))
+
+
+class LoaderCapTests(unittest.TestCase):
+    """The loader enforces the Gym's caps as it reads: it never holds more than the caps allow before refusing."""
+
+    def test_caps_enforced_while_reading(self):
+        with scratch() as directory:
+            root = Path(directory)
+            one = lambda index: [{"kind": "elite", "act": 2}]  # noqa: E731
+            chunk = write_chunk(root, "c", first=0, count=6, fights=one, record_size=1000)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            (shard,) = manifest["shards"]
+            self.assertEqual((shard["entries"], shard["record_bytes"]), (6, 6000))
+            real_open = Path.open
+            opened = []
+
+            def counting_open(path, *args, **kwargs):
+                if Path(path).suffix == ".record":
+                    opened.append(Path(path).name)
+                return real_open(path, *args, **kwargs)
+
+            def load(manifest_path):
+                opened.clear()
+                with mock.patch.object(Path, "open", counting_open), \
+                        self.assertRaisesRegex(run_cases.RunCasesError, "cap|64 MiB|exceeds"):
+                    run_cases.load_shard(manifest_path, shard["name"], role="train")
+                return list(opened)
+
+            manifest_path = root / "out" / "manifest.json"
+            with mock.patch.object(run_cases, "MAX_SHARD_RECORD_BYTES", 2500):
+                # The manifest declares 6000 bytes: refused before any record is read.
+                self.assertEqual(load(manifest_path), [])
+                # A forged manifest declaring 2000 bytes: the third record would pass the cap, so the loader
+                # refuses before opening it, holding at most the two records that fit.
+                forged = root / "forged"
+                shutil.copytree(root / "out", forged)
+                data = json.loads((forged / "manifest.json").read_text())
+                data["shards"][0]["record_bytes"] = 2000
+                (forged / "manifest.json").write_text(json.dumps(data))
+                self.assertEqual(len(load(forged / "manifest.json")), 2)
+            # A record over the per-record cap is refused from its size, before it is read.
+            with mock.patch.object(run_cases, "MAX_RECORD_BYTES", 999):
+                self.assertEqual(load(manifest_path), [])
+            # Within the caps the shard loads, every record read once.
+            opened.clear()
+            with mock.patch.object(Path, "open", counting_open):
+                cases = run_cases.load_shard(manifest_path, shard["name"], role="train")
+            self.assertEqual(len(cases), 6)
+            self.assertEqual(len(opened), 6)
+
+
+class EntryTests(unittest.TestCase):
+    def test_entry_builds_under_artifacts_only(self):
+        from scripts.neural import run_cases_entry
+
+        with scratch() as directory:
+            root = Path(directory)
+            chunk = write_chunk(root, "c", first=0, count=2)
+            args = ["train", "--cycle", "1", "--chunks", str(chunk), "--out", str(root / "out")]
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run_cases_entry.main(args)  # --out outside artifacts/
+            original = run_cases_entry.ARTIFACTS
+            run_cases_entry.ARTIFACTS = root
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(run_cases_entry.main(args), 0)
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(run_cases_entry.main(["train", "--cycle", "2", "--chunks", str(chunk),
+                                                           "--out", str(root / "out-2")]), 2)
+            finally:
+                run_cases_entry.ARTIFACTS = original
+            self.assertIn("refused", stderr.getvalue())
+            self.assertNotIn("424242", stdout.getvalue() + stderr.getvalue())
+            manifest = manifest_of(root / "out")
+            self.assertEqual(manifest["role"], "train")
+            self.assertIn("revision", manifest["builder"]["learner"])
+
+
+if __name__ == "__main__":
+    unittest.main()

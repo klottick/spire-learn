@@ -24,7 +24,7 @@ requirement is assumed met (TIME-001).
 | Best result | Stage-2 round 8 averaged 19.1 floors on the 512-run final panel, against 14.6 for the stage-1 player. It cleared the Act 1 boss in 191 of 512 runs. Zero Act 3 clears and zero Heart wins. |
 | Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only the two new emerald embedding rows, with every other weight frozen; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel. With S1, it is still the best agent. |
 | Main wall | Bosses. Most runs die at the Act 1 boss or in Act 2. In a selection-panel probe, even the search teacher lost 53% of the Act 1 boss fights it entered. |
-| Stage 3 | Closed after one cycle, with a negative result. The combat student was retrained with 606k teacher-labelled rows from fights in the agent's own runs. The new student did not pass the regression screen: on the selection fight panel it won 223 fights against S1's 233 (p = 0.031), with no significant improvement on the boss or run-sourced fight panels. In full runs it was +0.54 floors, which is not significant. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
+| Stage 3 | Closed after one cycle, with a negative result. The combat student was retrained with 606k teacher-labelled rows from fights in the agent's own runs. The new student did not pass the regression screen: on the selection fight panel it won 223 fights against S1's 233 (p = 0.031), with no significant improvement on the boss or run-sourced fight panels. In full runs it was +0.54 floors, which is not significant. See the [stage-3 results](docs/neural-run-decisions-stage3.md). |
 
 ## How the agent works
 
@@ -54,6 +54,7 @@ Newest first. Each doc gives the setup, the exact pins, the gates and the limits
 
 | Doc | What it shows |
 |---|---|
+| [Run decisions, stage 3](docs/neural-run-decisions-stage3.md) | Closed after cycle 1. The student retrained on fights from the agent's own runs failed G5 on the selection panel (223 against S1's 233). The stage-2 policy with S1 remains the best agent. |
 | [Run decisions, stage 2](docs/neural-run-decisions-stage2.md) | Every real non-combat choice is learned. Round 8 gains +4.5 floors over stage 1 on `final-512`. Includes the emerald-key defect and its selection-tested repair. |
 | [Run decisions, stage 1](docs/neural-run-decisions-stage1.md) | Imitation of a human player's logged runs. Gate R2: +2.6 floors over the heuristic. Includes model v2 and gate R3, which failed. A seed check then found no significant difference, and another v2 replicate became the baseline. |
 | [Search distillation](docs/neural-distillation-gym-1.2.4.md) | 1.53M teacher labels. The two S1 replicates win 233 and 225 of 256 selection fights, against 233 for the teacher. On the boss panel they win 172 and 156, against 180. PPO fine-tuning made S1 worse. |

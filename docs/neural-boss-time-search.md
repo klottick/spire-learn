@@ -27,7 +27,10 @@ On `selection-256` that hybrid passed the pre-registered `BOSS-SEARCH` gate:
   - The hybrid combat player (`full_run_entry.py --search-player`, `--search-kinds`) and the `BOSS-SEARCH` gate: PR #163.
   - Design: `docs/superpowers/specs/2026-12-02-boss-time-search-design.md`.
   - Plan: `docs/superpowers/plans/2026-12-02-boss-time-search.md`.
-- **Revisions.** The probe ran at learner revision `3cbdc9c`, and the full-run arms at `85ef1e8`. Both were clean.
+- **Revisions.** Learner revisions, all clean:
+  - `3cbdc9c`: the 1× and 10× probe arms;
+  - `85ef1e8`: the `onemove-32x-v2` scaling point and both full-run arms;
+  - `37659bc`: the reused S1 RS-256 baseline (`s1-rs256`, from stage 3).
 
 ## Probe: search headroom on boss states
 
@@ -39,8 +42,8 @@ On `selection-256` that hybrid passed the pre-registered `BOSS-SEARCH` gate:
 |---|---|---|---|---|---|
 | S1 | 67 | 65 | 2 | 58 | — |
 | `current-v2` (1×) | 55 | 54 | 1 | 52 | 0.17 |
-| `onemove-10x-v2` | 85 | 84 | 1 | 63 | about 0.6 |
-| `onemove-10x-v2`, second seed | 92 | 91 | 1 | 64 | about 0.6 |
+| `onemove-10x-v2` | 85 | 84 | 1 | 63 | 1.75 |
+| `onemove-10x-v2`, second seed | 92 | 91 | 1 | 64 | 1.73 |
 | `onemove-32x-v2` | 92 | 90 | 2 | 62 | 5.6 |
 | `tree-10x-v2` | 64 | 63 | 1 | 59 | 1.5 |
 
@@ -59,7 +62,7 @@ Rule A is MATERIAL, and the pre-registered replication with a second seed confir
 
 **Readings:**
 - On its own runs' states, S1 already matched or beat the teacher it was distilled from. That explains why more labels from the same teacher did not help in stage 3.
-- The tree teacher at 10× gained nothing.
+- The tree teacher at 10× did not significantly improve on `current-v2` (+5.3 points, p = 0.11) and stayed below S1 (64 against 67).
 - The one-move gain levels off near 320 samples. At 1,024 samples it cost 3.3× as much and won the same number of boss cases (92) as the second 320-sample seed.
 
 **Exhaust split (descriptive).** On boss cases whose deck holds an exhaust-engine card (81 cases), the 10× one-move lift over S1 was somewhat larger: +12 and +17 points, against +9 and +12 elsewhere. This fits random playouts under-crediting set-up cards that only pay off with more samples. The groups are small.
@@ -82,7 +85,7 @@ The S1-only arm reproduced the stage-3 replay of the same agent run for run (mea
 - **Ranking.** Runs are ranked by floors reached, then Heart victory.
 - **Pins.**
   - The search config sha is pinned from the probe's recorded value, not from the arm under test.
-  - Arm a must carry the search marker on every chunk and every run row, and arm b on none.
+  - Arm a (the hybrid) must carry the search marker on every chunk and every run row, and arm b (S1 only) on none.
 
 | | S1 only | S1 + `onemove-10x-v2` on elites and bosses |
 |---|---|---|
@@ -105,7 +108,7 @@ The S1-only arm reproduced the stage-3 replay of the same agent run for run (mea
 **Readings:**
 - The Act 1 gain in full runs (44% to 58% of boss fights) matches the probe's prediction from run-sourced states (56% and 60%).
 - Elite losses in Act 1 fell from 22 to 9.
-- More runs now reach Act 2, and Act 2 is where they die: 129 deaths, against 95 for S1 only.
+- More runs now reach Act 2, and Act 2 is where they die: 129 deaths, against 95 for S1 only. Both Act 2 totals include deaths outside fights, which the table omits: one for S1 only in Act 2, and one per arm in Act 1.
 - The largest single killer in Act 2 is now hallway fights, which S1 still plays.
 - The Act 2 boss is won only 12% of the time even with search.
 

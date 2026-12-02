@@ -56,7 +56,9 @@ def student_summary(panel: str, outcomes: dict[str, str], checkpoint: Path, *, t
                          "chosen_name": "checkpoint-best"}],
         "evaluations": {"final": {
             "status": "complete", "checkpoint": str(checkpoint), "cases": cases, "cases_evaluated": len(cases),
-            "summary": {"panel_sha256": panel_sha, "panel_manifest_sha256": manifest, "status": "complete",
+            # The producer's panel summary is "incomplete" whenever a case was censored (no fault).
+            "summary": {"panel_sha256": panel_sha, "panel_manifest_sha256": manifest,
+                        "status": "incomplete" if "incomplete" in outcomes.values() else "complete",
                         "failures": [], "total": {"scheduled": len(cases), "operational_failures": 0}}}},
         "provenance": {"learner": {"revision": learner, "dirty": dirty},
                        "gym": {"build": {"revision": gym, "dirty": False}}},
@@ -101,6 +103,9 @@ class G5TestCase(unittest.TestCase):
                                                         for panel in ("selection", "boss")})
         patch.start()
         self.addCleanup(patch.stop)
+        rs_patch = mock.patch.object(dg, "G5_RS_MANIFEST", RS_MANIFEST)
+        rs_patch.start()
+        self.addCleanup(rs_patch.stop)
         self.cand_ckpt, self.cand_sha = checkpoint_dir(self.root, "cand")
         self.s1_ckpt, self.s1_sha = checkpoint_dir(self.root, "s1")
         self.count = 0
@@ -154,6 +159,8 @@ class G5PinsTest(unittest.TestCase):
         self.assertEqual(dg.G5_PANEL_MANIFESTS, {
             "selection": "95727539babe276a115dd8ef03a735554bc2ef80e6c7fcd83d82558ab137298d",
             "boss": "124f202e9c1f134498be71c775ca268b71bdafe5eff131a4e0fdc905700bdf57"})
+        self.assertEqual(dg.G5_RS_MANIFEST, "0d421a32f16d517da22e106e3ca1187fa195919ce85f954eb6956e672963ae30")
+        self.assertEqual(dg.G5_CENSOR_STOP_MARGIN, dg.CENSOR_STOP_MARGIN)
 
 
 class G5Test(G5TestCase):
@@ -178,6 +185,11 @@ class G5Test(G5TestCase):
         self.assertEqual(doc["provenance"]["s1_checkpoint"], self.s1_sha)
         self.assertEqual(doc["provenance"]["learner_revision"], LEARNER)
         self.assertEqual(doc["provenance"]["gym_revision"], V128)
+        self.assertEqual(doc["censor_stop_margin"], dg.CENSOR_STOP_MARGIN)
+        for result in doc["panels"].values():
+            self.assertEqual((result["censored_difference"], result["censor_stop"]), (0, False))
+            self.assertEqual(result["censoring"]["candidate"], {"censored": 0, "escaped": 0})
+        self.assertEqual(doc["provenance"]["evaluation"]["selection"]["plan_sha256"], "plan")
         # A significant gain is not a loss: still PASS.
         code, _ = self.run_g5(self.inputs(sel=(12, 0)), out="gain.json")
         self.assertEqual(code, 0)
@@ -205,11 +217,84 @@ class G5Test(G5TestCase):
         cand, s1 = docs["selection"]
         cases = cand["evaluations"]["final"]["cases"]
         cases["selection-039"]["outcome"] = "incomplete"
+        cand["evaluations"]["final"]["summary"]["status"] = "incomplete"  # as the producer writes it
         s1["evaluations"]["final"]["cases"]["selection-038"]["outcome"] = "escaped"
         code, err = self.run_g5(docs)
         self.assertEqual(code, 0, err)
         sel = self.result()["panels"]["selection"]
         self.assertEqual((sel["n"], sel["dropped_cases"]), (PANEL_CASES - 2, 2))
+        self.assertEqual(sel["censoring"], {"candidate": {"censored": 1, "escaped": 0},
+                                            "s1": {"censored": 0, "escaped": 1}})
+        self.assertEqual((sel["censored_difference"], sel["censor_stop"]), (1, False))
+
+    def censor(self, docs, panel, side, count, start=0):
+        """Mark ``count`` cases of one side censored (outcome incomplete), from case ``start``."""
+        doc = docs[panel][side]
+        cases = doc["cases"] if panel == "rs" else doc["evaluations"]["final"]["cases"]
+        for cid in sorted(cases)[start:start + count]:
+            cases[cid]["outcome"] = "incomplete"
+        if panel != "rs":
+            doc["evaluations"]["final"]["summary"]["status"] = "incomplete" if count else "complete"
+        else:
+            doc["counts"]["incomplete"] = count
+        return docs
+
+    def test_g5_censor_stop(self) -> None:
+        """Exit 6 when a panel's censored sides differ by at least the run gates' margin, on either side."""
+        margin = dg.CENSOR_STOP_MARGIN
+        for label, panel, side in (("candidate censors more", "selection", 0), ("baseline censors more", "boss", 1),
+                                   ("rs candidate censors more", "rs", 0)):
+            with self.subTest(label):
+                out = f"stop-{panel}-{side}.json"
+                code, err = self.run_g5(self.censor(self.inputs(), panel, side, margin), out=out)
+                self.assertEqual(code, 6, err)
+                doc = self.result(out)
+                self.assertEqual(doc["verdict"], "STOP")
+                name = "rs256" if panel == "rs" else panel
+                self.assertTrue(doc["panels"][name]["censor_stop"])
+                self.assertEqual(abs(doc["panels"][name]["censored_difference"]), margin)
+                self.assertEqual(doc["censor_stop_margin"], margin)
+        # One fewer is not a STOP.
+        code, err = self.run_g5(self.censor(self.inputs(), "selection", 0, margin - 1), out="below.json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.result("below.json")["verdict"], "PASS")
+        # STOP takes precedence over FAIL, as in run_gates.
+        docs = self.censor(self.inputs(sel=(0, 12)), "boss", 0, margin)
+        code, err = self.run_g5(docs, out="stop-over-fail.json")
+        self.assertEqual(code, 6, err)
+        doc = self.result("stop-over-fail.json")
+        self.assertEqual(doc["verdict"], "STOP")
+        self.assertTrue(doc["panels"]["selection"]["significant_loss"])
+
+    def test_g5_refuses_panel_without_settled_pairs(self) -> None:
+        """A panel with no settled pairs is invalid input (exit 2), never a zero-width interval; before STOP."""
+        for label, sides in (("both sides censored", (0, 1)), ("candidate censored", (0,))):
+            with self.subTest(label):
+                docs = self.inputs()
+                for side in sides:
+                    self.censor(docs, "boss", side, PANEL_CASES)
+                out = f"empty-{len(sides)}.json"
+                code, err = self.run_g5(docs, out=out)
+                self.assertEqual(code, 2, err)
+                self.assertIn("no settled pairs", err)
+                self.assertFalse((self.root / out).exists())
+
+    def test_g5_requires_one_plan(self) -> None:
+        docs = self.inputs()
+        docs["boss"][1]["inputs"]["plan_sha256"] = "other-plan"
+        code, err = self.run_g5(docs)
+        self.assertEqual(code, 2, err)
+        self.assertIn("plan", err)
+        self.assertFalse((self.root / "g5.json").exists())
+
+    def test_g5_rs_manifest_is_pinned(self) -> None:
+        """--rs-manifest must be the pinned RS-256 manifest, even when both summaries agree with the flag."""
+        other = "d" * 64
+        docs = self.inputs(cand_rs={"manifest": other}, s1_rs={"manifest": other})
+        code, err = self.run_g5(docs, rs_manifest=other)
+        self.assertEqual(code, 2, err)
+        self.assertIn("pinned RS-256 manifest", err)
+        self.assertFalse((self.root / "g5.json").exists())
 
     def test_g5_refuses_bad_inputs(self) -> None:
         def swap(docs, panel, side, value):

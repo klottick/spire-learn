@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 import tempfile
 import tomllib
@@ -36,6 +37,9 @@ SCHEMA_ID = "spire-gym-standard-combat-compact-v1"
 DIGEST = "ab" * 32
 S1 = ROOT / "configs/neural/distill-gym-1.2.5/s1-pilot.toml"
 S3 = ROOT / "configs/neural/distill-gym-1.2.8/s3-c1.toml"
+# Task 8's values: round(17120 * 2067151 / 1460864) and distill_config_hash with them.
+S3_STEPS = 24225
+S3_DISTILL_HASH = "07d9300fb03c6828a52a20a18bcc526481e05b9c8e985d5753d67b64a5b6ce85"
 
 
 def observation(revision: str, **changes) -> dict[str, str]:
@@ -163,8 +167,13 @@ class RevisionPolicyTests(unittest.TestCase):
 
 
 def s3_text(*, steps: int | None = None, digest: str | None = None, accepted: str | None = None) -> str:
-    """s3-c1.toml with its placeholders optionally filled; the output root made absolute for a copy."""
-    text = S3.read_text()
+    """s3-c1.toml in its pre-Task-8 placeholder state (steps 0, hash TASK-8-PLACEHOLDER), with the
+    placeholders optionally filled; the output root made absolute for a copy."""
+    text, count = re.subn(r"^gradient_steps = \d+", "gradient_steps = 0", S3.read_text(), count=1, flags=re.M)
+    text, hashes = re.subn(r'^distill = "[0-9a-f]{64}"', 'distill = "TASK-8-PLACEHOLDER"', text, count=1,
+                           flags=re.M)
+    if (count, hashes) != (1, 1):
+        raise AssertionError("s3-c1.toml no longer has one gradient_steps and one distill hash line")
     root = ROOT / "artifacts/development/neural-combat/distill/train/s3-c1"
     text = text.replace('output_root = "../../../artifacts/development/neural-combat/distill/train/s3-c1"',
                         f'output_root = "{root}"', 1)
@@ -198,10 +207,8 @@ class StageThreeConfigTests(unittest.TestCase):
         return load_distill_config(path)
 
     def test_s3_config_refuses_placeholder(self):
-        # As committed (both placeholders), with only the steps, or with only the hash, it refuses.
+        # A placeholder copy (both placeholders), only the steps, only the hash, or a mismatched pair refuses.
         steps, mismatch = "gradient_steps must be a positive integer", "hash disagrees with the authored"
-        with self.assertRaisesRegex(ValueError, steps):
-            load_distill_config(S3)
         filled = distill_config_hash(hyper(17200))
         for name, text, reason in (("both", s3_text(), steps), ("steps only", s3_text(steps=17200), mismatch),
                                    ("hash only", s3_text(digest=filled), steps),
@@ -228,8 +235,8 @@ class StageThreeConfigTests(unittest.TestCase):
         self.assertEqual(s3["output_root"], "../../../artifacts/development/neural-combat/distill/train/s3-c1")
         self.assertEqual(s3["environment"]["gym_revision"], V128)
         self.assertEqual(s3["environment"]["accepted_gym_revisions"], list(ACCEPTED))
-        self.assertEqual(s3["distill"]["gradient_steps"], 0)
-        self.assertEqual(s3["identity"]["config_hashes"]["distill"], "TASK-8-PLACEHOLDER")
+        self.assertEqual(s3["distill"]["gradient_steps"], S3_STEPS)
+        self.assertEqual(s3["identity"]["config_hashes"]["distill"], S3_DISTILL_HASH)
         for table, key in (("", "output_root"), ("environment", "gym_revision"),
                            ("environment", "accepted_gym_revisions"), ("distill", "gradient_steps")):
             for document in (s1, s3):
@@ -237,6 +244,15 @@ class StageThreeConfigTests(unittest.TestCase):
         for document in (s1, s3):
             document["identity"]["config_hashes"].pop("distill")
         self.assertEqual(s3, s1)
+
+    def test_committed_s3_config_loads_with_task_8_values(self):
+        config = load_distill_config(S3)
+        self.assertEqual(config.distill.gradient_steps, S3_STEPS)
+        self.assertEqual(S3_STEPS, round(17120 * 2_067_151 / 1_460_864))
+        self.assertEqual(config.identity.config_hashes["distill"], distill_config_hash(config.distill))
+        self.assertEqual(config.identity.config_hashes["distill"], S3_DISTILL_HASH)
+        self.assertEqual(config.distill, hyper(S3_STEPS))
+        self.assertEqual((config.environment_revision, config.accepted_gym_revisions, config.seed), (V128, ACCEPTED, 1))
 
     def test_accepted_gym_revisions_validation(self):
         filled = distill_config_hash(hyper(17200))

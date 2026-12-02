@@ -42,6 +42,9 @@ from spire_learn.neural.standard_stream import StandardRecipe
 TERMINAL_REWARDS = {"victory": 1, "death": -1, "escaped": 0}
 # Gym 1.2.0 admits at most 4,096 live public branches per arena.
 _CURRENT_ACTION_BATCH = 127
+_MAX_LIVE_BRANCHES = 4096
+# One action's samples must fit one arena beside the 8-branch margin.
+_MAX_ONE_MOVE_SAMPLES = _MAX_LIVE_BRANCHES - 8
 _FLAT = ValueRule("flat-v1")
 # Fight rows price potions on this fixed yardstick, whatever the teacher's own prices.
 _REFERENCE_PRICES = ValueRule("resource-v2", potion_hp=12.0,
@@ -187,6 +190,12 @@ def _value_options(teacher):
     return teacher.get("value_rule", _FLAT), teacher.get("playout_policy", "uniform-v1")
 
 
+def _action_batch(samples):
+    """Actions searched per one-move arena: 127 at 32 samples (the calibrated teacher, unchanged), fewer for larger
+    sample counts so that ``samples * batch + 8`` stays within the Gym's live-branch cap."""
+    return max(1, min(_CURRENT_ACTION_BATCH, _MAX_ONE_MOVE_SAMPLES // samples))
+
+
 def _decision(env, observation, legal, view, teacher, rng, research_seed):
     if len(legal) == 1:
         return "single_legal", legal[0], None, None, 0, None
@@ -197,9 +206,10 @@ def _decision(env, observation, legal, view, teacher, rng, research_seed):
     else:
         width = teacher["samples"] * len(legal)
         depth = teacher["playout_steps"] + 2
+        batch = _action_batch(teacher["samples"])
         options = {
             "observation": "compact", "capacity_preset": STANDARD_COMPACT_PRESET, "workers": 1,
-            "limits": {"max_live_branches": min(width, teacher["samples"] * _CURRENT_ACTION_BATCH) + 8,
+            "limits": {"max_live_branches": min(width, teacher["samples"] * batch) + 8,
                        "max_branches": width + 8,
                        "max_steps_per_branch": depth, "max_total_steps": width * depth},
         }
@@ -226,7 +236,7 @@ def _decision(env, observation, legal, view, teacher, rng, research_seed):
         else:
             simulations = teacher["samples"] * len(legal)
             stats = {}
-            for group in batched(legal, _CURRENT_ACTION_BATCH):
+            for group in batched(legal, batch):
                 stats.update(one_move_values(arena, group, branch_view, **teacher, research_seed=research_seed,
                                              **root))
             best = max(stat.mean for stat in stats.values())
@@ -383,7 +393,12 @@ def _teacher(path, name, panel, *, allow_uncalibrated=False):
         raise ValueError(f"unknown teacher {name!r}; valid teachers: {', '.join(sorted(teachers))}")
     row = teachers[name]
     if row.get("kind") == "one-move":
-        current = {"samples": 32, "playout_steps": 80}
+        # 32 samples is the calibrated cost unit. Only an uncalibrated row may scale it (the boss-wall probe's
+        # onemove-10x-v2), up to one action's share of an arena; its identity then hashes its own sample count.
+        samples = row.get("samples")
+        scaled = (row.get("calibrated", True) is not True and type(samples) is int
+                  and 1 <= samples <= _MAX_ONE_MOVE_SAMPLES)
+        current = {"samples": samples if scaled else 32, "playout_steps": 80}
         expected = {"kind": "one-move", **current}
         extra = {key: row[key] for key in ("calibrated", "value_rule", "playout_policy") if key in row}
         backend = row.get("playout_backend", "python")
@@ -396,7 +411,8 @@ def _teacher(path, name, panel, *, allow_uncalibrated=False):
         if extra:
             expected.update(extra)
         if row != expected:
-            raise ValueError(f"{name} must use one-move search with 32 samples and 80 playout steps")
+            raise ValueError(f"{name} must use one-move search with 32 samples (or, uncalibrated, 1.."
+                             f"{_MAX_ONE_MOVE_SAMPLES}) and 80 playout steps")
         values = _value_fields(row)
         check_value_options(values.get("value_rule", _FLAT), values.get("playout_policy", "uniform-v1"), backend)
         current.update(values)

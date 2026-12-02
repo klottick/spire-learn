@@ -588,8 +588,77 @@ class V2DecisionTests(unittest.TestCase):
                 env.public_search.return_value.close.assert_called_once()
 
 
+class ScaledOneMoveTests(unittest.TestCase):
+    """The boss-wall probe's teachers (teachers-probe.json): an uncalibrated one-move row may scale its samples, and
+    its action batches shrink so every arena stays within the Gym's 4,096 live branches; 32 samples is unchanged."""
+
+    PROBE = entry._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json"
+    V2_FILE = entry._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json"
+
+    def test_probe_teachers_are_their_v2_bases_at_ten_times_the_budget(self):
+        from dataclasses import replace
+
+        base, base_sha, _ = entry._teacher(self.V2_FILE, "current-v2", None)
+        scaled, scaled_sha, calibrated = entry._teacher(self.PROBE, "onemove-10x-v2", None)
+        self.assertEqual(scaled, {**base, "samples": 320})
+        self.assertFalse(calibrated)
+        self.assertNotEqual(scaled_sha, base_sha)
+        tree, tree_sha, tree_calibrated = entry._teacher(self.PROBE, "tree-10x-v2", None)
+        tree_base = entry._teacher(self.V2_FILE, "tree-1x-v2", None)[0]
+        self.assertEqual(tree, replace(tree_base, simulations_per_action=220))
+        self.assertFalse(tree_calibrated)
+        self.assertEqual(tree_sha, entry.config_sha256(tree))
+        rows = json.loads(self.PROBE.read_text())["teachers"]
+        bases = json.loads(self.V2_FILE.read_text())["teachers"]
+        self.assertEqual(rows["onemove-10x-v2"], {**bases["current-v2"], "samples": 320})
+        self.assertEqual(rows["tree-10x-v2"], {**bases["tree-1x-v2"], "target_cost_multiple": 10,
+                                               "config": {**bases["tree-1x-v2"]["config"],
+                                                          "simulations_per_action": 220}})
+        with self.assertRaisesRegex(ValueError, "uncalibrated"):
+            entry._teacher(self.PROBE, "onemove-10x-v2", "selection")
+
+    def test_only_an_uncalibrated_row_scales_its_samples(self):
+        row = json.loads(self.PROBE.read_text())["teachers"]["onemove-10x-v2"]
+        bad = {"calibrated-320": {**row, "calibrated": True},
+               "implicit-calibrated": {key: value for key, value in row.items() if key != "calibrated"},
+               "over-cap": {**row, "samples": 4089}, "zero": {**row, "samples": 0}, "bool": {**row, "samples": True},
+               "text": {**row, "samples": "320"}}
+        with tempfile.TemporaryDirectory() as directory:
+            configs = v2_teachers(directory, **bad, **{"at-cap": {**row, "samples": 4088}})
+            for name in bad:
+                with self.subTest(teacher=name), self.assertRaisesRegex(ValueError, "32 samples"):
+                    entry._teacher(configs, name, None)
+            self.assertEqual(entry._teacher(configs, "at-cap", None)[0]["samples"], 4088)
+
+    def test_action_batches_fit_the_live_branch_cap(self):
+        self.enterContext(patch.object(entry.search_view, "_native_errors",
+                                       return_value=(Unsupported, StateError, Fault)))
+        self.assertEqual(entry._action_batch(32), 127)  # the calibrated teacher's batch, unchanged
+        self.assertEqual(entry._action_batch(320), 12)
+        self.assertEqual(entry._action_batch(4088), 1)
+        observation = public(0)  # a v1 teacher reads no root context; the legal list is given
+        for samples, legal, groups, live in ((32, 130, [127, 3], 32 * 127 + 8), (320, 40, [12, 12, 12, 4], 3848),
+                                             (320, 5, [5], 320 * 5 + 8)):
+            with self.subTest(samples=samples, legal=legal):
+                env = Mock()
+                seen = []
+
+                def values(arena, group, view, **kwargs):
+                    seen.append(len(group))
+                    return {action: ActionStat(0.5, kwargs["samples"], 0) for action in group}
+
+                with patch.object(entry, "View"), patch.object(entry, "one_move_values", side_effect=values):
+                    root, *_, simulations = entry._decision(env, observation, list(range(legal)), Mock(),
+                                                            {**CURRENT, "samples": samples}, random.Random(1), 3)
+                limits = env.public_search.call_args.kwargs["limits"]
+                self.assertEqual((root, seen, simulations), ("searched", groups, samples * legal))
+                self.assertEqual(limits["max_live_branches"], live)
+                self.assertLessEqual(limits["max_live_branches"], 4096)
+                self.assertEqual(limits["max_branches"], samples * legal + 8)
+
+
 class FightResourceTests(unittest.TestCase):
-    START = {"hp": 50, "max_hp": 80, "potions": ("fire_potion", "fairy_potion", "block_potion")}
+    START ={"hp": 50, "max_hp": 80, "potions": ("fire_potion", "fairy_potion", "block_potion")}
     END = {"hp": 30, "max_hp": 85, "potions": ("block_potion", "fruit_juice")}
 
     def play(self, fight, teacher=CURRENT):

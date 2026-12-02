@@ -832,7 +832,12 @@ def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes |
     if catalog != expected:
         raise RunCasesError(f"{directory}: catalog.json does not hold exactly the cases' recipe entries")
     annotations = _parse_json(annotations_bytes, directory / "annotations.json", "shard annotations")
-    if not isinstance(annotations, dict) or list(annotations) != [case.entry_id for case in cases]:
+    # JSON key order carries no meaning: the builder writes the keys sorted as text, which differs from the cases'
+    # numeric run order once a shard spans run-999 -> run-1000 (Ruling AJ). Duplicate keys are refused at parse, and
+    # case entry ids are unique, so equal sets with equal counts mean exactly one annotation per case.
+    case_ids = [case.entry_id for case in cases]
+    if (not isinstance(annotations, dict) or len(annotations) != len(case_ids)
+            or set(annotations) != set(case_ids)):
         raise RunCasesError(f"{directory}: annotations.json does not annotate exactly the cases")
     if {case.entry["recipe"]["record_sha256"] for case in cases} != set(block["records"]):
         raise RunCasesError(f"{directory}: the cases do not name exactly the shard's records")

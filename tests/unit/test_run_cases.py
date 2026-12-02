@@ -743,6 +743,45 @@ class LoaderCapTests(unittest.TestCase):
             self.assertEqual(len(opened), 6)
 
 
+class AnnotationOrderTests(unittest.TestCase):
+    """Ruling AJ: annotations.json keys are written sorted as text; the loader matches them to the cases as a set."""
+
+    def test_shard_spanning_run_999_to_1000_loads(self):
+        with scratch() as directory:
+            root = Path(directory)
+            one = lambda index: [{"kind": "elite", "act": 2}]  # noqa: E731
+            chunk = write_chunk(root, "c", first=995, count=10, fights=one)
+            manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
+            (shard,) = manifest["shards"]
+            files = root / "out" / "shards" / shard["name"]
+            keys = list(json.loads((files / "annotations.json").read_text()))
+            case_order = [row["entry"]["id"] for row in json.loads((files / "cases.json").read_text())["cases"]]
+            self.assertEqual(case_order[:2], ["run-995_fight-000", "run-996_fight-000"])
+            self.assertNotEqual(keys, case_order)  # text order puts run-1000.. before run-995..
+            self.assertEqual(sorted(keys), sorted(case_order))
+            cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+            self.assertEqual([case.entry_id for case in cases], case_order)
+
+            def refused_with(edit):
+                copy = root / "copy"
+                shutil.rmtree(copy, ignore_errors=True)
+                shutil.copytree(root / "out", copy)
+                path = copy / "shards" / shard["name"] / "annotations.json"
+                notes = json.loads(path.read_text())
+                edit(notes)
+                path.write_text(json.dumps(notes, sort_keys=True))
+                data = json.loads((copy / "manifest.json").read_text())
+                data["shards"][0]["annotations_sha256"] = sha(path.read_bytes())  # re-pinned: only the key check
+                (copy / "manifest.json").write_text(json.dumps(data))
+                with self.assertRaisesRegex(run_cases.RunCasesError, "annotate exactly"):
+                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+
+            refused_with(lambda notes: notes.pop("run-1000_fight-000"))  # a missing key
+            refused_with(lambda notes: notes.update({"run-2000_fight-000": dict(notes["run-995_fight-000"])}))
+            refused_with(lambda notes: notes.update({  # same count, one key swapped for a foreign one
+                "run-2000_fight-000": notes.pop("run-995_fight-000")}))
+
+
 class EntryTests(unittest.TestCase):
     def test_entry_builds_under_artifacts_only(self):
         from scripts.neural import run_cases_entry

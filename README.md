@@ -24,7 +24,7 @@ requirement is assumed met (TIME-001).
 | Best result | Stage-2 round 8 averaged 19.1 floors on the 512-run final panel, against 14.6 for the stage-1 player. It cleared the Act 1 boss in 191 of 512 runs. Zero Act 3 clears and zero Heart wins. |
 | Current run policy | Round 8 had an untrained emerald-key head and never took the key. A targeted repair trained only the two new emerald embedding rows, with every other weight frozen; the repaired policy took the key 8 of 8 times on the selection panel. It was not replayed on the final panel. With S1, it is still the best agent. |
 | Main wall | Bosses. Most runs die at the Act 1 boss or in Act 2. In a selection-panel probe, even the search teacher lost 53% of the Act 1 boss fights it entered. |
-| Stage 3 | Closed after one cycle, with a negative result. The combat student was retrained with 606k teacher-labelled rows from fights in the agent's own runs. The new student did not pass the regression screen: on the selection fight panel it won 223 fights against S1's 233 (p = 0.031), with no gain on boss or run-sourced fights. In full runs it was +0.54 floors, which is not significant. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
+| Stage 3 | Closed after one cycle, with a negative result. The combat student was retrained with 606k teacher-labelled rows from fights in the agent's own runs. The new student did not pass the regression screen: on the selection fight panel it won 223 fights against S1's 233 (p = 0.031), with no significant improvement on the boss or run-sourced fight panels. In full runs it was +0.54 floors, which is not significant. See the [stage-3 plan](docs/superpowers/plans/2026-12-01-run-decisions-stage3.md). |
 
 ## How the agent works
 

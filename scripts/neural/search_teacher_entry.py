@@ -42,9 +42,18 @@ from spire_learn.neural.standard_stream import StandardRecipe
 TERMINAL_REWARDS = {"victory": 1, "death": -1, "escaped": 0}
 # Gym 1.2.0 admits at most 4,096 live public branches per arena.
 _CURRENT_ACTION_BATCH = 127
+# The Gym's per-arena hard caps (spire_lab/gymnasium/public_search.py ``_HARD_CAPS``; crates/spire-env/src/
+# public_search.rs ``SEARCH_HARD_CAPS``): live branches, lifetime branches and total steps.
 _MAX_LIVE_BRANCHES = 4096
+_MAX_BRANCHES = 1 << 20
+_MAX_TOTAL_STEPS = 100_000_000
 # One action's samples must fit one arena beside the 8-branch margin.
 _MAX_ONE_MOVE_SAMPLES = _MAX_LIVE_BRANCHES - 8
+# An uncalibrated one-move row may scale its samples up to this. Every action shares one arena, so the arena's lifetime
+# branches (samples * legal + 8) and total steps (samples * legal * (playout_steps + 2)) must fit the Gym's caps at the
+# widest decision the scaled rows are validated for: a 257-action selection (the Codex review of 841a9da).
+_MAX_SCALED_SAMPLES = 1024
+_VALIDATED_LEGAL_WIDTH = 257
 _FLAT = ValueRule("flat-v1")
 # Fight rows price potions on this fixed yardstick, whatever the teacher's own prices.
 _REFERENCE_PRICES = ValueRule("resource-v2", potion_hp=12.0,
@@ -387,17 +396,24 @@ def _uncalibrated(name, panel, calibrated, allow_uncalibrated):
                          "or --allow-uncalibrated")
 
 
-def _teacher(path, name, panel, *, allow_uncalibrated=False):
-    teachers = json.loads(path.read_text())["teachers"]
+def _scaled_one_move_fits(samples, playout_steps):
+    """A scaled one-move arena at the validated width stays within the Gym's lifetime branch and total-step caps."""
+    width = samples * _VALIDATED_LEGAL_WIDTH
+    return width + 8 <= _MAX_BRANCHES and width * (playout_steps + 2) <= _MAX_TOTAL_STEPS
+
+
+def _teacher(path, name, panel, *, allow_uncalibrated=False, data=None):
+    """``data``, when given, is the teachers file's bytes as the caller already read (and hashed) them."""
+    teachers = json.loads(path.read_text() if data is None else data)["teachers"]
     if name not in teachers:
         raise ValueError(f"unknown teacher {name!r}; valid teachers: {', '.join(sorted(teachers))}")
     row = teachers[name]
     if row.get("kind") == "one-move":
         # 32 samples is the calibrated cost unit. Only an uncalibrated row may scale it (the boss-wall probe's
-        # onemove-10x-v2), up to one action's share of an arena; its identity then hashes its own sample count.
+        # onemove-10x-v2), within the arena caps above; its identity then hashes its own sample count.
         samples = row.get("samples")
-        scaled = (row.get("calibrated", True) is not True and type(samples) is int
-                  and 1 <= samples <= _MAX_ONE_MOVE_SAMPLES)
+        scaled = (row.get("calibrated", True) is not True and type(samples) is int and samples != 32
+                  and 1 <= samples <= _MAX_SCALED_SAMPLES and _scaled_one_move_fits(samples, 80))
         current = {"samples": samples if scaled else 32, "playout_steps": 80}
         expected = {"kind": "one-move", **current}
         extra = {key: row[key] for key in ("calibrated", "value_rule", "playout_policy") if key in row}
@@ -412,7 +428,7 @@ def _teacher(path, name, panel, *, allow_uncalibrated=False):
             expected.update(extra)
         if row != expected:
             raise ValueError(f"{name} must use one-move search with 32 samples (or, uncalibrated, 1.."
-                             f"{_MAX_ONE_MOVE_SAMPLES}) and 80 playout steps")
+                             f"{_MAX_SCALED_SAMPLES}) and 80 playout steps")
         values = _value_fields(row)
         check_value_options(values.get("value_rule", _FLAT), values.get("playout_policy", "uniform-v1"), backend)
         current.update(values)

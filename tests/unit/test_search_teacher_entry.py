@@ -621,14 +621,35 @@ class ScaledOneMoveTests(unittest.TestCase):
         row = json.loads(self.PROBE.read_text())["teachers"]["onemove-10x-v2"]
         bad = {"calibrated-320": {**row, "calibrated": True},
                "implicit-calibrated": {key: value for key, value in row.items() if key != "calibrated"},
-               "over-cap": {**row, "samples": 4089}, "zero": {**row, "samples": 0}, "bool": {**row, "samples": True},
+               "over-cap": {**row, "samples": 1025}, "zero": {**row, "samples": 0}, "bool": {**row, "samples": True},
                "text": {**row, "samples": "320"}}
         with tempfile.TemporaryDirectory() as directory:
-            configs = v2_teachers(directory, **bad, **{"at-cap": {**row, "samples": 4088}})
+            configs = v2_teachers(directory, **bad, **{"at-cap": {**row, "samples": 1024}})
             for name in bad:
                 with self.subTest(teacher=name), self.assertRaisesRegex(ValueError, "32 samples"):
                     entry._teacher(configs, name, None)
-            self.assertEqual(entry._teacher(configs, "at-cap", None)[0]["samples"], 4088)
+            self.assertEqual(entry._teacher(configs, "at-cap", None)[0]["samples"], 1024)
+            # The cap holds because one arena at the validated width fits the Gym's lifetime caps; were it not to,
+            # the row would be refused even inside the sample cap.
+            with patch.object(entry, "_MAX_BRANCHES", 1024 * 257 + 7), \
+                    self.assertRaisesRegex(ValueError, "32 samples"):
+                entry._teacher(configs, "at-cap", None)
+            with patch.object(entry, "_MAX_TOTAL_STEPS", 1024 * 257 * 82 - 1), \
+                    self.assertRaisesRegex(ValueError, "32 samples"):
+                entry._teacher(configs, "at-cap", None)
+
+    def test_scaled_samples_fit_the_lifetime_caps_at_the_bound(self):
+        # The Gym's hard caps (spire_lab/gymnasium/public_search.py _HARD_CAPS).
+        self.assertEqual((entry._MAX_LIVE_BRANCHES, entry._MAX_BRANCHES, entry._MAX_TOTAL_STEPS),
+                         (4096, 1 << 20, 100_000_000))
+        self.assertEqual((entry._MAX_SCALED_SAMPLES, entry._VALIDATED_LEGAL_WIDTH), (1024, 257))
+        self.assertTrue(entry._scaled_one_move_fits(1024, 80))
+        self.assertLessEqual(1024 * 257 + 8, 1 << 20)
+        self.assertLessEqual(1024 * 257 * (80 + 2), 100_000_000)
+        # The pre-fix bound (4,088) breaks the lifetime branch cap at 257 actions (the review's 1,050,624 > 1,048,576).
+        self.assertFalse(entry._scaled_one_move_fits(4088, 80))
+        # 32 samples is never "scaled": the calibrated row loads exactly as before.
+        self.assertEqual(entry._teacher(TEACHERS, "current", None)[0]["samples"], 32)
 
     def test_action_batches_fit_the_live_branch_cap(self):
         self.enterContext(patch.object(entry.search_view, "_native_errors",

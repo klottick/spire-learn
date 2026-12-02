@@ -210,6 +210,15 @@ class RunRecordTests(unittest.TestCase):
         with self.assertRaises(RunRecordError):
             self.reader.record(b.obs)
 
+    def test_option_equality_ignores_action(self):
+        # The live dispatch index is not part of an option's identity.
+        live = Option("card", "anger", 1, action=3)
+        self.assertEqual(live, Option("card", "anger", 1))
+        self.assertEqual(hash(live), hash(Option("card", "anger", 1, action=7)))
+        self.assertEqual([Option("skip", "skip"), live].index(Option("card", "anger", 1)), 1)
+        self.assertNotEqual(live, Option("card", "anger", 0, action=3))
+        self.assertEqual(live.action, 3)
+
     def test_options_card_reward(self):
         b = base("card_reward")
         i = b.offer(0, "card", card_kind=v("card", "pommel_strike"), upgrades=1)

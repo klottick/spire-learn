@@ -208,7 +208,7 @@ class CloneTests(unittest.TestCase):
             (run_policy_clone_entry, ["--clone-runs", "chunk", "--expert", "expert", "--adopted", "adopted",
                                       "--adopted-sha", "unused"]),
             (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
-                                   "--round", "1"]),
+                                   "--round", "1", "--combat-checkpoint", "0" * 64]),
         ):
             with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr:
                 code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])

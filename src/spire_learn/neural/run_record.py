@@ -110,7 +110,8 @@ class Option:
     upgrades: int = 0
     extra: tuple[int, ...] = ()
     extra2: tuple[float, ...] = ()
-    action: int | None = None  # Decision-local index used only for live dispatch.
+    # Decision-local index used only for live dispatch; it is not part of the option's identity.
+    action: int | None = field(default=None, compare=False)
 
     def to_json(self) -> dict:
         data = {"kind": self.kind, "ident": self.ident, "upgrades": self.upgrades, "extra": list(self.extra)}

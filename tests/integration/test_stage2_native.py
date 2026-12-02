@@ -46,7 +46,7 @@ class Stage2NativeTests(unittest.TestCase):
         model, _ = transfer_from_v3(adopted, POLICY_SUMMARY_SHA256, vocab, source.model.settings)
         policy_dir = parent / "transferred-v4"
         parents = {"v3_summary_sha256": POLICY_SUMMARY_SHA256}
-        provenance = {"purpose": "stage2-native"}
+        provenance = {"purpose": "stage2-native", "round": 62}
         saved = save_run_policy_v4(model, vocab, model.settings, policy_dir,
                                    provenance=provenance, parents=parents)
         self.assertEqual(saved["parents"], parents)
@@ -122,7 +122,7 @@ class Stage2NativeTests(unittest.TestCase):
             stage2 = evidence["stage2"]
             self.assertEqual({key: stage2[key] for key in stage2 if key != "mechanical_set_sha256"},
                              {"architecture": ARCHITECTURE_V4, "policy_summary_sha256": policy_sha,
-                              "round": 63, "sample": True, "research_seed": 2026120201})
+                              "round": 63, "policy_round": 62, "sample": True, "research_seed": 2026120201})
             self.assertRegex(stage2["mechanical_set_sha256"], r"^[a-f0-9]{64}$")
 
         rows = [json.loads(line) for line in rows_path.read_text().splitlines()]

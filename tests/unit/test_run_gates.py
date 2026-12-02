@@ -250,16 +250,21 @@ class PairGateTest(GateTestCase):
                    "run_cap": 100000, "rules_epoch": "epoch", "config_sha256": "config", **over}
         return write_arm(self.root, name, floors, **options)
 
-    def run_pair(self, a, b, name="pair", gate=None):
+    def run_pair(self, a, b, name="pair", gate=None, b_sha=None):
         out = self.root / f"{name}.json"
         return self.run_cli("pair", "--a", *a, "--b", *b, "--out", str(out),
-                            *(("--gate", gate) if gate else ()))
+                            *(("--gate", gate) if gate else ()), *(("--b-sha", b_sha) if b_sha else ()))
+
+    def run_round(self, candidate, previous, round0, out, previous_sha, round0_sha):
+        return self.run_cli("stage2-round", "--candidate", *candidate, "--previous", *previous,
+                            "--previous-sha", previous_sha, "--round0", *round0, "--round0-sha", round0_sha,
+                            "--out", str(out))
 
     def stage2_arm(self, name, floors=lambda i: 20, round_index=0, **over):
         return self.pair_arm(
             name, floors, noncombat={"kind": "stage2", "policy": f"/{name}", "sample": False},
             stage2={"policy_summary_sha256": name, "architecture": "s2",
-                    "round": round_index, "sample": False,
+                    "round": round_index, "policy_round": round_index, "sample": False,
                     "research_seed": over.get("seed", 2026120101),
                     "mechanical_set_sha256": "mechanical"},
             **over,
@@ -291,18 +296,16 @@ class PairGateTest(GateTestCase):
         good = self.stage2_arm("good")
         bad = self.stage2_arm("bad", lambda i: 21)
         stopped = self.stage2_arm("stopped", capped=lambda i: i < 3)
-        for n, (candidate, previous, round0, expected, verdicts) in enumerate((
-            (a, good, good, 0, ("PASS", "PASS")),
-            (a, bad, good, 5, ("FAIL", "PASS")),
-            (a, good, bad, 5, ("PASS", "FAIL")),
-            (stopped, bad, good, 6, ("STOP", "STOP")),
-            (a, bad, [str(self.root / "missing")], 2, None),
+        for n, (candidate, previous, round0, expected, verdicts, shas) in enumerate((
+            (a, good, good, 0, ("PASS", "PASS"), ("good", "good")),
+            (a, bad, good, 5, ("FAIL", "PASS"), ("bad", "good")),
+            (a, good, bad, 5, ("PASS", "FAIL"), ("good", "bad")),
+            (stopped, bad, good, 6, ("STOP", "STOP"), ("bad", "good")),
+            (a, bad, [str(self.root / "missing")], 2, None, ("bad", "missing")),
         )):
             with self.subTest(expected=expected, verdicts=verdicts):
                 out = self.root / f"round-{n}.json"
-                code, error = self.run_cli("stage2-round", "--candidate", *candidate,
-                                           "--previous", *previous, "--round0", *round0,
-                                           "--out", str(out))
+                code, error = self.run_round(candidate, previous, round0, out, *shas)
                 self.assertEqual(code, expected, error)
                 if verdicts is None:
                     self.assertFalse(out.exists())
@@ -312,15 +315,79 @@ class PairGateTest(GateTestCase):
                     self.assertEqual(tuple(doc["pairs"][key]["verdict"] for key in
                                            ("previous", "round0")), verdicts)
 
+    def test_stage2_round_pins_reference_shas(self):
+        a = self.stage2_arm("a", round_index=1)
+        previous = self.stage2_arm("previous")
+        round0 = self.stage2_arm("round0")
+        for n, (shas, field) in enumerate((
+            (("previous", "round0"), None),
+            (("round0", "round0"), "previous"),
+            (("previous", "previous"), "round0"),
+        )):
+            with self.subTest(shas=shas):
+                out = self.root / f"pinned-{n}.json"
+                code, error = self.run_round(a, previous, round0, out, *shas)
+                if field is None:
+                    self.assertEqual(code, 0, error)
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertIn("policy_summary_sha256", error)
+                    self.assertIn(f"--{field}:", error)
+                    self.assertFalse(out.exists())
+        for flag in ("--previous-sha", "--round0-sha"):
+            argv = ["stage2-round", "--candidate", *a, "--previous", *previous, "--previous-sha", "previous",
+                    "--round0", *round0, "--round0-sha", "round0", "--out", str(self.root / "missing-pin.json")]
+            del argv[argv.index(flag):argv.index(flag) + 2]
+            with self.subTest(missing=flag), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as exit:
+                rg.main(argv)
+            self.assertEqual(exit.exception.code, 2)
+
+    def test_s2_final_pins_baseline_sha(self):
+        options = {"runs": 512, "partition": "final", "seed": 2026120301,
+                   "panel": {"identity": "final-pid", "name": "final-512"}}
+        b = self.pair_arm("final-b", stage1={"policy_summary_sha256": "baseline"}, **options)
+        a = self.stage2_arm("final-a", **options)
+        for label, b_sha in (("missing", None), ("wrong", "other")):
+            with self.subTest(label):
+                code, error = self.run_pair(a, b, label, gate="S2-FINAL", b_sha=b_sha)
+                self.assertEqual(code, 2)
+                self.assertIn("--b-sha" if b_sha is None else "policy_summary_sha256", error)
+                self.assertFalse((self.root / f"{label}.json").exists())
+        self.assertEqual(self.run_pair(a, b, "pinned", gate="S2-FINAL", b_sha="baseline")[0], 0)
+        doc = json.loads((self.root / "pinned.json").read_text())
+        self.assertEqual(doc["provenance"]["stage1"]["b"]["policy_summary_sha256"], "baseline")
+        # The pin is only for the gates that compare against a fixed reference policy.
+        r3_a, r3_b = self.pair_arm("r3-a"), self.pair_arm("r3-b")
+        code, error = self.run_pair(r3_a, r3_b, "r3", b_sha="baseline")
+        self.assertEqual(code, 2)
+        self.assertIn("--b-sha", error)
+
+    def test_pair_s2_round_pin_is_optional(self):
+        # Direct `pair --gate S2-ROUND` keeps its contract: --b-sha is optional, and checked if given.
+        a = self.stage2_arm("a", round_index=1)
+        b = self.stage2_arm("b")
+        self.assertEqual(self.run_pair(a, b, "unpinned", gate="S2-ROUND"), (0, ""))
+        self.assertEqual(json.loads((self.root / "unpinned.json").read_text())["verdict"], "PASS")
+        self.assertEqual(self.run_pair(a, b, "pinned", gate="S2-ROUND", b_sha="b")[0], 0)
+        code, error = self.run_pair(a, b, "wrong", gate="S2-ROUND", b_sha="other")
+        self.assertEqual(code, 2)
+        self.assertIn("stage2.policy_summary_sha256", error)
+        self.assertFalse((self.root / "wrong.json").exists())
+        code, error = self.run_pair(a, self.pair_arm("r4-b", stage1={"policy_summary_sha256": "s1"}), "r4",
+                                    gate="R4", b_sha="s1")
+        self.assertEqual(code, 2)
+        self.assertIn("--b-sha", error)
+
     def test_s2_final_requires_final_panel(self):
         b = self.pair_arm("b", stage1={"policy_summary_sha256": "baseline"})
         a = self.stage2_arm("a")
-        self.assertEqual(self.run_pair(a, b, gate="S2-FINAL")[0], 2)
+        self.assertEqual(self.run_pair(a, b, gate="S2-FINAL", b_sha="baseline")[0], 2)
         options = {"runs": 512, "partition": "final", "seed": 2026120301,
                    "panel": {"identity": "final-pid", "name": "final-512"}}
         b = self.pair_arm("final-b", stage1={"policy_summary_sha256": "baseline"}, **options)
         a = self.stage2_arm("final-a", lambda i: 19, **options)
-        self.assertEqual(self.run_pair(a, b, "final", gate="S2-FINAL")[0], 0)
+        self.assertEqual(self.run_pair(a, b, "final", gate="S2-FINAL", b_sha="baseline")[0], 0)
         doc = json.loads((self.root / "final.json").read_text())
         self.assertEqual((doc["lower"], doc["n"]), (512, 512))
         self.assertLess(doc["p"], 0.05)
@@ -328,11 +395,11 @@ class PairGateTest(GateTestCase):
         wrong_options = {**options, "seed": 2026120101}
         wrong_a = self.stage2_arm("wrong-a", **wrong_options)
         wrong_b = self.pair_arm("wrong-b", stage1={"policy_summary_sha256": "baseline"}, **wrong_options)
-        code, error = self.run_pair(wrong_a, wrong_b, "wrong-seed", gate="S2-FINAL")
+        code, error = self.run_pair(wrong_a, wrong_b, "wrong-seed", gate="S2-FINAL", b_sha="baseline")
         self.assertEqual(code, 2)
         self.assertIn("2026120301", error)
         stopped = self.stage2_arm("final-stop", capped=lambda i: i < 3, **options)
-        self.assertEqual(self.run_pair(stopped, b, "stop", gate="S2-FINAL")[0], 6)
+        self.assertEqual(self.run_pair(stopped, b, "stop", gate="S2-FINAL", b_sha="baseline")[0], 6)
 
     def test_r3_default_unchanged(self):
         # Expected values captured from the base on these same synthetic arms.

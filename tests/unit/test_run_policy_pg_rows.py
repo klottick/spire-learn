@@ -12,6 +12,7 @@ from spire_learn.neural.run_record import Option, RunStateRecord
 
 
 PARENT = "a" * 64
+COMBAT = "c0" * 32
 RECORD = RunStateRecord("ironclad", 20, 1, 5, 50, 80, 100, (), (), (), (False,) * 3, boss="slime_boss")
 OPTIONS = (Option("key", "emerald_key"), Option("skip", "skip"))
 
@@ -24,29 +25,56 @@ def decision(run="r0", **changes):
             "sampled": True, "logp": -0.6931471805599453, **changes}
 
 
+def row_bytes(row):
+    return ("  " + json.dumps(row) + "\r\n").encode()
+
+
+def write_chunk(directory: Path, rows, *, runs=1, censored=0, drop_return=False, panel_changes=None,
+                parent=PARENT, checkpoint=COMBAT, run_prefix="r") -> Path:
+    """A completed stage2-train chunk played by combat checkpoint ``checkpoint`` (None records no checkpoint)."""
+    panel = {"name": "stage2-train", "partition": "train", "round": 1, "replica": 200}
+    panel.update(panel_changes or {})
+    summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": runs},
+               "provenance": {"partition": "train", "panel": panel, "stage2": {
+                   "round": 1, "sample": True, "policy_summary_sha256": parent, "research_seed": 2026120201},
+                   "checkpoint": None if checkpoint is None else {
+                       "sha256": checkpoint, "files": {"model.pt": "d" * 64}}}}
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "summary.json").write_text(json.dumps(summary))
+    (directory / "runs.jsonl").write_text("".join(json.dumps({
+        "run_id": f"{run_prefix}{i}", "censored": i < censored,
+        **({} if drop_return else {"episode_return": 10.0}),
+    }) + "\n" for i in range(runs)))
+    (directory / "policy_decisions.jsonl").write_bytes(b"".join(row_bytes(row) for row in rows))
+    return directory
+
+
 class RolloutRowsTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def load(self, rows, *, runs=1, censored=0, drop_return=False, panel_changes=None):
-        panel = {"name": "stage2-train", "partition": "train", "round": 1, "replica": 200}
-        panel.update(panel_changes or {})
-        summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": runs},
-                   "provenance": {"partition": "train", "panel": panel, "stage2": {
-                       "round": 1, "sample": True, "policy_summary_sha256": PARENT, "research_seed": 2026120201}}}
-        (self.root / "summary.json").write_text(json.dumps(summary))
-        (self.root / "runs.jsonl").write_text("".join(json.dumps({
-            "run_id": f"r{i}", "censored": i < censored,
-            **({} if drop_return else {"episode_return": 10.0}),
-        }) + "\n" for i in range(runs)))
-        (self.root / "policy_decisions.jsonl").write_bytes(b"".join(self.row_bytes(row) for row in rows))
-        return load_rollout_rows([self.root], round=1, parent_sha256=PARENT)
+    def load(self, rows, *, pin=COMBAT, **chunk):
+        write_chunk(self.root, rows, **chunk)
+        return load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=pin)
 
-    @staticmethod
-    def row_bytes(row):
-        return ("  " + json.dumps(row) + "\r\n").encode()
+    row_bytes = staticmethod(row_bytes)
+
+    def test_pins_combat_checkpoint(self):
+        rows = self.load([decision()])
+        self.assertEqual(rows.combat_checkpoint_sha256, COMBAT)
+        self.assertEqual(rows.chunks[0]["provenance"]["checkpoint"]["sha256"], COMBAT)
+        for label, pin, checkpoint in (("other pin", "b" * 64, COMBAT), ("no checkpoint", COMBAT, None),
+                                       ("malformed pin", "C0" * 32, COMBAT)):
+            with self.subTest(label), self.assertRaisesRegex(RunPolicyError, "combat checkpoint"):
+                self.load([decision()], pin=pin, checkpoint=checkpoint)
+        mixed = (write_chunk(self.root / "first", [decision("a0")], run_prefix="a"),
+                 write_chunk(self.root / "second", [decision("b0")], run_prefix="b", checkpoint="b" * 64))
+        with self.assertRaisesRegex(RunPolicyError, "combat checkpoint"):
+            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT)
+        with self.assertRaisesRegex(RunPolicyError, "combat checkpoint"):
+            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256="b" * 64)
 
     def test_refuses_non_train_rows(self):
         with self.assertRaisesRegex(RunPolicyError, "train partition"):

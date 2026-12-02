@@ -319,12 +319,12 @@ class Stage2ReaderTests(unittest.TestCase):
         self.assertEqual(new["option_extra"][0], [0] * 6 + [0.25] + [0] * 15)
         self.assertNotEqual(new["type_id"], features.UNKNOWN_ID)
         self.assertEqual(features.ALL_TYPES, features.V3_TYPES + run_record.STAGE2_TYPES)
-        legacy = run_policy.FeatureVocab.from_json({
+        legacy = run_policy.V3FeatureVocab.from_json({
             "schema": features.VOCAB_SCHEMA, "names": ["big_fish"],
             "kinds": list(features.V3_OPTION_KINDS), "types": list(features.V3_TYPES),
             "bosses": [run_record.BOSS_UNKNOWN],
         })
-        batch = run_policy.collate([run_policy.encode(legacy, state, [option], "event"),
+        batch = run_policy.collate_v3([run_policy.encode(legacy, state, [option], "event"),
                                     run_policy.encode(legacy, state, [], "event")])
         self.assertEqual(batch["option_extra"], [[[0, 0.5, 0, 1, 1, 0]], [[0] * 6]])
 

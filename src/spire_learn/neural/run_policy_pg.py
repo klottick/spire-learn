@@ -12,13 +12,15 @@ import tomllib
 
 from spire_learn.neural.run_policy import (
     RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _round0_batches,
-    collate_policy, encode, sha256_file, to_tensors,
+    collate, encode, sha256_file, to_tensors,
 )
 from spire_learn.neural.run_policy_features import ALL_TYPES
 from spire_learn.neural.run_record import Option, RunStateRecord
 
 
 MAX_CENSORED_SHARE = 0.02
+# PG trains only the return head, but the shared trunk still moves, so these heads go stale.
+STALE_VALUE_HEADS = ("floor", "win")
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,7 @@ class RolloutRows(Sequence[RolloutRow]):
     censored_rows: int
     dataset_sha256: str
     chunks: tuple[dict, ...]
+    combat_checkpoint_sha256: str
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -111,7 +114,8 @@ def _jsonl_bytes(path: Path) -> Iterator[tuple[bytes, dict]]:
             yield line, data
 
 
-def _read_chunk(directory: Path, round_index: int, parent_sha256: str) -> tuple[bytes, dict, int]:
+def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
+                combat_checkpoint_sha256: str) -> tuple[bytes, dict, int]:
     path = directory / SUMMARY
     if not path.is_file():
         raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
@@ -130,6 +134,8 @@ def _read_chunk(directory: Path, round_index: int, parent_sha256: str) -> tuple[
         raise RunPolicyError(f"{directory}: rollout chunk has the wrong parent policy")
     if stage2.get("sample") is not True:
         raise RunPolicyError(f"{directory}: rollout chunk must be sampled")
+    if (provenance.get("checkpoint") or {}).get("sha256") != combat_checkpoint_sha256:
+        raise RunPolicyError(f"{directory}: rollout chunk was not played with the pinned combat checkpoint")
     count = (summary.get("aggregates") or {}).get("runs")
     if type(count) is not int or count < 1:
         raise RunPolicyError(f"{directory}: expected a positive completed run count")
@@ -165,19 +171,26 @@ def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str)
     return RolloutRow(run, index, kind, RunStateRecord.from_json(data["record"]), options, chosen, logp, target)
 
 
-def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: str) -> RolloutRows:
-    """Join sampled train decisions to completed run returns in sorted chunk and source-line order."""
+def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: str,
+                      combat_checkpoint_sha256: str) -> RolloutRows:
+    """Join sampled train decisions to completed run returns in sorted chunk and source-line order.
+
+    Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``.
+    """
     if type(round) is not int or not 0 <= round < 64:
         raise RunPolicyError("rollout round must be an integer in [0, 64)")
     if not isinstance(parent_sha256, str) or not _SHA256.fullmatch(parent_sha256):
         raise RunPolicyError("parent policy SHA-256 must be 64 lowercase hex characters")
+    if not isinstance(combat_checkpoint_sha256, str) or not _SHA256.fullmatch(combat_checkpoint_sha256):
+        raise RunPolicyError("combat checkpoint SHA-256 must be 64 lowercase hex characters")
 
     rows, chunks = [], []
     run_ids: set[str] = set()
     censored_runs = censored_rows = 0
     digest = hashlib.sha256()
     for directory in sorted(map(Path, chunk_dirs)):
-        summary_raw, provenance, expected_count = _read_chunk(directory, round, parent_sha256)
+        summary_raw, provenance, expected_count = _read_chunk(directory, round, parent_sha256,
+                                                              combat_checkpoint_sha256)
         run_path = directory / "runs.jsonl"
         returns, censored, seen = {}, set(), set()
         for _, data in _jsonl_bytes(run_path):
@@ -219,7 +232,8 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
         raise RunPolicyError(f"{censored_runs}/{len(run_ids)} runs censored (limit {MAX_CENSORED_SHARE:.0%})")
     if not rows:
         raise RunPolicyError("no eligible sampled rollout decisions")
-    return RolloutRows(tuple(rows), round, len(run_ids), censored_runs, censored_rows, digest.hexdigest(), tuple(chunks))
+    return RolloutRows(tuple(rows), round, len(run_ids), censored_runs, censored_rows, digest.hexdigest(),
+                       tuple(chunks), combat_checkpoint_sha256)
 
 
 @dataclass(frozen=True)
@@ -289,7 +303,7 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
     ]
 
     def batch(indices, encodings=encoded):
-        return to_tensors(collate_policy([encodings[i] for i in indices]))
+        return to_tensors(collate([encodings[i] for i in indices]))
 
     ordered = [range(start, min(start + config.minibatch, len(rows)))
                for start in range(0, len(rows), config.minibatch)]

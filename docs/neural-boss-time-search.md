@@ -108,7 +108,7 @@ The S1-only arm reproduced the stage-3 replay of the same agent run for run (mea
 **Readings:**
 - The Act 1 gain in full runs (44% to 58% of boss fights) matches the probe's prediction from run-sourced states (56% and 60%).
 - Elite losses in Act 1 fell from 22 to 9.
-- More runs now reach Act 2, and Act 2 is where they die: 129 deaths, against 95 for S1 only. Both Act 2 totals include deaths outside fights, which the table omits: one for S1 only in Act 2, and one per arm in Act 1.
+- More runs now reach Act 2, and Act 2 is where they die: 129 deaths, against 95 for S1 only. The S1-only Act 2 total includes one death outside a fight, which the table omits; each arm also has one such death in Act 1.
 - The largest single killer in Act 2 is now hallway fights, which S1 still plays.
 - The Act 2 boss is won only 12% of the time even with search.
 

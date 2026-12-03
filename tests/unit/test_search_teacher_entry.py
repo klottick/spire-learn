@@ -1181,6 +1181,24 @@ class ValueFnLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mapping"):
             entry.load_value_fn(student, checkpoint_sha, summary_sha)
 
+    def test_raw_mode_mapping_must_be_a_non_empty_string(self):
+        # A missing mapping (None) must not pass the arena check vacuously against a contract that has none either.
+        student, checkpoint_sha, summary_sha = self.student()
+        schema = entry.load_value_fn(student, checkpoint_sha, summary_sha).schema
+        for mapping in (None, "", 7):
+            with self.subTest(construct=mapping):
+                with self.assertRaisesRegex(ValueError, "raw-mode mapping"):
+                    entry.ValueFn(self.player, schema=schema, fingerprint=S1_FINGERPRINT, mapping=mapping,
+                                  contract=GYM_V1_2_8)
+        for mapping in (None, ""):
+            with self.subTest(load=mapping):
+                mappings = self.player.identity["accepted_raw_mode_mappings"]
+                mappings.pop("standard-standalone", None)
+                if mapping is not None:
+                    mappings["standard-standalone"] = mapping
+                with self.assertRaisesRegex(ValueError, "raw-mode mapping"):
+                    entry.load_value_fn(student, checkpoint_sha, summary_sha)
+
     def test_value_fn_encodes_public_frames_and_is_cached(self):
         student, checkpoint_sha, summary_sha = self.student()
         value_fn = entry.load_value_fn(student, checkpoint_sha, summary_sha)

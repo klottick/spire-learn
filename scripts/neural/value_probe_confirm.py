@@ -20,12 +20,13 @@ bootstrap, results by act and fuzz level, costs per cohort, and outcome counts (
 
 ``--expect`` is a JSON object with exactly these keys:
   annotations_file_sha256, annotations_sha256, panel_sha256, manifest_sha256, gym_build, recipe_sha256, seed,
-  max_steps, max_turn_actions, parallel, arm, reference
+  max_steps, max_turn_actions, parallel, learner_head, arm, reference
+(``learner_head``: the learner commit both launcher manifests must record, clean, in ``manifest-final.json``)
 where ``arm`` and ``reference`` are ``{"teacher", "config_sha256", "argv"}`` (argv: the entry's arguments exactly as
 its launch.json records them; it must name exactly one ``--output``). Exit codes: 0 a verdict was written,
 3 INVALID evidence, 2 an input error (a malformed ``--expect``, an unreadable pins file, or an ``--out`` that exists
 or has no parent directory). Every JSON input is parsed strictly: duplicate keys and non-finite numbers are refused.
-Stdlib only; importing this module has no side effects.
+Stdlib plus two spire_learn helpers (no Gym, numpy or torch); importing this module has no side effects.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ if __package__ in (None, ""):
 from scripts.neural.run_gates import cluster_bootstrap_ci
 from scripts.neural.standard_results import mcnemar_exact
 from spire_learn.neural.scenario_support import content_sha256
+from spire_learn.neural.search_view import ROOT_REFUSAL_CLASSES
 
 SCHEMA = "spire-learn-value-probe-confirm-v1"
 SUMMARY_SCHEMA = "spire-learn-search-teacher-entry-v1"
@@ -55,10 +57,16 @@ BOOTSTRAP_RESAMPLES = 10_000
 # Non-inferiority margin: -5 points (8 of 160 boss cases), as a win-rate difference.
 MARGIN = -0.05
 OUTCOMES = ("victory", "death", "escaped", "censored")
+CENSOR_REASONS = ("step_cap", "turn_cap")
+# The decision roots ``search_teacher_entry._decision`` writes for valid evidence: a searched decision, a single legal
+# action, or a documented root refusal (``search_view.ROOT_REFUSAL_CLASSES``; a ``state: `` class or any other text
+# is a fault, as in ``full_run_entry`` and ``distill_label_entry``). Only ``searched`` rows carry a cost.
+SEARCHED, SINGLE_LEGAL = "searched", "single_legal"
+DECISION_ROOTS = frozenset({SEARCHED, SINGLE_LEGAL}) | ROOT_REFUSAL_CLASSES
 ROOM_KINDS = ("boss", "elite")
 ROLES = ("arm", "reference")
 PIN_KEYS = ("annotations_file_sha256", "annotations_sha256", "panel_sha256", "manifest_sha256", "gym_build",
-            "recipe_sha256", "seed", "max_steps", "max_turn_actions", "parallel", *ROLES)
+            "recipe_sha256", "seed", "max_steps", "max_turn_actions", "parallel", "learner_head", *ROLES)
 ROLE_PIN_KEYS = ("teacher", "config_sha256", "argv")
 EXIT_VERDICT, EXIT_INPUT, EXIT_INVALID = 0, 2, 3
 
@@ -146,9 +154,9 @@ def check_pins(expect) -> dict:
     if not isinstance(expect, dict) or set(expect) != set(PIN_KEYS):
         raise ConfirmationInputError(f"--expect pins must hold exactly the keys {', '.join(PIN_KEYS)}")
     for key in ("annotations_file_sha256", "annotations_sha256", "panel_sha256", "manifest_sha256",
-                "recipe_sha256"):
-        if not isinstance(expect[key], str):
-            raise ConfirmationInputError(f"--expect pins: {key} must be a string")
+                "recipe_sha256", "learner_head"):
+        if not isinstance(expect[key], str) or not expect[key]:
+            raise ConfirmationInputError(f"--expect pins: {key} must be a non-empty string")
     if not isinstance(expect["gym_build"], dict):
         raise ConfirmationInputError("--expect pins: gym_build must be an object")
     for key in ("seed", "max_steps", "max_turn_actions", "parallel"):
@@ -210,12 +218,20 @@ def _argv_output(argv: list[str], role: str) -> str:
     return values[0]
 
 
-def _check_launcher(outer: Path, role: str) -> None:
+def _check_launcher(outer: Path, role: str) -> str:
+    """The launcher's success contract; returns the clean learner head its ``manifest-final.json`` records."""
     final = _load(outer / "manifest-final.json", f"{role}: launcher manifest-final.json")
     if not isinstance(final, dict) or not (_int(final.get("exit_status")) and final["exit_status"] == 0) \
             or final.get("timed_out") is not False or final.get("learner_changed") is not False:
         raise ConfirmationInvalid(f"{role}: launcher manifest-final.json does not record exit_status 0, timed_out "
                                   "false and learner_changed false")
+    # runtime_container.git_state: {"head": rev-parse HEAD, "dirty": the porcelain status lines}.
+    learner = final.get("learner")
+    if not isinstance(learner, dict) or not isinstance(learner.get("head"), str) or not learner["head"]:
+        raise ConfirmationInvalid(f"{role}: launcher manifest-final.json records no learner head")
+    if learner.get("dirty") != []:
+        raise ConfirmationInvalid(f"{role}: launcher manifest-final.json records a dirty learner checkout "
+                                  f"({learner.get('dirty')!r})")
     post = outer / "manifest-post.json"
     if post.exists() or post.is_symlink():
         raise ConfirmationInvalid(f"{role}: the launcher wrote manifest-post.json")
@@ -223,6 +239,7 @@ def _check_launcher(outer: Path, role: str) -> None:
     record = _load(exit_path, f"{role}: controller {outer.name}.exit.json")
     if not isinstance(record, dict) or not (_int(record.get("exit_status")) and record["exit_status"] == 0):
         raise ConfirmationInvalid(f"{role}: controller {outer.name}.exit.json records a non-zero launcher exit")
+    return learner["head"]
 
 
 def _check_launch(outer: Path, role: str, pins: dict) -> tuple[Path, dict]:
@@ -277,7 +294,7 @@ def _check_provenance(summary: dict, role: str, expect: dict, panel: dict) -> No
         raise ConfirmationInvalid(f"{role}: the summary's case list or environment seeds differs from the manifest")
 
 
-def _check_fights(rows: list[dict], role: str, panel: dict) -> dict:
+def _check_fights(rows: list[dict], role: str, panel: dict, expect: dict) -> dict:
     annotations = panel["annotations"]
     for row in rows:
         if not isinstance(row.get("case_id"), str) or row["case_id"] not in annotations:
@@ -294,7 +311,30 @@ def _check_fights(rows: list[dict], role: str, panel: dict) -> dict:
                                       f"of {', '.join(OUTCOMES)}")
         if not _int(row.get("steps")) or row["steps"] < 0:
             raise ConfirmationInvalid(f"{role}: case {row['case_id']} records no step count")
+        _check_fight_end(row, role, expect)
     return {row["case_id"]: row for row in rows}
+
+
+def _check_fight_end(row: dict, role: str, expect: dict) -> None:
+    """A fight row's step count and censor reason, as ``play_fight`` writes them under the pinned caps: never more
+    than ``max_steps`` steps; ``censored`` exactly when a censor reason is recorded; a ``step_cap`` censor at exactly
+    ``max_steps`` steps; a ``turn_cap`` censor after at least ``max_turn_actions`` steps."""
+    case_id, steps, reason = row["case_id"], row["steps"], row.get("censor_reason")
+    if steps > expect["max_steps"]:
+        raise ConfirmationInvalid(f"{role}: case {case_id} records {steps} steps, over the max_steps cap "
+                                  f"{expect['max_steps']}")
+    if "censor_reason" not in row or (row["outcome"] == "censored") != (reason is not None):
+        raise ConfirmationInvalid(f"{role}: case {case_id}'s outcome {row['outcome']!r} and censor reason "
+                                  f"{reason!r} disagree")
+    if reason is not None and reason not in CENSOR_REASONS:
+        raise ConfirmationInvalid(f"{role}: case {case_id} has censor reason {reason!r}, not one of "
+                                  f"{', '.join(CENSOR_REASONS)}")
+    if reason == "step_cap" and steps != expect["max_steps"]:
+        raise ConfirmationInvalid(f"{role}: case {case_id} is a step_cap censor at {steps} steps, not the max_steps "
+                                  f"cap {expect['max_steps']}")
+    if reason == "turn_cap" and steps < expect["max_turn_actions"]:
+        raise ConfirmationInvalid(f"{role}: case {case_id} is a turn_cap censor at {steps} steps, under the "
+                                  f"max_turn_actions cap {expect['max_turn_actions']}")
 
 
 def _check_decisions(rows: list[dict], role: str, fights: dict, panel: dict, expect: dict) -> dict:
@@ -306,6 +346,9 @@ def _check_decisions(rows: list[dict], role: str, fights: dict, panel: dict, exp
                                       "fight row")
         if not _int(row.get("step")) or not isinstance(row.get("root"), str):
             raise ConfirmationInvalid(f"{role}: a decision row of case {row['case_id']} lacks its step or root")
+        if row["root"] not in DECISION_ROOTS:
+            raise ConfirmationInvalid(f"{role}: case {row['case_id']} step {row['step']} has root {row['root']!r}, "
+                                      "not searched, single_legal or a documented root refusal class")
         by_case[row["case_id"]].append(row)
     for case_id, fight in fights.items():
         case_rows = by_case.get(case_id, [])
@@ -316,11 +359,15 @@ def _check_decisions(rows: list[dict], role: str, fights: dict, panel: dict, exp
             seed = decision_research_seed(expect["seed"], index[case_id], expect["max_steps"], row["step"])
             if not _int(row.get("research_seed")) or row["research_seed"] != seed:
                 raise ConfirmationInvalid(f"{role}: case {case_id} step {row['step']} has the wrong research seed")
-            if row["root"] == "searched":
+            if row["root"] == SEARCHED:
                 cpu = row.get("cpu_seconds")
                 if type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0:
                     raise ConfirmationInvalid(f"{role}: case {case_id} step {row['step']} is searched but its "
                                               f"cpu_seconds is {cpu!r} (missing, null, non-finite or negative)")
+            elif "cpu_seconds" not in row or row["cpu_seconds"] is not None:
+                raise ConfirmationInvalid(f"{role}: case {case_id} step {row['step']} has root {row['root']!r} but "
+                                          f"cpu_seconds {row.get('cpu_seconds', 'missing')!r}, not the explicit null "
+                                          "the entry writes")
     return dict(by_case)
 
 
@@ -329,7 +376,7 @@ def validate_arm(outer: Path, role: str, panel: dict, expect: dict) -> dict:
     outer = Path(outer)
     if not outer.is_dir():
         raise ConfirmationInvalid(f"{role}: the outer launcher directory {outer} is missing")
-    _check_launcher(outer, role)
+    learner_head = _check_launcher(outer, role)
     inner, launch = _check_launch(outer, role, expect[role])
     summary_path = inner / "summary.json"
     if not summary_path.is_file():
@@ -342,13 +389,14 @@ def validate_arm(outer: Path, role: str, panel: dict, expect: dict) -> dict:
     if not isinstance(summary, dict):
         raise ConfirmationInvalid(f"{role}: the summary is not an object")
     _check_provenance(summary, role, expect, panel)
-    fights = _check_fights(_load_jsonl(inner / "fights.jsonl", f"{role}: fight rows"), role, panel)
+    fights = _check_fights(_load_jsonl(inner / "fights.jsonl", f"{role}: fight rows"), role, panel, expect)
     decisions = _check_decisions(_load_jsonl(inner / "decisions.jsonl", f"{role}: decision rows"), role, fights,
                                  panel, expect)
     bosses = [cid for cid, note in panel["annotations"].items() if note["room_kind"] == "boss"]
     if not any(row["root"] == "searched" for cid in bosses for row in decisions.get(cid, [])):
         raise ConfirmationInvalid(f"{role}: no searched boss decision rows")
     return {"outer": str(outer), "inner": str(inner), "fights": fights, "decisions": decisions,
+            "learner_head": learner_head,
             "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
             "teacher": expect[role]["teacher"], "config_sha256": expect[role]["config_sha256"]}
 
@@ -432,7 +480,7 @@ def score(arm: dict, reference: dict, panel: dict) -> dict:
                    "cost": cost, "outcome_map": {"victory": 1, "death": 0, "escaped": 0, "censored": 0}},
         "descriptive": descriptive,
         "arms": {role: {key: evidence[key] for key in ("outer", "inner", "teacher", "config_sha256",
-                                                       "summary_sha256")}
+                                                       "summary_sha256", "learner_head")}
                  for role, evidence in (("arm", arm), ("reference", reference))},
     }
 
@@ -444,7 +492,13 @@ def confirm(arm_outer: Path, reference_outer: Path, annotations_path: Path, expe
     panel = load_annotations(annotations_path, expect)
     arm = validate_arm(Path(arm_outer), "arm", panel, expect)
     reference = validate_arm(Path(reference_outer), "reference", panel, expect)
+    if arm["learner_head"] != reference["learner_head"]:
+        raise ConfirmationInvalid(f"the arms ran on different learner heads ({arm['learner_head']} and "
+                                  f"{reference['learner_head']})")
+    if arm["learner_head"] != expect["learner_head"]:
+        raise ConfirmationInvalid(f"the learner head {arm['learner_head']} differs from the learner_head pin")
     report = score(arm, reference, panel)
+    report["learner"] = {"head": arm["learner_head"], "dirty": []}
     report["pins"] = expect
     report["annotations"] = str(annotations_path)
     return report

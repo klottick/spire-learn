@@ -441,6 +441,8 @@ def load_value_fn(student_dir_abs, checkpoint_sha256, training_summary_sha256) -
     schema = parse_combat_descriptor(descriptor, revision=contract.source_revision)
     player = _value_player(record["checkpoint"], schema, identity, model_config)
     mapping = dict(player.identity["accepted_raw_mode_mappings"]).get("standard-standalone")
+    if not isinstance(mapping, str) or not mapping:
+        raise ValueError("the student checkpoint records no standard-standalone raw-mode mapping")
     value_fn = ValueFn(player, schema=schema, fingerprint=fingerprint, mapping=mapping, contract=contract)
     value_fn.check_arena(descriptor)
     value_fn.load_timing = {"cpu_seconds": process_time() - cpu, "wall_seconds": perf_counter() - wall}

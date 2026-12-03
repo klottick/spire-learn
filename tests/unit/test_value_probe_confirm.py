@@ -19,7 +19,12 @@ from spire_learn.neural.scenario_support import content_sha256
 
 SEED = 2026120203
 MAX_STEPS = 1024
-MAX_TURN_ACTIONS = 500
+# Small, so that a synthetic turn_cap censor (at least max_turn_actions steps) fits the fixture's 3-step fights.
+MAX_TURN_ACTIONS = 3
+LEARNER_HEAD = "c0ffee" * 6 + "abcd"
+# Two documented root refusal classes (search_view.ROOT_REFUSAL_CLASSES).
+REFUSED = "hidden intents are not modelled"
+REFUSED_DISALLOWED = "a queued Havoc play holds a random target"
 PARALLEL = 4
 GYM_BUILD = {"revision": "6062571f" + "0" * 32, "dirty": False, "profile": "release"}
 RECIPE_SHA = "5d" * 32
@@ -64,7 +69,8 @@ def research_seed(index: int, step: int) -> int:
 class Probe:
     """Both arms' outer launcher directories, the annotation file and the pins, all valid until mutated."""
 
-    def __init__(self, root: Path, *, outcomes=None, steps=3, cpu=None, roots=None, absolute_output=False):
+    def __init__(self, root: Path, *, outcomes=None, steps=3, cpu=None, roots=None, absolute_output=False,
+                 case_steps=None, censors=None):
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
         self.manifest = {"schema": "m", "split": "selection", "partition": "selection",
@@ -82,11 +88,13 @@ class Probe:
                 json.dumps(annotations, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
             "panel_sha256": PANEL_SHA, "manifest_sha256": manifest_sha, "gym_build": dict(GYM_BUILD),
             "recipe_sha256": RECIPE_SHA, "seed": SEED, "max_steps": MAX_STEPS,
-            "max_turn_actions": MAX_TURN_ACTIONS, "parallel": PARALLEL,
+            "max_turn_actions": MAX_TURN_ACTIONS, "parallel": PARALLEL, "learner_head": LEARNER_HEAD,
         }
         outcomes = outcomes or {}
         cpu = cpu or {}
         roots = roots or {}
+        case_steps = case_steps or {}
+        censors = censors or {}
         self.outer = {}
         for role, (teacher, config_sha, teachers) in ROLES.items():
             outer = root / "runs" / f"confirm-{role}"
@@ -102,9 +110,12 @@ class Probe:
             create_exclusive_output(inner, entry="scripts/neural/search_teacher_entry.py", argv=argv)
             fights, decisions = [], []
             for index, (cid, kind, *_rest) in enumerate(CASES):
-                fights.append({"case_id": cid, "outcome": outcomes.get((role, cid), "victory"),
-                               "censor_reason": None, "steps": steps, "cpu_seconds": 1.0})
-                for step in range(steps):
+                outcome = outcomes.get((role, cid), "victory")
+                count = case_steps.get((role, cid), steps)
+                reason = censors.get((role, cid), "turn_cap" if outcome == "censored" else None)
+                fights.append({"case_id": cid, "outcome": outcome, "censor_reason": reason, "steps": count,
+                               "cpu_seconds": 1.0})
+                for step in range(count):
                     root_kind = roots.get((role, cid, step), "searched" if step else "single_legal")
                     seconds = cpu.get((role, kind), 0.5) if root_kind == "searched" else None
                     decisions.append({"case_id": cid, "step": step, "root": root_kind, "cpu_seconds": seconds,
@@ -127,7 +138,8 @@ class Probe:
                 },
             })
             write_json(outer / "manifest-final.json", {"exit_status": 0, "timed_out": False,
-                                                       "learner_changed": False})
+                                                       "learner_changed": False,
+                                                       "learner": {"head": LEARNER_HEAD, "dirty": []}})
             write_json(root / "runs" / f"confirm-{role}.exit.json", {"exit_status": 0})
             self.outer[role] = outer
 
@@ -451,6 +463,68 @@ class SummaryAndRowsTest(ProbeTestCase):
         self.assertInvalid(probe, "duplicate JSON key 'panel_sha256'",
                            annotations_file_sha256=hashlib.sha256(text.encode()).hexdigest())
 
+    def test_decision_roots_are_the_entry_classes(self) -> None:
+        self.assertEqual(vpc.DECISION_ROOTS, {"searched", "single_legal"} | vpc.ROOT_REFUSAL_CLASSES)
+        # Every documented root refusal class (with the explicit null cost) is accepted.
+        roots = {("arm", "c0", 1): REFUSED, ("arm", "c4", 2): REFUSED_DISALLOWED}
+        self.assertEqual(Probe(self.tmp / "valid", roots=roots).confirm()["rule_p"]["cost"]["arm"]
+                         ["searched_decisions"], 7)
+
+        def relabel(root, cpu=...):
+            def change(rows):
+                row = next(r for r in rows if r["case_id"] == "c1" and r["step"] == 2)
+                row["root"] = root
+                if cpu is not ...:
+                    row["cpu_seconds"] = cpu
+            return change
+        cases = {
+            # A searched row relabelled with its CPU intact would drop its cost from rule P.
+            "relabelled-single-legal": (relabel("single_legal"), "explicit null"),
+            "relabelled-refusal": (relabel(REFUSED), "explicit null"),
+            "unknown-root": (relabel("fault", None), "not searched, single_legal or a documented"),
+            "state-refusal": (relabel("state: the session is closed", None), "documented root refusal"),
+        }
+        for label, (change, pattern) in cases.items():
+            with self.subTest(label):
+                probe = Probe(self.tmp / label)
+                probe.edit_rows("arm", "decisions.jsonl", change)
+                self.assertInvalid(probe, pattern)
+        with self.subTest("missing-null"):
+            probe = Probe(self.tmp / "missing-null")
+
+            def drop(rows):
+                del next(r for r in rows if r["root"] == "single_legal")["cpu_seconds"]
+            probe.edit_rows("reference", "decisions.jsonl", drop)
+            self.assertInvalid(probe, "explicit null")
+
+    def test_steps_over_the_cap_fail(self) -> None:
+        # 1,025 decision rows, every seed correctly derived, against the pinned 1,024-step cap.
+        probe = self.probe(case_steps={("arm", "c5"): MAX_STEPS + 1})
+        rows = [r for r in read_jsonl(probe.inner("arm") / "decisions.jsonl") if r["case_id"] == "c5"]
+        self.assertEqual([r["step"] for r in rows], list(range(MAX_STEPS + 1)))
+        self.assertInvalid(probe, "over the max_steps cap")
+
+    def test_censor_reason_and_steps_agree(self) -> None:
+        # Valid: a step_cap censor at exactly max_steps steps and a turn_cap censor at max_turn_actions steps.
+        probe = self.probe(outcomes={("arm", "c0"): "censored", ("reference", "c3"): "censored"},
+                           censors={("arm", "c0"): "step_cap"}, case_steps={("arm", "c0"): MAX_STEPS})
+        self.assertEqual(probe.confirm()["descriptive"]["outcomes"]["arm"]["boss"],
+                         {"censored": 1, "victory": 3})
+        cases = {
+            "step-cap-short": (dict(outcomes={("arm", "c0"): "censored"}, censors={("arm", "c0"): "step_cap"}),
+                               "not the max_steps cap"),
+            "turn-cap-short": (dict(outcomes={("arm", "c0"): "censored"}, case_steps={("arm", "c0"): 2}),
+                               "under the max_turn_actions cap"),
+            "censored-without-reason": (dict(outcomes={("arm", "c0"): "censored"}, censors={("arm", "c0"): None}),
+                                        "disagree"),
+            "victory-with-reason": (dict(censors={("arm", "c0"): "turn_cap"}), "disagree"),
+            "unknown-reason": (dict(outcomes={("arm", "c0"): "censored"}, censors={("arm", "c0"): "wall_cap"}),
+                               "censor reason 'wall_cap'"),
+        }
+        for label, (kwargs, pattern) in cases.items():
+            with self.subTest(label):
+                self.assertInvalid(Probe(self.tmp / label, **kwargs), pattern)
+
     def test_invalid_outcome_fails(self) -> None:
         probe = self.probe()
 
@@ -550,6 +624,36 @@ class LauncherTest(ProbeTestCase):
                 probe = Probe(self.tmp / label)
                 mutate(probe)
                 self.assertInvalid(probe, r"manifest-final\.json|manifest-post\.json|exit\.json")
+
+    def test_learner_state_is_clean_shared_and_pinned(self) -> None:
+        def final(probe, role):
+            return probe.outer[role] / "manifest-final.json"
+
+        # Valid: both arms clean on the pinned head; the report records it.
+        report = self.probe().confirm()
+        self.assertEqual(report["learner"], {"head": LEARNER_HEAD, "dirty": []})
+        self.assertEqual(report["arms"]["reference"]["learner_head"], LEARNER_HEAD)
+        # A dirty arm (porcelain status lines) fails, even with learner_changed false.
+        probe = Probe(self.tmp / "dirty")
+        probe.edit_json(final(probe, "arm"), lambda m: m["learner"].__setitem__("dirty", [" M src/x.py"]))
+        self.assertInvalid(probe, "dirty learner checkout")
+        # An unrecorded dirty state (the launcher's git_state error form) fails too.
+        probe = Probe(self.tmp / "unknown")
+        probe.edit_json(final(probe, "reference"), lambda m: m.__setitem__(
+            "learner", {"head": None, "dirty": None, "error": "git failed"}))
+        self.assertInvalid(probe, "no learner head")
+        probe = Probe(self.tmp / "missing")
+        probe.edit_json(final(probe, "reference"), lambda m: m.pop("learner"))
+        self.assertInvalid(probe, "no learner head")
+        # Mixed heads fail.
+        probe = Probe(self.tmp / "mixed")
+        probe.edit_json(final(probe, "reference"), lambda m: m["learner"].__setitem__("head", "f" * 40))
+        self.assertInvalid(probe, "different learner heads")
+        # A shared head that is not the pinned one fails.
+        probe = Probe(self.tmp / "pin")
+        self.assertInvalid(probe, "learner_head pin", learner_head="f" * 40)
+        with self.assertRaisesRegex(vpc.ConfirmationInputError, "learner_head"):
+            probe.confirm(learner_head="")
 
     def test_launch_record_fails(self) -> None:
         probe = self.probe()
@@ -652,7 +756,7 @@ class RulePTest(ProbeTestCase):
 
     def test_cost_from_decision_rows(self) -> None:
         # Single-legal (null cost) and root-refused (null cost) boss rows are accepted and excluded from the cost.
-        roots = {("arm", "c0", 1): "state: root refused", ("arm", "c2", 2): "unsupported boundary"}
+        roots = {("arm", "c0", 1): REFUSED, ("arm", "c2", 2): REFUSED_DISALLOWED}
         probe = self.probe(steps=4, roots=roots, cpu={("arm", "boss"): 0.4, ("reference", "boss"): 0.6})
         # Summary totals that disagree with the rows are ignored.
         probe.edit_summary("arm", lambda s: s.__setitem__("cpu_seconds_per_searched_decision", 99.0))

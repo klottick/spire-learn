@@ -447,6 +447,10 @@ class ValueFn:
     """
 
     def __init__(self, player, *, schema, fingerprint: str, mapping: str, contract):
+        # A missing mapping would let check_arena's comparison pass vacuously (None == None) against a contract that
+        # has no standard-standalone mapping for the view either.
+        if not isinstance(mapping, str) or not mapping:
+            raise ValueError("the student checkpoint records no standard-standalone raw-mode mapping")
         self._player = player
         self.schema = schema
         self.fingerprint = fingerprint

@@ -35,19 +35,19 @@ The expert-iteration loop the user chose would distil a search teacher into a st
 - **Seeds.**
   - Confirmation decision seeds: `((seed + case_index) * max_steps + step) mod 2**64`, with `max_steps` 1,024.
   - Development decision seeds: `recipe_eval_entry`'s shard/local fight seed, then `(fight seed * fight_cap + k) mod 2**64` for decision k.
-  - The value arena opens from a seed domain-separated from the play-out seed: the first 8 bytes of `sha256("spire-learn-value-arena-v1:<research seed>")`.
+  - The value arena opens from a seed domain-separated from the play-out seed: the first 8 bytes of `sha256("spire-learn-value-arena-v1:<research seed>")`, read as an unsigned big-endian integer.
 - **Outcome scoring.** Win-by-cap: victory = 1; death, escape and censored fights = 0. A missing row or a simulator fault invalidates the evidence rather than counting as a loss; none occurred.
 
 **Resources.** All four new runs used 8 workers in one container with 12 CPUs and 24 GB, CPU only, one container at a time. No run had an out-of-memory kill.
 
-| New run | Container peak memory | Wall time |
+| New run | Container peak memory | Wall time (development: `timing.wall_seconds`, including preflight; confirmation: `fight_run_wall_seconds`, after panel build and preflight) |
 |---|---|---|
 | Development `value-s1-l100` | 7.64 GB | 764 s |
 | Development `value-s1-l050` | 7.66 GB | 1,295 s |
 | Confirmation `value-s1-l050` | 8.92 GB | 1,820 s |
 | Confirmation `onemove-10x-v2` | 22.81 GB | 4,398 s |
 
-## Amendment 1: inference speedups, before any result
+## Amendment 1: inference speedups, after profiling and before development
 
 **Sequence.** The native smoke tests (two recorded fixture cases) showed the value arms costing about 2.2 s per searched decision (2.15 s for `value-s1-l050`, 2.24 s for `value-s1-l100`), above the 1.75 s eligibility threshold. A training-sample profile then found the cause. Amendment 1 was written after seeing those two costs and before any development or confirmation run, so no development or confirmation result had been seen.
 

@@ -22,7 +22,9 @@ bootstrap, results by act and fuzz level, costs per cohort, and outcome counts (
   annotations_file_sha256, annotations_sha256, panel_sha256, manifest_sha256, gym_build, recipe_sha256, seed,
   max_steps, max_turn_actions, parallel, arm, reference
 where ``arm`` and ``reference`` are ``{"teacher", "config_sha256", "argv"}`` (argv: the entry's arguments exactly as
-its launch.json records them). Exit codes: 0 a verdict was written, 3 INVALID evidence, 2 input error.
+its launch.json records them; it must name exactly one ``--output``). Exit codes: 0 a verdict was written,
+3 INVALID evidence, 2 an input error (a malformed ``--expect``, an unreadable pins file, or an ``--out`` that exists
+or has no parent directory). Every JSON input is parsed strictly: duplicate keys and non-finite numbers are refused.
 Stdlib only; importing this module has no side effects.
 """
 
@@ -65,6 +67,10 @@ class ConfirmationInvalid(ValueError):
     """The evidence is invalid: it is reported, never scored."""
 
 
+class ConfirmationInputError(ValueError):
+    """The controller's inputs (the ``--expect`` pins) are malformed: a usage error, not a fact about the evidence."""
+
+
 def _int(value) -> bool:
     return type(value) is int
 
@@ -73,13 +79,40 @@ def _reject_constant(name):
     raise ConfirmationInvalid(f"non-finite JSON constant {name}")
 
 
-def _load(path: Path, what: str):
+def _unique_object(pairs):
+    """A JSON object hook that refuses duplicate keys (``json.loads`` would keep the last silently)."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfirmationInvalid(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _strict_json(text: str | bytes):
+    """Strict JSON: no duplicate keys, no NaN or Infinity (each raises ``ConfirmationInvalid``)."""
+    return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+
+
+def _read_bytes(path: Path, what: str) -> bytes:
     try:
-        return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        return path.read_bytes()
     except FileNotFoundError:
         raise ConfirmationInvalid(f"{what}: {path} is missing") from None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ConfirmationInvalid) as error:
+    except OSError as error:
         raise ConfirmationInvalid(f"{what}: {path} is unreadable: {error}") from None
+
+
+def _parse(data: bytes, path: Path, what: str):
+    """``data`` (the bytes already read from ``path``, so that what is hashed is what is parsed), as strict JSON."""
+    try:
+        return _strict_json(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ConfirmationInvalid) as error:
+        raise ConfirmationInvalid(f"{what}: {path} is unreadable: {error}") from None
+
+
+def _load(path: Path, what: str):
+    return _parse(_read_bytes(path, what), path, what)
 
 
 def _load_jsonl(path: Path, what: str) -> list[dict]:
@@ -92,9 +125,9 @@ def _load_jsonl(path: Path, what: str) -> list[dict]:
     rows = []
     for number, line in enumerate(text.splitlines(), 1):
         try:
-            row = json.loads(line, parse_constant=_reject_constant)
+            row = _strict_json(line)
         except (json.JSONDecodeError, ConfirmationInvalid) as error:
-            raise ConfirmationInvalid(f"{what}: {path} line {number} is not finite JSON: {error}") from None
+            raise ConfirmationInvalid(f"{what}: {path} line {number} is not strict JSON: {error}") from None
         if not isinstance(row, dict):
             raise ConfirmationInvalid(f"{what}: {path} line {number} is not an object")
         rows.append(row)
@@ -111,22 +144,23 @@ def decision_research_seed(seed: int, index: int, max_steps: int, step: int) -> 
 def check_pins(expect) -> dict:
     """The ``--expect`` object, with exactly the documented keys and types."""
     if not isinstance(expect, dict) or set(expect) != set(PIN_KEYS):
-        raise ConfirmationInvalid(f"--expect pins must hold exactly the keys {', '.join(PIN_KEYS)}")
+        raise ConfirmationInputError(f"--expect pins must hold exactly the keys {', '.join(PIN_KEYS)}")
     for key in ("annotations_file_sha256", "annotations_sha256", "panel_sha256", "manifest_sha256",
                 "recipe_sha256"):
         if not isinstance(expect[key], str):
-            raise ConfirmationInvalid(f"--expect pins: {key} must be a string")
+            raise ConfirmationInputError(f"--expect pins: {key} must be a string")
     if not isinstance(expect["gym_build"], dict):
-        raise ConfirmationInvalid("--expect pins: gym_build must be an object")
+        raise ConfirmationInputError("--expect pins: gym_build must be an object")
     for key in ("seed", "max_steps", "max_turn_actions", "parallel"):
         if not _int(expect[key]) or expect[key] < (0 if key == "seed" else 1):
-            raise ConfirmationInvalid(f"--expect pins: {key} must be a non-negative integer")
+            raise ConfirmationInputError(f"--expect pins: {key} must be a non-negative integer")
     for role in ROLES:
         pins = expect[role]
         if not isinstance(pins, dict) or set(pins) != set(ROLE_PIN_KEYS):
-            raise ConfirmationInvalid(f"--expect pins: {role} must hold exactly {', '.join(ROLE_PIN_KEYS)}")
+            raise ConfirmationInputError(f"--expect pins: {role} must hold exactly {', '.join(ROLE_PIN_KEYS)}")
         if not isinstance(pins["argv"], list) or not all(isinstance(item, str) for item in pins["argv"]):
-            raise ConfirmationInvalid(f"--expect pins: {role}.argv must be a list of strings")
+            raise ConfirmationInputError(f"--expect pins: {role}.argv must be a list of strings")
+        _argv_output(pins["argv"], role)
     return expect
 
 
@@ -134,13 +168,10 @@ def load_annotations(path: Path, expect: dict) -> dict:
     """The pinned boss panel: ``{"annotations": {case_id: {...}}, "cases": [(case_id, environment_seed), ...]}``,
     authenticated by its file sha, its canonical annotation digest and its panel and manifest hashes."""
     path = Path(path)
-    try:
-        data = path.read_bytes()
-    except OSError as error:
-        raise ConfirmationInvalid(f"annotation file {path} is unreadable: {error}") from None
+    data = _read_bytes(path, "annotation file")
     if hashlib.sha256(data).hexdigest() != expect["annotations_file_sha256"]:
         raise ConfirmationInvalid("the annotation file's sha256 differs from its pin")
-    panel = _load(path, "annotation file")
+    panel = _parse(data, path, "annotation file")
     annotations = panel.get("annotations") if isinstance(panel, dict) else None
     if not isinstance(annotations, dict) or not annotations:
         raise ConfirmationInvalid("the annotation file holds no annotations map")
@@ -150,8 +181,8 @@ def load_annotations(path: Path, expect: dict) -> dict:
     if panel.get("panel_sha256") != expect["panel_sha256"]:
         raise ConfirmationInvalid("the annotation file's panel_sha256 differs from its pin")
     manifest = panel.get("manifest")
-    if panel.get("manifest_sha256") != expect["manifest_sha256"] or content_sha256(manifest) != \
-            expect["manifest_sha256"]:
+    if (not isinstance(manifest, dict) or panel.get("manifest_sha256") != expect["manifest_sha256"]
+            or content_sha256(manifest) != expect["manifest_sha256"]):
         raise ConfirmationInvalid("the annotation file's manifest_sha256 (or its manifest's content) differs "
                                   "from its pin")
     cases = []
@@ -171,11 +202,11 @@ def load_annotations(path: Path, expect: dict) -> dict:
     return {"annotations": annotations, "cases": cases, "manifest_cases": manifest["cases"]}
 
 
-def _argv_output(argv: list[str]) -> str:
+def _argv_output(argv: list[str], role: str) -> str:
     values = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--output"]
     values += [item.split("=", 1)[1] for item in argv if item.startswith("--output=")]
     if len(values) != 1:
-        raise ConfirmationInvalid("the pinned argv must name exactly one --output")
+        raise ConfirmationInputError(f"--expect pins: {role}.argv must name exactly one --output")
     return values[0]
 
 
@@ -199,17 +230,20 @@ def _check_launch(outer: Path, role: str, pins: dict) -> tuple[Path, dict]:
     argv = pins["argv"]
     if "--exclusive-output" not in argv:
         raise ConfirmationInvalid(f"{role}: the pinned argv lacks --exclusive-output")
-    output = PurePosixPath(_argv_output(argv))
+    output = PurePosixPath(_argv_output(argv, role))
     if output.parent.name != outer.name or output.name in ("", ".", ".."):
         raise ConfirmationInvalid(f"{role}: the pinned --output {output} is not nested in {outer.name}")
+    # An absolute pinned --output (as the plan's <outer>/<inner> is) must be this outer directory's child, so that a
+    # moved run, or an --arm aimed at a same-named outer directory elsewhere, fails.
+    if output.is_absolute() and Path(output) != outer.resolve() / output.name:
+        raise ConfirmationInvalid(f"{role}: the pinned --output {output} is not inside the outer directory "
+                                  f"{outer.resolve()}")
     inner = outer / output.name
     launch = _load(inner / "launch.json", f"{role}: inner launch.json")
     if not isinstance(launch, dict) or launch.get("entry") != ENTRY:
         raise ConfirmationInvalid(f"{role}: launch.json does not record the entry {ENTRY}")
     if launch.get("argv") != argv:
         raise ConfirmationInvalid(f"{role}: launch.json argv differs from the pins")
-    if "--exclusive-output" not in launch["argv"]:
-        raise ConfirmationInvalid(f"{role}: launch.json argv lacks --exclusive-output")
     if not _int(launch.get("inode")) or launch["inode"] != inner.stat().st_ino:
         raise ConfirmationInvalid(f"{role}: launch.json inode differs from the inner directory's")
     if not _int(launch.get("start_time_ns")):
@@ -302,7 +336,9 @@ def validate_arm(outer: Path, role: str, panel: dict, expect: dict) -> dict:
         raise ConfirmationInvalid(f"{role}: no completion summary in {inner} (partial output is never scored)")
     if summary_path.stat().st_mtime_ns < launch["start_time_ns"]:
         raise ConfirmationInvalid(f"{role}: the summary predates the launch record")
-    summary = _load(summary_path, f"{role}: summary")
+    # Read once: the reported summary_sha256 is the hash of the very bytes validated.
+    summary_bytes = _read_bytes(summary_path, f"{role}: summary")
+    summary = _parse(summary_bytes, summary_path, f"{role}: summary")
     if not isinstance(summary, dict):
         raise ConfirmationInvalid(f"{role}: the summary is not an object")
     _check_provenance(summary, role, expect, panel)
@@ -313,7 +349,7 @@ def validate_arm(outer: Path, role: str, panel: dict, expect: dict) -> dict:
     if not any(row["root"] == "searched" for cid in bosses for row in decisions.get(cid, [])):
         raise ConfirmationInvalid(f"{role}: no searched boss decision rows")
     return {"outer": str(outer), "inner": str(inner), "fights": fights, "decisions": decisions,
-            "summary_sha256": hashlib.sha256(summary_path.read_bytes()).hexdigest(),
+            "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
             "teacher": expect[role]["teacher"], "config_sha256": expect[role]["config_sha256"]}
 
 
@@ -403,7 +439,7 @@ def score(arm: dict, reference: dict, panel: dict) -> dict:
 
 def confirm(arm_outer: Path, reference_outer: Path, annotations_path: Path, expect: dict) -> dict:
     """Validate both arms against the pins and the annotation file, then score rule P; raises
-    ``ConfirmationInvalid`` on any validation failure."""
+    ``ConfirmationInputError`` on malformed pins and ``ConfirmationInvalid`` on any validation failure."""
     expect = check_pins(expect)
     panel = load_annotations(annotations_path, expect)
     arm = validate_arm(Path(arm_outer), "arm", panel, expect)
@@ -425,19 +461,29 @@ def main(argv=None) -> int:
     if args.out.exists() or args.out.is_symlink():
         print(f"error: --out {args.out} already exists", file=sys.stderr)
         return EXIT_INPUT
+    if not args.out.parent.is_dir():
+        print(f"error: --out {args.out} has no parent directory", file=sys.stderr)
+        return EXIT_INPUT
     try:
-        expect = json.loads(args.expect.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        expect = _strict_json(args.expect.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ConfirmationInvalid) as error:
         print(f"error: --expect is unreadable: {error}", file=sys.stderr)
         return EXIT_INPUT
     try:
         report = confirm(args.arm, args.reference, args.annotations, expect)
+    except ConfirmationInputError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_INPUT
     except ConfirmationInvalid as error:
         print(f"INVALID: {error}", file=sys.stderr)
         return EXIT_INVALID
-    with args.out.open("x", encoding="utf-8") as stream:
-        json.dump(report, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
+    text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    try:
+        with args.out.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+    except (FileExistsError, FileNotFoundError) as error:
+        print(f"error: cannot create --out {args.out}: {error}", file=sys.stderr)
+        return EXIT_INPUT
     print(json.dumps({"verdict": report["verdict"], "estimate": report["rule_p"]["estimate"],
                       "interval": report["rule_p"]["interval"], "cost": report["rule_p"]["cost"]}, sort_keys=True))
     return EXIT_VERDICT

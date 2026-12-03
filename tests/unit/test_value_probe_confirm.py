@@ -10,7 +10,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from scripts.neural import search_teacher_entry as entry
 from scripts.neural import value_probe_confirm as vpc
 from spire_learn.neural.run_evidence import create_exclusive_output
 from spire_learn.neural.scenario_support import content_sha256
@@ -62,7 +64,7 @@ def research_seed(index: int, step: int) -> int:
 class Probe:
     """Both arms' outer launcher directories, the annotation file and the pins, all valid until mutated."""
 
-    def __init__(self, root: Path, *, outcomes=None, steps=3, cpu=None, roots=None):
+    def __init__(self, root: Path, *, outcomes=None, steps=3, cpu=None, roots=None, absolute_output=False):
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
         self.manifest = {"schema": "m", "split": "selection", "partition": "selection",
@@ -89,11 +91,12 @@ class Probe:
         for role, (teacher, config_sha, teachers) in ROLES.items():
             outer = root / "runs" / f"confirm-{role}"
             outer.mkdir(parents=True)
+            output = str(outer.resolve() / "eval") if absolute_output else f"artifacts/runs/confirm-{role}/eval"
             argv = ["--recipe", "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json", "--panel", "boss",
                     "--teacher", teacher, "--teachers", f"configs/neural/search-teacher-gym-1.2.4/{teachers}",
                     "--seed", str(SEED), "--allow-uncalibrated", "--parallel", str(PARALLEL),
                     "--max-steps", str(MAX_STEPS), "--max-turn-actions", str(MAX_TURN_ACTIONS),
-                    "--exclusive-output", "--output", f"artifacts/runs/confirm-{role}/eval"]
+                    "--exclusive-output", "--output", output]
             self.expect[role] = {"teacher": teacher, "config_sha256": config_sha, "argv": argv}
             inner = outer / "eval"
             create_exclusive_output(inner, entry="scripts/neural/search_teacher_entry.py", argv=argv)
@@ -180,8 +183,11 @@ class ValidPairTest(ProbeTestCase):
         self.assertEqual(rule["margin"], -0.05)
         self.assertEqual(rule["cost"]["arm"]["searched_decisions"], 8)  # 4 bosses, steps 1 and 2
         self.assertTrue(rule["cost"]["holds"])
-        self.assertIn(report["verdict"], ("GO", "NO-GO", "INCONCLUSIVE"))
-        self.assertEqual(report["verdict"], vpc.rule_p(*rule["interval"], cost_holds=True))
+        self.assertEqual(rule["interval"], [-0.5, 1.0])
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")  # the cost holds and [-50, 100] points contains -5
+        # The reported summary hash is of the summary bytes that were validated.
+        self.assertEqual(report["arms"]["arm"]["summary_sha256"],
+                         hashlib.sha256((probe.inner("arm") / "summary.json").read_bytes()).hexdigest())
         descriptive = report["descriptive"]
         self.assertEqual(descriptive["boss_mcnemar"], {"arm_only": 1, "reference_only": 1, "p_value": 1.0})
         self.assertEqual(descriptive["elite"]["cases"], 4)
@@ -223,12 +229,98 @@ class ValidPairTest(ProbeTestCase):
         self.assertIn("INVALID", stderr.getvalue())
 
     def test_expect_shape_is_strict(self) -> None:
+        # A malformed --expect is the controller's input error, not invalid evidence.
         probe = self.probe()
-        with self.assertRaisesRegex(vpc.ConfirmationInvalid, "pins"):
+        with self.assertRaisesRegex(vpc.ConfirmationInputError, "pins"):
             vpc.confirm(probe.outer["arm"], probe.outer["reference"], probe.annotations_path,
                         {k: v for k, v in probe.expect.items() if k != "seed"})
-        self.assertInvalid(probe, "pins", extra=1)
-        self.assertInvalid(probe, "pins", arm={"teacher": "x", "config_sha256": "y"})
+        for over in ({"extra": 1}, {"arm": {"teacher": "x", "config_sha256": "y"}}, {"seed": "1"},
+                     {"reference": {**probe.expect["reference"],
+                                    "argv": probe.expect["reference"]["argv"] + ["--output", "x/y"]}}):
+            with self.subTest(over=sorted(over)):
+                with self.assertRaisesRegex(vpc.ConfirmationInputError, "pins"):
+                    probe.confirm(**over)
+        expect = self.tmp / "expect.json"
+        write_json(expect, {**probe.expect, "extra": 1})
+        out = self.tmp / "report.json"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = vpc.main(["--arm", str(probe.outer["arm"]), "--reference", str(probe.outer["reference"]),
+                             "--annotations", str(probe.annotations_path), "--expect", str(expect),
+                             "--out", str(out)])
+        self.assertEqual(code, vpc.EXIT_INPUT)
+        self.assertNotIn("INVALID", stderr.getvalue())
+        self.assertFalse(out.exists())
+        # A duplicate key in the pins file is an input error too.
+        expect.write_text(json.dumps(probe.expect)[:-1] + ', "seed": 1}')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(vpc.main(["--arm", str(probe.outer["arm"]), "--reference",
+                                       str(probe.outer["reference"]), "--annotations", str(probe.annotations_path),
+                                       "--expect", str(expect), "--out", str(out)]), vpc.EXIT_INPUT)
+
+    def test_out_without_parent_is_an_input_error(self) -> None:
+        probe = self.probe()
+        expect = self.tmp / "expect.json"
+        write_json(expect, probe.expect)
+        out = self.tmp / "missing" / "report.json"
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = vpc.main(["--arm", str(probe.outer["arm"]), "--reference", str(probe.outer["reference"]),
+                             "--annotations", str(probe.annotations_path), "--expect", str(expect),
+                             "--out", str(out)])
+        self.assertEqual(code, vpc.EXIT_INPUT)
+        self.assertFalse(out.parent.exists())
+
+    def test_out_created_concurrently_is_an_input_error(self) -> None:
+        # The exists() check passes, then another writer creates --out before the exclusive open.
+        probe = self.probe()
+        expect = self.tmp / "expect.json"
+        write_json(expect, probe.expect)
+        out = self.tmp / "report.json"
+        confirm = vpc.confirm
+
+        def racing(*args, **kwargs):
+            report = confirm(*args, **kwargs)
+            out.write_text("other\n")
+            return report
+        stderr = io.StringIO()
+        with mock.patch.object(vpc, "confirm", racing), contextlib.redirect_stderr(stderr):
+            code = vpc.main(["--arm", str(probe.outer["arm"]), "--reference", str(probe.outer["reference"]),
+                             "--annotations", str(probe.annotations_path), "--expect", str(expect),
+                             "--out", str(out)])
+        self.assertEqual(code, vpc.EXIT_INPUT)
+        self.assertEqual(out.read_text(), "other\n")
+
+    def test_each_input_is_read_once(self) -> None:
+        # The annotation file and each summary are read once, so the bytes hashed are the bytes parsed.
+        probe = self.probe()
+        reads = []
+        read_bytes, read_text = Path.read_bytes, Path.read_text
+
+        def counting_bytes(path, *args, **kwargs):
+            reads.append(Path(path))
+            return read_bytes(path, *args, **kwargs)
+
+        def counting_text(path, *args, **kwargs):
+            reads.append(Path(path))
+            return read_text(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_bytes", counting_bytes), \
+                mock.patch.object(Path, "read_text", counting_text):
+            probe.confirm()
+        for path in (probe.annotations_path, probe.inner("arm") / "summary.json",
+                     probe.inner("reference") / "summary.json"):
+            self.assertEqual(reads.count(path), 1, path)
+
+    def test_absolute_output_binds_the_outer_directory(self) -> None:
+        probe = self.probe(absolute_output=True)
+        self.assertTrue(Path(probe.expect["arm"]["argv"][-1]).is_absolute())
+        self.assertEqual(probe.confirm()["verdict"], "GO")
+        # The same run moved under another parent, keeping its outer name (and its exit record beside it), fails.
+        moved = self.tmp / "moved"
+        moved.mkdir()
+        probe.outer["arm"].rename(moved / "confirm-arm")
+        (self.tmp / "runs" / "confirm-arm.exit.json").rename(moved / "confirm-arm.exit.json")
+        probe.outer["arm"] = moved / "confirm-arm"
+        self.assertInvalid(probe, "not inside the outer directory")
 
 
 class SummaryAndRowsTest(ProbeTestCase):
@@ -284,6 +376,22 @@ class SummaryAndRowsTest(ProbeTestCase):
         probe.edit_summary("arm", lambda s: s["provenance"].__setitem__("research_seed_rule", "other"))
         self.assertInvalid(probe, "research seed")
 
+    def test_seed_derivation_matches_the_entry(self) -> None:
+        # The validator's derivation is an independent, stdlib-only oracle; it must agree with the entry's own
+        # case_research_seed / decision_research_seed and RESEARCH_SEED_RULE, including near 2**64 wraparound.
+        self.assertEqual(vpc.RESEARCH_SEED_RULE, entry.RESEARCH_SEED_RULE)
+        top = (1 << 64) - 1
+        for seed, index, step, max_steps in [
+            (SEED, 0, 0, 1024), (SEED, 255, 1023, 1024), (0, 0, 0, 1), (1, 7, 3, 500),
+            (top, 0, 0, 1024), (top, 1, 0, 1024), (top, 255, 17, 1024), (top - 3, 5, 1023, 1024),
+            ((1 << 64) // 1024, 0, 5, 1024), ((1 << 64) // 1024 - 1, 3, 1023, 1024), (2**63, 2**63, 1, 2),
+            (top, top, top, top),
+        ]:
+            with self.subTest(seed=seed, index=index, step=step, max_steps=max_steps):
+                expected = entry.decision_research_seed(entry.case_research_seed(seed, index), step, max_steps)
+                self.assertEqual(vpc.decision_research_seed(seed, index, max_steps, step), expected)
+                self.assertTrue(0 <= expected < 1 << 64)
+
     def test_duplicated_step_fails(self) -> None:
         probe = self.probe(steps=7)
 
@@ -325,6 +433,23 @@ class SummaryAndRowsTest(ProbeTestCase):
         roots = {("reference", cid, step): "single_legal" for cid in BOSSES for step in range(3)}
         probe = self.probe(roots=roots)
         self.assertInvalid(probe, "no searched boss")
+
+    def test_duplicate_json_key_fails(self) -> None:
+        probe = self.probe()
+        path = probe.inner("arm") / "fights.jsonl"
+        lines = path.read_text().splitlines()
+        lines[0] = lines[0][:-1] + ', "outcome": "death"}'  # a second outcome key: never scored on the last one
+        path.write_text("\n".join(lines) + "\n")
+        self.assertInvalid(probe, "duplicate JSON key 'outcome'")
+        probe = Probe(self.tmp / "summary")
+        path = probe.inner("reference") / "summary.json"
+        path.write_text(path.read_text().rstrip()[:-1] + ', "schema": "x"}\n')
+        self.assertInvalid(probe, "duplicate JSON key 'schema'")
+        probe = Probe(self.tmp / "annotations")
+        text = probe.annotations_path.read_text().rstrip()[:-1] + ', "panel_sha256": "x"}\n'
+        probe.annotations_path.write_text(text)
+        self.assertInvalid(probe, "duplicate JSON key 'panel_sha256'",
+                           annotations_file_sha256=hashlib.sha256(text.encode()).hexdigest())
 
     def test_invalid_outcome_fails(self) -> None:
         probe = self.probe()

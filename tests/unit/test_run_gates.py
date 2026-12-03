@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.neural import run_gates as rg
 
@@ -1251,8 +1252,14 @@ class ClusterBootstrapTest(unittest.TestCase):
         # Labels are sorted lexicographically: the input order does not change the result.
         self.assertEqual(rg.cluster_bootstrap_ci([0, 0, 1], ["b", "b", "a"], resamples=4, seed=5),
                          (1 / 3, 0.0, 1.0))
-        self.assertEqual(rg.cluster_bootstrap_ci([1, 0], ["10", "9"], resamples=50, seed=2),
-                         self._reference([1, 0], ["10", "9"], 50, 2))
+        # Lexicographic, not numeric: "10" sorts before "9", so it is cluster 0. Random(0).randrange(2) draws, two
+        # per resample, are [1, 1], [0, 1], [1, 1], [1, 1]: with "10" = [1] and "9" = [0, 0, 0] the statistics are
+        # 0, 1/4, 0, 0, so the bounds (indices 0 and 2) are (0, 0). Numeric order ("9" first) would give 1, 1/4, 1, 1
+        # and bounds (1/4, 1).
+        rng = random.Random(0)
+        self.assertEqual([[rng.randrange(2) for _ in range(2)] for _ in range(4)], [[1, 1], [0, 1], [1, 1], [1, 1]])
+        self.assertEqual(rg.cluster_bootstrap_ci([1, 0, 0, 0], ["10", "9", "9", "9"], resamples=4, seed=0),
+                         (0.25, 0.0, 0.0))
         # The percentile convention of bootstrap_mean_ci: indices 250 and 9749 at 10,000 resamples.
         self.assertEqual(rg.cluster_bootstrap_ci(diffs, labels, resamples=10_000, seed=2026120301),
                          self._reference(diffs, labels, 10_000, 2026120301))
@@ -1271,12 +1278,8 @@ class ClusterBootstrapTest(unittest.TestCase):
                 calls.append(args)
                 return super().randrange(*args, **kwargs)
 
-        original = rg.random.Random
-        rg.random.Random = Counting
-        try:
+        with mock.patch.object(rg.random, "Random", Counting):
             rg.cluster_bootstrap_ci(diffs, labels, resamples=7, seed=99)
-        finally:
-            rg.random.Random = original
         self.assertEqual(len(calls), 7 * 3)
         self.assertTrue(all(args == (3,) for args in calls))
 

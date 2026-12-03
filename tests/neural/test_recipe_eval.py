@@ -19,13 +19,23 @@ action batch). There ``onemove-10x-v2`` decides twice with the same research see
 action's 320 samples; ``320 * legal`` branches created over the arena's batches, none left live) and ``tree-10x-v2``
 decides once (``220 * legal`` simulations). Wall and CPU seconds per decision and the peak RSS are printed.
 
+The value-scored search probe (teachers-value.json, S1's ``realised_v2`` value): on one recorded ``TEACHER_RUNS``-run
+panel (recorded once per process), both value arms play every case under ``--parallel 1`` and ``--parallel 2``, with
+identical case rows, telemetry and ``search_payload_sha256``, at least one searched decision and a finite prediction on
+every live value row (a death successor is required when a lost fight's last move was searched). A λ = 0 twin of
+``current-v2`` gives ``current-v2``'s payload digest on the same cases, loading no model, and a λ = 0 twin of
+``onemove-10x-v2`` gives its exact payload at a native decision wider than one 320-sample action batch.
+
 numpy, torch and the Gym are imported lazily, never at discovery. Outputs go under ``SPIRE_LEARN_RUNNER_OUTPUT``.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+import dataclasses
 import hashlib
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,6 +50,62 @@ RUNS = 4
 TEACHER_RUNS = 2
 TEACHER_SEED = 2026120203
 SCAN_CASES, SCAN_STEPS, SCAN_SEED = 16, 200, 2026120204  # where to look for a wide decision
+VALUE_TEACHERS = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+VALUE_ARMS = ("value-s1-l100", "value-s1-l050")
+_PANELS: dict = {}
+
+
+def _teacher_panel(full):
+    """A recorded ``TEACHER_RUNS``-run RS panel, recorded once per process: ``(parent directory, manifest)``."""
+    from spire_learn.neural import run_cases
+
+    if TEACHER_RUNS not in _PANELS:
+        parent = Path(tempfile.mkdtemp(prefix="recipe-eval-value-", dir=_output_parent().resolve()))
+        chunk = record_chunk(full, parent / "selection-256", panel="selection-256", runs=TEACHER_RUNS,
+                             seed=run_cases.R3_SEED, sample=False)
+        with patch.object(run_cases, "RS_PANEL_SIZE", TEACHER_RUNS):
+            run_cases.build_rs_panel([chunk], out=parent / "rs")
+        _PANELS[TEACHER_RUNS] = parent, parent / "rs" / "manifest.json"
+    return _PANELS[TEACHER_RUNS]
+
+
+def _play_teacher(case, manifest, out, teacher, teachers, parallel):
+    """``recipe_eval_entry`` teacher mode on the recorded panel; returns its summary."""
+    from scripts.neural import recipe_eval_entry as recipe_eval
+    from spire_learn.neural import run_cases
+
+    argv = ["--manifest", str(manifest), "--teacher", teacher, "--teachers", str(teachers), "--allow-uncalibrated",
+            "--seed", str(TEACHER_SEED), "--parallel", str(parallel), "--out", str(out)]
+    with patch.object(run_cases, "RS_PANEL_SIZE", TEACHER_RUNS), \
+            patch.object(recipe_eval, "OUTPUT_ROOT", _output_parent().resolve()):
+        case.assertEqual(recipe_eval.main(argv), 0)
+    return json.loads((out / "summary.json").read_text())
+
+
+def _wide_decision(case, entry, min_width):
+    """The first native training-fight decision with more than ``min_width`` legal actions (the module's scan):
+    yields ``(fight env, observation, legal, view)`` with the fight open."""
+    import random
+
+    from spire_learn.neural.recipes import load_recipe
+    from spire_learn.neural.search_view import View
+
+    recipe = load_recipe(ROOT / "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json")
+    for fight_case in entry.sample_train_cases(recipe.states_for("train"), SCAN_CASES, SCAN_SEED):
+        with entry._fight_env(fight_case, "train") as (fight, descriptor):
+            view, rng = View(descriptor), random.Random(0)
+            observation, info = fight.reset(fight_case)
+            for _ in range(SCAN_STEPS):
+                if info.get("phase") == "terminal":
+                    break
+                legal = view.legal(observation)
+                if len(legal) > min_width:
+                    yield fight, observation, legal, view
+                    return
+                observation, _, done, _, info = fight.step(view.heuristic_choice(observation, rng))
+                if done:
+                    break
+    case.fail(f"no decision with more than {min_width} legal actions in {SCAN_CASES} training fights")
 
 
 class CountingArena:
@@ -269,6 +335,138 @@ class RecipeEvalNativeTests(unittest.TestCase):
             "legal": width, "batches": -(-width // batch), "onemove_10x": timing["onemove"],
             "tree_10x": timing["tree"], "arena_counters": arenas,
             "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}}, sort_keys=True))
+
+
+    def test_value_blend_native(self):
+        import resource
+
+        np, _, full = _modules()
+        from scripts.neural import search_teacher_entry as entry
+        from spire_learn.neural import search_value_blend as svb
+
+        require_inputs(self)
+        parent, manifest = _teacher_panel(full)
+        report = {}
+        for arm in VALUE_ARMS:
+            config = entry._teacher(VALUE_TEACHERS, arm, None)[0]
+            summaries, predictions, fights = {}, [], []
+            for parallel in (1, 2):
+                with self.subTest(arm=arm, parallel=parallel), ExitStack() as stack:
+                    if parallel == 1:  # in this process: spy on the live value rows and the played decisions
+                        call, play = svb.ValueFn.__call__, entry.play_fight
+
+                        def spy_call(value_fn, frames, call=call):
+                            values = call(value_fn, frames)
+                            predictions.extend(values)
+                            return values
+
+                        def spy_play(*args, play=play, **kwargs):
+                            fights.append(play(*args, **kwargs))
+                            return fights[-1]
+
+                        stack.enter_context(patch.object(svb.ValueFn, "__call__", spy_call))
+                        stack.enter_context(patch.object(entry, "play_fight", spy_play))
+                    summaries[parallel] = _play_teacher(self, manifest, parent / f"{arm}-p{parallel}", arm,
+                                                        VALUE_TEACHERS, parallel)
+            serial, spawned = summaries[1], summaries[2]
+            # Identical play, payloads and telemetry with spawned workers and serially.
+            self.assertEqual(spawned["cases"], serial["cases"])
+            self.assertEqual(spawned["search_payload_sha256"], serial["search_payload_sha256"])
+            self.assertRegex(serial["search_payload_sha256"], r"^[0-9a-f]{64}$")
+            blend = serial["value_blend"]
+            self.assertEqual(spawned["value_blend"]["telemetry"], blend["telemetry"])
+            self.assertEqual((blend["lambda"], blend["samples"], blend["value_samples"]),
+                             (config.lam, config.samples, config.value_samples))
+            self.assertEqual([summary["value_blend"]["workers"] for summary in (serial, spawned)], [1, 2])
+            self.assertTrue(1 <= len(spawned["value_blend"]["model_loads"]) <= 2)
+            self.assertFalse(any(load["reused"] for load in spawned["value_blend"]["model_loads"]))
+            searched = serial["timing"]["searched_decisions"]
+            self.assertGreater(searched, 0)
+            self.assertEqual(blend["searched_decisions"], searched)
+            # Every live value row was scored by the network with a finite value; every searched value is in [-1, 1].
+            telemetry = blend["telemetry"]
+            self.assertEqual(len(predictions), telemetry["scored_by_net"])
+            self.assertTrue(all(math.isfinite(value) for value in predictions))
+            rows = [row for _, decisions in fights for row in decisions if row["root"] == "searched"]
+            self.assertEqual(len(rows), searched)
+            widths = sum(len(row["values"]) for row in rows)
+            self.assertTrue(all(math.isfinite(mean) and -1 <= mean <= 1
+                                for row in rows for mean, _ in row["values"].values()))
+            self.assertEqual(telemetry["value_rows"], config.value_samples * widths)
+            self.assertEqual(telemetry["created"], telemetry["scored_by_net"] + telemetry["terminal"]
+                             + telemetry["value_refused"])
+            self.assertEqual(telemetry["playout_simulations"], config.samples * widths)
+            # A lost fight whose last move was searched provides a death successor: it was stepped and read.
+            deaths = telemetry["rereference"]["death"]["count"]
+            provided = [fight["case_id"] for fight, decisions in fights
+                        if fight["outcome"] == "death" and decisions and decisions[-1]["root"] == "searched"]
+            if provided:
+                self.assertGreater(deaths, 0, f"no death value row although {provided} ended in a searched death")
+            report[arm] = {
+                "cpu_seconds_per_searched_decision": {parallel: summary["value_blend"][
+                    "search_cpu_seconds_per_searched_decision"] for parallel, summary in summaries.items()},
+                "model_loads": {parallel: summary["value_blend"]["model_loads"]
+                                for parallel, summary in summaries.items()},
+                "memory_evidence": {parallel: summary["memory_evidence"] for parallel, summary in summaries.items()},
+                "outcomes": {case_id: row["outcome"] for case_id, row in serial["cases"].items()},
+                "searched_decisions": searched, "death_fixture": provided, "telemetry": telemetry,
+                "approximated_fraction": (telemetry["approximated"] / telemetry["scored_by_net"]
+                                          if telemetry["scored_by_net"] else None)}
+        report["peak_rss_kib"] = {"self": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                                  "children": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}
+        print(json.dumps({"value_blend_native": report}, sort_keys=True))
+
+    def test_lambda_zero_native_parity(self):
+        import random
+
+        np, _, full = _modules()
+        from scripts.neural import search_teacher_entry as entry
+
+        require_inputs(self)
+        parent, manifest = _teacher_panel(full)
+        # current-v2 and its λ = 0 twin on the same recorded cases: the same play and the same payload digest.
+        base = entry._teacher(VALUE_TEACHERS, "value-s1-l050", None)[0]
+        current = entry._teacher(ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json", "current-v2",
+                                 None)[0]
+        twin = dataclasses.replace(base, lam=0.0)
+        self.assertEqual(twin.one_move_fields(), current)
+        twins = parent / "teachers-lambda-zero.json"
+        twins.write_text(json.dumps({"teachers": {"current-v2-l000": twin.as_json()}}))
+        summaries = {}
+        with patch.object(entry, "value_fn_for", side_effect=AssertionError("a λ = 0 twin loaded a model")):
+            for name, teachers in (("current-v2", ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.json"),
+                                   ("current-v2-l000", twins)):
+                summaries[name] = _play_teacher(self, manifest, parent / f"parity-{name}", name, teachers, 1)
+        reference, zero = summaries["current-v2"], summaries["current-v2-l000"]
+        self.assertGreater(reference["timing"]["searched_decisions"], 0)
+        self.assertEqual(zero["search_payload_sha256"], reference["search_payload_sha256"])
+        self.assertEqual(zero["cases"], reference["cases"])
+        self.assertEqual((zero["value_blend"]["telemetry"], zero["value_blend"]["model_loads"]), (None, []))
+
+        # onemove-10x-v2 and its λ = 0 twin at one native decision wider than a 320-sample action batch.
+        probe = entry._teacher(ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json",
+                               "onemove-10x-v2", None)[0]
+        twin = dataclasses.replace(base, lam=0.0, samples=probe["samples"])
+        self.assertEqual(twin.one_move_fields(), probe)
+        batch = entry._action_batch(probe["samples"])
+        with patch.object(entry, "value_fn_for", side_effect=AssertionError("a λ = 0 twin loaded a model")):
+            for fight, observation, legal, view in _wide_decision(self, entry, batch):
+                runs = []
+                for teacher in (probe, twin):
+                    log = []
+                    result = entry._decision(fight, observation, legal, view, teacher, random.Random(7),
+                                             TEACHER_SEED, search_log=log)
+                    runs.append((result, log))
+        (result, log), (twin_result, twin_log) = runs
+        self.assertEqual(result[0], "searched")
+        self.assertEqual(twin_result[:3] + twin_result[4:], result[:3] + result[4:])
+        self.assertEqual(len(log), 1)
+        self.assertEqual([record.payload for record in twin_log], [record.payload for record in log])
+        self.assertEqual(result[5], probe["samples"] * len(legal))
+        print(json.dumps({"lambda_zero_parity": {
+            "rs_cases": len(reference["cases"]), "searched_decisions": reference["timing"]["searched_decisions"],
+            "search_payload_sha256": reference["search_payload_sha256"], "wide_legal": len(legal),
+            "batches": -(-len(legal) // batch)}}, sort_keys=True))
 
 
 if __name__ == "__main__":

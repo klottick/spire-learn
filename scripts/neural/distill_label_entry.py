@@ -761,6 +761,7 @@ def run_chunk(args, output: Path) -> dict:
 
     wall_start = perf_counter()
     teacher, teacher_sha, calibrated = entry._teacher(args.teachers, args.teacher, None)
+    entry.refuse_value_blend(teacher, "the labeller")
     if not calibrated and not args.allow_uncalibrated:
         raise ValueError(f"{args.teacher} is uncalibrated; pass --allow-uncalibrated")
     rule, playout_policy = entry._value_options(teacher)

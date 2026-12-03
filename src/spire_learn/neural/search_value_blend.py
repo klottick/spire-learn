@@ -32,7 +32,7 @@ from . import search_view
 from .gym_contracts import STANDARD_COMPACT_PRESET
 from .search_one_move import ActionStat, _close_branch, check_value_options, one_move_values, step_branches, \
     terminal_score
-from .search_value import RootContext, ValueRule, _charge_bonus, terminal_value
+from .search_value import REFUSED_VALUE, RootContext, ValueRule, _charge_bonus, terminal_value
 from .search_view import View
 
 # The Gym's per-arena hard caps (spire_lab/gymnasium/public_search.py ``_HARD_CAPS``; crates/spire-env/src/
@@ -213,6 +213,17 @@ class SearchRecord(NamedTuple):
     telemetry: ValueTelemetry | None
 
 
+def search_payload_sha256(records: Iterable[SearchRecord]) -> str:
+    """The digest of the searched decisions' canonical payloads, each newline-terminated, in the order given (an
+    entry's deterministic case, then decision, order); the empty digest when there are none."""
+    digest = sha256()
+    for record in records:
+        if not isinstance(record.payload, bytes):
+            raise ValueError("a search record's payload must be bytes")
+        digest.update(record.payload + b"\n")
+    return digest.hexdigest()
+
+
 def sum_telemetry(records: Iterable[SearchRecord]) -> ValueTelemetry | None:
     """The telemetry of ``records`` (in order) summed, or None when no record carries any."""
     total = None
@@ -317,7 +328,7 @@ def _value_group(arena, group, view, *, cfg: ValueBlendConfig, value_fn, root: R
                 live.append(index)
         values = [0.0] * len(outcomes)
         for index in refused:
-            values[index] = -1.0
+            values[index] = REFUSED_VALUE
         for index in terminal:
             outcome = outcomes[index]
             exact = terminal_score(rule, root, view, outcome.observation, outcome.reward, outcome.info)
@@ -344,13 +355,16 @@ def _value_group(arena, group, view, *, cfg: ValueBlendConfig, value_fn, root: R
             row[1] += index in refused
 
 
-def _value_term(open_arena, legal, view, *, cfg, value_fn, research_seed, root, options) -> tuple[dict, _Tally]:
-    """``{action: (V(a), refused branches)}`` from one value arena, in groups of at most ``VALUE_GROUP_ROWS``."""
+def _value_term(open_arena, legal, *, cfg, value_fn, research_seed, root, options) -> tuple[dict, _Tally]:
+    """``{action: (V(a), refused branches)}`` from one value arena, in groups of at most ``VALUE_GROUP_ROWS``. The
+    rows are read with the arena's own view (the descriptor ``check_arena`` authenticated)."""
     totals = {action: [0.0, 0] for action in legal}
     tally = _Tally()
     arena = open_arena(value_seed(research_seed), options)
     try:
-        value_fn.check_arena(arena.observation_spec())
+        descriptor = arena.observation_spec()
+        value_fn.check_arena(descriptor)
+        view = View(descriptor)
         for group in batched(legal, VALUE_GROUP_ROWS // cfg.value_samples):
             _value_group(arena, group, view, cfg=cfg, value_fn=value_fn, root=root, tally=tally, totals=totals)
     finally:
@@ -369,17 +383,16 @@ def _playout_term(arena, legal, *, cfg, research_seed, root) -> dict[int, Action
     return stats
 
 
-def value_blend_values(search_root_factory: Callable, legal: Sequence[int], view, *, cfg: ValueBlendConfig,
-                       value_fn, research_seed: int, root: RootContext) -> tuple[dict[int, ActionStat],
-                                                                                   ValueTelemetry]:
+def value_blend_values(search_root_factory: Callable, legal: Sequence[int], *, cfg: ValueBlendConfig, value_fn,
+                       research_seed: int, root: RootContext) -> tuple[dict[int, ActionStat], ValueTelemetry]:
     """Score every legal action of one decision; ``(stats, telemetry)``.
 
     ``search_root_factory(research_seed, **options)`` opens a public search arena on the decision root (the fight env's
     ``public_search``). A refusal of the first arena raises ``RootRefused``; a refusal of the value arena after the
-    play-out arena opened raises the Gym's own error (a fault: the root was already accepted). ``view`` is the
-    decision's ``View`` (its root context's price table), which reads the value rows. ``value_fn`` checks each value
-    arena's descriptor (``check_arena``) and maps public observations to ``realised_v2`` predictions. ``stats``
-    follow ``legal`` order.
+    play-out arena opened raises the Gym's own error (a fault: the root was already accepted). ``root`` is the
+    decision's root context; each arena's rows are read with that arena's own ``View`` (never the decision's).
+    ``value_fn`` checks each value arena's descriptor (``check_arena``) and maps public observations to
+    ``realised_v2`` predictions. ``stats`` follow ``legal`` order.
     """
     legal = list(legal)
     unsupported, state_error, _ = search_view._native_errors()
@@ -407,7 +420,7 @@ def value_blend_values(search_root_factory: Callable, legal: Sequence[int], view
     if value_options is None:
         return playout, ValueTelemetry(playout_simulations=playout_simulations)
 
-    terms, tally = _value_term(open_arena, legal, view, cfg=cfg, value_fn=value_fn, research_seed=research_seed,
+    terms, tally = _value_term(open_arena, legal, cfg=cfg, value_fn=value_fn, research_seed=research_seed,
                                root=root, options=value_options)
     stats = {}
     for action in legal:
@@ -472,6 +485,6 @@ class ValueFn:
 __all__ = [
     "GAP_CATEGORIES", "GYM_HARD_CAPS", "MAX_PLAYOUT_SAMPLES", "MAX_VALUE_SAMPLES", "S1_LABEL_RULE", "VALUE_GROUP_ROWS",
     "RootRefused", "SearchRecord", "ValueBlendConfig", "ValueFn", "ValueTelemetry", "canonical_payload",
-    "playout_action_batch", "playout_arena_options", "sum_telemetry", "value_arena_options", "value_blend_values",
-    "value_seed",
+    "playout_action_batch", "playout_arena_options", "search_payload_sha256", "sum_telemetry", "value_arena_options",
+    "value_blend_values", "value_seed",
 ]

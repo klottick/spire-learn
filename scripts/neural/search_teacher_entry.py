@@ -2,7 +2,15 @@
 """Score a public-search teacher on selection or training-split Standard fights.
 
 A failure during fight execution leaves partial fights.jsonl and decisions.jsonl
-without a summary.json. Rerun in a fresh output directory.
+without a summary.json. Rerun in a fresh output directory. If the worker pool breaks,
+the entry also writes resource-failure.json (its cgroup's memory evidence and the
+exception) and exits non-zero.
+
+Every summary records ``search_payload_sha256`` (each searched decision's canonical
+payload, in case then decision order) and ``memory_evidence`` (the entry's cgroup,
+its ``memory.peak`` and the ``oom_kill`` increase since start-up); a value-blend
+teacher's adds ``value_blend``. ``--exclusive-output`` creates ``--output`` with an
+exclusive mkdir and writes its launch.json before any result.
 """
 
 from __future__ import annotations
@@ -10,6 +18,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from itertools import batched
@@ -30,6 +39,7 @@ from spire_learn.neural import search_view
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_recorded_revision, contract_for_revision
 from spire_learn.neural.recipes import build_panel, load_recipe
+from spire_learn.neural.run_evidence import MemoryEvidence, create_exclusive_output, write_resource_failure
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import (
     check_value_options, one_move_values, playout_rule_id, require_tiered_playouts,
@@ -38,12 +48,13 @@ from spire_learn.neural.search_teacher import TeacherConfig, config_identity, co
 from spire_learn.neural.search_value import RootContext, ValueRule
 from spire_learn.neural.search_value_blend import (
     GYM_HARD_CAPS, RootRefused, SearchRecord, ValueBlendConfig, ValueFn, canonical_payload, playout_action_batch,
-    playout_arena_options, value_blend_values,
+    playout_arena_options, search_payload_sha256, sum_telemetry, value_blend_values,
 )
 from spire_learn.neural.search_view import View, refusal_class
 from spire_learn.neural.standard_stream import StandardRecipe
 
 TERMINAL_REWARDS = {"victory": 1, "death": -1, "escaped": 0}
+_ENTRY = "scripts/neural/search_teacher_entry.py"
 # The Gym's per-arena hard caps (search_value_blend.GYM_HARD_CAPS): live branches, lifetime branches and total steps.
 _MAX_LIVE_BRANCHES = GYM_HARD_CAPS["max_live_branches"]
 _MAX_BRANCHES = GYM_HARD_CAPS["max_branches"]
@@ -272,7 +283,7 @@ def _value_blend_decision(env, observation, legal, view, teacher, rng, research_
     start = process_time()
     try:
         root = RootContext.from_observation(view, observation, teacher.value_rule)
-        stats, telemetry = value_blend_values(env.public_search, legal, view, cfg=teacher, value_fn=value_fn,
+        stats, telemetry = value_blend_values(env.public_search, legal, cfg=teacher, value_fn=value_fn,
                                               research_seed=research_seed, root=root)
     except RootRefused as refusal:
         fallback = view.playout_choice(observation, rng, teacher.playout_policy)
@@ -290,16 +301,83 @@ def _value_blend_decision(env, observation, legal, view, teacher, rng, research_
 
 # Loaded students' value functions in this process, by (absolute student directory, checkpoint sha, summary sha).
 _VALUE_FNS: dict = {}
+# This process's eager loads (``init_search_worker``), by the same key: the load record, or the load's error.
+_WORKER_LOADS: dict = {}
+
+
+def _value_fn_key(teacher: ValueBlendConfig) -> tuple[str, str, str]:
+    student = Path(teacher.student)
+    student = (student if student.is_absolute() else _ROOT / student).resolve()
+    return str(student), teacher.checkpoint_sha256, teacher.training_summary_sha256
 
 
 def value_fn_for(teacher: ValueBlendConfig) -> ValueFn:
-    """The teacher's student value, loaded once per process (a worker initializer may call this first)."""
-    student = Path(teacher.student)
-    student = (student if student.is_absolute() else _ROOT / student).resolve()
-    key = (str(student), teacher.checkpoint_sha256, teacher.training_summary_sha256)
+    """The teacher's student value, loaded once per process (``init_search_worker`` calls this first)."""
+    key = _value_fn_key(teacher)
     if key not in _VALUE_FNS:
         _VALUE_FNS[key] = load_value_fn(*key)
     return _VALUE_FNS[key]
+
+
+def _loads_a_model(teacher) -> bool:
+    """A value-blend teacher with a value term (λ = 0 delegates to the one-move teacher and loads nothing)."""
+    return isinstance(teacher, ValueBlendConfig) and teacher.lam > 0
+
+
+def init_search_worker(teacher) -> None:
+    """The worker initializer (serially, the driver before its first case): load the teacher's value function now,
+    once per process, so that no case or decision is charged for it. A failed load is kept, and raised with its own
+    message by this process's cases (``worker_model_load``), never as a broken pool. Other teachers load nothing."""
+    if not _loads_a_model(teacher):
+        return
+    key = _value_fn_key(teacher)
+    reused = key in _VALUE_FNS
+    try:
+        value_fn = value_fn_for(teacher)
+    except Exception as error:  # kept: every case of this worker re-raises it
+        _WORKER_LOADS[key] = error
+        return
+    _WORKER_LOADS[key] = {"pid": os.getpid(), **value_fn.load_timing, "reused": reused}
+
+
+def worker_model_load(teacher) -> dict | None:
+    """This process's model load for ``teacher`` (``{"pid", "cpu_seconds", "wall_seconds", "reused"}``), or None
+    when the teacher loads no model. Raises the load's error, or when the process was never initialised: a case
+    never loads the model lazily."""
+    if not _loads_a_model(teacher):
+        return None
+    load = _WORKER_LOADS.get(_value_fn_key(teacher))
+    if load is None:
+        raise RuntimeError("the worker was not initialised: a value-blend teacher's value function loads in the "
+                           "worker initializer, before any case")
+    if isinstance(load, BaseException):
+        raise load
+    return dict(load)
+
+
+def refuse_value_blend(teacher, where: str) -> None:
+    """Value-blend support in ``where`` (the labeller, full runs) is deferred to the round machinery."""
+    if isinstance(teacher, ValueBlendConfig):
+        raise ValueError(f"value-blend teachers are not supported in {where} (deferred to the round machinery)")
+
+
+def value_blend_summary(teacher: ValueBlendConfig, records, loads, *, searched: int, search_cpu: float,
+                        workers: int) -> dict:
+    """A value-blend summary's ``value_blend`` block: the student pins, ``lambda``, ``samples`` and ``value_samples``;
+    the summed ``ValueTelemetry`` of ``records`` (None at λ = 0); search CPU per searched decision (model loads
+    excluded); each worker's model load (``loads``, one per case, deduplicated by process, in first-seen order); and
+    the worker count."""
+    telemetry = sum_telemetry(records)
+    by_process: dict = {}
+    for load in loads:
+        if load is not None:
+            by_process.setdefault(load["pid"], {key: value for key, value in load.items() if key != "pid"})
+    return {"student": teacher.student, "checkpoint_sha256": teacher.checkpoint_sha256,
+            "training_summary_sha256": teacher.training_summary_sha256, "lambda": teacher.lam,
+            "samples": teacher.samples, "value_samples": teacher.value_samples,
+            "telemetry": None if telemetry is None else telemetry.as_dict(), "searched_decisions": searched,
+            "search_cpu_seconds_per_searched_decision": search_cpu / searched if searched else None,
+            "model_loads": list(by_process.values()), "workers": workers}
 
 
 def _live_compact_descriptor():
@@ -461,23 +539,30 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
 
 
 def _run_case(job):
-    """One fight in a worker: ``(fight row, decision rows, search records)``. The records (a ``SearchRecord`` per
-    searched decision) travel back with the case, so the parent sums telemetry and payloads across workers."""
+    """One fight in a worker: ``(fight row, decision rows, search records, model load)``. The records (a
+    ``SearchRecord`` per searched decision) and the worker's model load (``worker_model_load``) travel back with the
+    case, so the parent sums telemetry and payloads across workers."""
     case, split, teacher, seed, max_steps, max_turn_actions = job
+    model_load = worker_model_load(teacher)
     with _fight_env(case, split) as (env, descriptor):
         player = next(tensor for tensor in descriptor["tensors"] if tensor["key"] == "player")
         turn_column = [column["field"] for column in player["columns"]].index("turn")
         search_log = []
         fight, decisions = play_fight(env, case, View(descriptor), turn_column, teacher, research_seed=seed,
                                       max_steps=max_steps, max_turn_actions=max_turn_actions, search_log=search_log)
-        return fight, decisions, search_log
+        return fight, decisions, search_log, model_load
 
 
-def _results(jobs, parallel):
+def _results(jobs, parallel, *, teacher=None):
+    """Each case's ``_run_case`` result in job order. With ``teacher``, every worker (serially, this process) runs
+    ``init_search_worker`` before its first case."""
     if parallel == 1:
+        if teacher is not None:
+            init_search_worker(teacher)
         yield from map(_run_case, jobs)
         return
-    pool = ProcessPoolExecutor(max_workers=parallel, mp_context=multiprocessing.get_context("spawn"))
+    initializer = {} if teacher is None else {"initializer": init_search_worker, "initargs": (teacher,)}
+    pool = ProcessPoolExecutor(max_workers=parallel, mp_context=multiprocessing.get_context("spawn"), **initializer)
     try:
         yield from pool.map(_run_case, jobs)
     finally:
@@ -585,7 +670,10 @@ def _native_backend(teacher):
     return teacher.get("playout_backend") == "native"
 
 
-def _run(args, output):
+def _run(args, output, *, memory=None):
+    """Play the selected fights and write fights.jsonl, decisions.jsonl and summary.json (last) under ``output``.
+    ``memory`` is the entry's ``MemoryEvidence`` (started here when not given)."""
+    memory = MemoryEvidence.start() if memory is None else memory
     # Callers that build args without the flag keep today's calibration guard.
     allow_uncalibrated = getattr(args, "allow_uncalibrated", False) is True
     teacher, teacher_sha, calibrated = _teacher(args.teachers, args.teacher, args.panel,
@@ -639,9 +727,12 @@ def _run(args, output):
              args.max_steps, args.max_turn_actions) for index, case in enumerate(cases)]
     outcomes, roots = Counter(), Counter()
     search_cpu = fight_cpu = refusals = 0
+    records, loads = [], []
     wall_start = perf_counter()
     with destinations[0].open("x", encoding="utf-8") as fights, destinations[1].open("x", encoding="utf-8") as decisions:
-        for fight, rows, _records in _results(jobs, args.parallel):
+        for fight, rows, case_records, model_load in _results(jobs, args.parallel, teacher=teacher):
+            records.extend(case_records)
+            loads.append(model_load)
             outcomes[fight["outcome"]] += 1
             fight_cpu += fight["cpu_seconds"]
             fights.write(json.dumps(fight, sort_keys=True, allow_nan=False) + "\n")
@@ -676,7 +767,12 @@ def _run(args, output):
             "workers": 1, "parallel": args.parallel, "max_steps": args.max_steps,
             "max_turn_actions": args.max_turn_actions, "gpu_seconds": 0,
         },
+        "search_payload_sha256": search_payload_sha256(records),
     }
+    if isinstance(teacher, ValueBlendConfig):
+        summary["value_blend"] = value_blend_summary(teacher, records, loads, searched=searched,
+                                                     search_cpu=search_cpu, workers=args.parallel)
+    summary["memory_evidence"] = memory.snapshot()
     with destinations[2].open("x", encoding="utf-8") as stream:
         json.dump(summary, stream, indent=2, sort_keys=True, allow_nan=False)
         stream.write("\n")
@@ -707,7 +803,11 @@ def main(argv=None):
     parser.add_argument("--limit", type=_positive)
     parser.add_argument("--allow-uncalibrated", action="store_true",
                         help="let a teacher marked uncalibrated run on --panel (recorded in provenance)")
+    parser.add_argument("--exclusive-output", action="store_true",
+                        help="create --output with an exclusive mkdir (its parent must exist) and write its "
+                             "launch.json before any result")
     args = parser.parse_args(argv)
+    memory = MemoryEvidence.start()
 
     output = args.output.resolve()
     if not output.is_relative_to((_ROOT / "artifacts").resolve()):
@@ -717,10 +817,33 @@ def main(argv=None):
         parser.error("--output must be inside SPIRE_LEARN_RUNNER_OUTPUT")
     if not 0 <= args.seed < 1 << 64:
         parser.error("--seed must be an unsigned 64-bit integer")
+    if args.exclusive_output:
+        exclusive_output(parser, output, entry=_ENTRY, argv=sys.argv[1:] if argv is None else argv)
     args.recipe = _ROOT / args.recipe
     args.teachers = _ROOT / args.teachers
-    print(json.dumps(_run(args, output), sort_keys=True))
+    try:
+        summary = _run(args, output, memory=memory)
+    except BrokenProcessPool as error:
+        return resource_failure(output, memory, error)
+    print(json.dumps(summary, sort_keys=True))
     return 0
+
+
+def exclusive_output(parser, output: Path, *, entry: str, argv) -> None:
+    """``--exclusive-output``: create ``output`` exclusively and write its launch.json, or stop with a usage error."""
+    try:
+        create_exclusive_output(output, entry=entry, argv=argv)
+    except FileExistsError:
+        parser.error("--exclusive-output: the output directory already exists")
+    except FileNotFoundError:
+        parser.error("--exclusive-output: the output directory's parent does not exist")
+
+
+def resource_failure(output: Path, memory: MemoryEvidence, error: BaseException) -> int:
+    """A broken worker pool: write resource-failure.json in ``output`` and return the entry's non-zero exit."""
+    path = write_resource_failure(output, memory, error)
+    print(json.dumps({"resource_failure": str(path), "error": str(error)}, sort_keys=True), file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

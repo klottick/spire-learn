@@ -1112,6 +1112,7 @@ def run_chunk(args, output: Path) -> dict:
         if args.teachers is None:
             raise ValueError("teacher:<name> needs --teachers")
         teacher, teacher_sha, calibrated = entry._teacher(args.teachers, value, None, allow_uncalibrated=True)
+        entry.refuse_value_blend(teacher, "full runs (teacher:<name>)")
     else:
         checkpoint = label.checkpoint_sha256(Path(value))
     search_teacher = None
@@ -1119,6 +1120,7 @@ def run_chunk(args, output: Path) -> dict:
     if search_player is not None:
         search_teacher, search_sha, search_calibrated = entry._teacher(args.teachers, search_player[1], None,
                                                                        allow_uncalibrated=True)
+        entry.refuse_value_blend(search_teacher, "full runs (--search-player)")
         search_provenance = {
             "search_player": f"teacher:{search_player[1]}", "search_kinds": list(search_kinds),
             "search_config_sha256": search_sha, "search_teacher_config": entry._teacher_config(search_teacher),

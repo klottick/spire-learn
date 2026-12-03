@@ -4,19 +4,20 @@ Values use the real ``ValueRule``, ``RootContext`` and ``terminal_value``; arena
 fakes. A play-out arena follows the native one-move route (``step_many`` then ``playout_many``).
 """
 
+import hashlib
 import math
 import random
 import unittest
 from unittest.mock import Mock, patch
 
+from spire_learn.neural import search_value, search_view
 from spire_learn.neural import search_value_blend as svb
-from spire_learn.neural import search_view
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
 from spire_learn.neural.search_one_move import ActionStat, one_move_values, playout_seed
 from spire_learn.neural.search_value import RootContext, _charge_bonus, terminal_value
 from spire_learn.neural.search_value_blend import (
-    GAP_CATEGORIES, S1_LABEL_RULE, VALUE_GROUP_ROWS, RootRefused, ValueBlendConfig, ValueTelemetry,
-    canonical_payload, value_arena_options, value_blend_values, value_seed,
+    GAP_CATEGORIES, S1_LABEL_RULE, VALUE_GROUP_ROWS, RootRefused, SearchRecord, ValueBlendConfig, ValueTelemetry,
+    canonical_payload, search_payload_sha256, value_arena_options, value_blend_values, value_seed,
 )
 from spire_learn.neural.search_view import View
 from tests.unit import _search_fakes as fakes
@@ -191,8 +192,8 @@ class ValueBlendTests(unittest.TestCase):
         self.enterContext(patch.object(search_view, "_native_contract", return_value=GYM_V1_2_8_CONTRACT))
         self.log = []
 
-    def run_pass(self, cfg, legal, script=None, *, value_fn=None, view=VIEW, root=ROOT, value_arena=None,
-                 playout_arena=None, factory=None):
+    def run_pass(self, cfg, legal, script=None, *, value_fn=None, root=ROOT, value_arena=None, playout_arena=None,
+                 factory=None):
         arenas = []
         if cfg.lam < 1:
             arenas.append(playout_arena or PlayoutArena(self.log))
@@ -201,7 +202,7 @@ class ValueBlendTests(unittest.TestCase):
         self.arenas = arenas
         self.factory = factory or Factory(arenas, self.log)
         self.value_fn = value_fn or ValueFn()
-        return value_blend_values(self.factory, legal, view, cfg=cfg, value_fn=self.value_fn, research_seed=SEED,
+        return value_blend_values(self.factory, legal, cfg=cfg, value_fn=self.value_fn, research_seed=SEED,
                                   root=root)
 
     def one_move_reference(self, samples, legal):
@@ -290,16 +291,58 @@ class ValueBlendTests(unittest.TestCase):
         self.assertEqual(approximated, 4)
 
     def test_refused_value_branch(self):
-        view = Mock(wraps=VIEW)
+        views = []
+
+        def arena_view(descriptor):
+            views.append(Mock(wraps=View(descriptor)))
+            return views[-1]
+
         script = lambda action, sample: REFUSED if (action, sample) == (0, 2) else live()  # noqa: E731
-        stats, telemetry = self.run_pass(config(value_samples=4), [0, 1], script, view=view,
-                                         value_fn=ValueFn(lambda obs: 0.5))
+        with patch.object(svb, "View", side_effect=arena_view):
+            stats, telemetry = self.run_pass(config(value_samples=4), [0, 1], script,
+                                             value_fn=ValueFn(lambda obs: 0.5))
         self.assertEqual(stats[0], ActionStat(mean([0.5, 0.5, -1.0, 0.5]), 4, 1))
         self.assertEqual(stats[1], ActionStat(0.5, 4, 0))
         self.assertEqual((telemetry.value_refused, telemetry.scored_by_net, telemetry.created), (1, 7, 8))
         frames, = self.value_fn.calls
         self.assertEqual(len(frames), 7)
+        view, = views  # the value arena's own view reads its rows
         self.assertEqual(view.legal.call_count, 7)  # the refused row never reaches the observation checks
+        # A refused branch scores search_value.REFUSED_VALUE, the one-move teacher's constant.
+        self.assertIs(svb.REFUSED_VALUE, search_value.REFUSED_VALUE)
+        with patch.object(svb, "REFUSED_VALUE", -0.5):
+            stats, _ = self.run_pass(config(value_samples=4), [0, 1], script, value_fn=ValueFn(lambda obs: 0.5))
+        self.assertEqual(stats[0], ActionStat(mean([0.5, 0.5, -0.5, 0.5]), 4, 1))
+
+    def test_value_rows_read_with_the_arena_view(self):
+        """Value rows are read with ``View(arena.observation_spec())``, never the decision's view: an arena whose
+        player columns are laid out differently is still read correctly."""
+        order = list(reversed(fakes.PLAYER))  # hp_after_cleanup, hp_before_healing, max_hp, hp
+
+        def permuted(observation):
+            def columns(values):
+                return fakes.Arr([values[fakes.PLAYER.index(name)] for name in order])
+
+            return {**observation, "player": columns(observation["player"]),
+                    "player_known": columns(observation["player_known"])}
+
+        descriptor = fakes.descriptor()
+        descriptor["tensors"][0]["columns"] = [{"field": name} for name in order]
+        win = terminal("victory", cleanup=30)
+        rows = {0: live(hp=50), 1: win}
+
+        class PermutedArena(Arena):
+            def observation_spec(self):
+                return descriptor
+
+        arena = PermutedArena(lambda action, sample: {**rows[action], "obs": permuted(rows[action]["obs"])},
+                              log=self.log)
+        stats, telemetry = self.run_pass(config(value_samples=1), [0, 1], value_arena=arena,
+                                         value_fn=ValueFn(lambda obs: 0.3))
+        exact = terminal_value(RULE, ROOT, VIEW, win["obs"], 1.0, "victory")
+        self.assertEqual(stats, {0: ActionStat(0.3, 1, 0), 1: ActionStat(exact, 1, 0)})
+        self.assertEqual((telemetry.approximated, telemetry.scored_by_net, telemetry.terminal), (0, 1, 1))
+        self.assertEqual(self.value_fn.checked, [descriptor])
 
     def test_rereference_diagnostic(self):
         root_fields = {"hp": 50, "max_hp": 80, "potions": ("fairy_potion", "fire_potion")}
@@ -466,6 +509,16 @@ class ValueBlendConfigTests(unittest.TestCase):
         self.assertEqual(canonical_payload(0, stats, [0, 2], 6), b"[0,[[0,0.3333333333333333,3,0],[2,0.1,3,1]],[6]]")
         with self.assertRaises(ValueError):
             canonical_payload(0, stats, [0, 1], 6)
+
+    def test_search_payload_sha256(self):
+        """The digest of the searched decisions' payloads, newline-terminated, in the order given."""
+        records = [SearchRecord(b"[1,[],[6]]", None), SearchRecord(b"[0,[],[6,8]]", ValueTelemetry())]
+        self.assertEqual(search_payload_sha256(records),
+                         hashlib.sha256(b"[1,[],[6]]\n[0,[],[6,8]]\n").hexdigest())
+        self.assertNotEqual(search_payload_sha256(records), search_payload_sha256(reversed(records)))
+        self.assertEqual(search_payload_sha256([]), hashlib.sha256(b"").hexdigest())
+        with self.assertRaises(ValueError):
+            search_payload_sha256([SearchRecord("text", None)])
 
 
 if __name__ == "__main__":

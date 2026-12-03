@@ -1,0 +1,51 @@
+{
+  "note": "Uncalibrated value-scored search probe teachers (pre-registered 2026-12-03; docs/superpowers/specs/2026-12-03-value-search-probe-design.md) for Gym v1.2.8. Run them with --allow-uncalibrated. A value-blend teacher scores each legal action lambda * V + (1 - lambda) * P: P is current-v2's one-move play-out value (teachers-v2.json; playout_steps, playout_backend, value_rule and playout_policy are copied unchanged) at `samples` per action, and V is the S1 student's realised_v2 value of `value_samples` one-step successors per action, plus the root's resource bonus. value-s1-l100 uses the value alone (no play-outs); value-s1-l050 weighs both equally. The student is pinned by its checkpoint directory digest and training summary sha256.",
+  "teachers": {
+    "value-s1-l100": {
+      "kind": "value-blend",
+      "calibrated": false,
+      "student": "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train",
+      "checkpoint_sha256": "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6",
+      "training_summary_sha256": "2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c",
+      "lambda": 1.0,
+      "samples": 0,
+      "value_samples": 32,
+      "playout_steps": 80,
+      "playout_backend": "native",
+      "value_rule": {
+        "name": "resource-v2",
+        "potion_hp": 12,
+        "potion_overrides": {
+          "fairy_potion": 30,
+          "fruit_juice": 7.5
+        },
+        "hp_curve": "linear"
+      },
+      "playout_policy": "no-potions-v2",
+      "value_head": "realised_v2"
+    },
+    "value-s1-l050": {
+      "kind": "value-blend",
+      "calibrated": false,
+      "student": "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train",
+      "checkpoint_sha256": "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6",
+      "training_summary_sha256": "2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c",
+      "lambda": 0.5,
+      "samples": 32,
+      "value_samples": 32,
+      "playout_steps": 80,
+      "playout_backend": "native",
+      "value_rule": {
+        "name": "resource-v2",
+        "potion_hp": 12,
+        "potion_overrides": {
+          "fairy_potion": 30,
+          "fruit_juice": 7.5
+        },
+        "hp_curve": "linear"
+      },
+      "playout_policy": "no-potions-v2",
+      "value_head": "realised_v2"
+    }
+  }
+}

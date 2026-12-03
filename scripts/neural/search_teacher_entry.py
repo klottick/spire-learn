@@ -36,19 +36,18 @@ from spire_learn.neural.search_one_move import (
 )
 from spire_learn.neural.search_teacher import TeacherConfig, config_identity, config_sha256, search_options, teach
 from spire_learn.neural.search_value import RootContext, ValueRule
+from spire_learn.neural.search_value_blend import (
+    GYM_HARD_CAPS, RootRefused, SearchRecord, ValueBlendConfig, ValueFn, canonical_payload, playout_action_batch,
+    playout_arena_options, value_blend_values,
+)
 from spire_learn.neural.search_view import View, refusal_class
 from spire_learn.neural.standard_stream import StandardRecipe
 
 TERMINAL_REWARDS = {"victory": 1, "death": -1, "escaped": 0}
-# Gym 1.2.0 admits at most 4,096 live public branches per arena.
-_CURRENT_ACTION_BATCH = 127
-# The Gym's per-arena hard caps (spire_lab/gymnasium/public_search.py ``_HARD_CAPS``; crates/spire-env/src/
-# public_search.rs ``SEARCH_HARD_CAPS``): live branches, lifetime branches and total steps.
-_MAX_LIVE_BRANCHES = 4096
-_MAX_BRANCHES = 1 << 20
-_MAX_TOTAL_STEPS = 100_000_000
-# One action's samples must fit one arena beside the 8-branch margin.
-_MAX_ONE_MOVE_SAMPLES = _MAX_LIVE_BRANCHES - 8
+# The Gym's per-arena hard caps (search_value_blend.GYM_HARD_CAPS): live branches, lifetime branches and total steps.
+_MAX_LIVE_BRANCHES = GYM_HARD_CAPS["max_live_branches"]
+_MAX_BRANCHES = GYM_HARD_CAPS["max_branches"]
+_MAX_TOTAL_STEPS = GYM_HARD_CAPS["max_total_steps"]
 # An uncalibrated one-move row may scale its samples up to this. Every action shares one arena, so the arena's lifetime
 # branches (samples * legal + 8) and total steps (samples * legal * (playout_steps + 2)) must fit the Gym's caps at the
 # widest decision the scaled rows are validated for: a 257-action selection (the Codex review of 841a9da).
@@ -194,7 +193,7 @@ def _fight_env(case, split, *, records=None):
 
 def _value_options(teacher):
     """The teacher's value rule and playout policy, at their v1 defaults when unset."""
-    if isinstance(teacher, TeacherConfig):
+    if isinstance(teacher, (TeacherConfig, ValueBlendConfig)):
         return teacher.value_rule, teacher.playout_policy
     return teacher.get("value_rule", _FLAT), teacher.get("playout_policy", "uniform-v1")
 
@@ -202,26 +201,26 @@ def _value_options(teacher):
 def _action_batch(samples):
     """Actions searched per one-move arena: 127 at 32 samples (the calibrated teacher, unchanged), fewer for larger
     sample counts so that ``samples * batch + 8`` stays within the Gym's live-branch cap."""
-    return max(1, min(_CURRENT_ACTION_BATCH, _MAX_ONE_MOVE_SAMPLES // samples))
+    return playout_action_batch(samples)
 
 
-def _decision(env, observation, legal, view, teacher, rng, research_seed):
+def _decision(env, observation, legal, view, teacher, rng, research_seed, *, search_log=None):
+    """One decision's ``(root, choice, values, cpu_seconds, refusals, simulations)``.
+
+    ``search_log``, when a list, receives one ``SearchRecord`` per searched decision: its canonical payload at the
+    stats boundary and, for a value-blend teacher, its ``ValueTelemetry``.
+    """
     if len(legal) == 1:
         return "single_legal", legal[0], None, None, 0, None
+    if isinstance(teacher, ValueBlendConfig):
+        return _value_blend_decision(env, observation, legal, view, teacher, rng, research_seed, search_log)
     value_rule, playout_policy = _value_options(teacher)
 
     if isinstance(teacher, TeacherConfig):
         options = search_options(teacher, len(legal))
     else:
-        width = teacher["samples"] * len(legal)
-        depth = teacher["playout_steps"] + 2
         batch = _action_batch(teacher["samples"])
-        options = {
-            "observation": "compact", "capacity_preset": STANDARD_COMPACT_PRESET, "workers": 1,
-            "limits": {"max_live_branches": min(width, teacher["samples"] * batch) + 8,
-                       "max_branches": width + 8,
-                       "max_steps_per_branch": depth, "max_total_steps": width * depth},
-        }
+        options = playout_arena_options(teacher["samples"], teacher["playout_steps"], len(legal))
 
     unsupported, state_error, _ = search_view._native_errors()
     start = process_time()
@@ -252,8 +251,111 @@ def _decision(env, observation, legal, view, teacher, rng, research_seed):
             choice = rng.choice([action for action, stat in stats.items() if stat.mean == best])
     finally:
         arena.close()
-    return ("searched", choice, {str(action): [stat.mean, stat.visits] for action, stat in stats.items()},
-            process_time() - start, sum(stat.refused for stat in stats.values()), simulations)
+    values = {str(action): [stat.mean, stat.visits] for action, stat in stats.items()}
+    cpu_seconds = process_time() - start
+    if search_log is not None:
+        search_log.append(SearchRecord(canonical_payload(choice, stats, legal, simulations), None))
+    return "searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()), simulations
+
+
+def _value_blend_decision(env, observation, legal, view, teacher, rng, research_seed, search_log):
+    """``_decision`` for a value-blend teacher; λ = 0 is the one-move teacher exactly, and loads no model.
+
+    The value function loads (once per process) before the timer starts, so search CPU covers both arenas' creation,
+    descriptor checks, stepping, encoding, inference and cleanup, never the model load. The decision row's
+    ``simulations`` are the play-out simulations; the record carries both passes' counts and the telemetry.
+    """
+    if teacher.lam == 0:
+        return _decision(env, observation, legal, view, teacher.one_move_fields(), rng, research_seed,
+                         search_log=search_log)
+    value_fn = value_fn_for(teacher)
+    start = process_time()
+    try:
+        root = RootContext.from_observation(view, observation, teacher.value_rule)
+        stats, telemetry = value_blend_values(env.public_search, legal, view, cfg=teacher, value_fn=value_fn,
+                                              research_seed=research_seed, root=root)
+    except RootRefused as refusal:
+        fallback = view.playout_choice(observation, rng, teacher.playout_policy)
+        return refusal_class(refusal.error), fallback, None, None, 0, None
+    best = max(stat.mean for stat in stats.values())
+    choice = rng.choice([action for action, stat in stats.items() if stat.mean == best])
+    values = {str(action): [stat.mean, stat.visits] for action, stat in stats.items()}
+    cpu_seconds = process_time() - start
+    if search_log is not None:
+        simulations = (telemetry.playout_simulations, telemetry.value_rows)
+        search_log.append(SearchRecord(canonical_payload(choice, stats, legal, simulations), telemetry))
+    return ("searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()),
+            telemetry.playout_simulations)
+
+
+# Loaded students' value functions in this process, by (absolute student directory, checkpoint sha, summary sha).
+_VALUE_FNS: dict = {}
+
+
+def value_fn_for(teacher: ValueBlendConfig) -> ValueFn:
+    """The teacher's student value, loaded once per process (a worker initializer may call this first)."""
+    student = Path(teacher.student)
+    student = (student if student.is_absolute() else _ROOT / student).resolve()
+    key = (str(student), teacher.checkpoint_sha256, teacher.training_summary_sha256)
+    if key not in _VALUE_FNS:
+        _VALUE_FNS[key] = load_value_fn(*key)
+    return _VALUE_FNS[key]
+
+
+def _live_compact_descriptor():
+    """The live Gym's compact Standard combat descriptor at the pinned preset (a throwaway env; no gameplay)."""
+    from scripts.neural import full_run_entry as full
+
+    return full.compact_descriptor()
+
+
+def _value_player(checkpoint, schema, identity, model_config):
+    """The student checkpoint on CPU, one torch thread, in evaluation mode, after the checkpoint identity checks."""
+    from spire_learn.neural.policy_player import CheckpointPlayer
+
+    return CheckpointPlayer(checkpoint, schema, seed=0, model_config=model_config, expected_identity=identity,
+                            deterministic=True)
+
+
+def load_value_fn(student_dir_abs, checkpoint_sha256, training_summary_sha256) -> ValueFn:
+    """Load a finished distillation output's chosen checkpoint as a ``realised_v2`` value function (torch).
+
+    The training summary must hash to ``training_summary_sha256`` and the chosen checkpoint directory (resolved and
+    identity-checked as ``full_run_entry.resolve_student`` does) to ``checkpoint_sha256``. The student's training view
+    is its summary's ``run_metadata.standard_view_fingerprint``; its recorded descriptor and training Gym revision are
+    not used (S1 records neither usably). The live compact descriptor, and later every value arena's
+    (``ValueFn.check_arena``), must be that view, the live contract's preset view, and map to the checkpoint's
+    ``standard-standalone`` raw-mode mapping. ``load_timing`` records the load's CPU and wall seconds.
+    """
+    from scripts.neural import distill_label_entry as label
+    from scripts.neural import full_run_entry as full
+    from spire_learn.neural.schema import parse_combat_descriptor
+
+    cpu, wall = process_time(), perf_counter()
+    student = Path(student_dir_abs)
+    if not student.is_absolute():
+        raise ValueError("the value-blend student directory must be an absolute path")
+    data = (student / "summary.json").read_bytes()
+    if sha256(data).hexdigest() != training_summary_sha256:
+        raise ValueError(f"the student training summary {student / 'summary.json'} differs from its pinned sha256")
+    fingerprint = (json.loads(data).get("run_metadata") or {}).get("standard_view_fingerprint")
+    if not isinstance(fingerprint, str):
+        raise ValueError("the student training summary records no run_metadata.standard_view_fingerprint")
+    record = full.resolve_student(str(student))
+    if record["training_summary_sha256"] != training_summary_sha256:
+        raise ValueError("the student training summary changed while loading")
+    if label.checkpoint_sha256(Path(record["checkpoint"]))["sha256"] != checkpoint_sha256:
+        raise ValueError(f"the student checkpoint {record['checkpoint']} differs from its pinned sha256")
+    identity, model_config = full.student_model()
+    contract = search_view._native_contract()
+    descriptor = _live_compact_descriptor()
+    schema = parse_combat_descriptor(descriptor, revision=contract.source_revision)
+    player = _value_player(record["checkpoint"], schema, identity, model_config)
+    mapping = dict(player.identity["accepted_raw_mode_mappings"]).get("standard-standalone")
+    value_fn = ValueFn(player, schema=schema, fingerprint=fingerprint, mapping=mapping, contract=contract)
+    value_fn.check_arena(descriptor)
+    value_fn.load_timing = {"cpu_seconds": process_time() - cpu, "wall_seconds": perf_counter() - wall}
+    return value_fn
 
 
 def _public_turn(observation, turn_column):
@@ -282,7 +384,7 @@ def _resource_fields(view, start, end):
 
 
 def play_fight(env, case, view, turn_column, teacher, *, research_seed,
-               max_steps=1024, max_turn_actions=500, chooser=None, observer=None, finisher=None):
+               max_steps=1024, max_turn_actions=500, chooser=None, observer=None, finisher=None, search_log=None):
     """Play one fight with the teacher; the caps, censors and resource fields live only here.
 
     Optional hooks (the defaults play the teacher's move and change nothing):
@@ -296,6 +398,7 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
       observation and public turn, before the move is stepped.
     - ``finisher(final_observation, info, outcome, censor_reason)`` sees the fight's end state
       (the observation potion kinds, max HP and cleanup HP are read from), once, before return.
+    - ``search_log``, a list, receives each searched decision's ``SearchRecord`` (``_decision``), in order.
     """
     wall_start, cpu_start = perf_counter(), process_time()
     observation, info = env.reset(case)
@@ -316,7 +419,8 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
         if not legal:
             raise RuntimeError(f"Live fight has no legal action at step {step}")
         seed = (research_seed * max_steps + step) % (1 << 64)
-        teacher_result = _decision(env, observation, legal, view, teacher, rng, seed)
+        extra = {} if search_log is None else {"search_log": search_log}
+        teacher_result = _decision(env, observation, legal, view, teacher, rng, seed, **extra)
         root, action, values, cpu_seconds, refusals, simulations = teacher_result
         if chooser is not None:
             action = chooser(observation, legal, teacher_result, rng)
@@ -357,12 +461,16 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
 
 
 def _run_case(job):
+    """One fight in a worker: ``(fight row, decision rows, search records)``. The records (a ``SearchRecord`` per
+    searched decision) travel back with the case, so the parent sums telemetry and payloads across workers."""
     case, split, teacher, seed, max_steps, max_turn_actions = job
     with _fight_env(case, split) as (env, descriptor):
         player = next(tensor for tensor in descriptor["tensors"] if tensor["key"] == "player")
         turn_column = [column["field"] for column in player["columns"]].index("turn")
-        return play_fight(env, case, View(descriptor), turn_column, teacher, research_seed=seed,
-                          max_steps=max_steps, max_turn_actions=max_turn_actions)
+        search_log = []
+        fight, decisions = play_fight(env, case, View(descriptor), turn_column, teacher, research_seed=seed,
+                                      max_steps=max_steps, max_turn_actions=max_turn_actions, search_log=search_log)
+        return fight, decisions, search_log
 
 
 def _results(jobs, parallel):
@@ -408,6 +516,11 @@ def _teacher(path, name, panel, *, allow_uncalibrated=False, data=None):
     if name not in teachers:
         raise ValueError(f"unknown teacher {name!r}; valid teachers: {', '.join(sorted(teachers))}")
     row = teachers[name]
+    if row.get("kind") == "value-blend":
+        # Its identity is its whole JSON form (every field, lam as lambda).
+        teacher = ValueBlendConfig.from_json(row)
+        _uncalibrated(name, panel, teacher.calibrated, allow_uncalibrated)
+        return teacher, content_sha256(teacher.as_json()), teacher.calibrated
     if row.get("kind") == "one-move":
         # 32 samples is the calibrated cost unit. Only an uncalibrated row may scale it (the boss-wall probe's
         # onemove-10x-v2), within the arena caps above; its identity then hashes its own sample count.
@@ -461,12 +574,15 @@ def _json_values(fields):
 
 
 def _teacher_config(teacher):
+    if isinstance(teacher, ValueBlendConfig):
+        return teacher.as_json()
     return config_identity(teacher) if isinstance(teacher, TeacherConfig) else _json_values(teacher)
 
 
 def _native_backend(teacher):
-    backend = teacher.playout_backend if isinstance(teacher, TeacherConfig) else teacher.get("playout_backend")
-    return backend == "native"
+    if isinstance(teacher, (TeacherConfig, ValueBlendConfig)):
+        return teacher.playout_backend == "native"
+    return teacher.get("playout_backend") == "native"
 
 
 def _run(args, output):
@@ -525,7 +641,7 @@ def _run(args, output):
     search_cpu = fight_cpu = refusals = 0
     wall_start = perf_counter()
     with destinations[0].open("x", encoding="utf-8") as fights, destinations[1].open("x", encoding="utf-8") as decisions:
-        for fight, rows in _results(jobs, args.parallel):
+        for fight, rows, _records in _results(jobs, args.parallel):
             outcomes[fight["outcome"]] += 1
             fight_cpu += fight["cpu_seconds"]
             fights.write(json.dumps(fight, sort_keys=True, allow_nan=False) + "\n")

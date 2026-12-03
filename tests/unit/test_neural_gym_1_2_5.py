@@ -82,7 +82,7 @@ def run_entry(directory, *, recipe_revision, build):
           patch.object(entry, "load_recipe", return_value=recipe),
           patch.object(entry, "build_panel", return_value=panel),
           patch.object(entry, "preflight", return_value=descriptor),
-          patch.object(entry, "_results", return_value=[(fight, [])])):
+          patch.object(entry, "_results", return_value=[(fight, [], [])])):
         return entry._run(args, output)
 
 

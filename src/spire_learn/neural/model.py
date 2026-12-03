@@ -24,6 +24,9 @@ _OBJECTIVE_ID = WINLOSS_OBJECTIVE_ID
 _HARD_PARAMETER_CAP = 10_000_000
 # A policy is built for a PPO objective or for supervised distillation.
 _POLICY_OBJECTIVE_IDS = (*OBJECTIVE_IDS, DISTILL_OBJECTIVE_ID)
+# ``PolicyOutput.aux_values`` columns of a ``value_heads = 3`` policy (``distill_train.VALUE_HEADS[1:]``).
+AUX_VALUE_HEADS = ("hp_kept", "realised_v2")
+REALISED_V2_AUX_INDEX = AUX_VALUE_HEADS.index("realised_v2")
 
 
 @dataclass(frozen=True)
@@ -672,6 +675,18 @@ def build_policy(
                 output = self.forward(batch)
                 return tuple(float(value.item()) for value in output.values)
 
+        def realised_v2_values(self, frames: Sequence[CombatFrame]) -> tuple[float, ...]:
+            """The realised-v2 auxiliary value (``PolicyOutput.aux_values[:, 1]``) of each frame."""
+            if self._value_heads < 3:
+                raise ContractError("realised_v2 needs a value_heads = 3 policy")
+            with torch.no_grad():
+                batch = encode_frames(
+                    frames, self._schema, device=str(next(self.parameters()).device),
+                    trim_padding=self._trim_padding,
+                )
+                output = self.forward(batch)
+                return tuple(float(value) for value in output.aux_values[:, REALISED_V2_AUX_INDEX].tolist())
+
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         policy = CombatPolicy()
@@ -684,4 +699,4 @@ def build_policy(
     return policy
 
 
-__all__ = ["MODEL_ID", "PolicyOutput", "build_policy"]
+__all__ = ["AUX_VALUE_HEADS", "MODEL_ID", "PolicyOutput", "REALISED_V2_AUX_INDEX", "build_policy"]

@@ -1196,5 +1196,98 @@ FINAL_S2 = {"runs": 512, "partition": "final", "seed": 2026120301,
             "panel": {"identity": "final-pid", "name": "final-512"}}
 
 
+class ClusterBootstrapTest(unittest.TestCase):
+    @staticmethod
+    def _reference(diffs, labels, resamples, seed):
+        """A seeded reference: one Random(seed) stream, len(distinct labels) cluster draws per resample."""
+        import random
+        clusters = sorted(set(labels))
+        sums = {c: sum(d for d, l in zip(diffs, labels) if l == c) for c in clusters}
+        counts = {c: sum(1 for l in labels if l == c) for c in clusters}
+        rng = random.Random(seed)
+        stats = []
+        for _ in range(resamples):
+            drawn = [clusters[rng.randrange(len(clusters))] for _ in range(len(clusters))]
+            stats.append(sum(sums[c] for c in drawn) / sum(counts[c] for c in drawn))
+        stats.sort()
+        return sum(diffs) / len(diffs), stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
+
+    def test_cluster_bootstrap_ci_seeded(self) -> None:
+        diffs = [1, 1, 1, 0, -1, 0]
+        labels = ["b", "b", "b", "a", "c", "c"]
+        first = rg.cluster_bootstrap_ci(diffs, labels, resamples=2000, seed=11)
+        # Deterministic for a seed, and repeated calls agree.
+        self.assertEqual(first, rg.cluster_bootstrap_ci(diffs, labels, resamples=2000, seed=11))
+        self.assertEqual(first, self._reference(diffs, labels, 2000, 11))
+        # A different seed resamples differently (the point is unchanged).
+        other = rg.cluster_bootstrap_ci(diffs, labels, resamples=2000, seed=12)
+        self.assertEqual(other[0], first[0])
+        self.assertEqual(other, self._reference(diffs, labels, 2000, 12))
+        # Case-weighted point: 2/6, not the run mean of (1 + 0 - 0.5) / 3.
+        self.assertAlmostEqual(first[0], 2 / 6)
+        # Unequal cluster sizes: 3 cases at +1 in "a", 1 case at 0 in "b". Case-weighted, a resample of {a, b} is
+        # 3/4, never the run mean 1/2; so every resampled statistic is one of 0, 3/4 or 1.
+        point, lo, hi = rg.cluster_bootstrap_ci([1, 1, 1, 0], ["a", "a", "a", "b"], resamples=400, seed=3)
+        self.assertEqual(point, 0.75)
+        self.assertIn(lo, (0.0, 0.75, 1.0))
+        self.assertIn(hi, (0.0, 0.75, 1.0))
+        stats = set()
+        import random
+        rng = random.Random(3)
+        for _ in range(400):
+            drawn = [rng.randrange(2) for _ in range(2)]
+            stats.add(sum(3 if c == 0 else 0 for c in drawn) / sum(3 if c == 0 else 1 for c in drawn))
+        self.assertEqual(stats, {0.0, 0.75, 1.0})
+        self.assertNotIn(0.5, stats)
+        # Clusters, not rows: one cluster leaves nothing to resample, so the interval collapses to the point.
+        self.assertEqual(rg.cluster_bootstrap_ci([1, 0, 1, 0], ["x"] * 4, resamples=100, seed=1), (0.5, 0.5, 0.5))
+        # A hand-computed example. Random(5).randrange(2) draws, two per resample, give the resamples
+        # (b, b), (a, b), (a, a), (a, a); with a = [1] and b = [0, 0] the statistics are 0, 1/3, 1, 1 (case-weighted:
+        # (a, b) is 1/3, not 1/2); the bounds are the sorted statistics at indices int(0.1) = 0 and int(3.9) - 1 = 2.
+        rng = random.Random(5)
+        self.assertEqual([[rng.randrange(2) for _ in range(2)] for _ in range(4)], [[1, 1], [0, 1], [0, 0], [0, 0]])
+        self.assertEqual(rg.cluster_bootstrap_ci([1, 0, 0], ["a", "b", "b"], resamples=4, seed=5),
+                         (1 / 3, 0.0, 1.0))
+        # Labels are sorted lexicographically: the input order does not change the result.
+        self.assertEqual(rg.cluster_bootstrap_ci([0, 0, 1], ["b", "b", "a"], resamples=4, seed=5),
+                         (1 / 3, 0.0, 1.0))
+        self.assertEqual(rg.cluster_bootstrap_ci([1, 0], ["10", "9"], resamples=50, seed=2),
+                         self._reference([1, 0], ["10", "9"], 50, 2))
+        # The percentile convention of bootstrap_mean_ci: indices 250 and 9749 at 10,000 resamples.
+        self.assertEqual(rg.cluster_bootstrap_ci(diffs, labels, resamples=10_000, seed=2026120301),
+                         self._reference(diffs, labels, 10_000, 2026120301))
+
+    def test_cluster_bootstrap_draw_count_is_distinct_labels(self) -> None:
+        import random
+        diffs = [1, 0, 1, -1, 0, 1]
+        labels = ["r2", "r1", "r3", "r2", "r1", "r3"]  # 6 cases in 3 clusters
+        got = rg.cluster_bootstrap_ci(diffs, labels, resamples=500, seed=99)
+        self.assertEqual(got, self._reference(diffs, labels, 500, 99))
+        # The draw count is checked directly: a stream that records each draw sees exactly 3 per resample.
+        calls = []
+
+        class Counting(random.Random):
+            def randrange(self, *args, **kwargs):
+                calls.append(args)
+                return super().randrange(*args, **kwargs)
+
+        original = rg.random.Random
+        rg.random.Random = Counting
+        try:
+            rg.cluster_bootstrap_ci(diffs, labels, resamples=7, seed=99)
+        finally:
+            rg.random.Random = original
+        self.assertEqual(len(calls), 7 * 3)
+        self.assertTrue(all(args == (3,) for args in calls))
+
+    def test_cluster_bootstrap_refuses_bad_input(self) -> None:
+        with self.assertRaises(ValueError):
+            rg.cluster_bootstrap_ci([1, 0], ["a"], resamples=10, seed=1)
+        with self.assertRaises(ValueError):
+            rg.cluster_bootstrap_ci([], [], resamples=10, seed=1)
+        with self.assertRaises(ValueError):
+            rg.cluster_bootstrap_ci([1], ["a"], resamples=0, seed=1)
+
+
 if __name__ == "__main__":
     unittest.main()

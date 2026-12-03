@@ -950,6 +950,11 @@ class TeacherEvidenceTests(PanelTestCase):
         self.assertEqual(json.loads((out / "launch.json").read_text()), launch)
         with self.assertRaises(FileNotFoundError):
             self.run_teacher("never-created", output_created=True)
+        # A directory without the flag's launch.json is not the flag's directory.
+        (self.root / "no-launch").mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, "launch.json"):
+            self.run_teacher("no-launch", output_created=True)
+        self.assertEqual(list((self.root / "no-launch").iterdir()), [])
 
 
 if __name__ == "__main__":

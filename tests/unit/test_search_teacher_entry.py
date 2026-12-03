@@ -391,7 +391,7 @@ def v2_teachers(directory, **rows):
 
 def run_entry(directory, teachers, name, *, allow_uncalibrated=False,
               revision=GYM_V1_2_4_CONTRACT.source_revision, results=None, memory=None, cases=None, parallel=1,
-              calls=None):
+              calls=None, exclusive=None):
     """``_run`` on one selection fight, with the Gym, recipe and panel replaced by fakes.
 
     The recipe is for Gym v1.2.4; ``revision`` is the live Gym's (v1.2.4 or a drop-in in its rules epoch).
@@ -410,6 +410,8 @@ def run_entry(directory, teachers, name, *, allow_uncalibrated=False,
     args = SimpleNamespace(teachers=teachers, teacher=name, panel="selection", recipe=recipe_path,
                            train_sample=None, seed=1, limit=None, max_steps=1024, max_turn_actions=500,
                            parallel=parallel, allow_uncalibrated=allow_uncalibrated)
+    if exclusive is not None:
+        args.exclusive_output = exclusive
     with (patch.dict(sys.modules, {"spire_lab": gym}),
           patch.object(entry, "load_recipe", return_value=recipe),
           patch.object(entry, "build_panel", return_value=panel),
@@ -1443,6 +1445,41 @@ class EntryEvidenceTests(unittest.TestCase):
             "error": "A process in the process pool was terminated abruptly"})
         self.assertIn("resource-failure.json", err.getvalue())
         self.assertFalse((output / "summary.json").exists())
+
+    def test_research_seed_functions(self):
+        """The per-case and per-decision research seeds, pinned (``RESEARCH_SEED_RULE``)."""
+        self.assertEqual(entry.RESEARCH_SEED_RULE, "((seed + case_index) * max_steps + step) modulo 2**64")
+        self.assertEqual([entry.case_research_seed(7, index) for index in range(3)], [7, 8, 9])
+        self.assertEqual(entry.case_research_seed(2**64 - 1, 2), 1)
+        self.assertEqual(entry.decision_research_seed(5, 3, 1024), 5123)
+        self.assertEqual(entry.decision_research_seed(2**63, 1, 1024), 1)
+        self.assertEqual(entry.decision_research_seed(2026120203, 0, 500), 2026120203 * 500)
+        # The entry uses them: jobs carry case seeds, play_fight's rows decision seeds.
+        cases = [{**CASE, "case_id": f"fixture-{index}"} for index in range(2)]
+        results = [({"case_id": case["case_id"], "outcome": "victory", "cpu_seconds": 0.0}, [], [], None)
+                   for case in cases]
+        summary, jobs = run_entry(self.directory, TEACHERS, "current", results=results, cases=cases)
+        self.assertEqual([job[3] for job in jobs], [entry.case_research_seed(1, index) for index in range(2)])
+        self.assertEqual(summary["provenance"]["research_seed_rule"], entry.RESEARCH_SEED_RULE)
+        fight = Fight(legal=(0,), finish=3)
+        with patch.object(entry.search_view, "_native_errors", return_value=(Unsupported, StateError, Fault)):
+            _, rows = entry.play_fight(fight, CASE, resource_view(), TURN, CURRENT, research_seed=11, max_steps=64)
+        self.assertEqual([row["research_seed"] for row in rows],
+                         [entry.decision_research_seed(11, step, 64) for step in range(3)])
+
+    def test_exclusive_run_requires_its_launch_record(self):
+        """With ``--exclusive-output`` set, ``_run`` writes only into the directory the flag made, launch.json and
+        all; it never creates or reuses another."""
+        output = self.directory / "output-current"
+        with self.assertRaisesRegex(FileNotFoundError, "launch.json"):
+            run_entry(self.directory, TEACHERS, "current", exclusive=True)
+        self.assertFalse(output.exists())
+        output.mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, "launch.json"):
+            run_entry(self.directory, TEACHERS, "current", exclusive=True)
+        (output / "launch.json").write_text("{}")
+        summary, _ = run_entry(self.directory, TEACHERS, "current", exclusive=True)
+        self.assertEqual(json.loads((output / "summary.json").read_text()), summary)
 
     def test_exclusive_output(self):
         root = self.directory / "learner"

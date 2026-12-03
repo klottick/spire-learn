@@ -16,6 +16,15 @@ import unittest
 from scripts.neural import search_teacher_entry as entry
 
 
+def assert_memory_resolved(case, evidence):
+    """The entry's cgroup resolved in the runtime container: a group, a peak and an oom_kill increase, all read."""
+    case.assertEqual(set(evidence), {"cgroup", "memory_peak_bytes", "oom_kill_increase"})
+    case.assertIsInstance(evidence["cgroup"], str)
+    for key in ("memory_peak_bytes", "oom_kill_increase"):
+        case.assertIs(type(evidence[key]), int, key)
+        case.assertGreaterEqual(evidence[key], 0, key)
+
+
 @unittest.skipUnless(os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") == "1",
                      "requires the pinned Gym native runtime")
 class TeacherEntryNativeTests(unittest.TestCase):
@@ -96,7 +105,7 @@ class TeacherEntryNativeTests(unittest.TestCase):
         self.assertEqual({row["case_id"] for row in decisions}, {case_id})
         self.assertEqual(sorted(row["step"] for row in decisions), list(range(fights[0]["steps"])))
         self.assertRegex(summary["search_payload_sha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual(set(summary["memory_evidence"]), {"cgroup", "memory_peak_bytes", "oom_kill_increase"})
+        assert_memory_resolved(self, summary["memory_evidence"])
         print(json.dumps({"boss_panel_case": {"case_id": case_id, "outcome": fights[0]["outcome"],
                                               "memory_evidence": summary["memory_evidence"]}}, sort_keys=True))
 
@@ -129,6 +138,7 @@ class TeacherEntryNativeTests(unittest.TestCase):
         self.assertTrue(all(math.isfinite(mean) and -1 <= mean <= 1
                             for row in searched for mean, _ in row["values"].values()))
         self.assertRegex(summary["search_payload_sha256"], r"^[0-9a-f]{64}$")
+        assert_memory_resolved(self, summary["memory_evidence"])
         print(json.dumps({"value_arm_training_fights": {
             "cpu_seconds_per_searched_decision": blend["search_cpu_seconds_per_searched_decision"],
             "model_loads": blend["model_loads"], "telemetry": telemetry,

@@ -42,6 +42,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.integration.test_full_run_native import ROOT, S1_STUDENT, _output_parent
+from tests.integration.test_search_teacher_entry_native import assert_memory_resolved
 from tests.neural.test_distill_label_runcases import (
     _modules, _native_ready, assert_no_privileged, record_chunk, require_inputs,
 )
@@ -380,6 +381,8 @@ class RecipeEvalNativeTests(unittest.TestCase):
             self.assertEqual([summary["value_blend"]["workers"] for summary in (serial, spawned)], [1, 2])
             self.assertTrue(1 <= len(spawned["value_blend"]["model_loads"]) <= 2)
             self.assertFalse(any(load["reused"] for load in spawned["value_blend"]["model_loads"]))
+            for summary in (serial, spawned):
+                assert_memory_resolved(self, summary["memory_evidence"])
             searched = serial["timing"]["searched_decisions"]
             self.assertGreater(searched, 0)
             self.assertEqual(blend["searched_decisions"], searched)
@@ -442,6 +445,8 @@ class RecipeEvalNativeTests(unittest.TestCase):
         self.assertEqual(zero["search_payload_sha256"], reference["search_payload_sha256"])
         self.assertEqual(zero["cases"], reference["cases"])
         self.assertEqual((zero["value_blend"]["telemetry"], zero["value_blend"]["model_loads"]), (None, []))
+        for summary in (reference, zero):
+            assert_memory_resolved(self, summary["memory_evidence"])
 
         # onemove-10x-v2 and its λ = 0 twin at one native decision wider than a 320-sample action batch.
         probe = entry._teacher(ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json",

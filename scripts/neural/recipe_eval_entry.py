@@ -611,10 +611,10 @@ def _teacher_dependencies() -> dict:
 
 
 def _make_output(out: Path, created: bool) -> None:
-    """Create ``out`` (refused if it exists), or require the directory ``--exclusive-output`` already created."""
+    """Create ``out`` (refused if it exists), or require the directory ``--exclusive-output`` already created, with
+    its launch.json."""
     if created:
-        if not out.is_dir():
-            raise FileNotFoundError(f"the exclusive output directory {out} does not exist")
+        entry.require_launch_record(out)
     else:
         out.mkdir(parents=True)
 

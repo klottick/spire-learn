@@ -39,7 +39,7 @@ from spire_learn.neural import search_view
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_recorded_revision, contract_for_revision
 from spire_learn.neural.recipes import build_panel, load_recipe
-from spire_learn.neural.run_evidence import MemoryEvidence, create_exclusive_output, write_resource_failure
+from spire_learn.neural.run_evidence import LAUNCH, MemoryEvidence, create_exclusive_output, write_resource_failure
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import (
     check_value_options, one_move_values, playout_rule_id, require_tiered_playouts,
@@ -55,6 +55,7 @@ from spire_learn.neural.standard_stream import StandardRecipe
 
 TERMINAL_REWARDS = {"victory": 1, "death": -1, "escaped": 0}
 _ENTRY = "scripts/neural/search_teacher_entry.py"
+RESEARCH_SEED_RULE = "((seed + case_index) * max_steps + step) modulo 2**64"
 # The Gym's per-arena hard caps (search_value_blend.GYM_HARD_CAPS): live branches, lifetime branches and total steps.
 _MAX_LIVE_BRANCHES = GYM_HARD_CAPS["max_live_branches"]
 _MAX_BRANCHES = GYM_HARD_CAPS["max_branches"]
@@ -68,6 +69,16 @@ _FLAT = ValueRule("flat-v1")
 # Fight rows price potions on this fixed yardstick, whatever the teacher's own prices.
 _REFERENCE_PRICES = ValueRule("resource-v2", potion_hp=12.0,
                               potion_overrides=(("fairy_potion", 30.0), ("fruit_juice", 7.5)))
+
+
+def case_research_seed(seed: int, case_index: int) -> int:
+    """A case's research seed in this entry: ``(seed + case_index) mod 2**64`` (``RESEARCH_SEED_RULE``)."""
+    return (seed + case_index) % (1 << 64)
+
+
+def decision_research_seed(case_seed: int, step: int, max_steps: int) -> int:
+    """Decision ``step``'s research seed in ``play_fight``: ``(case_seed * max_steps + step) mod 2**64``."""
+    return (case_seed * max_steps + step) % (1 << 64)
 
 
 def sample_train_cases(states, count, seed):
@@ -496,7 +507,7 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
         legal = view.legal(observation)
         if not legal:
             raise RuntimeError(f"Live fight has no legal action at step {step}")
-        seed = (research_seed * max_steps + step) % (1 << 64)
+        seed = decision_research_seed(research_seed, step, max_steps)
         extra = {} if search_log is None else {"search_log": search_log}
         teacher_result = _decision(env, observation, legal, view, teacher, rng, seed, **extra)
         root, action, values, cpu_seconds, refusals, simulations = teacher_result
@@ -719,11 +730,14 @@ def _run(args, output, *, memory=None):
         require_tiered_playouts(live)
     descriptor = preflight(cases, split)
 
-    output.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "exclusive_output", False) is True:
+        require_launch_record(output)
+    else:
+        output.mkdir(parents=True, exist_ok=True)
     destinations = [output / filename for filename in ("fights.jsonl", "decisions.jsonl", "summary.json")]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise FileExistsError("Teacher output files already exist")
-    jobs = [(case, split, teacher, (args.seed + index) % (1 << 64),
+    jobs = [(case, split, teacher, case_research_seed(args.seed, index),
              args.max_steps, args.max_turn_actions) for index, case in enumerate(cases)]
     outcomes, roots = Counter(), Counter()
     search_cpu = fight_cpu = refusals = 0
@@ -757,7 +771,7 @@ def _run(args, output, *, memory=None):
             "teacher_config": _teacher_config(teacher),
             **({"uncalibrated_allowed": True} if allow_uncalibrated else {}),
             "seed": args.seed, "environment_seeds": [case["environment_seed"] for case in cases],
-            "research_seed_rule": "((seed + case_index) * max_steps + step) modulo 2**64",
+            "research_seed_rule": RESEARCH_SEED_RULE,
             "character": recipe.character, "ascension": recipe.ascension, "profile": descriptor["profile_id"],
             "observation_schema": descriptor["schema_id"], "observation_fingerprint": descriptor["fingerprint"],
             "rules_epoch": live.rules_epoch, "capacity_preset": STANDARD_COMPACT_PRESET,
@@ -827,6 +841,12 @@ def main(argv=None):
         return resource_failure(output, memory, error)
     print(json.dumps(summary, sort_keys=True))
     return 0
+
+
+def require_launch_record(output: Path) -> None:
+    """``--exclusive-output`` runs write only into the directory the flag created: it and its launch.json exist."""
+    if not (output / LAUNCH).is_file():
+        raise FileNotFoundError(f"the exclusive output directory {output} has no {LAUNCH}")
 
 
 def exclusive_output(parser, output: Path, *, entry: str, argv) -> None:

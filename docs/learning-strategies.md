@@ -27,6 +27,8 @@ direct primary-source links in the maintained repository documentation.
 
 ## What we are trying today
 
+*November 2026 state; see the 2026-12-03 update for later changes.*
+
 The learner is a small, typed feed-forward **actor–critic**. The actor scores
 currently legal candidate actions; the critic estimates future combat return.
 Shared card/entity encodings and public references describe the current
@@ -116,46 +118,88 @@ character and inference budget all affect the measured task.
 
 ## Update, 2026-12-03: newer Spire results and the Act 2 wall
 
-This section adds a short targeted search to the November survey: four topics, with notes kept locally. It covers Spire 2 preprints from October–November 2026 and Learn's own evidence since then.
-- **The preprints.** They report their own numbers, nobody has replicated them, and they use Spire 2 at its top difficulty (Ascension 10), not A20 Spire 1 with the Heart. Treat them as directional.
-- **The local evidence.** It lives in the scratch notes `~/scratch/spire-learn/all-search/` and `~/scratch/spire-learn/automaton-diag/`, and in the [value-search probe](neural-value-search-probe.md).
+This section adds a short targeted search to the November survey: four topics, with notes kept locally. It also adds Learn's own evidence since November. Earlier sections describe the November state. Since then, stage 2 learns run choices ([stage 2](neural-run-decisions-stage2.md)), S1 distils a search teacher ([distillation](neural-distillation-gym-1.2.4.md)), and the value-search probe ended INCONCLUSIVE under rule P, with a second seed left to the user ([probe](neural-value-search-probe.md)). All Learn results are simulator-only, and the RNG-001 and TIME-001 qualifications apply.
 
-**Learn evidence.**
-- **The Gym bug.** Every Act 2 boss in Learn's full runs so far was Bronze Automaton: 6,733 fights over 6,227 seeds, on Gym v1.2.6–v1.2.8. The Gym found a name mismatch: the experienced profile never counted Automaton as seen, so the unseen-first rule always picked it. It is tracked as Gym issue `spire-dww`. The fix is merged on Gym main but not yet released.
-- **What "Act 2 wall" means so far.** Until a fixed Gym is pinned, every Learn "Act 2 wall" result is an Automaton result.
-- **Search on every fight.** It added about 2.3 floors over boss-only search. It did not clearly change the Act 2 boss result.
-- **Run state at Automaton entry predicts the result.** Across 6,277 entries:
-  - 0, 1 and 2 potions won 4%, 8% and 15%;
-  - entries at 80%+ HP won 13%;
-  - even entries with 2+ potions and at least 70% HP won only 20%.
-- **The teacher from expert states.** The 10× one-move teacher won 7 of 10 Automaton cases from expert-panel states. Those states held 2 potions and about 10.8 relics, against Learn's 0.9 and 6.0. The comparison is confounded and the sample is small.
+### Learn evidence
 
-**External evidence.**
-- **Boss losses are largely decided before the fight.** A search-free Spire 2 agent re-decided all of Act 3 twelve times for each of 125 final-boss losses; 90 were never won. A boss-practice curriculum grouped by entry HP did not help Ironclad. [Chen and Xie](https://arxiv.org/abs/2611.12088).
-- **Search helps a little, and only where it is targeted.** AlphaDefect reports these changes from its own baseline:
+**Act 2 boss selection (Gym fault).**
+- **What we saw.** In the surveyed experienced-profile full-run artifacts, every Act 2 *boss* fight was Bronze Automaton: 6,733 fights over 6,227 seeds, Gym v1.2.6–v1.2.8.
+- **Cause.** Standard creation stored the public name `BronzeAutomaton` in the boss history, but the core boss selector looks for `Automaton`. So Automaton never counted as seen, and the unseen-first rule always chose it.
+- **Status.** The Gym fixed it in [PR #141](https://github.com/klottick/spire-gym/pull/141), Gym issue `spire-dww`. The fix is not in a release yet; the latest is v1.2.8.
+- **What it means.** Earlier Learn Act 2 *boss* results concern Automaton only. Act 2 hallway and elite losses are unaffected and are also part of the Act 2 wall.
 
-  | Change | Win rate |
+**All-fight search** (`selection-256`, paired; pre-registered reading). It searches every fight, and is compared against `s1-search`, which already searches elites and bosses.
+- **Floors.** It gained +2.34 floors (95% interval +1.43 to +3.23), at 253 vs 71 CPU seconds per run.
+- **Automaton.** Wins rose from 6/49 to 12/86 among boss entrants: 6 vs 12 per 256 starts, from different reached states.
+- **Act 2 hallway deaths per Act 2 entrant.** These fell from 62/135 to 45/147, about a third, which is in the pre-registered "mixed" band.
+
+**Entry state at Automaton** (descriptive). The pool is 6,277 entries from several policies; 5,420 are stage-2 training entries.
+- **Pattern.** Among observed entrants, higher HP and more potions were associated with wins:
+
+  | Potions held | Win rate |
   |---|---|
-  | Search at the hardest fights, over plain play | +3 to +6 points |
-  | 128–256 simulations instead of 32 | about −0.3 points |
-  | Search on every fight | −0.7 points |
+  | 0 | 4% |
+  | 1 | 8% |
+  | 2 | 15% |
 
-  The Spire 2 search here samples hidden state; it does not read the true future. [AlphaDefect](https://arxiv.org/html/2611.31076).
-- **Distilling search into the policy has not worked in Spire so far.** AlphaDefect reports four attempts that kept none of the search gain; the in-training attempt changed win rate by −0.1 points, interval −3.3 to +3.1. The Spire 1 project above reports six failed attempts, with a teacher that saw draw order. Learn's teacher uses public information only, so that cause should not apply. Learn's median gap between the best and second-best move is 0.014, though, so hard argmax labels would be mostly noise.
-- **The strongest reported agents train all decisions with RL at large scale.** AlphaDefect and Spire Mentor's "Instinct" report 68–81% Ironclad wins at Spire 2 Ascension 10. They use one network for combat and run choices, with search at most in the hardest fights. [Spire Mentor](https://github.com/tfriedel/spire-mentor).
-  - AlphaDefect dropped its hand-made HP, relic, upgrade and potion rewards after finding they overvalued relics and upgrades 2–6×. It kept sparse progress and win rewards plus a small penalty for discarding potions.
-  - Restarting training from states weighted by where runs are lost gave mixed, modest gains.
-- **Analogous plateaus elsewhere.** A Balatro agent clears early stages almost always but plateaus mid-game, which its authors put down to long-horizon strategy. [Balatro](https://arxiv.org/abs/2610.39049). The 2021 NetHack challenge saw hand-built symbolic bots beat neural agents. These are analogies, not evidence about Spire.
+  Entrants at 80%+ HP won 13%. Entrants with 2+ potions and at least 70% HP won 20% (174/858).
+- **Confounding.** These rates are conditional on reaching Automaton, and entry resources reflect earlier decisions and fight difficulty. Relic counts come from decision records one to three floors before the boss.
+- **Expert-derived panel.** Under the 10× one-move teacher, the panel's standalone Automaton cases won 7 of 10 in the simulator. The panel has 10 cases from seven source runs, and seven of them have perturbed decks or relics. Expert-derived states averaged 10.8 relics and 2 potions, against 6.0 and 0.9 for Learn entrants.
 
-**Implications** (direction only, not approved runs):
-1. Pin the fixed Gym before any run-policy round, so Act 2 training sees all three bosses.
-2. Put effort into run-level decisions rather than more combat search. Keep search for elites and bosses.
-3. Keep run rewards sparse, adding at most a small potion-discard penalty. A boss-entry predictor should enter only as shaping that cannot change the optimal policy, tested separately.
-4. Add restarts from saved mid-run states (for example Act 2 entries), since only about a third of runs reach Act 2.
-5. Test individual run decisions with paired same-seed counterfactuals in the simulator, not correlations on the agent's own runs: rest vs smith, using vs saving a potion, taking an elite.
-6. Treat distillation of the 10× teacher as a small gated pilot at most. Use soft targets, and drop labels whose gap is within noise.
+### External evidence
+
+These are author-reported Spire 2 results at Ascension 10, a different game and difficulty from Spire 1 A20 with the Heart. This survey found no independent replication.
+
+**Final-boss losses under replay** ([Chen and Xie, §§8–10](https://arxiv.org/html/2611.12088v1)). This covers the base Ironclad policy at A10.
+- **Replay result.** Of 125 examined final-boss losses, 90 were never won in 12 replays that re-decided Act 3. Other policies and continuations were untested, so for Learn, "earlier run decisions decide boss losses" stays a hypothesis.
+- **HP-grouped boss practice.** This was one combined intervention: restart at the second final boss, a fight reward, and repeated practice. It left Ironclad unchanged and hurt Regent, against plain continuation.
+- **Restart allocation.** Allocating restarts by where runs are lost gave +3.6 points against uniform restarts for Regent on average. The effect on Silent was small and mixed. This was at A0.
+
+**Search ablations** ([AlphaDefect, §§2.2, 2.4, 3.2, Table 3, Appendix A.2](https://arxiv.org/html/2611.31076v2)).
+
+| Comparison | Result |
+|---|---|
+| Boss/elite search vs greedy, two patches and two search configurations | +2.7 to +5.8 points; some seeds were used to choose settings or checkpoints |
+| 128 or 256 simulations vs 32, the Fool | −0.3 and −0.2 points in Act 3 position; both intervals span zero |
+| Search on all fights vs boss/elite search, the Fool | −0.7 points, 95% interval −2.4 to +1.1 |
+
+- **Hidden state.** Search resamples hidden state at test time, with exceptions documented in Appendix A.2: a fixed post-fight reward leak and some streams that are not reseeded.
+- **Privileged critic.** Its training critic uses privileged inputs. That is outside Learn's public-only rule.
+
+**Distilling search into a policy.**
+- **AlphaDefect** (Appendix A.2): four attempts kept none of the search gain. The in-training attempt changed win rate by −0.1 points (95% interval −3.3 to +3.1).
+- **Jialeiv** ([model card](https://huggingface.co/Jialeiv/sts-rl-agent)): six failed attempts on Spire 1 A0 Ironclad, with the difficulty attributed to the teacher's access to draw order.
+- **Learn's own result is the counterexample.** S1 distilled the public-information `current-v2` teacher. With seed 1, it matched the teacher's 233/256 selection wins and trailed it 172 to 180 on the boss panel.
+- **The 10× teacher.** Nobody has yet measured how stable its labels are. The 0.014 median best-vs-second gap comes from S1's value-only scorer, not from the 10× teacher.
+
+**Full-game agents.** These are examples; they do not show that a shared network caused the win rates.
+
+| System | Setting | Ironclad win rate |
+|---|---|---|
+| AlphaDefect | 1,000 seeds, v0.113.1, greedy | 67.9% |
+| AlphaDefect | same, with boss/elite search | 73.1% |
+| [Instinct](https://github.com/tfriedel/spire-mentor#win-rates), earlier Ironclad-only network | 4,000 sealed seeds, greedy | 81.4% |
+| Instinct, December 2 network | 1,000 held-out development seeds | 83.8% |
+
+- **AlphaDefect's rewards.** In its Defect training history, removing dense HP, relic, upgrade and potion terms followed a calibration that found relics and upgrades overvalued 2–6×. Its normal full-run reward keeps per-floor and boss milestones, plus −0.1 for discarding a potion without replacement before the next map decision.
+- **Instinct.** Its numbers are author-reported simulator results.
+
+**Analogies, not evidence about Spire.**
+- A [Balatro agent](https://arxiv.org/html/2610.39049v1) clears the first blind in over 99% of runs on its main training run, but plateaus at a mean maximum ante of about 3 of 8, with limited simulator coverage. Its authors put that down to long-horizon strategy.
+- In the [2021 NetHack Challenge](https://proceedings.mlr.press/v176/hambro22a.html), symbolic entries outscored neural ones.
+
+### Candidate comparisons (proposals, not decisions)
+
+1. **Re-pin first.** Re-pin to a Gym release with the boss-selection fix, and check that all three Act 2 bosses appear before reading any new Act 2 distribution.
+2. **Run decisions vs search.** Compare more effort on run decisions against more combat search. Keep the targeted elite/boss search as the comparator.
+3. **Reward ablations.** Treat reward changes as ablations against the sparse objective, for example a small potion-discard penalty. A boss-entry predictor can be added as potential-based shaping, with a matching discount and terminal potential, only if the claim is policy invariance relative to the base objective.
+4. **Restarts.** Compare Gym-supported restore or replay from saved mid-run states, such as Act 2 entries, against fresh starts. Act 2 reach on `selection-256` was 97/256 for S1, 135/256 with elite/boss search and 147/256 with all-fight search.
+5. **Paired decision tests.** Test single run decisions with paired counterfactuals: rest vs smith, using vs saving a potion, taking an elite. Branch from a common legal state, use a defined continuation, and measure full-run outcomes. Don't use correlations on the agent's own runs.
+6. **Before distilling the 10× teacher,** measure its score gaps and its choice agreement across independent search samples.
 
 ## Priorities suggested by the evidence
+
+*November 2026 priorities; see the 2026-12-03 update for current candidate comparisons.*
 
 These are research directions, not approved implementation or execution:
 

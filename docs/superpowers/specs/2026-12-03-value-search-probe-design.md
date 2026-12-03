@@ -1,6 +1,6 @@
 # Value-scored search probe: design
 
-**Date:** 2026-12-03. **Status:** sixth revision, approved by Codex (gpt-6.2-sol, high) after five re-reviews (`~/scratch/spire-learn/probe-plan-review-codex.md`, `probe-plan-rereview{,2,3,4,5}-codex.md`); awaiting the user's approval. Tracked as beads `spire_learn-sil.1` to `.4`.
+**Date:** 2026-12-03. **Status:** sixth revision plus Amendment 1 (inference speedups, before development), approved by Codex (gpt-6.2-sol, high) after five re-reviews (`~/scratch/spire-learn/probe-plan-review-codex.md`, `probe-plan-rereview{,2,3,4,5}-codex.md`); awaiting the user's approval. Tracked as beads `spire_learn-sil.1` to `.4`.
 
 ## Why
 
@@ -206,6 +206,18 @@ A missing row or a fault invalidates the evidence; it does not count as a loss. 
 - a recommendation limited to what the probe shows.
 
 Commits, PRs, merges and runs follow the user's existing authorisations for this effort. This project is CPU only.
+
+## Amendment 1 (2026-12-03): score-preserving inference speedups, before development
+
+**Why.** Before any development or confirmation run, a profile on 6 training-sample fights (not RS-256 or confirmation cases; 1 worker, 4 CPUs) measured search CPU per searched decision of 2.38 s for `value-s1-l100`, 2.50 s for `value-s1-l050` and 1.57 s for `onemove-10x-v2` on the same fights. S1's forward pass was 92% of the value arm's time. Only 9,463 of 27,488 network-scored successor rows (34%) were distinct public observations, and `aux_values` depends only on the shared global context, not on the per-candidate action path. Records: `~/scratch/spire-learn/value-probe/profile/` and `runs/gym-1.2.8/value-probe/profile-{1,2}`.
+
+**Change.** Two implementation changes that leave every score unchanged (up to floating-point differences from batch composition):
+1. **Deduplicate network rows.** Within each value group, successor frames that are byte-identical public observations are scored once and the value is reused for every duplicate. Terminal, refused and fault handling are unchanged; deduplication applies only to live rows sent to the network.
+2. **Value-only forward.** The auxiliary-value inference computes the base embeddings, reference and power-owner enrichment and the global context, then the auxiliary value head, and skips the candidate references, candidate MLP, logits and the critic. `forward` itself is unchanged.
+
+**Unchanged.** Arms, seeds, the 1.75 s eligibility threshold, selection, confirmation, rule P and every other pre-registered constant. Cost is still measured as defined; the amendment changes only how much work the implementation does.
+
+**Reported.** Telemetry adds the number of distinct network rows. The report states this amendment, its motivation and the profile figures.
 
 ## Budget (forecast)
 

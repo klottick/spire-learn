@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from scripts.neural import search_teacher_entry as entry
 from scripts.neural.boss_winnability import _is_train
+from spire_learn.neural.contracts import BufferArray
 from spire_learn.neural.gym_contracts import GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT as GYM_V1_2_8
 from spire_learn.neural.search_one_move import ActionStat
@@ -1004,7 +1005,8 @@ class ValueBlendDecisionTests(unittest.TestCase):
         record, = log
         stats = {0: ActionStat(0.1, 2, 0), 1: ActionStat(0.5, 2, 0)}
         self.assertEqual(record.payload, canonical_payload(1, stats, [0, 1], (0, 4)))
-        self.assertEqual(record.telemetry, ValueTelemetry(created=4, scored_by_net=4, value_rows=4))
+        self.assertEqual(record.telemetry, ValueTelemetry(created=4, scored_by_net=4, value_rows=4,
+                                                    unique_scored=4))
         self.assertTrue(arena.closed)
         self.loads.assert_called_once()
         # Without a log the six-item return is unchanged and nothing is recorded.
@@ -1202,10 +1204,11 @@ class ValueFnLoadingTests(unittest.TestCase):
     def test_value_fn_encodes_public_frames_and_is_cached(self):
         student, checkpoint_sha, summary_sha = self.student()
         value_fn = entry.load_value_fn(student, checkpoint_sha, summary_sha)
-        snapshot = Mock(side_effect=lambda raw, schema: ("frame", raw["id"]))
+        frame = SimpleNamespace(tensors={"id": BufferArray("int8", (1,), b"\x01")})
+        snapshot = Mock(side_effect=lambda raw, schema: frame if raw["id"] == 1 else None)
         with patch("spire_learn.neural.snapshot.snapshot_common", snapshot):
             self.assertEqual(value_fn([{"id": 1}]), [0.25])
-        self.player.realised_v2_values.assert_called_once_with([("frame", 1)])
+        self.player.realised_v2_values.assert_called_once_with([frame])
         self.assertEqual(snapshot.call_args.args[1], value_fn.schema)
         self.assertEqual(value_fn([]), [])
         with patch.dict(entry._VALUE_FNS, clear=True), \

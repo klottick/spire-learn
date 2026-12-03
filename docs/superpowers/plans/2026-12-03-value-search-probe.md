@@ -164,6 +164,29 @@
   - **A boss-panel case,** in `tests/integration/test_search_teacher_entry_native.py`: play one case through `--panel boss --limit 1` with the existing `current-v2` teacher (not a candidate), and assert that the case id is present. No candidate arm plays a confirmation case before the freeze. Also play `value-s1-l100` through `search_teacher_entry.py --train-sample`, as the module's existing tests do, which uses no confirmation case.
 - [ ] **Step 4: Run the host tests and commit.** Commit message: `feat: value-blend teacher in recipe_eval and search_teacher_entry`
 
+### Task 2c (Amendment 1): score-preserving inference speedups
+
+**Files:**
+- Modify: `src/spire_learn/neural/model.py` (a value-only auxiliary path used by `realised_v2_values`; `forward` keeps identical operations, outputs and validation order).
+- Modify: `src/spire_learn/neural/search_value_blend.py` (`ValueFn.__call__` deduplicates byte-identical frames; telemetry gains `unique_scored`).
+- Test: `tests/neural/test_model.py` (container), `tests/unit/test_search_value_blend.py`.
+
+**Interfaces:**
+- `realised_v2_values(frames)` keeps its signature and return type. It now runs the shared trunk to the global context and the auxiliary head only.
+- `ValueTelemetry` gains `unique_scored` (int, additive in `as_dict`, summed like the others). `ValueFn.__call__` keeps its signature.
+- Dedupe key: a digest over every field of the public compact frame dict, in sorted key order, of field name, dtype, shape and bytes. Identical keys must imply identical encoder input.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `test_value_only_path_matches_forward` (container, in `DistillValueHeadTests`): on a batch of real frames, the value-only result equals `forward(batch).aux_values[:, 1]` exactly (same batch, same ops), and with `value_heads < 3` it still refuses.
+  - `test_value_fn_dedupes_identical_frames` (host, fake player): a call with frames `[a, b, a, a, c, b]` sends exactly `[a, b, c]` to the player once, returns values in the original order with duplicates copied, and records `unique_scored == 3`.
+  - `test_dedupe_key_distinguishes_dtype_shape_and_field` (host): frames that differ only in one field's bytes, dtype or shape get different keys.
+  - `test_telemetry_unique_scored_sums` (host).
+- [ ] **Step 2: Run the tests and confirm the host ones fail.**
+- [ ] **Step 3: Implement.** Factor the shared trunk into helpers that both paths call (extracting shared helpers out of `forward` is allowed); `forward` must keep identical operations, outputs and validation order.
+- [ ] **Step 4: Run host tests** (`tests.unit.test_search_value_blend`, `tests.unit.test_search_teacher_entry`, `tests.unit.test_recipe_eval`) **and commit:** `perf: dedupe and value-only inference for the value-blend teacher`.
+
+The controller then runs the `--model` and `--recipe-eval` native routes and repeats the profile before Task 3 Step 2.
+
 ### Task 3 (controller): run the probe and report
 
 - [ ] **Step 1: Merge and run native routes.**

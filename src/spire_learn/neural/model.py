@@ -582,17 +582,45 @@ def build_policy(
                 batch.action_mask, batch.known_coverage,
             )
 
-        def forward(self, batch: EncodedBatch) -> PolicyOutput:
+        def _prepared(self, batch: EncodedBatch, caller: str) -> EncodedBatch:
+            """Check ``batch`` against this policy and restore any trimmed row capacity."""
             if not isinstance(batch, EncodedBatch):
-                raise ContractError("CombatPolicy.forward requires an EncodedBatch")
+                raise ContractError(f"{caller} requires an EncodedBatch")
             if batch.schema_fingerprint != self._schema.schema_fingerprint:
                 raise ContractError("EncodedBatch schema fingerprint does not match this policy")
             if batch._row_padding and not experimental_trim_compute:
                 batch = self._restore_row_capacity(batch)
+            return batch
+
+        def _trunk(self, batch: EncodedBatch) -> tuple[Mapping[str, Any], Any]:
+            """The shared entity rows and global context of a prepared batch."""
             base = self._base_group_embeddings(batch)
             relational = self._reference_enrichment(batch, base)
             entity_rows = self._power_owner_enrichment(batch, relational)
-            global_context = self._global_context(batch, entity_rows)
+            return entity_rows, self._global_context(batch, entity_rows)
+
+        def _checked_aux_values(self, global_context: Any) -> Any:
+            aux_values = self.aux_value_head(global_context)
+            if not torch.isfinite(aux_values).all().item():
+                raise ContractError("auxiliary value heads must be finite")
+            return aux_values
+
+        def aux_values(self, batch: EncodedBatch) -> Any:
+            """``forward(batch).aux_values`` from the shared trunk and the auxiliary heads alone.
+
+            The global context, and so every auxiliary value, does not depend on the candidate
+            path: this skips the candidate references, the candidate MLP, the logits and the critic
+            (and their finiteness checks). Same batch, same operations, so the same values.
+            """
+            if self._value_heads <= 1:
+                raise ContractError("auxiliary values need a value_heads = 3 policy")
+            batch = self._prepared(batch, "CombatPolicy.aux_values")
+            _, global_context = self._trunk(batch)
+            return self._checked_aux_values(global_context)
+
+        def forward(self, batch: EncodedBatch) -> PolicyOutput:
+            batch = self._prepared(batch, "CombatPolicy.forward")
+            entity_rows, global_context = self._trunk(batch)
             source, source_app, source_known, target, target_app, target_known = (
                 self._candidate_references(batch, entity_rows)
             )
@@ -621,9 +649,7 @@ def build_policy(
                 raise ContractError("critic values must be finite")
             aux_values = None
             if self._value_heads > 1:
-                aux_values = self.aux_value_head(global_context)
-                if not torch.isfinite(aux_values).all().item():
-                    raise ContractError("auxiliary value heads must be finite")
+                aux_values = self._checked_aux_values(global_context)
             applicable_logits = logits.masked_select(batch.action_mask)
             if applicable_logits.numel() and not torch.isfinite(applicable_logits).all().item():
                 raise ContractError("legal action logits must be finite")
@@ -676,7 +702,8 @@ def build_policy(
                 return tuple(float(value.item()) for value in output.values)
 
         def realised_v2_values(self, frames: Sequence[CombatFrame]) -> tuple[float, ...]:
-            """The realised-v2 auxiliary value (``PolicyOutput.aux_values[:, 1]``) of each frame."""
+            """The realised-v2 auxiliary value (``PolicyOutput.aux_values[:, 1]``) of each frame,
+            by the value-only path (``aux_values``)."""
             if self._value_heads < 3:
                 raise ContractError("realised_v2 needs a value_heads = 3 policy")
             with torch.no_grad():
@@ -684,8 +711,8 @@ def build_policy(
                     frames, self._schema, device=str(next(self.parameters()).device),
                     trim_padding=self._trim_padding,
                 )
-                output = self.forward(batch)
-                return tuple(float(value) for value in output.aux_values[:, REALISED_V2_AUX_INDEX].tolist())
+                aux_values = self.aux_values(batch)
+                return tuple(float(value) for value in aux_values[:, REALISED_V2_AUX_INDEX].tolist())
 
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)

@@ -600,6 +600,19 @@ class ValueFnDedupeTests(unittest.TestCase):
         self.assertEqual(value_fn.last_unique_scored, 0)
         self.assertEqual(len(self.sent), 1)  # an empty call never reaches the player
 
+    def test_digest_collision_scores_distinct_frames_separately(self):
+        """The digest only buckets frames: a hit reuses a value only when the snapshot tensors are equal."""
+        a, b, c = buffers((50, 80)), buffers((51, 80)), buffers((50, 80), (1, 2, 3, 5))
+        frames = [a, b, buffers((50, 80)), c, buffers((51, 80))]
+        value_fn = self.value_fn()
+        with patch.object(svb, "frame_key", Mock(return_value=b"collision")) as key:
+            values = value_fn(frames)
+        self.assertEqual(key.call_count, len(frames))
+        self.assertEqual(self.sent, [[a, b, c]])
+        va, vb, vc = 50 / 100 + 4 / 1000, 51 / 100 + 4 / 1000, 50 / 100 + 5 / 1000
+        self.assertEqual(values, [va, vb, va, vc, vb])
+        self.assertEqual(value_fn.last_unique_scored, 3)
+
     def test_value_fn_checks_the_unique_values(self):
         value_fn = self.value_fn()
         frames = [buffers((50, 80)), buffers((50, 80)), buffers((51, 80))]

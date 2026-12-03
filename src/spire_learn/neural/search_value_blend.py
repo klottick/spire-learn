@@ -464,6 +464,13 @@ def frame_key(tensors: Mapping) -> bytes:
     return digest.digest()
 
 
+def _same_tensors(one: Mapping, other: Mapping) -> bool:
+    """Whether two frames have the same fields with the same dtype, shape and bytes (``frame_key``'s content)."""
+    return one.keys() == other.keys() and all(
+        (one[name].dtype, tuple(one[name].shape), one[name].data)
+        == (other[name].dtype, tuple(other[name].shape), other[name].data) for name in one)
+
+
 class ValueFn:
     """A loaded student's ``realised_v2`` value over public compact observations (see ``load_value_fn``).
 
@@ -506,22 +513,26 @@ class ValueFn:
 
     def __call__(self, frames: Sequence[Mapping]) -> list[float]:
         """One value per frame, in order. Every frame is snapshotted (and so validated) against the student's
-        schema; the player scores each distinct snapshot once (``frame_key``), first occurrences in order, and a
-        duplicate gets its first occurrence's value."""
+        schema; the player scores each distinct snapshot once, first occurrences in order, and a duplicate (equal
+        field names, dtypes, shapes and bytes; ``frame_key`` buckets the comparison) gets its first occurrence's
+        value."""
         from .snapshot import snapshot_common
 
         self.last_unique_scored = 0
         if not frames:
             return []
-        # The key is over the owned snapshot, i.e. exactly the tensors the encoder reads.
+        # The key is over the owned snapshot, i.e. exactly the tensors the encoder reads. It only buckets: a value is
+        # reused only for a snapshot whose tensors equal the first occurrence's, so even a digest collision is exact.
         snapshots = [snapshot_common(raw, self.schema) for raw in frames]
-        position, unique, slots = {}, [], []
+        buckets, unique, slots = {}, [], []
         for snapshot in snapshots:
-            key = frame_key(snapshot.tensors)
-            if key not in position:
-                position[key] = len(unique)
+            bucket = buckets.setdefault(frame_key(snapshot.tensors), [])
+            slot = next((slot for slot in bucket if _same_tensors(unique[slot].tensors, snapshot.tensors)), None)
+            if slot is None:
+                slot = len(unique)
                 unique.append(snapshot)
-            slots.append(position[key])
+                bucket.append(slot)
+            slots.append(slot)
         values = list(self._player.realised_v2_values(unique))
         if len(values) != len(unique) or not all(math.isfinite(value) for value in values):
             raise RuntimeError("the student returned no finite realised_v2 value for some frame")

@@ -487,7 +487,7 @@ class DistillValueHeadTests(unittest.TestCase):
                 # Another batch composition scores the same rows up to float noise.
                 subset = [self.frames[-1], self.frames[0]]
                 for value, index in zip(three.realised_v2_values(subset), (len(self.frames) - 1, 0)):
-                    self.assertAlmostEqual(value, float(expected[index, 1]), places=5)
+                    self.assertLessEqual(abs(value - float(expected[index, 1])), 1e-6)
                 with self.assertRaisesRegex(ContractError, "EncodedBatch"):
                     three.aux_values(self.frames)
         one = self.build(ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000))
@@ -495,6 +495,114 @@ class DistillValueHeadTests(unittest.TestCase):
             one.realised_v2_values(self.frames)
         with self.assertRaises(ContractError):
             one.aux_values(encode_frames(self.frames, self.schema, device="cpu"))
+
+    @staticmethod
+    def _gym_observations(steps=24):
+        """Public compact observations along the ``--compact-bridge`` fixture fights (authored encounters and seeds,
+        seeded random legal play), copied as they arrive; and the live compact schema."""
+        import random
+
+        import numpy as np
+        try:
+            from spire_lab import _native
+            from spire_lab.gymnasium import StandardCombatEnv
+        except ImportError:
+            raise unittest.SkipTest("the pinned Gym is only importable in the runtime container")
+        from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
+        from spire_learn.neural.schema import parse_combat_descriptor
+        from tests.neural.test_compact_bridge import ENCOUNTERS, _catalog
+
+        env = StandardCombatEnv(_catalog(), partition="selection", observation="compact",
+                                capacity_preset=STANDARD_COMPACT_PRESET)
+        try:
+            schema = parse_combat_descriptor(env.observation_spec(), revision=_native.build_info()["revision"])
+            observations = []
+            for index, (encounter, _, _) in enumerate(ENCOUNTERS):
+                rng = random.Random(index)
+                observation, _ = env.reset(seed=100 + index, options={"entry_id": encounter})
+                for _ in range(steps):
+                    observations.append({key: value.copy() for key, value in observation.items()})
+                    legal = [int(i) for i in np.flatnonzero(observation["action_mask"])]
+                    observation, _, done, _, _ = env.step(rng.choice(legal))
+                    if done:
+                        break
+        finally:
+            env.close()
+        return schema, observations
+
+    @staticmethod
+    def _resolved_relations(policy, batch, torch):
+        """``(source group, target group)`` of every reference that resolves, on an occupied source row, to an
+        occupied target row (``model._gather_reference``'s validity, plus source occupancy)."""
+        rows = policy._base_group_embeddings(batch)
+        resolved = set()
+        for relation in policy._reference_plans:
+            group = relation.group
+            raw = batch.values[group][..., relation.field_index].to(torch.int64)
+            known = batch.known[group][..., relation.field_index]
+            for selector_value, target in relation.choices:
+                if selector_value is None:
+                    matches = torch.ones_like(known)
+                else:
+                    matches = (batch.known[group][..., relation.selector_index]
+                               & batch.values[group][..., relation.selector_index].eq(selector_value))
+                capacity = rows[target].shape[1]
+                valid = matches & known & (raw >= 0) & (raw < capacity)
+                if batch.occupied.get(target) is not None:
+                    valid = valid & batch.occupied[target].gather(1, raw.clamp(min=0, max=capacity - 1))
+                if batch.occupied.get(group) is not None:
+                    valid = valid & batch.occupied[group]
+                if bool(valid.any()):
+                    resolved.add((group, target))
+        return resolved
+
+    def test_value_only_path_matches_forward_on_gym_frames(self):
+        """Real public compact frames with resolved references and an occupied power owner: the value-only path is
+        forward's aux values exactly on the same batch, and a reordered, deduplicated ``ValueFn`` call is within
+        float noise of the full batch."""
+        from types import SimpleNamespace
+
+        from spire_learn.neural.config import DISTILL_OBJECTIVE_ID
+        from spire_learn.neural.contracts import ModelConfig
+        from spire_learn.neural.features import encode_frames
+        from spire_learn.neural.model import build_policy
+        from spire_learn.neural.search_value_blend import ValueFn, frame_key
+        from spire_learn.neural.snapshot import snapshot_common
+
+        torch = self.torch
+        schema, observations = self._gym_observations()
+        frames = [snapshot_common(observation, schema) for observation in observations]
+        self.assertGreaterEqual(len(frames), 12)
+        config = ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000, value_heads=3)
+        build = lambda trim: build_policy(schema, config, seed=5, device="cpu",  # noqa: E731
+                                          objective_id=DISTILL_OBJECTIVE_ID, trim_padding=trim)
+        # The frames exercise the paths synthetic frames leave unknown; fail rather than silently degrade.
+        dense = build(False)
+        with torch.no_grad():
+            resolved = self._resolved_relations(dense, encode_frames(frames, schema, device="cpu"), torch)
+        self.assertTrue(any(group != "powers" for group, _ in resolved), resolved)
+        self.assertTrue(any(group == "powers" and target in dense._power_targets for group, target in resolved),
+                        resolved)
+        distinct = len({frame_key(frame.tensors) for frame in frames})
+        for trim in (False, True):
+            with self.subTest(trim_padding=trim):
+                policy = build(trim)
+                batch = encode_frames(frames, schema, device="cpu", trim_padding=trim)
+                with torch.no_grad():
+                    expected = policy(batch).aux_values
+                    value_only = policy.aux_values(batch)
+                self.assertTrue(torch.equal(value_only, expected))
+                column = [float(value) for value in expected[:, 1]]
+                self.assertEqual(policy.realised_v2_values(frames), tuple(column))
+                # The teacher's call: raw observations, reversed, with repeats; each distinct frame scored once.
+                value_fn = ValueFn(SimpleNamespace(realised_v2_values=policy.realised_v2_values), schema=schema,
+                                   fingerprint=schema.schema_fingerprint, mapping="fixture", contract=None)
+                order = list(reversed(range(len(frames)))) + [0, 1, 0, len(frames) - 1]
+                got = value_fn([observations[index] for index in order])
+                self.assertEqual(value_fn.last_unique_scored, distinct)
+                self.assertLess(distinct, len(order))
+                for value, index in zip(got, order, strict=True):
+                    self.assertLessEqual(abs(value - column[index]), 1e-6, index)
 
     def test_policy_model_hash_site_unchanged(self):
         from spire_learn.neural.config import model_config_hash

@@ -167,7 +167,7 @@
 ### Task 2c (Amendment 1): score-preserving inference speedups
 
 **Files:**
-- Modify: `src/spire_learn/neural/model.py` (a value-only auxiliary path used by `realised_v2_values`; `forward` unchanged).
+- Modify: `src/spire_learn/neural/model.py` (a value-only auxiliary path used by `realised_v2_values`; `forward` keeps identical operations, outputs and validation order).
 - Modify: `src/spire_learn/neural/search_value_blend.py` (`ValueFn.__call__` deduplicates byte-identical frames; telemetry gains `unique_scored`).
 - Test: `tests/neural/test_model.py` (container), `tests/unit/test_search_value_blend.py`.
 
@@ -182,7 +182,7 @@
   - `test_dedupe_key_distinguishes_dtype_shape_and_field` (host): frames that differ only in one field's bytes, dtype or shape get different keys.
   - `test_telemetry_unique_scored_sums` (host).
 - [ ] **Step 2: Run the tests and confirm the host ones fail.**
-- [ ] **Step 3: Implement.** Keep `forward` byte-for-byte unchanged; factor the shared trunk so both paths call the same code.
+- [ ] **Step 3: Implement.** Factor the shared trunk into helpers that both paths call (extracting shared helpers out of `forward` is allowed); `forward` must keep identical operations, outputs and validation order.
 - [ ] **Step 4: Run host tests** (`tests.unit.test_search_value_blend`, `tests.unit.test_search_teacher_entry`, `tests.unit.test_recipe_eval`) **and commit:** `perf: dedupe and value-only inference for the value-blend teacher`.
 
 The controller then runs the `--model` and `--recipe-eval` native routes and repeats the profile before Task 3 Step 2.

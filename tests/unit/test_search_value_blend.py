@@ -7,11 +7,14 @@ fakes. A play-out arena follows the native one-move route (``step_many`` then ``
 import hashlib
 import math
 import random
+import struct
 import unittest
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from spire_learn.neural import search_value, search_view
 from spire_learn.neural import search_value_blend as svb
+from spire_learn.neural.contracts import BufferArray, buffer_values
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
 from spire_learn.neural.search_one_move import ActionStat, one_move_values, playout_seed
 from spire_learn.neural.search_value import RootContext, _charge_bonus, terminal_value
@@ -162,14 +165,18 @@ class Factory:
 
 
 class ValueFn:
-    def __init__(self, predict=lambda obs: 0.25):
-        self.predict, self.calls, self.checked = predict, [], []
+    """``unique(frames)`` is what the call reports as its distinct network rows (default: no duplicates)."""
+
+    def __init__(self, predict=lambda obs: 0.25, unique=len):
+        self.predict, self.unique, self.calls, self.checked = predict, unique, [], []
+        self.last_unique_scored = 0
 
     def check_arena(self, descriptor):
         self.checked.append(descriptor)
 
     def __call__(self, frames):
         self.calls.append(list(frames))
+        self.last_unique_scored = self.unique(frames)
         return [self.predict(frame) for frame in frames]
 
 
@@ -260,6 +267,7 @@ class ValueBlendTests(unittest.TestCase):
         self.assertEqual(stats[1].mean, -1.0)
         self.assertEqual(self.value_fn.calls, [])
         self.assertEqual((telemetry.terminal, telemetry.scored_by_net, telemetry.created), (6, 0, 6))
+        self.assertEqual(telemetry.unique_scored, 0)
 
     def test_live_value_and_bonus(self):
         # (successor fields, prediction, expected value, approximated)
@@ -434,6 +442,19 @@ class ValueBlendTests(unittest.TestCase):
         self.assertEqual(telemetry.value_rows, 960)
         self.assertEqual(list(stats), list(range(30)))
 
+    def test_unique_scored_counts_the_value_fns_distinct_rows(self):
+        """Each group adds what its value call reports; a group with no live row adds nothing (no stale count)."""
+        value_fn = ValueFn(unique=lambda frames: len(frames) - 1)
+        arena = Arena(lambda action, sample: live(), log=self.log)
+        _, telemetry = self.run_pass(config(value_samples=32), list(range(30)), value_arena=arena, value_fn=value_fn)
+        self.assertEqual(len(value_fn.calls), 4)
+        self.assertEqual((telemetry.scored_by_net, telemetry.unique_scored), (960, 956))
+        stale = ValueFn()
+        stale.last_unique_scored = 99
+        _, telemetry = self.run_pass(config(value_samples=2), [0, 1], lambda action, sample: terminal("death"),
+                                     value_fn=stale)
+        self.assertEqual((stale.calls, telemetry.unique_scored), ([], 0))
+
     def test_value_seed_domain_separated(self):
         self.assertEqual(value_seed(SEED), value_seed(SEED))
         self.assertNotEqual(value_seed(SEED), SEED)
@@ -502,6 +523,21 @@ class ValueBlendConfigTests(unittest.TestCase):
         self.assertEqual(one + two, ValueTelemetry(11, 22, 33, 44, 55, 66, 77, (0.75, 1.0, -0.25, 1.0), (1, 4, 2, 4)))
         self.assertEqual(one + ValueTelemetry(), one)
 
+    def test_telemetry_unique_scored_sums(self):
+        one = ValueTelemetry(created=6, scored_by_net=5, unique_scored=3)
+        two = ValueTelemetry(created=4, scored_by_net=4, unique_scored=4)
+        total = one + two
+        self.assertEqual((total.scored_by_net, total.unique_scored), (9, 7))
+        records = [SearchRecord(b"[0,[],[6]]", one), SearchRecord(b"[1,[],[6]]", None), SearchRecord(b"[0,[],[6]]", two)]
+        self.assertEqual(svb.sum_telemetry(records), total)
+        row = total.as_dict()
+        self.assertEqual(row["unique_scored"], 7)
+        self.assertEqual(list(row), ["created", "scored_by_net", "terminal", "approximated", "value_refused",
+                                     "playout_simulations", "value_rows", "unique_scored", "rereference"])
+        # The new count is appended: positional construction keeps its meaning, and it defaults to zero.
+        self.assertEqual(ValueTelemetry(1, 2, 3, 4, 5, 6, 7).value_rows, 7)
+        self.assertEqual(ValueTelemetry().unique_scored, 0)
+
     def test_canonical_payload_is_ordered_and_exact(self):
         stats = {2: ActionStat(0.1, 3, 1), 0: ActionStat(1 / 3, 3, 0)}
         payload = canonical_payload(0, stats, [0, 2], (6, 8))
@@ -519,6 +555,86 @@ class ValueBlendConfigTests(unittest.TestCase):
         self.assertEqual(search_payload_sha256([]), hashlib.sha256(b"").hexdigest())
         with self.assertRaises(ValueError):
             search_payload_sha256([SearchRecord("text", None)])
+
+
+def buffers(player=(50, 80), hand=(1, 2, 3, 4)):
+    """A public compact frame's tensors as owned buffers (what ``snapshot_common`` produces)."""
+    return {"player": BufferArray("int32", (2,), struct.pack("=2i", *player)),
+            "hand": BufferArray("int16", (2, 2), struct.pack("=4h", *hand))}
+
+
+class ValueFnDedupeTests(unittest.TestCase):
+    """The real ``ValueFn`` over a fake player; ``snapshot_common`` is replaced by a pass-through owner."""
+
+    def setUp(self):
+        self.snapshot = Mock(side_effect=lambda raw, schema: SimpleNamespace(tensors=MappingProxyType(dict(raw))))
+        self.enterContext(patch("spire_learn.neural.snapshot.snapshot_common", self.snapshot))
+        self.sent = []
+        self.returned = None
+
+    def realised_v2_values(self, frames):
+        self.sent.append([dict(frame.tensors) for frame in frames])
+        if self.returned is not None:
+            return self.returned
+        return tuple(buffer_values(frame.tensors["player"])[0] / 100 + buffer_values(frame.tensors["hand"])[3] / 1000
+                     for frame in frames)
+
+    def value_fn(self):
+        player = SimpleNamespace(realised_v2_values=self.realised_v2_values)
+        return svb.ValueFn(player, schema="schema", fingerprint="f" * 64, mapping="standard", contract=None)
+
+    def test_value_fn_dedupes_identical_frames(self):
+        a, b, c = buffers((50, 80)), buffers((51, 80)), buffers((50, 80), (1, 2, 3, 5))
+        # Duplicates are equal content in fresh objects (one with the other key order), not the same objects.
+        frames = [a, b, dict(reversed(list(buffers((50, 80)).items()))), buffers((50, 80)), c, buffers((51, 80))]
+        value_fn = self.value_fn()
+        values = value_fn(frames)
+        self.assertEqual(self.sent, [[a, b, c]])  # one player call, first occurrences in order
+        va, vb, vc = 50 / 100 + 4 / 1000, 51 / 100 + 4 / 1000, 50 / 100 + 5 / 1000
+        self.assertEqual(values, [va, vb, va, va, vc, vb])
+        self.assertTrue(all(type(value) is float for value in values))
+        self.assertEqual(value_fn.last_unique_scored, 3)
+        # Every frame is still snapshotted (and so validated) against the student's schema.
+        self.assertEqual([call.args for call in self.snapshot.call_args_list], [(frame, "schema") for frame in frames])
+        self.assertEqual(value_fn([]), [])
+        self.assertEqual(value_fn.last_unique_scored, 0)
+        self.assertEqual(len(self.sent), 1)  # an empty call never reaches the player
+
+    def test_value_fn_checks_the_unique_values(self):
+        value_fn = self.value_fn()
+        frames = [buffers((50, 80)), buffers((50, 80)), buffers((51, 80))]
+        for returned in ((0.1,), (0.1, 0.2, 0.3), (0.1, math.nan), (math.inf, 0.2)):
+            with self.subTest(returned=returned):
+                self.returned = returned
+                with self.assertRaisesRegex(RuntimeError, "no finite realised_v2"):
+                    value_fn(frames)
+
+    def test_dedupe_key_distinguishes_dtype_shape_and_field(self):
+        key = svb.frame_key
+        base = buffers()
+        hand = base["hand"]
+        self.assertEqual(key(base), key(buffers()))
+        self.assertEqual(key(base), key(dict(reversed(list(buffers().items())))))  # sorted field order
+        self.assertIsInstance(key(base), bytes)
+        variants = {
+            "bytes": {**base, "player": BufferArray("int32", (2,), struct.pack("=2i", 50, 81))},
+            "shape": {**base, "hand": BufferArray("int16", (4,), hand.data)},
+            "dtype": {**base, "hand": BufferArray("int8", (2, 4), hand.data)},
+            # dtype alone, with shape and bytes held fixed (not a valid buffer, so a plain record).
+            "dtype only": {**base, "hand": SimpleNamespace(dtype="int32", shape=(2, 2), data=hand.data)},
+            "field name": {"player": base["player"], "cards": hand},
+            "missing field": {"player": base["player"]},
+            "extra field": {**base, "zone": BufferArray("int8", (0,), b"")},
+            "swapped fields": {"player": hand, "hand": base["player"]},
+        }
+        keys = {name: key(frame) for name, frame in variants.items()}
+        self.assertNotIn(key(base), keys.values())
+        self.assertEqual(len(set(keys.values())), len(keys))
+        # Framing is unambiguous: field names and data cannot run into each other.
+        one = BufferArray("int8", (1,), b"\x01")
+        self.assertNotEqual(key({"a": one, "bc": one}), key({"ab": one, "c": one}))
+        self.assertNotEqual(key({"a": BufferArray("int8", (2,), b"\x01\x02"), "b": BufferArray("int8", (0,), b"")}),
+                            key({"a": BufferArray("int8", (1,), b"\x01"), "b": BufferArray("int8", (1,), b"\x02")}))
 
 
 if __name__ == "__main__":

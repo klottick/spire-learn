@@ -464,6 +464,38 @@ class DistillValueHeadTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             one.realised_v2_values(self.frames)
 
+    def test_value_only_path_matches_forward(self):
+        """The value-only path (trunk, global context, auxiliary head) gives forward's aux values exactly."""
+        from spire_learn.contracts import ContractError
+        from spire_learn.neural.config import DISTILL_OBJECTIVE_ID
+        from spire_learn.neural.contracts import ModelConfig
+        from spire_learn.neural.features import encode_frames
+
+        torch = self.torch
+        config = ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000, value_heads=3)
+        for trim in (False, True):
+            with self.subTest(trim_padding=trim):
+                three = self.build(config, objective_id=DISTILL_OBJECTIVE_ID, trim_padding=trim)
+                batch = encode_frames(self.frames, self.schema, device="cpu", trim_padding=trim)
+                self.assertEqual(bool(batch._row_padding), trim)  # the trimmed batch takes the capacity restore
+                with torch.no_grad():
+                    expected = three(batch).aux_values
+                    value_only = three.aux_values(batch)
+                self.assertTrue(torch.equal(value_only, expected))
+                self.assertEqual(three.realised_v2_values(self.frames),
+                                 tuple(float(value) for value in expected[:, 1]))
+                # Another batch composition scores the same rows up to float noise.
+                subset = [self.frames[-1], self.frames[0]]
+                for value, index in zip(three.realised_v2_values(subset), (len(self.frames) - 1, 0)):
+                    self.assertAlmostEqual(value, float(expected[index, 1]), places=5)
+                with self.assertRaisesRegex(ContractError, "EncodedBatch"):
+                    three.aux_values(self.frames)
+        one = self.build(ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000))
+        with self.assertRaises(ContractError):
+            one.realised_v2_values(self.frames)
+        with self.assertRaises(ContractError):
+            one.aux_values(encode_frames(self.frames, self.schema, device="cpu"))
+
     def test_policy_model_hash_site_unchanged(self):
         from spire_learn.neural.config import model_config_hash
         from spire_learn.neural.contracts import ModelConfig

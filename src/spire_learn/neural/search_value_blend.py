@@ -11,7 +11,8 @@ same public root with a domain-separated seed, and scores each successor row:
 - a no-effect preflight refusal with -1, counted in the action's denominator and in ``value_refused``.
 
 Anything else (an unexpected truncation, a non-terminal row with no legal action, any batch fault) raises before any
-score is returned. The network sees only the public compact observations ``step_branches(view="full")`` returns.
+score is returned. The network sees only the public compact observations ``step_branches(view="full")`` returns;
+within one value group, byte-identical observations are scored once and share the value (``ValueFn``).
 
 Importing this module imports neither torch nor numpy.
 """
@@ -177,7 +178,8 @@ class ValueTelemetry:
     ``created`` value rows split into ``scored_by_net`` (live), ``terminal`` and ``value_refused``; ``approximated``
     counts the live rows whose potions or max HP differ from the root's. ``playout_simulations`` and ``value_rows``
     are the two passes' simulation counts. ``gap_sums``/``gap_counts`` hold the immediate-terminal re-reference
-    diagnostic per ``GAP_CATEGORIES``.
+    diagnostic per ``GAP_CATEGORIES``. ``unique_scored`` counts the distinct live rows the network actually scored
+    (byte-identical rows of one value group count once); it is last so positional construction keeps its meaning.
     """
 
     created: int = 0
@@ -189,6 +191,7 @@ class ValueTelemetry:
     value_rows: int = 0
     gap_sums: tuple[float, ...] = (0.0,) * len(GAP_CATEGORIES)
     gap_counts: tuple[int, ...] = (0,) * len(GAP_CATEGORIES)
+    unique_scored: int = 0
 
     def __add__(self, other: ValueTelemetry) -> ValueTelemetry:
         if not isinstance(other, ValueTelemetry):
@@ -261,7 +264,7 @@ def _clamp(value: float) -> float:
 @dataclass
 class _Tally:
     counts: dict = field(default_factory=lambda: dict.fromkeys(
-        ("created", "scored_by_net", "terminal", "approximated", "value_refused"), 0))
+        ("created", "scored_by_net", "terminal", "approximated", "value_refused", "unique_scored"), 0))
     gap_sums: list = field(default_factory=lambda: [0.0] * len(GAP_CATEGORIES))
     gap_counts: list = field(default_factory=lambda: [0] * len(GAP_CATEGORIES))
 
@@ -334,9 +337,14 @@ def _value_group(arena, group, view, *, cfg: ValueBlendConfig, value_fn, root: R
             exact = terminal_score(rule, root, view, outcome.observation, outcome.reward, outcome.info)
             _rereference(rule, root, view, outcome.observation, outcome.reward, outcome.info, exact, tally)
             values[index] = exact
-        predictions = value_fn([outcomes[index].observation for index in live]) if live else []
+        predictions, unique = [], 0
+        if live:
+            predictions = value_fn([outcomes[index].observation for index in live])
+            unique = value_fn.last_unique_scored
         if len(predictions) != len(live) or not all(math.isfinite(value) for value in predictions):
             raise RuntimeError("the value function must return one finite value per live row")
+        if live and (type(unique) is not int or not 0 < unique <= len(live)):
+            raise RuntimeError("the value function must report between one and every live row as distinct")
         for index, predicted in zip(live, predictions, strict=True):
             observation = outcomes[index].observation
             max_hp, potions = view.player_max_hp(observation), tuple(sorted(view.potion_kinds(observation)))
@@ -346,6 +354,7 @@ def _value_group(arena, group, view, *, cfg: ValueBlendConfig, value_fn, root: R
                 tally.counts["approximated"] += 1
                 values[index] = _clamp(predicted + _charge_bonus(rule, root, max_hp, potions))
         tally.counts["scored_by_net"] += len(live)
+        tally.counts["unique_scored"] += unique
         tally.counts["terminal"] += len(terminal)
         tally.counts["value_refused"] += len(refused)
         outcomes = None  # row views retain the stacked arrays
@@ -437,6 +446,24 @@ def value_blend_values(search_root_factory: Callable, legal: Sequence[int], *, c
     return stats, telemetry
 
 
+def frame_key(tensors: Mapping) -> bytes:
+    """The dedupe key of one public compact frame: a SHA-256 over every field, in sorted name order, of its name,
+    dtype, shape and bytes (``BufferArray``'s ``dtype``, ``shape`` and ``data``).
+
+    Each field is framed as a length-prefixed JSON header ``[name, dtype, shape, byte length]`` followed by its bytes,
+    so the encoding is prefix-free: two frames share it only if they have the same fields with the same dtypes, shapes
+    and bytes.
+    """
+    digest = sha256()
+    for name in sorted(tensors):
+        array = tensors[name]
+        header = json.dumps([name, array.dtype, list(array.shape), len(array.data)], separators=(",", ":")).encode()
+        digest.update(len(header).to_bytes(8, "little"))
+        digest.update(header)
+        digest.update(array.data)
+    return digest.digest()
+
+
 class ValueFn:
     """A loaded student's ``realised_v2`` value over public compact observations (see ``load_value_fn``).
 
@@ -444,6 +471,7 @@ class ValueFn:
     built for; ``fingerprint`` the student's training view (its summary's ``run_metadata.standard_view_fingerprint``);
     ``mapping`` the chosen checkpoint's ``standard-standalone`` raw-mode mapping; ``contract`` the live Gym's.
     ``load_timing`` (set by the loader) is the load's CPU and wall seconds, never charged to a decision.
+    ``last_unique_scored`` is the number of distinct frames the latest call sent to the player.
     """
 
     def __init__(self, player, *, schema, fingerprint: str, mapping: str, contract):
@@ -457,6 +485,7 @@ class ValueFn:
         self.mapping = mapping
         self.contract = contract
         self.load_timing: dict | None = None
+        self.last_unique_scored = 0
 
     def check_arena(self, descriptor: Mapping):
         """Authenticate a value arena's compact descriptor; refuse any view the student was not trained for."""
@@ -476,19 +505,33 @@ class ValueFn:
         return schema
 
     def __call__(self, frames: Sequence[Mapping]) -> list[float]:
+        """One value per frame, in order. Every frame is snapshotted (and so validated) against the student's
+        schema; the player scores each distinct snapshot once (``frame_key``), first occurrences in order, and a
+        duplicate gets its first occurrence's value."""
         from .snapshot import snapshot_common
 
+        self.last_unique_scored = 0
         if not frames:
             return []
-        values = list(self._player.realised_v2_values([snapshot_common(raw, self.schema) for raw in frames]))
-        if len(values) != len(frames) or not all(math.isfinite(value) for value in values):
+        # The key is over the owned snapshot, i.e. exactly the tensors the encoder reads.
+        snapshots = [snapshot_common(raw, self.schema) for raw in frames]
+        position, unique, slots = {}, [], []
+        for snapshot in snapshots:
+            key = frame_key(snapshot.tensors)
+            if key not in position:
+                position[key] = len(unique)
+                unique.append(snapshot)
+            slots.append(position[key])
+        values = list(self._player.realised_v2_values(unique))
+        if len(values) != len(unique) or not all(math.isfinite(value) for value in values):
             raise RuntimeError("the student returned no finite realised_v2 value for some frame")
-        return [float(value) for value in values]
+        self.last_unique_scored = len(unique)
+        return [float(values[slot]) for slot in slots]
 
 
 __all__ = [
     "GAP_CATEGORIES", "GYM_HARD_CAPS", "MAX_PLAYOUT_SAMPLES", "MAX_VALUE_SAMPLES", "S1_LABEL_RULE", "VALUE_GROUP_ROWS",
-    "RootRefused", "SearchRecord", "ValueBlendConfig", "ValueFn", "ValueTelemetry", "canonical_payload",
+    "RootRefused", "SearchRecord", "ValueBlendConfig", "ValueFn", "ValueTelemetry", "canonical_payload", "frame_key",
     "playout_action_batch", "playout_arena_options", "search_payload_sha256", "sum_telemetry", "value_arena_options",
     "value_blend_values", "value_seed",
 ]

@@ -126,10 +126,10 @@ This section adds a short targeted search to the November survey: four topics, w
 - **What we saw.** In the surveyed experienced-profile full-run artifacts, every Act 2 *boss* fight was Bronze Automaton: 6,733 fights over 6,227 seeds, Gym v1.2.6–v1.2.8.
 - **Cause.** Standard creation stored the public name `BronzeAutomaton` in the boss history, but the core boss selector looks for `Automaton`. So Automaton never counted as seen, and the unseen-first rule always chose it.
 - **Status.** The Gym fixed it in [PR #141](https://github.com/klottick/spire-gym/pull/141), Gym issue `spire-dww`. The fix is not in a release yet; the latest is v1.2.8.
-- **What it means.** Earlier Learn Act 2 *boss* results concern Automaton only. Act 2 hallway and elite losses are unaffected and are also part of the Act 2 wall.
+- **What it means.** Earlier Learn Act 2 *boss* results concern Automaton only. The Act 2 wall also includes hallway and elite deaths, measured under the old Gym pin; reassess the whole distribution after re-pinning.
 
 **All-fight search** (`selection-256`, paired; pre-registered reading). It searches every fight, and is compared against `s1-search`, which already searches elites and bosses.
-- **Floors.** It gained +2.34 floors (95% interval +1.43 to +3.23), at 253 vs 71 CPU seconds per run.
+- **Floors.** It gained +2.34 floors on average: 90 runs higher, 31 lower, 135 tied (exact sign test p = 7.5 × 10⁻⁸). It cost 253 vs 71 CPU seconds per run.
 - **Automaton.** Wins rose from 6/49 to 12/86 among boss entrants: 6 vs 12 per 256 starts, from different reached states.
 - **Act 2 hallway deaths per Act 2 entrant.** These fell from 62/135 to 45/147, about a third, which is in the pre-registered "mixed" band.
 
@@ -148,20 +148,23 @@ This section adds a short targeted search to the November survey: four topics, w
 
 ### External evidence
 
-These are author-reported Spire 2 results at Ascension 10, a different game and difficulty from Spire 1 A20 with the Heart. This survey found no independent replication.
+These are author-reported Spire 2 results; AlphaDefect and Chen and Xie are November 2026 preprints. Spire 2 is a different game from Spire 1 A20 with the Heart. The full-run win rates below are at Spire 2 Ascension 10, and the restart study is at A0. This survey found no independent replication.
 
 **Final-boss losses under replay** ([Chen and Xie, §§8–10](https://arxiv.org/html/2611.12088v1)). This covers the base Ironclad policy at A10.
 - **Replay result.** Of 125 examined final-boss losses, 90 were never won in 12 replays that re-decided Act 3. Other policies and continuations were untested, so for Learn, "earlier run decisions decide boss losses" stays a hypothesis.
 - **HP-grouped boss practice.** This was one combined intervention: restart at the second final boss, a fight reward, and repeated practice. It left Ironclad unchanged and hurt Regent, against plain continuation.
-- **Restart allocation.** Allocating restarts by where runs are lost gave +3.6 points against uniform restarts for Regent on average. The effect on Silent was small and mixed. This was at A0.
+- **Restart allocation.** Allocating restarts by where runs are lost gave +3.6 points against uniform restarts at matched optimizer rows, for Regent on average. The effect on Silent was small and mixed. This was at A0.
 
 **Search ablations** ([AlphaDefect, §§2.2, 2.4, 3.2, Table 3, Appendix A.2](https://arxiv.org/html/2611.31076v2)).
 
 | Comparison | Result |
 |---|---|
-| Boss/elite search vs greedy, two patches and two search configurations | +2.7 to +5.8 points; some seeds were used to choose settings or checkpoints |
+| Rollout search in the two Act 3 boss fights only vs greedy, v0.111.0 | +2.7 to +3.6 points |
+| Tree search in all boss and elite fights vs greedy, v0.113.1 | +4.5 to +5.8 points |
 | 128 or 256 simulations vs 32, the Fool | −0.3 and −0.2 points in Act 3 position; both intervals span zero |
 | Search on all fights vs boss/elite search, the Fool | −0.7 points, 95% interval −2.4 to +1.1 |
+
+Some seeds in the first two rows were used to choose settings or checkpoints.
 
 - **Hidden state.** Search resamples hidden state at test time, with exceptions documented in Appendix A.2: a fixed post-fight reward leak and some streams that are not reseeded.
 - **Privileged critic.** Its training critic uses privileged inputs. That is outside Learn's public-only rule.
@@ -170,7 +173,7 @@ These are author-reported Spire 2 results at Ascension 10, a different game and 
 - **AlphaDefect** (Appendix A.2): four attempts kept none of the search gain. The in-training attempt changed win rate by −0.1 points (95% interval −3.3 to +3.1).
 - **Jialeiv** ([model card](https://huggingface.co/Jialeiv/sts-rl-agent)): six failed attempts on Spire 1 A0 Ironclad, with the difficulty attributed to the teacher's access to draw order.
 - **Learn's own result is the counterexample.** S1 distilled the public-information `current-v2` teacher. With seed 1, it matched the teacher's 233/256 selection wins and trailed it 172 to 180 on the boss panel.
-- **The 10× teacher.** Nobody has yet measured how stable its labels are. The 0.014 median best-vs-second gap comes from S1's value-only scorer, not from the 10× teacher.
+- **The 10× teacher.** We found no per-decision measurement of how stable its labels are. The 0.014 median best-vs-second gap comes from S1's value-only scorer, not from the 10× teacher.
 
 **Full-game agents.** These are examples; they do not show that a shared network caused the win rates.
 

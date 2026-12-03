@@ -341,6 +341,7 @@ def run_consistency(args, output):
     allow_uncalibrated = getattr(args, "allow_uncalibrated", False) is True
     teacher, teacher_sha, _ = entry._teacher(args.teachers, args.teacher, provenance["panel"],
                                              allow_uncalibrated=allow_uncalibrated)
+    entry.refuse_value_blend(teacher, "the teacher audit")
     if teacher_sha != provenance["config_sha256"]:
         raise AuditInputError("Teacher config differs from the one that produced the decisions")
     if _file_sha256(args.recipe) != provenance["recipe_sha256"]:

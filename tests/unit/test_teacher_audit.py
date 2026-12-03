@@ -916,6 +916,21 @@ class ConsistencyRunTests(unittest.TestCase):
                          {"p-case-alpha": [1, 0], "p-case-beta": [0, 1]})
         return (self.root / "artifacts/consistency.json").read_text(), stdout.getvalue()
 
+    def test_value_blend_teacher_is_refused(self):
+        """Value-blend support in the teacher audit is deferred to the round machinery: refused right after the
+        teacher loads, before any config check, Gym or replay."""
+        value_teachers = audit.entry._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+        self.provenance["teacher"] = "value-s1-l100"
+        self.write()
+        args = SimpleNamespace(decisions=self.run / "decisions.jsonl", teacher="value-s1-l100",
+                               teachers=value_teachers, sample=1, seed=4, recipe=self.recipe, parallel=1,
+                               allow_uncalibrated=True)
+        with patch.dict(sys.modules, {"spire_lab": None}), \
+                patch.object(audit.entry, "preflight", side_effect=AssertionError("replay reached")), \
+                self.assertRaisesRegex(ValueError, "value-blend teachers are not supported in the teacher audit"):
+            audit.run_consistency(args, self.root / "artifacts/never.json")
+        self.assertFalse((self.root / "artifacts/never.json").exists())
+
     def test_consistency_run_writes_aggregate_report(self):
         text, stdout = self.consistency()
         self.assertNotIn("p-case-", text)

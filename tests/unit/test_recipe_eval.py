@@ -17,17 +17,19 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 from scripts.neural import distill_label_entry as label
 from scripts.neural import recipe_eval_entry as recipe_eval
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural import run_cases
 from spire_learn.neural.contracts import ModelConfig
+from spire_learn.neural.search_value_blend import SearchRecord, ValueTelemetry
 from spire_learn.neural.worker_faults import WorkerFault
 from tests.unit import _search_fakes as fakes
 from tests.unit.test_distill_label_runcases import RECORD_MARK, RUN_SEEDS, build_manifest, json_ints
 from tests.unit.test_run_cases import scratch, sha, write_chunk
+from tests.unit import test_search_teacher_entry as entry_tests
 from tests.unit.test_search_teacher_entry import public
 
 GYM = run_cases.RECIPE_GYM_REVISIONS[0]
@@ -180,17 +182,25 @@ REFUSAL = "a card read a hidden intent"  # a Gym root refusal class (search_view
 
 class Decisions:
     """A scripted ``search_teacher_entry._decision``: per case, every third decision is a refused root, the others
-    are searched (64 simulations, one branch refusal, 0.25 CPU s). Records each decision's research seed."""
+    are searched (64 simulations, one branch refusal, 0.25 CPU s). Records each decision's research seed; each searched
+    decision logs a ``SearchRecord`` (payload ``case id:step``, ``telemetry`` when given) in ``search_log``."""
 
-    def __init__(self):
+    def __init__(self, telemetry=None, before=None):
         self.seeds: dict = {}
+        self.payloads: list = []
+        self.telemetry, self.before = telemetry, before
 
-    def __call__(self, env, observation, legal, view, teacher, rng, seed):
+    def __call__(self, env, observation, legal, view, teacher, rng, seed, *, search_log=None):
+        if self.before is not None:
+            self.before()
         self.teacher = teacher
         seeds = self.seeds.setdefault(env.case["case_id"], [])
         seeds.append(seed)
         if len(seeds) % 3 == 2:
             return REFUSAL, legal[0], None, None, 0, None
+        payload = f"{env.case['case_id']}:{len(seeds) - 1}".encode()
+        self.payloads.append(payload)
+        search_log.append(SearchRecord(payload, self.telemetry))
         return "searched", max(legal), {str(action): [0.1, 32] for action in legal}, 0.25, 1, 64
 
 
@@ -209,7 +219,8 @@ class PanelTestCase(unittest.TestCase):
                                     dependencies=dependencies(self.root, self.record, **overrides))
 
     def run_teacher(self, out="teacher", *, teacher="current-v2", teachers=TEACHERS_V2, seed=SEED, kinds=None,
-                    allow=True, decisions=None, env=TeacherFight, descriptor=None, gym_calls=None):
+                    allow=True, decisions=None, env=TeacherFight, descriptor=None, gym_calls=None,
+                    output_created=False):
         decisions = Decisions() if decisions is None else decisions
 
         def check_gym(data, config):
@@ -223,7 +234,7 @@ class PanelTestCase(unittest.TestCase):
                 patch.object(entry, "_decision", decisions):
             return recipe_eval.run_teacher_eval(self.manifest, self.root / out, teacher=teacher, teachers=teachers,
                                                 seed=seed, allow_uncalibrated=allow, kinds=kinds,
-                                                dependencies=deps)
+                                                dependencies=deps, output_created=output_created)
 
     def loaded_cases(self):
         return [case for shard in json.loads(self.manifest.read_text())["shards"]
@@ -722,11 +733,228 @@ class TeacherModeTests(PanelTestCase):
                                                    "--kinds", "elite,boss", "--parallel", "3", "--out", out]), 0)
             self.assertEqual(run.call_args.kwargs, {"teacher": "current-v2", "teachers": TEACHERS_V2.resolve(),
                                                     "seed": SEED, "allow_uncalibrated": True, "parallel": 3,
-                                                    "kinds": ("boss", "elite")})
+                                                    "kinds": ("boss", "elite"), "memory": ANY,
+                                                    "output_created": False})
             with patch.object(recipe_eval, "run_eval", return_value=done) as run, patch("sys.stdout", io.StringIO()):
                 self.assertEqual(recipe_eval.main(["--manifest", str(self.manifest), "--student", student,
                                                    "--out", out]), 0)
-            self.assertEqual(run.call_args.kwargs, {"kinds": None})
+            self.assertEqual(run.call_args.kwargs, {"kinds": None, "output_created": False})
+
+
+
+TEACHERS_VALUE = recipe_eval._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+# The teacher-mode summary's fields before the value-blend probe (Task 2 adds fields, never changes these).
+TEACHER_SUMMARY_KEYS = {"schema", "result", "panel", "player", "manifest_sha256", "teacher", "teacher_config_sha256",
+                        "teachers_sha256", "seed", "learner_revision", "dirty", "gym_revision", "counts", "kinds",
+                        "panel_cases", "counts_by_kind", "cases", "timings", "timing", "provenance"}
+TELEMETRY = ValueTelemetry(created=64, scored_by_net=58, terminal=5, approximated=7, value_refused=1,
+                           playout_simulations=0, value_rows=64, gap_sums=(0.25, 0.0, 0.0, 0.0),
+                           gap_counts=(2, 0, 0, 0))
+
+
+def recipe_job(item) -> dict:
+    """``_guarded_teacher_job``'s shape in a spawned worker: whether this worker's initializer ran first."""
+    import os
+
+    job, _ = item
+    return {"case_id": job, "pid": os.getpid(), "initialised": entry_tests._WORKER_STATE.get("initialised")}
+
+
+class TeacherEvidenceTests(PanelTestCase):
+    """The value-blend summary, the payload digest, the worker initializer, exclusive output and memory evidence."""
+
+    def loaded(self):
+        return Mock(return_value=SimpleNamespace(load_timing={"cpu_seconds": 1.5, "wall_seconds": 2.5}))
+
+    def test_value_blend_summary_fields(self):
+        from spire_learn.neural.run_cases import S1_CHECKPOINT_SHA256
+
+        loads = self.loaded()
+        decisions = Decisions(TELEMETRY, before=lambda: self.assertEqual(loads.call_count, 1))
+        with patch.object(entry, "value_fn_for", loads), patch.dict(entry._WORKER_LOADS, clear=True):
+            summary = self.run_teacher("value", teacher="value-s1-l100", teachers=TEACHERS_VALUE, decisions=decisions)
+        config, config_sha, _ = entry._teacher(TEACHERS_VALUE, "value-s1-l100", None)
+        loads.assert_called_once_with(config)  # once, eagerly, before the first decision
+        self.assertEqual(decisions.teacher, config)
+        self.assertEqual((summary["teacher_config_sha256"], summary["provenance"]["teacher"]["config"]),
+                         (config_sha, config.as_json()))
+        total = sum([TELEMETRY] * 339, ValueTelemetry())
+        self.assertEqual(summary["value_blend"], {
+            "student": entry_tests.S1_DIR, "checkpoint_sha256": S1_CHECKPOINT_SHA256,
+            "training_summary_sha256": entry_tests.S1_SUMMARY_SHA, "lambda": 1.0, "samples": 0, "value_samples": 32,
+            "telemetry": total.as_dict(), "searched_decisions": 339, "search_cpu_seconds_per_searched_decision": 0.25,
+            "model_loads": [{"cpu_seconds": 1.5, "wall_seconds": 2.5, "reused": False}], "workers": 1})
+        self.assertEqual(summary["timing"]["search_cpu_seconds_per_searched_decision"], 0.25)
+        self.assertEqual(set(summary), TEACHER_SUMMARY_KEYS | {"search_payload_sha256", "memory_evidence",
+                                                               "value_blend"})
+        # The worker's model load is never charged to a case: the fight timings are play_fight's alone.
+        self.assertTrue(all(timing["search_cpu_seconds"] == 0.25 * summary["cases"][case]["searched_decisions"]
+                            for case, timing in summary["timings"].items()))
+
+    def test_payload_digest_present_and_additive(self):
+        decisions = Decisions()
+        summary = self.run_teacher(decisions=decisions)
+        self.assertEqual(set(summary), TEACHER_SUMMARY_KEYS | {"search_payload_sha256", "memory_evidence"})
+        # Every searched decision's payload, in panel (case) then decision order, newline-terminated.
+        self.assertEqual(len(decisions.payloads), 339)
+        self.assertEqual(summary["search_payload_sha256"],
+                         sha(b"".join(payload + b"\n" for payload in decisions.payloads)))
+        self.assertEqual(decisions.payloads[:2], [b"rs256/run-000/fight-000:0", b"rs256/run-000/fight-000:2"])
+        filtered = self.run_teacher("filtered", kinds=("boss",), decisions=Decisions())
+        self.assertNotEqual(filtered["search_payload_sha256"], summary["search_payload_sha256"])
+        self.assertNotIn("value_blend", summary)
+
+    def test_worker_results_carry_records_and_loads(self):
+        """Spawned workers run the initializer before any case; serially the driver is the one worker."""
+        teacher = entry._teacher(TEACHERS_VALUE, "value-s1-l050", None)[0]
+        items = [(f"case-{index}", None) for index in range(4)]
+        with patch.object(entry, "init_search_worker", entry_tests.fake_init), \
+                patch.object(recipe_eval, "_guarded_teacher_job", recipe_job):
+            spawned = list(recipe_eval._teacher_results(items, 2, teacher=teacher))
+            entry_tests._WORKER_STATE.clear()
+            serial = list(recipe_eval._teacher_results(items[:2], 1, teacher=teacher))
+        import os
+
+        self.assertEqual([result["case_id"] for result in spawned], [item for item, _ in items])
+        for result in spawned:
+            self.assertNotEqual(result["pid"], os.getpid())
+            self.assertEqual(result["initialised"], [result["pid"], 0.5])
+        self.assertEqual([result["initialised"] for result in serial], [[os.getpid(), 0.5]] * 2)
+        # A case result carries its search records and the worker's model load through the real job.
+        loads = self.loaded()
+        with patch.object(entry, "value_fn_for", loads), patch.dict(entry._WORKER_LOADS, clear=True), \
+                patch.object(entry, "_fight_env", partial(fight_env, env_class=TeacherFight)), \
+                patch.object(entry, "_decision", Decisions(TELEMETRY)):
+            entry.init_search_worker(teacher)
+            job = recipe_eval.teacher_jobs(recipe_eval.load_panel(self.manifest, annotate=True)["jobs"][:1], SEED)[0]
+            context = recipe_eval.TeacherContext(teacher=teacher, expected_view="fp", split="selection")
+            result = recipe_eval._guarded_teacher_job((job, context))
+        self.assertEqual(result["model_load"], {"pid": os.getpid(), "cpu_seconds": 1.5, "wall_seconds": 2.5,
+                                                "reused": False})
+        self.assertEqual([record.payload for record in result["search_records"]],
+                         [b"rs256/run-000/fight-000:0", b"rs256/run-000/fight-000:2"])
+        # A failed load stops the case with its own text (never a broken pool, never withheld as a record fault).
+        loads.side_effect = ValueError("the student checkpoint differs from its pinned sha256")
+        with patch.object(entry, "value_fn_for", loads), patch.dict(entry._WORKER_LOADS, clear=True), \
+                patch.dict(entry._VALUE_FNS, clear=True):
+            entry.init_search_worker(teacher)
+            with self.assertRaises(WorkerFault) as caught:
+                recipe_eval._guarded_teacher_job((job, context))
+        self.assertIn("pinned sha256", caught.exception.error_message)
+
+    def test_memory_evidence_and_resource_failure(self):
+        from concurrent.futures.process import BrokenProcessPool
+
+        from spire_learn.neural import run_evidence
+
+        for item in entry_tests.fake_cgroup(self.root):
+            self.enterContext(item)
+        group = self.root / "cgroup" / "runner.scope"
+        memory = run_evidence.MemoryEvidence.start()
+        snapshot = {"cgroup": "/runner.scope", "memory_peak_bytes": 123456, "oom_kill_increase": 0}
+        self.assertEqual(memory.snapshot(), snapshot)  # a pre-existing positive oom_kill is the baseline
+        (group / "memory.events").write_text("low 0\nhigh 0\nmax 9\noom 6\noom_kill 5\noom_group_kill 0\n")
+        (group / "memory.peak").write_text("999999\n")
+        self.assertEqual(memory.snapshot(), {"cgroup": "/runner.scope", "memory_peak_bytes": 999999,
+                                             "oom_kill_increase": 3})
+        # Unreadable counters are nulls, never guesses.
+        (group / "memory.peak").unlink()
+        (group / "memory.events").write_text("oom 6\n")
+        self.assertEqual(memory.snapshot(), {"cgroup": "/runner.scope", "memory_peak_bytes": None,
+                                             "oom_kill_increase": None})
+        for text in ("12:memory:/legacy\n", "0::/../escape\n"):  # cgroup v1 only, or a path leaving the tree
+            with self.subTest(cgroup=text):
+                (self.root / "proc" / "cgroup").write_text(text)
+                self.assertEqual(run_evidence.MemoryEvidence.start().snapshot(),
+                                 {"cgroup": None, "memory_peak_bytes": None, "oom_kill_increase": None})
+        entry_tests.fake_cgroup(self.root)  # restore the tree
+        # Summaries carry the snapshot.
+        summary = self.run_teacher("with-memory")
+        self.assertEqual(summary["memory_evidence"], snapshot)
+
+        # A broken worker pool propagates out of the evaluation with no summary.
+        def broken(items, parallel, *, teacher=None):
+            raise BrokenProcessPool("A process in the process pool was terminated abruptly")
+            yield  # pragma: no cover
+
+        with patch.object(recipe_eval, "_teacher_results", broken), self.assertRaises(BrokenProcessPool):
+            self.run_teacher("broken")
+        self.assertFalse((self.root / "broken" / "summary.json").exists())
+
+        # main writes resource-failure.json (the evidence and the exception) and exits non-zero.
+        out = self.root / "cli"
+        seen = []
+
+        def run(manifest, out, **kwargs):
+            seen.append(kwargs["memory"])
+            out.mkdir()
+            raise BrokenProcessPool("A process in the process pool was terminated abruptly")
+
+        argv = ["--manifest", str(self.manifest), "--teacher", "current-v2", "--teachers", str(TEACHERS_V2),
+                "--seed", str(SEED), "--allow-uncalibrated", "--out", str(out)]
+        with patch.object(recipe_eval, "OUTPUT_ROOT", self.root), \
+                patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": ""}), \
+                patch.object(recipe_eval, "run_teacher_eval", run), patch("sys.stderr", io.StringIO()) as err:
+            self.assertNotEqual(recipe_eval.main(argv), 0)
+        self.assertIsInstance(seen[0], run_evidence.MemoryEvidence)
+        self.assertEqual(json.loads((out / "resource-failure.json").read_text()), {
+            **snapshot, "error_type": "concurrent.futures.process.BrokenProcessPool",
+            "error": "A process in the process pool was terminated abruptly"})
+        self.assertIn("resource-failure.json", err.getvalue())
+        self.assertFalse((out / "summary.json").exists())
+
+    def test_exclusive_output(self):
+        import time
+
+        out = self.root / "exclusive"
+        seen = []
+        done = {"result": "complete", "counts": {}}
+
+        def run(manifest, out, **kwargs):
+            seen.append((sorted(path.name for path in out.iterdir()) if out.exists() else None,
+                         kwargs["output_created"]))
+            return done
+
+        argv = ["--manifest", str(self.manifest), "--teacher", "current-v2", "--teachers", str(TEACHERS_V2),
+                "--seed", str(SEED), "--allow-uncalibrated", "--out", str(out)]
+        with patch.object(recipe_eval, "OUTPUT_ROOT", self.root), \
+                patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": ""}), \
+                patch.object(recipe_eval, "run_teacher_eval", run), patch("sys.stdout", io.StringIO()):
+            # Without the flag nothing changes: the evaluation creates its own --out, with no launch record.
+            self.assertEqual(recipe_eval.main(argv), 0)
+            self.assertEqual(seen, [(None, False)])
+            before = time.time_ns()
+            self.assertEqual(recipe_eval.main([*argv, "--exclusive-output"]), 0)
+            self.assertEqual(seen[1], (["launch.json"], True))  # written before any result
+            launch = json.loads((out / "launch.json").read_text())
+            self.assertEqual(launch, {"entry": "scripts/neural/recipe_eval_entry.py",
+                                      "argv": [*argv, "--exclusive-output"], "inode": out.stat().st_ino,
+                                      "start_time_ns": launch["start_time_ns"]})
+            self.assertGreaterEqual(launch["start_time_ns"], before)
+            for target in (out, self.root / "missing" / "exclusive"):
+                with self.subTest(target=target), self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                    recipe_eval.main([*argv[:-1], str(target), "--exclusive-output"])
+            self.assertEqual(json.loads((out / "launch.json").read_text()), launch)
+            self.assertFalse((self.root / "missing").exists())
+            self.assertEqual(len(seen), 2)
+            # Student mode takes the flag too.
+            student = self.root / "exclusive-student"
+            with patch.object(recipe_eval, "run_eval", lambda manifest, student, out, **kwargs: run(manifest, out,
+                                                                                                    **kwargs)):
+                self.assertEqual(recipe_eval.main(["--manifest", str(self.manifest), "--student", str(self.root),
+                                                   "--out", str(student), "--exclusive-output"]), 0)
+            self.assertEqual(seen[2], (["launch.json"], True))
+        # The real evaluation writes into the directory the flag created.
+        summary = self.run_teacher("exclusive", output_created=True)
+        self.assertEqual(json.loads((out / "summary.json").read_text()), summary)
+        self.assertEqual(json.loads((out / "launch.json").read_text()), launch)
+        with self.assertRaises(FileNotFoundError):
+            self.run_teacher("never-created", output_created=True)
+        # A directory without the flag's launch.json is not the flag's directory.
+        (self.root / "no-launch").mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, "launch.json"):
+            self.run_teacher("no-launch", output_created=True)
+        self.assertEqual(list((self.root / "no-launch").iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -390,6 +390,20 @@ class RunCaseJobTests(unittest.TestCase):
                     label.verify_chunk(tampered(f"tampered-{name}", edit), expected)
 
 
+class ValueBlendRefusalTests(unittest.TestCase):
+    def test_labeller_refuses_value_blend(self):
+        """Value-blend labelling is deferred to the round machinery: refused right after the teacher loads, before
+        the run cases, the Gym or any output."""
+        value_teachers = label._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+        args = chunk_args(Path("/nonexistent/manifest.json"), None, (10000, 1), teachers=value_teachers,
+                          teacher="value-s1-l100")
+        with patch.dict(sys.modules, {"spire_learn.neural.distill_data": fake_distill_data()}), \
+                patch.object(label, "load_run_cases", side_effect=AssertionError("run cases loaded")), \
+                patch.object(label, "_check_gym", side_effect=AssertionError("gym reached")), \
+                self.assertRaisesRegex(ValueError, "value-blend"):
+            label.run_chunk(args, Path("/nonexistent/never-created"))
+
+
 class MixedStudentTests(unittest.TestCase):
     def setUp(self):
         label._PLAYERS.clear()

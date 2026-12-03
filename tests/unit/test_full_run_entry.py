@@ -1087,6 +1087,22 @@ class SearchPlayerTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, re.escape(message)):
                 full.run_chunk(argparse.Namespace(**{**base, **change}), Path("/nonexistent/never-created"))
 
+    def test_value_blend_teachers_are_refused(self):
+        """Value-blend support in full runs is deferred to the round machinery: as the combat player
+        (``teacher:<name>``) and as the search player it is refused right after loading, before the Gym."""
+        value_teachers = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+        base = dict(panel="selection-256", character="ironclad", smoke=False, runs=(0, 1), seed=1, parallel=1,
+                    noncombat_player=full.NoncombatSpec(), teachers=value_teachers, record_replay=False)
+        for role, change in (("combat", {"combat_player": ("teacher", "value-s1-l100")}),
+                             ("search", {"combat_player": ("checkpoint", "/fake"),
+                                         "search_player": ("teacher", "value-s1-l050"),
+                                         "search_kinds": ("boss",)})):
+            with self.subTest(role=role), \
+                    patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                    patch.object(full.label, "checkpoint_sha256", return_value="fake"), \
+                    self.assertRaisesRegex(ValueError, "value-blend"):
+                full.run_chunk(argparse.Namespace(**{**base, **change}), Path("/nonexistent/never-created"))
+
     def test_search_decisions_use_the_teacher_seed_rule(self):
         harness = SearchHarness()
         harness.run(self.root / "pair", SearchHarness.args(runs=(0, 2), seed=11))

@@ -40,5 +40,8 @@
   when refreshing them; do not silently edit them into new learner specifications.
 - Gym task IDs, historical agent allocations and source-repo instructions are not
   learner assignments. Do not write to its shared tracker for this scaffold.
+- Track Learn work with `bd` in this repo's own beads database (`spire_learn` on the
+  shared beads Dolt server): an epic per plan, tasks as children, closed with the PR,
+  results doc or ledger path. `.beads/` stays out of Git.
 - No dependency installs, training runs, commits, pushes, remote creation or
   publication without explicit user authority. Preserve unfamiliar/user changes.

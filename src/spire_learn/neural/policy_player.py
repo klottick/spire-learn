@@ -110,5 +110,12 @@ class CheckpointPlayer:
             raise ContractError(f"the policy chose illegal action {action}")
         return action
 
+    def realised_v2_values(self, frames: Sequence[CombatFrame]) -> tuple[float, ...]:
+        """The policy's realised-v2 auxiliary value for each frame (a ``value_heads = 3`` FF policy); no action."""
+        values = getattr(self._policy, "realised_v2_values", None)
+        if values is None:
+            raise ContractError("this policy family has no realised_v2 auxiliary value")
+        return values(frames)
+
 
 __all__ = ["CheckpointPlayer", "FF_MODEL_IDS", "model_config_hash", "pin_torch_threads", "standard_ff_identity"]

@@ -58,7 +58,13 @@ while the evaluator's own refusals keep their text. No summary is written. The s
 SHA-256 (of the one byte snapshot that was parsed) and ``--seed`` in place of the checkpoint SHA, with everything else
 of v1 but ``timing.cpu_seconds``; each case adds its public kind and act, ``deck_cards``, its searched, single-legal and
 refused decision counts, simulations and branch refusals, and its timings add the searched decisions' CPU seconds. No
-per-decision research seed is written.
+per-decision research seed is written. Every teacher summary adds ``search_payload_sha256`` (each searched decision's
+canonical payload, in panel then decision order, carried back in the worker results) and ``memory_evidence`` (the
+entry's cgroup, its ``memory.peak`` and the ``oom_kill`` increase since start-up). A value-blend teacher's adds
+``value_blend`` (``search_teacher_entry.value_blend_summary``): its model loads once per worker, in the worker
+initializer, never charged to a case or decision. If the worker pool breaks, ``main`` writes ``resource-failure.json``
+in ``--out`` and exits non-zero. ``--exclusive-output`` creates ``--out`` with an exclusive mkdir (its parent must
+exist) and writes its ``launch.json`` before any result.
 """
 
 from __future__ import annotations
@@ -66,6 +72,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
@@ -86,7 +93,9 @@ from scripts.neural import distill_label_entry as label
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural import run_cases
 from spire_learn.neural.config import model_config_hash_payload
+from spire_learn.neural.run_evidence import MemoryEvidence
 from spire_learn.neural.scenario_support import json_value
+from spire_learn.neural.search_value_blend import ValueBlendConfig, search_payload_sha256
 from spire_learn.neural.search_view import View
 from spire_learn.neural.worker_faults import WorkerFault
 
@@ -96,6 +105,7 @@ SUMMARY = "summary.json"
 FIGHT_CAP = 1024  # actions in one fight (student_eval_entry.FIGHT_CAP)
 TURN_CAP = 500  # actions in one public turn (student_eval_entry.TURN_CAP)
 OUTPUT_ROOT = Path("artifacts/development/neural-combat")
+_ENTRY = "scripts/neural/recipe_eval_entry.py"
 OUTCOMES = {"victory": "win", "death": "loss", "escaped": "escaped"}
 OUTCOME_WORDS = ("win", "loss", "escaped", "incomplete")
 _RS_CASE_ID = re.compile(r"rs256/run-([0-9]{3,})/fight-[0-9]{3,}")
@@ -329,9 +339,11 @@ def teacher_jobs(jobs, seed: int) -> list[TeacherJob]:
             for job in jobs]
 
 
-def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, deck: DeckReader) -> tuple[dict, dict]:
+def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, deck: DeckReader, *,
+                      search_log: list | None = None) -> tuple[dict, dict]:
     """Play one case with the teacher's own move at every decision (``play_fight``); ``(row, timings)``. The row's
-    ``deck_cards`` is the permanent deck at the pinned reset."""
+    ``deck_cards`` is the permanent deck at the pinned reset. ``search_log``, a list, receives each searched decision's
+    ``SearchRecord`` in order."""
     end = {}
 
     def finisher(observation, info, outcome, censor_reason):
@@ -340,7 +352,7 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, dec
     capture = _ResetCapture(env, deck)
     fight, decisions = entry.play_fight(capture, job.case, view, turn_column, teacher,
                                         research_seed=job.research_seed, max_steps=FIGHT_CAP,
-                                        max_turn_actions=TURN_CAP, finisher=finisher)
+                                        max_turn_actions=TURN_CAP, finisher=finisher, search_log=search_log)
     roots = [label._root_kind(decision["root"]) for decision in decisions]
     kinds = Counter(roots)
     refusals = Counter(decision["root"] for decision, root in zip(decisions, roots) if root == "refused")
@@ -363,7 +375,13 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, dec
 
 
 def _play_teacher_job(job: TeacherJob, context: TeacherContext, phase: list) -> dict:
-    """One case's env lifecycle; ``phase[0]`` names the stage in progress (load, fight, close)."""
+    """One case's env lifecycle; ``phase[0]`` names the stage in progress (load, fight, close). The result carries the
+    case's search records and this worker's model load (``search_teacher_entry.worker_model_load``)."""
+    try:
+        model_load = entry.worker_model_load(context.teacher)
+    except Exception as error:  # the student load holds no run record: its text is kept
+        raise RecipeEvalError(f"the worker's value function did not load: {error}") from None
+    records = []
     with ExitStack() as stack:
         cpu, wall = process_time(), perf_counter()
         env, descriptor = stack.enter_context(entry._fight_env(job.case, context.split, records=[job.record]))
@@ -372,14 +390,15 @@ def _play_teacher_job(job: TeacherJob, context: TeacherContext, phase: list) -> 
         if descriptor.get("fingerprint") != context.expected_view:
             raise RecipeEvalError(f"{job.case['case_id']}: the compact view is not the live Gym's compact preset")
         row, timing = play_teacher_case(env, job, View(descriptor), label._turn_column(descriptor), context.teacher,
-                                        DeckReader(descriptor))
+                                        DeckReader(descriptor), search_log=records)
         reset = env.reset_timing
         if not isinstance(reset, dict):
             raise PlayFault("the fight env reported no reset timing")
         phase[0] = "close"
     return {"case_id": job.case["case_id"], "row": row, "descriptor": descriptor,
             "timing": {**load, "reset_cpu_seconds": float(reset["cpu_seconds"]),
-                       "reset_wall_seconds": float(reset["wall_seconds"]), **timing}}
+                       "reset_wall_seconds": float(reset["wall_seconds"]), **timing},
+            "search_records": records, "model_load": model_load}
 
 
 def _guarded_teacher_job(item) -> dict:
@@ -399,12 +418,16 @@ def _guarded_teacher_job(item) -> dict:
                           "withheld: the failing operation held a run record") from None
 
 
-def _teacher_results(items, parallel: int):
-    """Each case's result in submission order (``pool.map`` surfaces the first failing case in that order)."""
+def _teacher_results(items, parallel: int, *, teacher=None):
+    """Each case's result in submission order (``pool.map`` surfaces the first failing case in that order). With
+    ``teacher``, every worker (serially, this process) runs ``search_teacher_entry.init_search_worker`` first."""
     if parallel == 1:
+        if teacher is not None:
+            entry.init_search_worker(teacher)
         yield from map(_guarded_teacher_job, items)
         return
-    pool = ProcessPoolExecutor(max_workers=parallel, mp_context=multiprocessing.get_context("spawn"))
+    initializer = {} if teacher is None else {"initializer": entry.init_search_worker, "initargs": (teacher,)}
+    pool = ProcessPoolExecutor(max_workers=parallel, mp_context=multiprocessing.get_context("spawn"), **initializer)
     try:
         yield from pool.map(_guarded_teacher_job, items)
     finally:
@@ -486,12 +509,13 @@ def _kind_fields(panel: Mapping, cases: Mapping) -> dict:
             "counts_by_kind": dict(sorted(by_kind.items()))}
 
 
-def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None) -> dict:
+def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None,
+             output_created: bool = False) -> dict:
     """Play every RS-256 case (of ``kinds``, when given) once with the student; writes ``summary.json`` last.
 
     Without ``kinds`` the summary is schema v1 exactly as G5 reads it; with ``kinds`` it is v2 (``player`` student,
     the filter fields, each case's public kind, act and ``deck_cards``, and the v2 CPU fields in place of
-    ``timing.cpu_seconds``)."""
+    ``timing.cpu_seconds``). ``output_created``: ``out`` already exists (``--exclusive-output`` made it)."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
 
     deps = _default_dependencies() if dependencies is None else dict(dependencies)
@@ -508,7 +532,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     learner = deps["learner"]()
     expected_view = live.standard_compact_fingerprints[STANDARD_COMPACT_PRESET]
     out = Path(out)
-    out.mkdir(parents=True)
+    _make_output(out, output_created)
 
     cases, timings = {}, {}
     state = {"schema": None, "deck_cards": panel["kinds"] is not None}
@@ -586,18 +610,30 @@ def _teacher_dependencies() -> dict:
             "parse_schema": lambda descriptor, revision: parse_combat_descriptor(descriptor, revision=revision)}
 
 
+def _make_output(out: Path, created: bool) -> None:
+    """Create ``out`` (refused if it exists), or require the directory ``--exclusive-output`` already created, with
+    its launch.json."""
+    if created:
+        entry.require_launch_record(out)
+    else:
+        out.mkdir(parents=True)
+
+
 def _relative(path: Path) -> str:
     return str(path.relative_to(_ROOT)) if path.is_relative_to(_ROOT) else str(path)
 
 
 def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path, seed: int,
                      allow_uncalibrated: bool = False, parallel: int = 1, kinds=None,
-                     dependencies: Mapping | None = None) -> dict:
+                     dependencies: Mapping | None = None, memory: MemoryEvidence | None = None,
+                     output_created: bool = False) -> dict:
     """Play every selected RS-256 case once with the search teacher ``teacher`` of ``teachers``; writes
-    ``summary.json`` (schema v2) last and returns it."""
+    ``summary.json`` (schema v2) last and returns it. ``memory`` is the entry's ``MemoryEvidence`` (started here
+    when not given); ``output_created``: ``out`` already exists (``--exclusive-output`` made it)."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
     from spire_learn.neural.search_one_move import playout_rule_id
 
+    memory = MemoryEvidence.start() if memory is None else memory
     deps = _teacher_dependencies() if dependencies is None else dict(dependencies)
     wall_start, cpu_start = perf_counter(), process_time()
     if type(seed) is not int or not 0 <= seed < 1 << 64:
@@ -619,13 +655,16 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
                              split=split)
     jobs = teacher_jobs(panel["jobs"], seed)
     out = Path(out)
-    out.mkdir(parents=True)
+    _make_output(out, output_created)
 
     cases, timings, descriptor = {}, {}, None
-    for job, result in zip(panel["jobs"], _teacher_results([(item, context) for item in jobs], parallel),
-                           strict=True):
+    records, loads = [], []
+    for job, result in zip(panel["jobs"], _teacher_results([(item, context) for item in jobs], parallel,
+                                                           teacher=config), strict=True):
         if result["case_id"] != job["case_id"]:
             raise PlayFault("a worker returned another case's result")
+        records.extend(result["search_records"])
+        loads.append(result["model_load"])
         if descriptor is None:
             descriptor = result["descriptor"]
         elif result["descriptor"] != descriptor:
@@ -672,7 +711,12 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
             "character": panel["identity"]["character"], "ascension": panel["identity"]["ascension"],
             "thread_pin": {name: os.environ.get(name) for name in label._THREAD_VARIABLES},
         },
+        "search_payload_sha256": search_payload_sha256(records),
     }
+    if isinstance(config, ValueBlendConfig):
+        summary["value_blend"] = entry.value_blend_summary(config, records, loads, searched=searched,
+                                                           search_cpu=search_cpu, workers=parallel)
+    summary["memory_evidence"] = memory.snapshot()
     label._write_json_atomic(out / SUMMARY, summary)
     return summary
 
@@ -697,7 +741,11 @@ def main(argv=None) -> int:
     parser.add_argument("--parallel", type=entry._positive, help="worker processes (teacher mode; default 1)")
     parser.add_argument("--kinds", type=_kinds, help="play only cases of these public kinds, e.g. boss,elite")
     parser.add_argument("--out", type=Path, required=True, help=f"a fresh directory under {OUTPUT_ROOT}/")
+    parser.add_argument("--exclusive-output", action="store_true",
+                        help="create --out with an exclusive mkdir (its parent must exist) and write its launch.json "
+                             "before any result")
     args = parser.parse_args(argv)
+    memory = MemoryEvidence.start()
     if args.student is not None:
         if not args.student.is_absolute():
             parser.error("--student must be an absolute path")
@@ -716,15 +764,21 @@ def main(argv=None) -> int:
         parser.error("--out must be inside SPIRE_LEARN_RUNNER_OUTPUT")
     if out.exists() or out.is_symlink():
         parser.error("--out already exists; each evaluation is written to a fresh directory")
+    if args.exclusive_output:
+        entry.exclusive_output(parser, out, entry=_ENTRY, argv=sys.argv[1:] if argv is None else argv)
     # Spawned workers inherit these before any numeric library starts its thread pools.
     os.environ.update(dict.fromkeys(label._THREAD_VARIABLES, "1"))
     manifest = (_ROOT / args.manifest).resolve()
     if args.student is not None:
-        summary = run_eval(manifest, args.student, out, kinds=args.kinds)
+        summary = run_eval(manifest, args.student, out, kinds=args.kinds, output_created=args.exclusive_output)
     else:
-        summary = run_teacher_eval(manifest, out, teacher=args.teacher, teachers=(_ROOT / args.teachers).resolve(),
-                                   seed=args.seed, allow_uncalibrated=args.allow_uncalibrated,
-                                   parallel=args.parallel or 1, kinds=args.kinds)
+        try:
+            summary = run_teacher_eval(manifest, out, teacher=args.teacher,
+                                       teachers=(_ROOT / args.teachers).resolve(), seed=args.seed,
+                                       allow_uncalibrated=args.allow_uncalibrated, parallel=args.parallel or 1,
+                                       kinds=args.kinds, memory=memory, output_created=args.exclusive_output)
+        except BrokenProcessPool as error:
+            return entry.resource_failure(out, memory, error)
     print(json.dumps({"out": str(out), "result": summary["result"], "counts": summary["counts"]}, sort_keys=True))
     return 0
 

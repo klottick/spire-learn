@@ -180,6 +180,42 @@ def bootstrap_mean_ci(diffs: list[int]) -> tuple[float, float, float]:
     return sum(diffs) / n, lo, hi
 
 
+def cluster_bootstrap_ci(diffs: list[float], labels: list[str], *, resamples: int,
+                         seed: int) -> tuple[float, float, float]:
+    """(point, low, high) of a case-weighted mean, resampling clusters (``labels``, aligned with ``diffs``).
+
+    The point is the mean over cases. The distinct labels, sorted lexicographically, are the clusters; one
+    ``random.Random(seed)`` stream draws as many cluster ids as there are clusters per resample, uniformly with
+    replacement. A resample's statistic is the drawn clusters' summed diffs over their summed case counts, counting
+    multiplicity (cases are weighted, not clusters). The bounds are the sorted statistics at indices
+    ``int(0.025 * resamples)`` and ``int(0.975 * resamples) - 1``, as in ``bootstrap_mean_ci``.
+    """
+    if len(diffs) != len(labels):
+        raise ValueError("cluster_bootstrap_ci needs one label per diff")
+    if not diffs:
+        raise ValueError("cluster_bootstrap_ci needs at least one case")
+    if type(resamples) is not int or resamples < 1:
+        raise ValueError("cluster_bootstrap_ci needs a positive resample count")
+    if not all(isinstance(label, str) for label in labels):
+        raise ValueError("cluster labels must be strings (they are sorted lexicographically)")
+    clusters = sorted(set(labels))
+    sums = dict.fromkeys(clusters, 0)
+    counts = dict.fromkeys(clusters, 0)
+    for diff, label in zip(diffs, labels):
+        sums[label] += diff
+        counts[label] += 1
+    cluster_sums = [sums[label] for label in clusters]
+    cluster_counts = [counts[label] for label in clusters]
+    k = len(clusters)
+    rng = random.Random(seed)
+    stats = []
+    for _ in range(resamples):
+        drawn = [rng.randrange(k) for _ in range(k)]
+        stats.append(sum(cluster_sums[i] for i in drawn) / sum(cluster_counts[i] for i in drawn))
+    stats.sort()
+    return sum(diffs) / len(diffs), stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
+
+
 def censored_count(rows: list[dict]) -> dict:
     reasons: dict[str, int] = {}
     for row in rows:

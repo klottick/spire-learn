@@ -446,6 +446,24 @@ class DistillValueHeadTests(unittest.TestCase):
                        objective_id=DISTILL_OBJECTIVE_ID)
         self.build(ModelConfig(embedding_width=4, hidden_width=8, max_parameters=count(one)))
 
+    def test_realised_v2_values_are_the_second_aux_column(self):
+        from spire_learn.contracts import ContractError
+        from spire_learn.neural.config import DISTILL_OBJECTIVE_ID
+        from spire_learn.neural.contracts import ModelConfig
+        from spire_learn.neural.features import encode_frames
+        from spire_learn.neural.model import REALISED_V2_AUX_INDEX
+
+        three = self.build(ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000, value_heads=3),
+                           objective_id=DISTILL_OBJECTIVE_ID)
+        with self.torch.no_grad():
+            output = three(encode_frames(self.frames, self.schema, device="cpu"))
+        self.assertEqual(REALISED_V2_AUX_INDEX, 1)
+        self.assertEqual(three.realised_v2_values(self.frames),
+                         tuple(float(value) for value in output.aux_values[:, 1]))
+        one = self.build(ModelConfig(embedding_width=4, hidden_width=8, max_parameters=10_000_000))
+        with self.assertRaises(ContractError):
+            one.realised_v2_values(self.frames)
+
     def test_policy_model_hash_site_unchanged(self):
         from spire_learn.neural.config import model_config_hash
         from spire_learn.neural.contracts import ModelConfig

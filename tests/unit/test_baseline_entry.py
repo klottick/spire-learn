@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import io
 import os
 from pathlib import Path
@@ -1335,6 +1336,11 @@ def _student_run(directory: Path, *, status="complete", chosen="checkpoint-best"
     student = directory / "student"
     (student / "checkpoint-best").mkdir(parents=True)
     (student / "checkpoint-final").mkdir()
+    # Each checkpoint records its (pre-epoch) mapping: a summary that records no epoch takes the chosen checkpoint's.
+    for name in ("checkpoint-best", "checkpoint-final"):
+        (student / name / "metadata.json").write_text(json.dumps({
+            "identity": {"accepted_raw_mode_mappings": {"standard-standalone": "fixture-mapping-v1"}},
+            "parent_checkpoint": None}))
     # The recorded paths are from wherever the trainer ran; the entry resolves them in this directory.
     (student / "summary.json").write_text(json.dumps({
         "schema": "spire-learn-distill-train-summary-v1", "status": status,
@@ -1576,7 +1582,7 @@ class StudentEvalSummaryTests(unittest.TestCase):
                 student = _student_run(Path(folder))
                 record = entry.load_student(student, identity)
                 self.assertEqual(record["checkpoint"], str(student / "checkpoint-best"))
-                (student / "checkpoint-best").rmdir()
+                shutil.rmtree(student / "checkpoint-best")
                 with self.assertRaisesRegex(ValueError, "missing"):
                     entry.load_student(student, identity)
 

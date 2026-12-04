@@ -19,7 +19,6 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-import sys
 import tempfile
 from types import MappingProxyType
 from typing import Any
@@ -69,10 +68,6 @@ _TOP_LEVEL_KEYS = frozenset({
     "schema_id", "identity", "payload_inventory", "model_tensors",
     "training_state", "run_metadata", "parent_checkpoint",
 })
-
-
-# The one module that may run a structural-only preflight (its own self-verification of an import it is building).
-_STRUCTURAL_CALLER = "spire_learn.neural.epoch_import"
 
 
 class CheckpointCompatibilityError(ValueError):
@@ -495,20 +490,29 @@ def _archive_uncompressed_bytes(path: Path) -> int:
 
 def preflight_checkpoint(
     path: Path, expected: NeuralIdentity, *, purpose: str,
-    experimental_trim_compute: bool = False, structural_only: bool = False,
+    experimental_trim_compute: bool = False,
 ) -> CheckpointPreflight:
     """Verify strict metadata, identity, loadability, payload hashes and archive bounds.
 
     Identity and mapping checks run first (``CheckpointCompatibilityError``). Then, for every purpose,
     ``epoch_import.require_loadable`` checks the checkpoint may load in the expected identity's rules epoch: in a
-    receipt-only epoch (gym-1.2.9) only a pinned Ruling-1 import loads, never for resume. ``structural_only`` skips
-    that check; it is accepted only from ``epoch_import``'s self-verification of an import it is building, and never
-    grants runtime use (``load_checkpoint`` always runs the full preflight).
+    receipt-only epoch (gym-1.2.9) only a pinned Ruling-1 import loads, never for resume. This public preflight always
+    checks loadability; there is no way to skip it here.
     """
-    if structural_only is not False:
-        if structural_only is not True or sys._getframe(1).f_globals.get("__name__") != _STRUCTURAL_CALLER:
-            raise ValueError("structural_only preflight is reserved to epoch_import's self-verification; "
-                             "runtime loads always check loadability")
+    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=experimental_trim_compute,
+                      admit=True)
+
+
+def _structural_preflight(path: Path, expected: NeuralIdentity, *, purpose: str) -> CheckpointPreflight:
+    """Format and identity only, without the loadability check: ``epoch_import``'s self-verification of an import it
+    is still building (before its receipt exists or is pinned). Private to the importer; it grants no runtime use,
+    and every runtime load goes through ``preflight_checkpoint``."""
+    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=False, admit=False)
+
+
+def _preflight(
+    path: Path, expected: NeuralIdentity, *, purpose: str, experimental_trim_compute: bool, admit: bool,
+) -> CheckpointPreflight:
     checkpoint_path = Path(path)
     if checkpoint_path.is_symlink() or not checkpoint_path.is_dir():
         raise ValueError("checkpoint path must be an owned regular directory")
@@ -528,7 +532,7 @@ def preflight_checkpoint(
         raise ValueError("checkpoint metadata.json is not strict UTF-8 JSON") from error
     metadata = validate_checkpoint_metadata(raw_metadata, expected, purpose=purpose,
                                             experimental_trim_compute=experimental_trim_compute)
-    if not structural_only:
+    if admit:
         from spire_learn.neural import epoch_import
 
         epoch_import.require_loadable(

@@ -50,6 +50,7 @@ from tests.unit.test_neural_checkpoint import _metadata
 ROOT = Path(__file__).resolve().parents[2]
 OLD, NEW = "gym-1.2.4", "gym-1.2.9"
 BOTH = f"{OLD}.*{NEW}|{NEW}.*{OLD}"
+PAIR = f"from rules epoch {OLD} into {NEW}; expected {NEW}"
 SOURCE_TEMPLATE = ROOT / "configs/neural/distill-gym-1.2.8/student-eval-template.toml"
 TARGET_TEMPLATE = ROOT / "configs/neural/gym-1.2.9/student-eval-template.toml"
 COMPACT = PINNED_CONTRACT.standard_compact_fingerprints[STANDARD_COMPACT_PRESET]
@@ -240,12 +241,17 @@ class RulingTests(unittest.TestCase):
         """F4: one implementation, re-exported by the labeller for its existing callers."""
         self.assertIs(label.checkpoint_sha256, checkpoint_sha256)
 
-    def test_structural_only_is_reserved_to_the_importer(self):
+    def test_public_preflight_always_checks_loadability(self):
+        """The importer's structural self-verification is a private validator; the public preflight has no way to
+        skip the loadability check."""
+        import inspect
+        self.assertNotIn("structural_only", inspect.signature(preflight_checkpoint).parameters)
         identity = ei.template_identity(TARGET_TEMPLATE)
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = write_checkpoint(Path(directory) / "checkpoint-best", identity, training=False)
-            with self.assertRaisesRegex(ValueError, "structural_only.*epoch_import"):
+            with self.assertRaises(TypeError):
                 preflight_checkpoint(checkpoint, identity, purpose="evaluate", structural_only=True)
+            checkpoint_module._structural_preflight(checkpoint, identity, purpose="evaluate")  # format and identity
             # The runtime path (the same checkpoint, full preflight) is the receipt-only refusal.
             with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
                 preflight_checkpoint(checkpoint, identity, purpose="evaluate")
@@ -356,24 +362,27 @@ class StudentImportTests(_Imports):
                 ("summary.json", lambda d: (d / "summary.json").write_text((d / "summary.json").read_text() + " "))):
             with self.subTest(tampered=name):
                 tamper(fresh())
-                with self.assertRaises(EpochMismatchError):
+                with self.assertRaisesRegex(EpochMismatchError, BOTH):
                     full.resolve_student(str(dest))
                 if name != "summary.json":
-                    with self.assertRaises(EpochMismatchError):
+                    with self.assertRaisesRegex(EpochMismatchError, BOTH):
                         preflight_checkpoint(dest / "checkpoint-best", identity, purpose="evaluate")
                 else:  # the checkpoint itself is intact, but its import tree no longer matches the receipt
-                    with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+                    with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
                         preflight_checkpoint(dest / "checkpoint-best", identity, purpose="evaluate")
         with self.subTest(receipt="missing"):
             (fresh() / ei.RECEIPT_NAME).unlink()
-            refused(ei.EpochImportError, "no receipt")
+            refused(ei.EpochImportError, f"no receipt.*{PAIR}")
         with self.subTest(receipt="altered"):
             path = fresh() / ei.RECEIPT_NAME
             path.write_text(path.read_text().replace(NEW, "gym-1.2.10", 1))
-            refused(ei.EpochImportError, "pinned SHA-256")
+            refused(ei.EpochImportError, f"pinned SHA-256.*{PAIR}")
         with self.subTest(file="added"):
             (fresh() / "checkpoint-best.extra").write_text("x")
-            refused(ei.EpochImportError, "does not match its receipt")
+            refused(ei.EpochImportError, f"does not match its receipt.*{PAIR}")
+        with self.subTest(file="fifo"):  # a special entry is refused by type, never opened (it would block)
+            os.mkfifo(fresh() / "pipe")
+            refused(ei.EpochImportError, "pipe, which is not a regular file")
         with self.subTest(receipt=f"targets {OLD}"):
             path = fresh() / ei.RECEIPT_NAME
             document = json.loads(path.read_text())
@@ -458,11 +467,11 @@ class StudentImportTests(_Imports):
         target_sha = receipt.document["target_summary_sha256"]
         stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
         (dest / "train_log.jsonl").write_text("{}\n")
-        with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+        with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
             stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
         (dest / "train_log.jsonl").unlink()
         (dest / "checkpoint-best.pt").write_bytes(b"other weights")
-        with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+        with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
             stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
 
 
@@ -583,6 +592,12 @@ class DefaultEntryTests(_Imports):
         self.assertEqual(stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW), summary)
         with self.assertRaisesRegex(EpochMismatchError, BOTH):
             stage2_player.stage2_summary(source, sha(source / "summary.json"), expected_epoch=NEW)
+        # The intact archived summary offered under the new pin: a cross-epoch refusal naming both epochs.
+        with self.assertRaisesRegex(EpochMismatchError, f"{OLD}, not {NEW}"):
+            stage2_player.stage2_summary(source, target_sha, expected_epoch=NEW)
+        spec = full.parse_noncombat_player(f"stage2:{source},sha={target_sha}")
+        with self.assertRaisesRegex(EpochMismatchError, f"{OLD}, not {NEW}"):
+            full._stage2_provenance(spec, None, 1, expected_epoch=NEW)
         with self.assertRaisesRegex(EpochMismatchError, BOTH):
             stage2_player.stage2_summary(dest, target_sha, expected_epoch=OLD)
         # The source still loads in its own epoch (it reaches torch).
@@ -615,6 +630,142 @@ class DefaultEntryTests(_Imports):
                 self.assertEqual([path.name for path in built], [f"{dest.name}.partial-{os.getpid()}"])
                 self.assertFalse(dest.exists())
                 self.assertEqual(list(dest.parent.glob(f"{dest.name}*")), [])
+
+
+class ReverseRelabelTests(_Imports):
+    """Historical admission refuses an artifact that records Ruling-1 import provenance, whatever its labels say, and
+    takes a legacy student's epoch from its chosen checkpoint when the summary records none (review fix 1)."""
+
+    def historical_template(self) -> dict:
+        import tomllib
+        revision = tomllib.loads(SOURCE_TEMPLATE.read_text())["environment"]["gym_revision"]
+        return student_eval.check_template(SOURCE_TEMPLATE, {"gym_revision": revision, "gpu_wait": {}})
+
+    def test_reverse_relabelled_policy_refused(self):
+        source, dest, _ = self.import_policy()
+        summary = json.loads((dest / "summary.json").read_text())
+        summary["rules_epoch"] = OLD  # epoch_import (target gym-1.2.9) left intact
+        (dest / "summary.json").write_text(json.dumps(summary))
+        pattern = f"records a Ruling-1 import from rules epoch {OLD} into {NEW}, not an artifact of {OLD}"
+        with patch.object(builtins, "__import__", _refuse_torch), self.assertRaisesRegex(EpochMismatchError, pattern):
+            run_policy.load_run_policy(dest, expected_epoch=OLD)
+        with self.assertRaisesRegex(EpochMismatchError, pattern):
+            stage2_player.stage2_summary(dest, sha(dest / "summary.json"), expected_epoch=OLD)
+        # The untouched source still loads in its own epoch.
+        with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+            run_policy.load_run_policy(source, expected_epoch=OLD)
+
+    def test_reverse_relabelled_checkpoint_and_student_refused(self):
+        source, dest, _ = self.import_student()
+        old_identity = ei.template_identity(SOURCE_TEMPLATE)
+        declared = self.historical_template()
+        self.assertEqual(student_eval.load_student(source, declared)["checkpoint"], str(source / "checkpoint-best"))
+        pattern = f"records a Ruling-1 import from rules epoch {OLD} into {NEW}, not an artifact of {OLD}"
+        # The checkpoint's mapping edited back to +gym-1.2.4, its parent_checkpoint.epoch_import intact.
+        metadata_path = dest / "checkpoint-best/metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["identity"]["accepted_raw_mode_mappings"] = {"standard-standalone": OLD_MAPPING}
+        metadata_path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(EpochMismatchError, pattern):
+            preflight_checkpoint(dest / "checkpoint-best", old_identity, purpose="evaluate")
+        # Its summary made legacy-looking (no rules_epoch, epoch_import or mapping): the chosen checkpoint decides.
+        summary = json.loads((dest / "summary.json").read_text())
+        for key in ("rules_epoch", "epoch_import"):
+            del summary[key]
+        del summary["identity"]["accepted_raw_mode_mappings"]
+        (dest / "summary.json").write_text(json.dumps(summary))
+        with self.assertRaisesRegex(EpochMismatchError, pattern):
+            student_eval.load_student(dest, declared)
+        # The same legacy-looking summary over a checkpoint relabelled forward (no provenance at all): its derived
+        # epoch is gym-1.2.9, not the requested gym-1.2.4.
+        metadata["identity"]["accepted_raw_mode_mappings"] = {"standard-standalone": NEW_MAPPING}
+        metadata["parent_checkpoint"] = None
+        metadata_path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(EpochMismatchError, f"from rules epoch {NEW}, not {OLD}"):
+            student_eval.load_student(dest, declared)
+        # A legacy summary whose chosen checkpoint has no metadata records no epoch at all: refused, not assumed.
+        metadata_path.unlink()
+        with self.assertRaisesRegex(EpochMismatchError, f"records no rules epoch.*{OLD}"):
+            student_eval.load_student(dest, declared)
+
+
+class ImporterHardeningTests(_Imports):
+    def test_s1_consumes_only_the_verified_source_snapshot(self):
+        """Review fix 2: the metadata and model the importer consumes are bound to the ruled source inventory."""
+        for stage in ("metadata", "model"):
+            with self.subTest(changed=stage):
+                source = write_student_source(self.root, name=f"snapshot-{stage}")
+                dest = self.root / "out" / f"snapshot-{stage}"
+                best = source / "checkpoint-best"
+                if stage == "metadata":
+                    original = checkpoint_module.preflight_checkpoint
+
+                    def swap(*args, **kwargs):  # a structurally valid replacement after the digest was matched
+                        result = original(*args, **kwargs)
+                        metadata = json.loads((best / "metadata.json").read_text())
+                        metadata["run_metadata"]["step"] = 301
+                        (best / "metadata.json").write_text(json.dumps(metadata, indent=1))
+                        return result
+
+                    seam, pattern = patch.object(checkpoint_module, "preflight_checkpoint", swap), "changed after"
+                else:
+                    original_copy = ei._copy_new
+
+                    def swap(source_file, destination):
+                        if source_file.name == "model.pt":
+                            write_archive(source_file, b"replacement weights")
+                        return original_copy(source_file, destination)
+
+                    seam, pattern = patch.object(ei, "_copy_new", swap), "copied model.pt is not the verified source"
+                with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)), seam, \
+                        self.assertRaisesRegex(ei.EpochImportError, pattern):
+                    ei.import_student("s1", source, dest, PINNED_CONTRACT)
+                self.assertEqual(list(dest.parent.glob(f"{dest.name}*")), [])
+
+    def test_unconfirmed_durability_is_reported_as_published(self):
+        """Review fix 3: a parent fsync failure after the rename is a publication with unconfirmed durability."""
+        original = checkpoint_module._fsync_directory
+        for how in ("api", "entry"):
+            with self.subTest(how=how):
+                source = write_student_source(self.root, name=f"durable-{how}")
+                dest = self.root / "out" / f"durable-{how}"
+
+                def failing(path):
+                    if Path(path) == dest.parent and dest.exists():
+                        raise OSError("injected parent fsync failure")
+                    return original(path)
+
+                with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)), \
+                        patch.object(checkpoint_module, "_fsync_directory", failing):
+                    if how == "api":
+                        with self.assertRaises(ei.PublicationDurabilityError) as raised:
+                            ei.import_student("s1", source, dest, PINNED_CONTRACT)
+                        error = raised.exception
+                        self.assertNotIsInstance(error, ValueError)  # not a refusal
+                        self.assertEqual(error.path, dest)
+                        self.assertIn("durability unconfirmed", str(error))
+                        self.assertIn("--verify", str(error))
+                        receipt_sha = error.receipt_sha256
+                    else:
+                        out, err = io.StringIO(), io.StringIO()
+                        with redirect_stdout(out), redirect_stderr(err):
+                            code = import_entry.main(["--name", "s1", "--source", str(source), "--dest", str(dest)])
+                        self.assertEqual(code, 3)
+                        printed = json.loads(out.getvalue())
+                        self.assertEqual((printed["published"], printed["durability"]), (str(dest), "unconfirmed"))
+                        self.assertNotIn("refused", err.getvalue())
+                        receipt_sha = printed["receipt_sha256"]
+                    self.assertTrue((dest / ei.RECEIPT_NAME).is_file())
+                    self.assertEqual(list(dest.parent.glob(f"{dest.name}.partial-*")), [])
+                    self.assertEqual(ei.verify_published("s1", dest).sha256, receipt_sha)
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        self.assertEqual(import_entry.main(["--verify", "--name", "s1", "--dest", str(dest)]), 0)
+                    self.assertEqual(json.loads(out.getvalue())["receipt_sha256"], receipt_sha)
+                    # verify_published refuses a published tree that no longer matches its receipt.
+                    (dest / "summary.json").write_text("{}")
+                    with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
+                        ei.verify_published("s1", dest)
 
 
 class EntryTests(_Imports):

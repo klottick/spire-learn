@@ -4,8 +4,9 @@ Ruling 1 carries exactly two gym-1.2.4 artifacts into gym-1.2.9 as starting weig
 student) and the repaired round-8 stage-2 run policy (``RULED_IMPORTS``). Every other cross-epoch use stays refused.
 
 **The importer is acyclic.** ``import_student`` and ``import_run_policy`` verify the source against the ruled SHAs,
-build the target in ``<dest>.partial-<pid>``, self-verify it, then write the detached receipt
-``epoch-import-receipt.json`` and publish with a no-replace rename. The embedded provenance (``epoch_import`` in the
+build the target in ``<dest>.partial-<pid>``, self-verify it (``checkpoint._structural_preflight``), then write the
+detached receipt ``epoch-import-receipt.json`` and publish with a no-replace rename. A failed fsync after the rename
+is ``PublicationDurabilityError`` (published, durability unconfirmed; ``verify_published`` before recovery). The embedded provenance (``epoch_import`` in the
 target summary, and in the checkpoint's ``parent_checkpoint``) names only the sources and the target epoch; the
 output digests appear only in the receipt, which is written after the output files are final and is covered by no
 digest. Its SHA-256 and the target digests are pinned in ``PINNED_IMPORTS`` by the pins PR.
@@ -32,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tomllib
 from types import MappingProxyType
 
@@ -156,13 +158,16 @@ def _copy_new(source: Path, destination: Path) -> None:
 
 
 def _tree_files(root: Path) -> dict[str, str]:
-    """``{relative POSIX path: SHA-256}`` of every file under ``root`` except the receipt; symlinks are refused."""
+    """``{relative POSIX path: SHA-256}`` of every file under ``root`` except the receipt; only regular files and
+    directories are allowed (each entry's type is checked before it is opened)."""
     files: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise EpochImportError(f"Ruling-1 import {root} contains a symlink: {path.relative_to(root)}")
-        if path.is_dir():
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
             continue
+        if not stat.S_ISREG(mode):
+            raise EpochImportError(f"Ruling-1 import {root} contains {path.relative_to(root)}, which is not a regular "
+                                   "file (symlinks, FIFOs and other special entries are refused)")
         relative = path.relative_to(root).as_posix()
         if relative != RECEIPT_NAME:
             files[relative] = file_sha256(path)
@@ -262,22 +267,39 @@ def _write_receipt(partial: Path, name: str, ruled: RuledImport) -> tuple[dict, 
     return document, _sha256(data)
 
 
-def _publish(partial: Path, dest: Path) -> None:
-    for directory in sorted({path for path in partial.rglob("*") if path.is_dir()} | {partial}, reverse=True):
-        _checkpoint._fsync_directory(directory)
-    _checkpoint._rename_directory_noreplace(partial, dest)
-    _checkpoint._fsync_directory(dest.parent)
+class PublicationDurabilityError(RuntimeError):
+    """The import was published at ``path`` (the no-replace rename succeeded) but the parent directory's fsync failed,
+    so its durability is unconfirmed. It is not a refusal: verify the published receipt (``verify_published``, or
+    ``epoch_import_entry.py --verify``) before any recovery, and never re-run the import over it."""
+
+    def __init__(self, path: Path, receipt_sha256: str, error: BaseException):
+        self.path, self.receipt_sha256 = Path(path), receipt_sha256
+        super().__init__(f"published {path}, durability unconfirmed (parent directory fsync failed: {error!r}); "
+                         f"before recovery verify its receipt {Path(path) / RECEIPT_NAME} (SHA-256 {receipt_sha256}) "
+                         f"with `scripts/neural/epoch_import_entry.py --verify --name <name> --dest {path}`")
 
 
-def _build(dest: Path, build) -> None:
-    """Run ``build(partial)`` in a fresh ``<dest>.partial-<pid>`` and publish it; on any failure remove the partial."""
+def _build(dest: Path, build) -> str:
+    """Run ``build(partial)`` in a fresh ``<dest>.partial-<pid>`` and publish it (no-replace rename).
+
+    Before the rename any failure removes the partial and propagates. After it the destination is complete: a failed
+    parent fsync raises ``PublicationDurabilityError`` naming the published path, never a refusal. Returns the
+    receipt's SHA-256."""
     partial = _partial(dest)
     try:
         build(partial)
-        _publish(partial, dest)
+        receipt_sha256 = _sha256((partial / RECEIPT_NAME).read_bytes())
+        for directory in sorted({path for path in partial.rglob("*") if path.is_dir()} | {partial}, reverse=True):
+            _checkpoint._fsync_directory(directory)
+        _checkpoint._rename_directory_noreplace(partial, dest)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
+    try:
+        _checkpoint._fsync_directory(dest.parent)
+    except Exception as error:
+        raise PublicationDurabilityError(dest, receipt_sha256, error) from error
+    return receipt_sha256
 
 
 # --- the importers ----------------------------------------------------------------------------------------------
@@ -295,7 +317,8 @@ def import_student(name: str, source: Path, dest: Path, target: GymContract) -> 
     if not isinstance(chosen, dict) or Path(str(chosen.get("checkpoint", ""))).name != STUDENT_CHECKPOINT:
         raise EpochImportError(f"source summary {source / SUMMARY} does not choose {STUDENT_CHECKPOINT}")
     checkpoint = source / STUDENT_CHECKPOINT
-    found = checkpoint_sha256(checkpoint)["sha256"]
+    inventory = checkpoint_sha256(checkpoint)
+    found = inventory["sha256"]
     if found != ruled.source_checkpoint_sha256:
         raise EpochImportError(f"source {checkpoint} digest {found} is not the ruled {name} checkpoint "
                                f"{ruled.source_checkpoint_sha256}")
@@ -310,19 +333,30 @@ def import_student(name: str, source: Path, dest: Path, target: GymContract) -> 
         raise EpochImportError(f"the {ruled.source_epoch} and {ruled.target_epoch} student templates differ beyond "
                                "the target contract's compact mapping")
     _checkpoint.preflight_checkpoint(checkpoint, source_identity, purpose="evaluate")
-    metadata = _loads((checkpoint / "metadata.json").read_bytes(), f"source {checkpoint / 'metadata.json'}")
+    # What is consumed is bound to the verified source inventory (the ruled digest), not to whatever the paths hold
+    # later: the metadata bytes read once, and the model copy checked after it is written.
+    files = inventory["files"]
+    metadata_bytes = (checkpoint / "metadata.json").read_bytes()
+    if _sha256(metadata_bytes) != files.get("metadata.json"):
+        raise EpochImportError(f"source {checkpoint / 'metadata.json'} changed after its ruled digest was verified")
+    metadata = _loads(metadata_bytes, f"source {checkpoint / 'metadata.json'}")
     if set(metadata["identity"]["accepted_raw_mode_mappings"]) != {STUDENT_MODE}:
         raise EpochImportError(f"source {checkpoint} declares modes other than {STUDENT_MODE}")
+    model_entry = metadata["payload_inventory"]["model.pt"]
+    if files.get("model.pt") != model_entry["sha256"]:
+        raise EpochImportError(f"source {checkpoint / 'model.pt'} disagrees with its verified metadata inventory")
     block = epoch_import_block(name, ruled)
 
     def build(partial: Path) -> None:
         # 2. The target: model.pt byte for byte; metadata remapped, model-only, no training state.
         (partial / STUDENT_CHECKPOINT).mkdir()
         _copy_new(checkpoint / "model.pt", partial / STUDENT_CHECKPOINT / "model.pt")
+        if file_sha256(partial / STUDENT_CHECKPOINT / "model.pt") != files["model.pt"]:
+            raise EpochImportError(f"copied model.pt is not the verified source {checkpoint / 'model.pt'}")
         _write_new(partial / STUDENT_CHECKPOINT / "metadata.json", _dumps({
             **metadata,
             "identity": {**metadata["identity"], "accepted_raw_mode_mappings": target_mappings},
-            "payload_inventory": {"model.pt": metadata["payload_inventory"]["model.pt"]},
+            "payload_inventory": {"model.pt": model_entry},
             "training_state": None,
             "parent_checkpoint": {"sha256": ruled.source_checkpoint_sha256, "rules_epoch": ruled.source_epoch,
                                   "epoch_import": block},
@@ -338,13 +372,11 @@ def import_student(name: str, source: Path, dest: Path, target: GymContract) -> 
                 if isinstance(item, dict) else item for item in summary["checkpoints"]]
         target_summary.update(rules_epoch=ruled.target_epoch, epoch_import=block)
         _write_new(partial / SUMMARY, _dumps(target_summary))
-        # 3. Self-verify: format and identity only (structural_only never grants runtime use).
+        # 3. Self-verify: format and identity only (the private structural preflight grants no runtime use).
         for purpose in ("evaluate", "warm_start"):
-            _checkpoint.preflight_checkpoint(partial / STUDENT_CHECKPOINT, target_identity, purpose=purpose,
-                                             structural_only=True)
+            _checkpoint._structural_preflight(partial / STUDENT_CHECKPOINT, target_identity, purpose=purpose)
         try:
-            _checkpoint.preflight_checkpoint(partial / STUDENT_CHECKPOINT, target_identity, purpose="resume",
-                                             structural_only=True)
+            _checkpoint._structural_preflight(partial / STUDENT_CHECKPOINT, target_identity, purpose="resume")
         except _checkpoint.CheckpointCompatibilityError:
             pass
         else:
@@ -400,54 +432,116 @@ def _mismatch(found: object, expected: str | None, what: str) -> None:
                                  "cross-epoch use needs a receipted Ruling-1 import")
 
 
+def _refuse_import_provenance(container: Mapping, what: str, expected_epoch: str | None) -> None:
+    """An artifact recording Ruling-1 import provenance is an import into its target epoch, whatever its other labels
+    say: it never loads as a historical artifact (a reverse relabel keeps the provenance, so it is refused here)."""
+    if "epoch_import" not in container:
+        return
+    marker = container["epoch_import"]
+    source, target = ((marker.get("source_epoch"), marker.get("target_epoch")) if isinstance(marker, dict)
+                      else (None, None))
+    raise EpochMismatchError(f"{what} records a Ruling-1 import from rules epoch {source or 'unrecorded'} into "
+                             f"{target or 'unrecorded'}, not an artifact of {expected_epoch or 'unrecorded'}; an import "
+                             "loads only in its target epoch, against its pinned receipt")
+
+
+def _checkpoint_record(path: Path, what: str, expected_epoch: str | None) -> object:
+    """A checkpoint directory's mapping epoch, after refusing any recorded import provenance."""
+    metadata = _loads((path / "metadata.json").read_bytes(), f"{what} metadata.json")
+    parent = metadata.get("parent_checkpoint")
+    if isinstance(parent, Mapping):
+        _refuse_import_provenance(parent, what, expected_epoch)
+    identity = metadata.get("identity")
+    mappings = identity.get("accepted_raw_mode_mappings") if isinstance(identity, dict) else None
+    if not isinstance(mappings, dict):
+        raise ValueError(f"{what} metadata declares no raw-mode mappings")
+    return identity_epoch(mappings)
+
+
 def _require_historical(kind: str, path: Path, expected_epoch: str | None) -> None:
-    """Historical (or pre-epoch) loading: as before, but only an artifact recorded in ``expected_epoch``."""
+    """Historical (or pre-epoch) loading: as before, but only an artifact recorded in ``expected_epoch`` and carrying
+    no Ruling-1 import provenance."""
     what = f"{_NOUNS[kind]} {path}"
     if kind == "checkpoint":
-        metadata = _loads((path / "metadata.json").read_bytes(), f"{what} metadata.json")
-        identity = metadata.get("identity")
-        mappings = identity.get("accepted_raw_mode_mappings") if isinstance(identity, dict) else None
-        if not isinstance(mappings, dict):
-            raise ValueError(f"{what} metadata declares no raw-mode mappings")
-        found = identity_epoch(mappings)
-    else:
-        summary = _loads((path / SUMMARY).read_bytes(), f"{what} {SUMMARY}")
-        if kind == "run-policy":
-            found = summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH)
-        else:
-            # A distillation summary records its epoch once imported; the checkpoint's own mapping decides otherwise.
-            mappings = (summary.get("identity") or {}).get("accepted_raw_mode_mappings")
-            found = summary.get("rules_epoch", identity_epoch(mappings) if isinstance(mappings, dict)
-                                else expected_epoch)
-    _mismatch(found, expected_epoch, what)
+        _mismatch(_checkpoint_record(path, what, expected_epoch), expected_epoch, what)
+        return
+    summary = _loads((path / SUMMARY).read_bytes(), f"{what} {SUMMARY}")
+    _refuse_import_provenance(summary, what, expected_epoch)
+    if kind == "run-policy":
+        _mismatch(summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch, what)
+        return
+    # A student: every epoch it records (the summary's, its identity mapping's) and its chosen checkpoint's, which
+    # decides when the summary records none.
+    recorded = []
+    if "rules_epoch" in summary:
+        recorded.append(summary["rules_epoch"])
+    mappings = (summary.get("identity") or {}).get("accepted_raw_mode_mappings")
+    if isinstance(mappings, dict):
+        recorded.append(identity_epoch(mappings))
+    chosen = Path(str((summary.get("chosen") or {}).get("checkpoint", ""))).name
+    checkpoint = path / chosen if chosen else None
+    if checkpoint is not None and (checkpoint / "metadata.json").is_file():
+        recorded.append(_checkpoint_record(checkpoint, f"{what} chosen checkpoint {chosen}", expected_epoch))
+    elif not recorded:
+        raise EpochMismatchError(f"{what} records no rules epoch and its chosen checkpoint has no metadata, so it "
+                                 f"cannot be admitted as an artifact of {expected_epoch or 'unrecorded'}")
+    for found in recorded:
+        _mismatch(found, expected_epoch, what)
+
+
+def _pair(name: str, ruled: RuledImport, expected_epoch: str) -> str:
+    return (f" (Ruling-1 import {name}: from rules epoch {ruled.source_epoch} into {ruled.target_epoch}; "
+            f"expected {expected_epoch})")
 
 
 def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
     ruled = RULED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
     path = root / RECEIPT_NAME
     if path.is_symlink() or not path.is_file():
-        raise EpochImportError(f"Ruling-1 import {name} at {root} has no receipt {RECEIPT_NAME}")
+        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
     data = path.read_bytes()
     if _sha256(data) != pin.get("receipt_sha256"):
-        raise EpochImportError(f"Ruling-1 import {name} receipt {path} does not match its pinned SHA-256")
+        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
     receipt = _loads(data, f"receipt {path}")
     if receipt.get("target_epoch") != expected_epoch or ruled.target_epoch != expected_epoch:
         raise EpochImportError(f"Ruling-1 import {name} receipt targets rules epoch {receipt.get('target_epoch')}, "
-                               f"not {expected_epoch}")
+                               f"not {expected_epoch} (ruled from {ruled.source_epoch} into {ruled.target_epoch})")
     expected = {"schema": RECEIPT_SCHEMA, "name": name, "kind": ruled.kind, "source_epoch": ruled.source_epoch,
                 "ruling": ruled.ruling, "source_summary_sha256": ruled.source_summary_sha256,
                 "source_checkpoint_sha256": ruled.source_checkpoint_sha256,
                 **{key: value for key, value in pin.items() if key != "receipt_sha256"}}
     wrong = sorted(key for key, value in expected.items() if receipt.get(key) != value)
     if wrong:
-        raise EpochImportError(f"Ruling-1 import {name} receipt disagrees with the ruling or its pin: {wrong}")
+        raise EpochImportError(f"receipt {path} disagrees with the ruling or its pin: {wrong}{pair}")
     files, recorded = _tree_files(root), receipt.get("target_files")
     if not isinstance(recorded, dict) or files != recorded:
         recorded = recorded if isinstance(recorded, dict) else {}
         differ = sorted(path for path in set(files) | set(recorded) if files.get(path) != recorded.get(path))
-        raise EpochImportError(f"Ruling-1 import {name} at {root} does not match its receipt: {', '.join(differ)} "
-                               "added, removed or changed")
+        raise EpochImportError(f"{root} does not match its receipt: {', '.join(differ)} added, removed or "
+                               f"changed{pair}")
+    if receipt.get("target_summary_sha256") != files.get(SUMMARY) or (
+            ruled.kind == "student"
+            and receipt.get("target_checkpoint_sha256") != checkpoint_sha256(root / STUDENT_CHECKPOINT)["sha256"]):
+        raise EpochImportError(f"receipt {path} target digests disagree with its files{pair}")
     return receipt
+
+
+def verify_published(name: str, dest: Path) -> Receipt:
+    """Verify a published import at ``dest`` against its own receipt (no pin needed): the ruled fields, the target
+    files and digests. For recovery after ``PublicationDurabilityError`` and before writing the pins."""
+    ruled = ruled_import(name)
+    dest = Path(dest)
+    path = dest / RECEIPT_NAME
+    if path.is_symlink() or not path.is_file():
+        raise EpochImportError(f"{dest} has no receipt {RECEIPT_NAME}{_pair(name, ruled, ruled.target_epoch)}")
+    data = path.read_bytes()
+    receipt = _loads(data, f"receipt {path}")
+    pin = {"receipt_sha256": _sha256(data), "target_summary_sha256": receipt.get("target_summary_sha256")}
+    if ruled.kind == "student":
+        pin["target_checkpoint_sha256"] = receipt.get("target_checkpoint_sha256")
+    _verify_receipt(dest, name, pin, ruled.target_epoch)
+    return Receipt(path=path, sha256=pin["receipt_sha256"], document=MappingProxyType(receipt))
 
 
 def _require_pinned(kind: str, path: Path, expected_epoch: str, purpose: str) -> None:
@@ -477,11 +571,13 @@ def _require_pinned(kind: str, path: Path, expected_epoch: str, purpose: str) ->
         marker = metadata.get("parent_checkpoint")
         if (path.name != STUDENT_CHECKPOINT or not isinstance(marker, dict) or marker.get("epoch_import") != block
                 or marker.get("sha256") != receipt["source_checkpoint_sha256"]):
-            raise EpochImportError(f"{what} does not carry the epoch_import marker of Ruling-1 import {name}")
+            raise EpochImportError(f"{what} does not carry the epoch_import marker"
+                                   f"{_pair(name, ruled, expected_epoch)}")
     else:
         summary = _loads((path / SUMMARY).read_bytes(), f"{what} {SUMMARY}")
         if summary.get("epoch_import") != block or summary.get("rules_epoch") != expected_epoch:
-            raise EpochImportError(f"{what} does not carry the epoch_import marker of Ruling-1 import {name}")
+            raise EpochImportError(f"{what} does not carry the epoch_import marker"
+                                   f"{_pair(name, ruled, expected_epoch)}")
 
 
 def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpose: str) -> None:
@@ -505,7 +601,8 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 __all__ = [
     "EPOCH_IMPORT_SCHEMA", "LOADABLE_KINDS", "PINNED_IMPORTS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS",
-    "RECEIPT_SCHEMA", "RULED_IMPORTS", "RULING_1", "STUDENT_TEMPLATES", "EpochImportError", "Receipt", "RuledImport",
+    "RECEIPT_SCHEMA", "RULED_IMPORTS", "RULING_1", "STUDENT_TEMPLATES", "EpochImportError",
+    "PublicationDurabilityError", "Receipt", "RuledImport",
     "epoch_import_block", "identity_epoch", "import_run_policy", "import_student", "mapping_epoch",
-    "require_loadable", "ruled_import", "template_identity",
+    "require_loadable", "ruled_import", "template_identity", "verify_published",
 ]

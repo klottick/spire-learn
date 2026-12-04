@@ -11,7 +11,10 @@ import random
 
 from spire_learn.neural.epoch_import import require_loadable
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy, require_run_policy_epoch
+from spire_learn.neural.gym_contracts import require_epoch
+from spire_learn.neural.run_policy import (
+    ARCHITECTURE_V4, SUMMARY, _load_run_policy, require_run_policy_epoch, run_policy_epoch,
+)
 from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
 
 
@@ -20,7 +23,16 @@ def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_e
     in that epoch (``epoch_import.require_loadable``)."""
     data = (policy_dir / SUMMARY).read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_summary_sha256:
-        raise Stage2Error("stage2 policy summary SHA-256 does not match the expected SHA-256")
+        # Name the epochs: an archived summary offered under a current pin is a cross-epoch refusal.
+        try:
+            found = run_policy_epoch(json.loads(data))
+        except ValueError:
+            found = None
+        if isinstance(found, str):
+            require_epoch(found, expected_epoch,
+                          what=f"stage2 policy {policy_dir} (summary SHA-256 does not match the expected SHA-256)")
+        raise Stage2Error(f"stage2 policy summary SHA-256 does not match the expected SHA-256 (summary rules epoch "
+                          f"{found if isinstance(found, str) else 'unreadable'}; expected {expected_epoch})")
     summary = json.loads(data)
     if summary.get("architecture") != ARCHITECTURE_V4:
         raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")

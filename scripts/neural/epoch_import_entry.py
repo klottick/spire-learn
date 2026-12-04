@@ -7,7 +7,10 @@ detached ``epoch-import-receipt.json`` and publishes ``--dest`` with a no-replac
 the receipt SHA-256 and the target digests, which the pins PR records in ``PINNED_IMPORTS``.
 
 Refused, with exit 2 and the reason: a name outside ``RULED_IMPORTS``, a source whose SHAs are not the ruled ones,
-and an existing ``--dest``. Host-only and stdlib-only: it loads no model and needs no Gym.
+and an existing ``--dest``. If the rename succeeded but the parent directory's fsync failed, the import is published
+with its durability unconfirmed: exit 3, naming the published path and the receipt SHA-256. Verify it with
+``--verify --name NAME --dest DIR`` (the published files against their own receipt) before any recovery; never re-run
+the import over it. Host-only and stdlib-only: it loads no model and needs no Gym.
 """
 
 from __future__ import annotations
@@ -39,25 +42,41 @@ def target_contract(epoch: str):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--name", required=True, help=f"one of {', '.join(sorted(epoch_import.RULED_IMPORTS))}")
-    parser.add_argument("--source", required=True, type=Path, help="the gym-1.2.4 source directory")
-    parser.add_argument("--dest", required=True, type=Path, help="a fresh destination directory")
+    parser.add_argument("--source", type=Path, help="the gym-1.2.4 source directory (not with --verify)")
+    parser.add_argument("--dest", required=True, type=Path, help="a fresh destination directory, or the published one")
+    parser.add_argument("--verify", action="store_true", help="verify a published import against its own receipt")
     args = parser.parse_args(argv)
+    if args.verify == (args.source is not None):
+        parser.error("give --source to import, or --verify without --source")
     try:
+        if args.verify:
+            receipt = epoch_import.verify_published(args.name, args.dest.absolute())
+            _print(args.name, receipt, verified=True)
+            return 0
         ruled = epoch_import.ruled_import(args.name)
         source, dest = args.source.absolute(), args.dest.absolute()
         if ruled.kind == "student":
             receipt = epoch_import.import_student(args.name, source, dest, target_contract(ruled.target_epoch))
         else:
             receipt = epoch_import.import_run_policy(args.name, source, dest, ruled.target_epoch)
+    except epoch_import.PublicationDurabilityError as error:
+        print(f"epoch_import_entry: {error}", file=sys.stderr)
+        print(json.dumps({"name": args.name, "published": str(error.path), "durability": "unconfirmed",
+                          "receipt_sha256": error.receipt_sha256}, sort_keys=True))
+        return 3
     except (ValueError, OSError) as error:
         print(f"epoch_import_entry: refused: {error}", file=sys.stderr)
         return 2
+    _print(args.name, receipt, verified=False)
+    return 0
+
+
+def _print(name: str, receipt, *, verified: bool) -> None:
     document = receipt.document
-    print(json.dumps({"name": args.name, "receipt": str(receipt.path), "receipt_sha256": receipt.sha256,
-                      "target_epoch": document["target_epoch"],
+    print(json.dumps({"name": name, "receipt": str(receipt.path), "receipt_sha256": receipt.sha256,
+                      "target_epoch": document["target_epoch"], "verified_published": verified,
                       "target_summary_sha256": document["target_summary_sha256"],
                       "target_checkpoint_sha256": document["target_checkpoint_sha256"]}, sort_keys=True))
-    return 0
 
 
 if __name__ == "__main__":

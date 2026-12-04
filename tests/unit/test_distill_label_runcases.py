@@ -31,6 +31,7 @@ from spire_learn.neural.search_value import ValueRule
 from spire_learn.neural.search_view import View
 from spire_learn.neural.worker_faults import WorkerFault
 from tests.unit import _search_fakes as fakes
+from tests.unit.test_epoch_import import pin_fixture_import
 from tests.unit.test_run_cases import scratch, sha, write_chunk
 from tests.unit.test_search_teacher_entry import TURN, public
 
@@ -191,8 +192,9 @@ def build_manifest(root: Path, *, runs=6, cycle=1) -> Path:
     return root / "cases" / "manifest.json"
 
 
-def write_student(root: Path) -> Path:
-    """A finished distillation output that ``full_run_entry.resolve_student`` accepts (the template's identity)."""
+def write_student(root: Path, test: unittest.TestCase) -> Path:
+    """A finished distillation output that ``full_run_entry.resolve_student`` accepts: the template's identity, and
+    (in gym-1.2.9) pinned as the Ruling-1 import for the rest of ``test``."""
     identity, _ = full.student_model()
     student = root / "student"
     (student / "checkpoint-best").mkdir(parents=True)
@@ -203,6 +205,7 @@ def write_student(root: Path) -> Path:
                      "action_id": identity.action_id, "objective_id": identity.objective_id,
                      "config_hashes": dict(identity.config_hashes)},
         "chosen": {"checkpoint": "checkpoint-best", "step": 3}, "final": {"step": 3}}))
+    pin_fixture_import(test, student)
     return student
 
 
@@ -317,7 +320,7 @@ class RunCaseJobTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             manifest_path = build_manifest(root)
-            student = write_student(root)
+            student = write_student(root, self)
             output = root / "chunk"
             with labelling():
                 manifest = label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), output)
@@ -442,7 +445,7 @@ class MixedStudentTests(unittest.TestCase):
 
         with scratch() as directory:
             root = Path(directory)
-            student_dir = write_student(root)
+            student_dir = write_student(root, self)
             args = SimpleNamespace(mixed_every=5, mixed_student=student_dir, mixed_checkpoint=None)
             mixed = label.mixed_player(args, student_mapping())
             digest = label.checkpoint_sha256(student_dir / "checkpoint-best")
@@ -466,7 +469,7 @@ class MixedStudentTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             manifest_path = build_manifest(root)
-            student = write_student(root)
+            student = write_student(root, self)
             outputs, reseeds = [], []
             for name, seed in (("a", SEED), ("b", SEED), ("c", SEED + 1)):
                 with labelling():
@@ -660,7 +663,7 @@ class RecordsTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             manifest_path = build_manifest(root)
-            student = write_student(root)
+            student = write_student(root, self)
             with labelling() as calls:
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), root / "chunk")
             source = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
@@ -767,7 +770,7 @@ class PrivacyTests(unittest.TestCase):
             root = Path(directory)
             manifest_path = build_manifest(root)
             add_extra_fields(manifest_path)
-            student = write_student(root)
+            student = write_student(root, self)
             output = root / "chunk"
             with labelling():
                 manifest = label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), output)
@@ -788,7 +791,7 @@ class PrivacyTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             manifest_path = build_manifest(root)
-            student = write_student(root)
+            student = write_student(root, self)
             output = root / "chunk"
             with labelling():
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), output)

@@ -492,7 +492,27 @@ def preflight_checkpoint(
     path: Path, expected: NeuralIdentity, *, purpose: str,
     experimental_trim_compute: bool = False,
 ) -> CheckpointPreflight:
-    """Verify strict metadata, identity, payload hashes and archive bounds."""
+    """Verify strict metadata, identity, loadability, payload hashes and archive bounds.
+
+    Identity and mapping checks run first (``CheckpointCompatibilityError``). Then, for every purpose,
+    ``epoch_import.require_loadable`` checks the checkpoint may load in the expected identity's rules epoch: in a
+    receipt-only epoch (gym-1.2.9) only a pinned Ruling-1 import loads, never for resume. This public preflight always
+    checks loadability; there is no way to skip it here.
+    """
+    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=experimental_trim_compute,
+                      admit=True)
+
+
+def _structural_preflight(path: Path, expected: NeuralIdentity, *, purpose: str) -> CheckpointPreflight:
+    """Format and identity only, without the loadability check: ``epoch_import``'s self-verification of an import it
+    is still building (before its receipt exists or is pinned). Private to the importer; it grants no runtime use,
+    and every runtime load goes through ``preflight_checkpoint``."""
+    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=False, admit=False)
+
+
+def _preflight(
+    path: Path, expected: NeuralIdentity, *, purpose: str, experimental_trim_compute: bool, admit: bool,
+) -> CheckpointPreflight:
     checkpoint_path = Path(path)
     if checkpoint_path.is_symlink() or not checkpoint_path.is_dir():
         raise ValueError("checkpoint path must be an owned regular directory")
@@ -512,6 +532,12 @@ def preflight_checkpoint(
         raise ValueError("checkpoint metadata.json is not strict UTF-8 JSON") from error
     metadata = validate_checkpoint_metadata(raw_metadata, expected, purpose=purpose,
                                             experimental_trim_compute=experimental_trim_compute)
+    if admit:
+        from spire_learn.neural import epoch_import
+
+        epoch_import.require_loadable(
+            "checkpoint", checkpoint_path, purpose=purpose,
+            expected_epoch=epoch_import.identity_epoch(expected.accepted_raw_mode_mappings))
     tensor_inventory = metadata["model_tensors"]
     assert isinstance(tensor_inventory, list)
     logical_tensor_bytes = sum(

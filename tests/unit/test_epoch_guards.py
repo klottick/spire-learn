@@ -32,7 +32,10 @@ from scripts.neural import run_policy_pg_entry as pg_entry
 from scripts.neural import run_policy_repair_entry as repair_entry
 from scripts.neural import search_teacher_entry as search_entry
 from spire_learn.neural import run_cases, run_policy, run_policy_pg, run_policy_repair, stage2_player
-from spire_learn.neural.checkpoint import CheckpointCompatibilityError, validate_checkpoint_metadata
+from spire_learn.neural import epoch_import
+from spire_learn.neural.checkpoint import (
+    CheckpointCompatibilityError, preflight_checkpoint, validate_checkpoint_metadata,
+)
 from spire_learn.neural.config import load_neural_config
 from spire_learn.neural.distill_train import build_dataset_manifest, open_dataset
 from spire_learn.neural.gym_contracts import (
@@ -41,6 +44,7 @@ from spire_learn.neural.gym_contracts import (
 )
 from tests.unit import test_distill_label_runcases as labelling_tests
 from tests.unit import test_distill_revisions as revisions_tests
+from tests.unit import test_epoch_import as import_tests
 from tests.unit import test_neural_gym_1_2_9 as pins
 from tests.unit import test_run_cases as run_cases_tests
 from tests.unit import test_run_gates as gate_tests
@@ -646,9 +650,11 @@ class ArchivedArtifactTests(unittest.TestCase):
 
     def test_archived_value_teacher_refused_by_its_loader(self):
         """The real value-teacher load (``_teacher`` -> ``value_fn_for`` -> ``load_value_fn`` -> student resolution
-        -> ``CheckpointPlayer`` -> ``load_checkpoint``'s preflight) refuses a gym-1.2.4 student checkpoint under
-        gym-1.2.9, naming both epochs. Only the Gym (contract, descriptor) and torch are stubbed; a gym-1.2.9
-        checkpoint passes the preflight and reaches ``torch.load``."""
+        -> ``CheckpointPlayer`` -> ``load_checkpoint``'s preflight) refuses a gym-1.2.4 student under gym-1.2.9,
+        naming both epochs: student resolution refuses it first (Task 3: gym-1.2.9 loads only the pinned Ruling-1
+        import), and its checkpoint's mapping is refused by the preflight on its own. A gym-1.2.9 relabel is refused
+        the same way; the receipted import of the same student, once pinned, passes and reaches ``torch.load``.
+        Only the Gym (contract, descriptor) and torch are stubbed."""
         source = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
         teachers = json.loads(source.read_text())
         identity, _ = full.student_model()
@@ -663,15 +669,29 @@ class ArchivedArtifactTests(unittest.TestCase):
                                      load=_fail_with(TorchLoaded))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for epoch, expected in ((OLD, CheckpointCompatibilityError), (NEW, TorchLoaded)):
-                student, checkpoint_sha, summary_sha = self.value_student(root, mappings[epoch])
+            old, _, _ = self.value_student(root, mappings[OLD])
+            with self.assertRaisesRegex(CheckpointCompatibilityError,
+                                        f"raw-mode mapping.*saved rules epoch {OLD}.*expected {NEW}"):
+                preflight_checkpoint(old / "checkpoint-best", identity, purpose="evaluate")
+            ruled = import_tests.ruled_for("s1", old)
+            with patch.object(epoch_import, "RULED_IMPORTS", ruled):
+                receipt = epoch_import.import_student("s1", old, root / "imported", PINNED_CONTRACT)
+            pin = import_tests.pin_of(receipt)
+            imported = (root / "imported", receipt.document["target_checkpoint_sha256"],
+                        receipt.document["target_summary_sha256"])
+            for case, (student, checkpoint_sha, summary_sha), expected in (
+                    (OLD, self.value_student(root / "again", mappings[OLD]), EpochMismatchError),
+                    (f"{NEW} relabel", self.value_student(root, mappings[NEW]), EpochMismatchError),
+                    (f"{NEW} import", imported, TorchLoaded)):
                 spec = {**teachers["teachers"]["value-s1-l100"], "student": str(student),
                         "checkpoint_sha256": checkpoint_sha, "training_summary_sha256": summary_sha}
-                path = root / f"teachers-{epoch}.json"
+                path = root / f"teachers-{case.replace(' ', '-')}.json"
                 path.write_text(json.dumps({"teachers": {"value-s1-l100": spec}}))
                 teacher, _, _ = search_entry._teacher(path, "value-s1-l100", None, allow_uncalibrated=True)
-                with self.subTest(epoch=epoch), \
+                with self.subTest(case=case), \
                         patch.dict(search_entry._VALUE_FNS, clear=True), \
+                        patch.object(epoch_import, "RULED_IMPORTS", ruled), \
+                        patch.object(epoch_import, "PINNED_IMPORTS", {"s1": pin}), \
                         patch.object(search_entry.search_view, "_native_contract", return_value=PINNED_CONTRACT), \
                         patch.object(search_entry, "_live_compact_descriptor",
                                      return_value=json.loads(teacher_tests.COMPACT_FIXTURE.read_text())), \
@@ -680,8 +700,8 @@ class ArchivedArtifactTests(unittest.TestCase):
                         with self.assertRaises(TorchLoaded):
                             search_entry.value_fn_for(teacher)
                     else:
-                        with self.assertRaisesRegex(CheckpointCompatibilityError,
-                                                    f"raw-mode mapping.*saved rules epoch {OLD}.*expected {NEW}"):
+                        with self.assertRaisesRegex(EpochMismatchError,
+                                                    f"not a pinned Ruling-1 import.*{NEW}.*from {OLD}"):
                             search_entry.value_fn_for(teacher)
 
     def test_checkpoint_message_names_epochs(self):

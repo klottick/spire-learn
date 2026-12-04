@@ -19,7 +19,7 @@ from time import perf_counter, process_time
 import tomllib
 from typing import Any
 
-from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, require_epoch
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, EpochMismatchError, require_epoch
 from spire_learn.neural.run_policy_features import (
     ALL_TYPES, EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES,
     FeatureVocab, V3FeatureVocab,
@@ -423,8 +423,18 @@ def load_run_policy(directory: Path, *, expected_epoch: str) -> RunPolicyPlayerM
 
 
 def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str) -> RunPolicyPlayerModel:
-    """Every run-policy load: the summary's rules epoch must be ``expected_epoch`` (checked before torch loads)."""
+    """Every run-policy load: the summary's rules epoch must be ``expected_epoch``, and the directory must be loadable
+    in it (``epoch_import.require_loadable``: in gym-1.2.9 only the pinned Ruling-1 import); both before torch loads.
+
+    In a receipt-only epoch ``summary`` must be the directory's own ``summary.json`` (the one the receipt covers)."""
+    from spire_learn.neural.epoch_import import RECEIPT_ONLY_EPOCHS, require_loadable
+
+    directory = Path(directory)
     require_run_policy_epoch(summary, expected_epoch, what=f"run policy {directory}")
+    require_loadable("run-policy", directory, expected_epoch=expected_epoch, purpose="evaluate")
+    if expected_epoch in RECEIPT_ONLY_EPOCHS and json.loads((directory / SUMMARY).read_bytes()) != summary:
+        raise EpochMismatchError(f"run policy {directory}: the summary offered is not the directory's summary.json, "
+                                 f"which is the pinned Ruling-1 import loadable in rules epoch {expected_epoch}")
     import torch
 
     architecture = summary.get("architecture")

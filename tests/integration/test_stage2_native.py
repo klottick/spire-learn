@@ -27,6 +27,7 @@ class Stage2NativeTests(unittest.TestCase):
     def test_stage2_native(self):
         from spire_lab import _native
         from scripts.neural import full_run_entry as full
+        from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH  # this test's gym-1.2.4 policies
         from spire_learn.neural.noncombat_heuristic import POTION_VERBS
         from spire_learn.neural.run_policy import (
             ARCHITECTURE_V4, SUMMARY, RunPolicyPlayerModel, load_run_policy, save_run_policy_v4,
@@ -41,9 +42,10 @@ class Stage2NativeTests(unittest.TestCase):
         runner_output = _output_parent().resolve()
         parent = Path(tempfile.mkdtemp(prefix="stage2-native-", dir=runner_output))
         adopted = ROOT / POLICY
-        source = load_run_policy(adopted)
+        source = load_run_policy(adopted, expected_epoch=LEGACY_RUN_POLICY_EPOCH)
         vocab = extend_vocab(source.vocab, NEW_NAMES, OPTION_KINDS, ALL_TYPES)
-        model, _ = transfer_from_v3(adopted, POLICY_SUMMARY_SHA256, vocab, source.model.settings)
+        model, _ = transfer_from_v3(adopted, POLICY_SUMMARY_SHA256, vocab, source.model.settings,
+                                    expected_epoch=LEGACY_RUN_POLICY_EPOCH)
         policy_dir = parent / "transferred-v4"
         parents = {"v3_summary_sha256": POLICY_SUMMARY_SHA256}
         provenance = {"purpose": "stage2-native", "round": 62}
@@ -53,7 +55,7 @@ class Stage2NativeTests(unittest.TestCase):
         self.assertEqual(saved["provenance"], provenance)
         with self.assertRaises(FileExistsError):
             save_run_policy_v4(model, vocab, model.settings, policy_dir, provenance=provenance, parents=parents)
-        scorer = load_run_policy(policy_dir)
+        scorer = load_run_policy(policy_dir, expected_epoch=LEGACY_RUN_POLICY_EPOCH)
         self.assertEqual(scorer.vocab.to_json(), vocab.to_json())
         original = RunPolicyPlayerModel(model, vocab)
         policy_sha = sha256_file(policy_dir / SUMMARY)

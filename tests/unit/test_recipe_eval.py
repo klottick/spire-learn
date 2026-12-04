@@ -33,11 +33,12 @@ from tests.unit import test_search_teacher_entry as entry_tests
 from tests.unit.test_search_teacher_entry import public
 
 GYM = run_cases.RECIPE_GYM_REVISIONS[0]
+EPOCH = run_cases.PINNED_CONTRACT.rules_epoch  # the pinned epoch: manifests' and the live Gym's
 PANEL = 4
 MAPPING = "spire-learn-standard-combat-compact-v1@fp+gym-1.2.4"
 SCHEMA = SimpleNamespace(schema_id="spire-gym-standard-combat-compact-v1", schema_fingerprint="f" * 64,
                          descriptor_digest="d" * 64, gym_revision=GYM)
-LIVE = SimpleNamespace(rules_epoch="gym-1.2.4", standard_compact_fingerprints={"standard-combat-compact-v1": "fp"})
+LIVE = SimpleNamespace(rules_epoch=EPOCH, standard_compact_fingerprints={"standard-combat-compact-v1": "fp"})
 LEARNER = {"revision": "b" * 40, "dirty": False, "dirty_paths": [], "source": "git"}
 # Each panel run's one fight: its public kind and act (panel index i is run i).
 KINDS = (("boss", 1), ("elite", 2), ("hallway", 2), ("boss", 2))
@@ -238,7 +239,7 @@ class PanelTestCase(unittest.TestCase):
 
     def loaded_cases(self):
         return [case for shard in json.loads(self.manifest.read_text())["shards"]
-                for case in run_cases.load_shard(self.manifest, shard["name"], role="rs-eval")]
+                for case in run_cases.load_shard(self.manifest, shard["name"], role="rs-eval", expected_epoch=EPOCH)]
 
     def assert_no_privileged(self, out: str, extra_seeds=()):
         """No reset seed, record bytes, record seed, run seed or ``extra_seeds`` reaches the summary."""
@@ -269,7 +270,7 @@ class RecipeEvalTests(PanelTestCase):
 
         # Every case once, in panel order, at its pinned reset seed with its own record.
         loaded = [case for shard in json.loads(self.manifest.read_text())["shards"]
-                  for case in run_cases.load_shard(self.manifest, shard["name"], role="rs-eval")]
+                  for case in run_cases.load_shard(self.manifest, shard["name"], role="rs-eval", expected_epoch=EPOCH)]
         by_id = {case.case_id: case for case in loaded}
         self.assertEqual([env.index for env in Env.opened], list(range(PANEL)))
         for env in Env.opened:
@@ -315,10 +316,10 @@ class RecipeEvalTests(PanelTestCase):
         with scratch() as directory:  # a train manifest is never an RS-256 panel
             train = build_manifest(Path(directory))
             with self.assertRaises(run_cases.RunCasesError):
-                recipe_eval.load_panel(train)
+                recipe_eval.load_panel(train, expected_epoch=EPOCH)
         with patch.object(run_cases, "RS_PANEL_SIZE", PANEL + 1), \
                 self.assertRaisesRegex(recipe_eval.RecipeEvalError, "exactly once"):
-            recipe_eval.load_panel(self.manifest)
+            recipe_eval.load_panel(self.manifest, expected_epoch=EPOCH)
         identity = SimpleNamespace(accepted_raw_mode_mappings={"standard-standalone": "another"})
         with self.assertRaisesRegex(recipe_eval.RecipeEvalError, "mapping"):
             self.run_eval("mapping", student_model=lambda: (identity, ModelConfig(16, 64, 10_000_000, 3)))
@@ -403,7 +404,7 @@ class RecipeEvalTests(PanelTestCase):
         other["identity"]["policy_sample"] = not other["identity"]["policy_sample"]
         patcher, reads = snapshot_reads(self, self.manifest, json.dumps(other).encode())
         with patcher:
-            panel = recipe_eval.load_panel(self.manifest)
+            panel = recipe_eval.load_panel(self.manifest, expected_epoch=EPOCH)
         self.assertEqual(len(reads), 1)
         self.assertEqual(panel["sha256"], sha(original))
         self.assertEqual(panel["data"], json.loads(original))
@@ -558,7 +559,7 @@ class TeacherModeTests(PanelTestCase):
         for kinds, message in ((("event",), "no RS-256 case"), (("boss", "nope"), "kinds must be"),
                                (("boss", "boss"), "kinds must be"), ((), "kinds must be")):
             with self.subTest(kinds=kinds), self.assertRaisesRegex(recipe_eval.RecipeEvalError, message):
-                recipe_eval.load_panel(self.manifest, kinds)
+                recipe_eval.load_panel(self.manifest, kinds, expected_epoch=EPOCH)
 
     def test_v1_student_needs_no_kind_annotation(self):
         """A panel whose verified annotations carry only what the base evaluator needs (case id and panel index, no
@@ -633,7 +634,7 @@ class TeacherModeTests(PanelTestCase):
             note["kind"] = "boss"
         path.write_text(json.dumps(notes))
         with self.assertRaises(run_cases.RunCasesError):
-            recipe_eval.load_panel(self.manifest, ("boss",))
+            recipe_eval.load_panel(self.manifest, ("boss",), expected_epoch=EPOCH)
 
     def test_research_seeds_follow_the_labeller(self):
         first, second, other = Decisions(), Decisions(), Decisions()
@@ -641,7 +642,8 @@ class TeacherModeTests(PanelTestCase):
         self.run_teacher("b", decisions=second, kinds=("boss",))
         self.run_teacher("c", decisions=other, seed=SEED + 1)
         blocks = {block["name"]: block["index"] for block in json.loads(self.manifest.read_text())["shards"]}
-        jobs = {job["case_id"]: job for job in recipe_eval.load_panel(self.manifest, annotate=True)["jobs"]}
+        jobs = {job["case_id"]: job
+                for job in recipe_eval.load_panel(self.manifest, annotate=True, expected_epoch=EPOCH)["jobs"]}
         for case_id, seeds in first.seeds.items():
             job = jobs[case_id]
             fight = label.research_seed(SEED, blocks[job["shard"]], job["local"])
@@ -826,7 +828,8 @@ class TeacherEvidenceTests(PanelTestCase):
                 patch.object(entry, "_fight_env", partial(fight_env, env_class=TeacherFight)), \
                 patch.object(entry, "_decision", Decisions(TELEMETRY)):
             entry.init_search_worker(teacher)
-            job = recipe_eval.teacher_jobs(recipe_eval.load_panel(self.manifest, annotate=True)["jobs"][:1], SEED)[0]
+            panel = recipe_eval.load_panel(self.manifest, annotate=True, expected_epoch=EPOCH)
+            job = recipe_eval.teacher_jobs(panel["jobs"][:1], SEED)[0]
             context = recipe_eval.TeacherContext(teacher=teacher, expected_view="fp", split="selection")
             result = recipe_eval._guarded_teacher_job((job, context))
         self.assertEqual(result["model_load"], {"pid": os.getpid(), "cpu_seconds": 1.5, "wall_seconds": 2.5,

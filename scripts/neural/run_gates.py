@@ -7,7 +7,10 @@ capped (censored) run keeps its floors and is flagged and counted per arm.
 Each arm must record one clean learner revision and a clean Gym build. All arms
 share the Gym revision. R2 also requires one learner revision across arms.
 Every pair gate (``pair`` and ``stage2-round``) refuses arms not played on the
-pinned Gym (``gym_contracts.PINNED_CONTRACT``).
+pinned Gym (``gym_contracts.PINNED_CONTRACT``) in its rules epoch (each arm's
+``gym_revision`` and ``rules_epoch`` are read before any seed is joined; a
+refusal names both epochs), and arms at two learner revisions (Gym v1.2.9
+re-pin: every arm of the current epoch is played at one gated revision).
 
 Stdlib only. Usage:
   PYTHONPATH=. python3 scripts/neural/run_gates.py r2 --stage1 DIR [DIR...] \
@@ -334,14 +337,11 @@ def _refuse_search(arms: dict[str, dict], gate: str) -> None:
 
 
 def check_shared(arms: dict[str, dict], *, seed: int = R2_SEED,
-                 allow_learner_revision_difference: bool = False,
                  partition: str = "selection", panel_name: str = "selection-256",
                  allow_differences: tuple[str, ...] = ()) -> dict:
-    """The arms' shared identity; keys allowed to differ are left out of the result."""
+    """The arms' shared identity (one learner revision included); keys allowed to differ are left out of the result."""
     names = list(arms)
     first = arms[names[0]]["identity"]
-    if allow_learner_revision_difference:
-        first = {k: v for k, v in first.items() if k != "learner_revision"}
     if allow_differences:
         first = {k: v for k, v in first.items() if k not in allow_differences}
     for name in names[1:]:
@@ -494,8 +494,7 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
             if stage2["a"].get(field) != stage2["b"].get(field):
                 raise GateInputError(f"arm b differs from a in stage2.{field}")
     shared = check_shared(
-        arms, seed=seed, allow_learner_revision_difference=gate in ("R3", "R4"),
-        partition="final" if final else "selection",
+        arms, seed=seed, partition="final" if final else "selection",
         panel_name="final-512" if final else "selection-256",
     )
     paired = compare(candidate["rows"], baseline["rows"])
@@ -531,12 +530,25 @@ def _gym_pinned() -> tuple[str, ...]:
 
 
 def _require_pinned_gym(arms: dict[str, dict]) -> None:
-    """Every pair gate compares arms played on the pinned Gym only; an archived epoch's arms are refused."""
+    """Every pair gate compares arms played on the pinned Gym, in its rules epoch, only; an archived epoch's arms are
+    refused, and the refusal names both epochs. Read from each arm's identity, before any seed is joined."""
+    from spire_learn.neural.gym_contracts import PINNED_CONTRACT, EpochMismatchError, epoch_of_revision, require_epoch
+
+    pinned_epoch = PINNED_CONTRACT.rules_epoch
     for name, arm in arms.items():
         revision = arm["identity"].get("gym_revision")
         if revision not in _gym_pinned():
-            raise GateInputError(f"arm {name} was played on Gym {revision!r}, not the pinned Gym "
-                                 f"({', '.join(_gym_pinned())})")
+            try:
+                epoch = f"rules epoch {epoch_of_revision(revision)}"
+            except ValueError:
+                epoch = "an unregistered Gym"
+            raise GateInputError(f"arm {name} was played on Gym {revision!r} ({epoch}), not the pinned Gym "
+                                 f"({', '.join(_gym_pinned())}, rules epoch {pinned_epoch})")
+        try:
+            require_epoch(arm["identity"].get("rules_epoch"), pinned_epoch,
+                          what=f"arm {name} (provenance.rules_epoch)")
+        except EpochMismatchError as error:
+            raise GateInputError(str(error)) from None
 
 
 def _play_identity(provenance: dict, *, combat_may_differ: bool, search_may_differ: bool = False) -> dict:

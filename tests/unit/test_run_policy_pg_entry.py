@@ -6,20 +6,22 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.neural import run_policy_pg_entry as entry
 from spire_learn.neural.run_policy import ARCHITECTURE_V4, sha256_file
-from tests.unit.test_run_policy_pg_rows import COMBAT, decision, write_chunk
+from tests.unit.test_run_policy_pg_rows import COMBAT, EPOCH, decision, write_chunk
 
 
 class PgEntryCombatPinTests(unittest.TestCase):
     def test_pg_entry_requires_combat_pin(self):
-        with tempfile.TemporaryDirectory() as directory:
+        # PG updates are held in the pinned epoch (test_epoch_guards); clear the hold to reach the combat pin.
+        with tempfile.TemporaryDirectory() as directory, patch.object(entry, "PG_HOLD_EPOCHS", frozenset()):
             root = Path(directory).resolve()
             parent = root / "parent"
             parent.mkdir()
             (parent / "summary.json").write_text(json.dumps(
-                {"architecture": ARCHITECTURE_V4, "provenance": {"round": 0}}))
+                {"architecture": ARCHITECTURE_V4, "provenance": {"round": 0}, "rules_epoch": EPOCH}))
             parent_sha = sha256_file(parent / "summary.json")
             chunks = [write_chunk(root / f"chunk-{i}", [decision(f"c{i}-r0", policy_summary_sha256=parent_sha)],
                                   run_prefix=f"c{i}-r", parent=parent_sha, checkpoint=sha)

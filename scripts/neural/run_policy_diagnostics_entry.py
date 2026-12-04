@@ -112,6 +112,7 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        from spire_learn.neural.gym_contracts import PINNED_CONTRACT
         from spire_learn.neural.run_policy import SUMMARY, load_run_policy, sha256_file
 
         if args.output.exists() or args.output.is_symlink():
@@ -127,7 +128,8 @@ def main(argv=None) -> int:
         if training_hash is not None and training_hash != file_hash:
             raise ValueError("dataset file SHA-256 does not match the policy training dataset SHA-256 "
                              f"(file {file_hash}, policy {training_hash})")
-        result = diagnose(load_run_policy(args.policy), rows)
+        # A host tool: the policy must be from the pinned contract's rules epoch.
+        result = diagnose(load_run_policy(args.policy, expected_epoch=PINNED_CONTRACT.rules_epoch), rows)
         result.update(
             split="selection",
             hashes={

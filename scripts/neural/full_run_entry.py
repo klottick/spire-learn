@@ -351,7 +351,8 @@ def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordina
         from spire_learn.neural.stage2_player import Stage2Player
 
         player = Stage2Player(Path(spec.policy), expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
-                              research_seed=research_seed, round=context.round_index or 0, run_index=run_index)
+                              research_seed=research_seed, round=context.round_index or 0, run_index=run_index,
+                              expected_epoch=context.rules_epoch)
         player.reader = RunObservationReader(env.observation_spec())
         return player
     if combat_player is None:
@@ -475,6 +476,7 @@ class PlayContext:
     record_replay: bool = False  # --record-replay: the RunEnv records and the result carries fight starts
     search_teacher: object = None  # --search-player: the teacher that plays fights of the kinds below
     search_kinds: tuple[str, ...] = ()  # --search-kinds, in SEARCH_KINDS order
+    rules_epoch: str | None = None  # the live contract's epoch (after _check_gym); run policies must be from it
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -530,20 +532,22 @@ def _resources(context: PlayContext, env):
 
 
 def _stage1_resources(context: PlayContext, env):
-    """(reader, scorer, path rules or None, act elites, burning types), built once per process; torch loads here."""
+    """(reader, scorer, path rules or None, act elites, burning types), built once per process; torch loads here.
+
+    The policy loads first, under the live contract's epoch (``context.rules_epoch``)."""
     spec = context.noncombat
-    key = ("stage1", spec.policy, spec.arm, context.panel == "smoke")
+    key = ("stage1", spec.policy, spec.arm, context.panel == "smoke", context.rules_epoch)
     if key not in _CACHE:
         from spire_learn.neural.elite_probe import load_act_elites
         from spire_learn.neural.path_rules import PathRules
         from spire_learn.neural.run_policy import load_run_policy
         from spire_learn.neural.run_record import RunObservationReader
 
+        scorer = load_run_policy(Path(spec.policy), expected_epoch=context.rules_epoch)
         act_elites, burning_types = load_act_elites(_ROOT / ACT_ELITES_PATH)
         rules = (PathRules.load(_ROOT / PATH_RULES_PATH, smoke=context.panel == "smoke")
                  if spec.arm == "full" else None)
-        _CACHE[key] = (RunObservationReader(env.observation_spec()), load_run_policy(Path(spec.policy)), rules,
-                       act_elites, burning_types)
+        _CACHE[key] = (RunObservationReader(env.observation_spec()), scorer, rules, act_elites, burning_types)
     return _CACHE[key]
 
 
@@ -1035,13 +1039,20 @@ def _aggregate(runs: list[dict]) -> dict:
     return aggregates
 
 
-def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
-    """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe."""
-    from spire_learn.neural.elite_probe import PROBE_PARTITION
+def _stage1_provenance(spec: NoncombatSpec, panel: str, *, expected_epoch: str) -> dict:
+    """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe.
 
+    The policy summary is read once: its rules epoch must be ``expected_epoch`` (the live contract's) and its bytes
+    are the recorded SHA."""
+    from spire_learn.neural.elite_probe import PROBE_PARTITION
+    from spire_learn.neural.run_policy import require_run_policy_epoch
+
+    path = Path(spec.policy) / "summary.json"
+    data = path.read_bytes()
+    require_run_policy_epoch(json.loads(data), expected_epoch, what=f"stage1 policy {spec.policy}")
     full_arm = spec.arm == "full"
     return {
-        "policy_summary_sha256": label._file_sha256(Path(spec.policy) / "summary.json"),
+        "policy_summary_sha256": hashlib.sha256(data).hexdigest(),
         "path_rules_sha256": label._file_sha256(_ROOT / PATH_RULES_PATH) if full_arm else None,
         "path_rules_smoke": panel == "smoke" if full_arm else None,
         "act_elites_sha256": label._file_sha256(_ROOT / ACT_ELITES_PATH) if full_arm else None,
@@ -1052,12 +1063,15 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str) -> dict:
     }
 
 
-def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_seed: int) -> dict:
-    """``round`` is the panel round (0 off stage2-train); ``policy_round`` is the policy's own training round."""
+def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_seed: int, *,
+                       expected_epoch: str) -> dict:
+    """``round`` is the panel round (0 off stage2-train); ``policy_round`` is the policy's own training round.
+
+    The policy summary's rules epoch must be ``expected_epoch`` (the live contract's)."""
     from spire_learn.neural.run_record import MECHANICAL, Stage2Error
     from spire_learn.neural.stage2_player import stage2_summary
 
-    summary = stage2_summary(Path(spec.policy), spec.summary_sha256)
+    summary = stage2_summary(Path(spec.policy), spec.summary_sha256, expected_epoch=expected_epoch)
     policy_round = (summary.get("provenance") or {}).get("round")
     if type(policy_round) is not int or policy_round < 0:
         raise Stage2Error("stage2 policy summary must record a nonnegative integer provenance.round")
@@ -1138,8 +1152,11 @@ def run_chunk(args, output: Path) -> dict:
                    run_id=run_id(index, smoke=args.smoke, panel=panel), research_seed=args.seed,
                    ordinal=run_ordinal(index, smoke=args.smoke, panel=panel, character=character, round_index=round_index))
             for index in range(first, first + count)]
-    stage1_provenance = _stage1_provenance(noncombat, panel) if noncombat.kind == "stage1" else None
-    stage2_provenance = _stage2_provenance(noncombat, round_index, args.seed) if noncombat.kind == "stage2" else None
+    # Run policies must be from the live contract's rules epoch (refused here, before any worker starts).
+    stage1_provenance = (_stage1_provenance(noncombat, panel, expected_epoch=live.rules_epoch)
+                         if noncombat.kind == "stage1" else None)
+    stage2_provenance = (_stage2_provenance(noncombat, round_index, args.seed, expected_epoch=live.rules_epoch)
+                         if noncombat.kind == "stage2" else None)
     policy_provenance = stage1_provenance or stage2_provenance
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
                                                                   student["checkpoint"] if student else str(value)),
@@ -1150,7 +1167,7 @@ def run_chunk(args, output: Path) -> dict:
                           round_index=stage2_provenance["round"] if stage2_provenance else round_index,
                           policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None,
                           record_replay=record_replay, search_teacher=search_teacher,
-                          search_kinds=tuple(search_kinds or ()))
+                          search_kinds=tuple(search_kinds or ()), rules_epoch=live.rules_epoch)
     panel_provenance = None
     if not args.smoke:
         settings = panel_settings(panel, character, round_index=round_index)

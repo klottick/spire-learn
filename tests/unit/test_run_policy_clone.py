@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.neural.test_run_policy import make_row
 
@@ -119,6 +120,7 @@ class CloneTests(unittest.TestCase):
         self.assertEqual(train.call_args.args[1].chunks[0]["provenance"], provenance)
         self.assertEqual(train.call_args.kwargs["provenance"]["learner"], {"dirty": False})
         self.assertEqual(train.call_args.kwargs["adopted_sha"], ADOPTED_V3_SHA)
+        self.assertEqual(train.call_args.kwargs["expected_epoch"], "gym-1.2.9")  # a host tool: the pinned epoch
 
     def test_censored_runs_keep_clone_labels_but_exclude_returns(self):
         from spire_learn.neural.run_policy import build_clone_rows
@@ -210,7 +212,9 @@ class CloneTests(unittest.TestCase):
             (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
                                    "--round", "1", "--combat-checkpoint", "0" * 64]),
         ):
-            with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr:
+            # The PG hold (test_epoch_guards) would refuse first; clear it to reach the missing config.
+            with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr, \
+                    patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()):
                 code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])
                 self.assertEqual(code, 1)
                 self.assertIn("Traceback (most recent call last):", stderr.getvalue())
@@ -241,7 +245,7 @@ class Round0CoverageTests(unittest.TestCase):
             config.write_text("waive_zero_types = " + json.dumps(list(CLONE_TYPES) if waive else []))
             rows = CloneRows()
             rows.parent_shas.add(ADOPTED_V3_SHA)
-            train_round0(config, rows, root, root, root / "output")
+            train_round0(config, rows, root, root, root / "output", expected_epoch="gym-1.2.4")
 
     def test_round0_refuses_zero_row_type(self):
         from spire_learn.neural.run_policy import RunPolicyError

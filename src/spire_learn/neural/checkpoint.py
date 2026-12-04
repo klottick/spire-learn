@@ -324,6 +324,31 @@ def _validate_distill_training_state(state: Mapping[str, object]) -> None:
         raise ValueError("distillation optimizer_step disagrees with its counters")
 
 
+def _mapping_epoch(mapping: object) -> str | None:
+    """The rules epoch a raw-mode mapping ID carries in its ``+gym-…`` suffix; None for a pre-epoch mapping."""
+    if not isinstance(mapping, str):
+        return None
+    _, marker, epoch = mapping.partition("+gym-")
+    return f"gym-{epoch}" if marker else None
+
+
+def _epoch_clause(saved_mappings: Mapping[str, object], mode: str, expected: str) -> str:
+    """`` (saved rules epoch A, expected B; …)`` when a mapping mismatch is a rules-epoch mismatch, else empty.
+
+    The saved epoch is the mode's own mapping's, or, when the checkpoint has no mapping for the mode, the one epoch its
+    other mappings share."""
+    if mode in saved_mappings:
+        saved_epoch = _mapping_epoch(saved_mappings[mode])
+    else:
+        epochs = {_mapping_epoch(value) for value in saved_mappings.values()}
+        saved_epoch = epochs.pop() if len(epochs) == 1 else None
+    expected_epoch = _mapping_epoch(expected)
+    if saved_epoch == expected_epoch:
+        return ""
+    return (f" (saved rules epoch {saved_epoch or 'unrecorded'}, expected {expected_epoch or 'unrecorded'}; "
+            "cross-epoch use needs a receipted Ruling-1 import)")
+
+
 def _mode_families(mappings: Mapping[str, object]) -> frozenset[str]:
     return frozenset("standard" if mode.startswith("standard-") else "m10" for mode in mappings)
 
@@ -381,6 +406,7 @@ def validate_checkpoint_metadata(
         if saved_mappings.get(mode) != mapping:
             raise CheckpointCompatibilityError(
                 f"checkpoint does not declare the expected {mode} raw-mode mapping"
+                + _epoch_clause(saved_mappings, mode, mapping)
             )
     saved_hashes = saved_identity["config_hashes"]
     expected_hashes = expected_payload["config_hashes"]

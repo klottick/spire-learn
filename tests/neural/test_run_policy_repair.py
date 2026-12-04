@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.neural.run_policy_repair_entry import main
+from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT, LEGACY_RUN_POLICY_EPOCH as LEGACY
 from spire_learn.neural.run_policy import RunPolicy, RunPolicyError, RunPolicyPlayerModel, load_run_policy, save_run_policy_v4, sha256_file
 from spire_learn.neural.run_policy_features import ALL_TYPES, FeatureVocab
 from spire_learn.neural.run_policy_repair import EmeraldRow, EmeraldRows, RepairConfig, repair_emerald
@@ -39,7 +40,7 @@ class EmeraldRepairTests(unittest.TestCase):
         self.config = RepairConfig(threads=1)
 
     def repair(self):
-        return repair_emerald(self.parent, self.sha, self.rows, self.config)
+        return repair_emerald(self.parent, self.sha, self.rows, self.config, expected_epoch=LEGACY)
 
     def test_repair_function_preserving_for_other_types(self):
         model, vocab, _ = self.repair()
@@ -62,9 +63,11 @@ class EmeraldRepairTests(unittest.TestCase):
     def test_repair_refuses_unmet_target(self):
         config = replace(self.config, max_epochs=1, lr=0)
         with self.assertRaisesRegex(RunPolicyError, "holdout.*target"):
-            repair_emerald(self.parent, self.sha, self.rows, config)
+            repair_emerald(self.parent, self.sha, self.rows, config, expected_epoch=LEGACY)
         output = self.parent.with_name("unmet")
-        with (patch("scripts.neural.run_policy_repair_entry.load_repair_config", return_value=config),
+        # The entry repairs in the pinned epoch; these parents are gym-1.2.4 policies, so pin that epoch here.
+        with (patch("scripts.neural.run_policy_repair_entry.PINNED_CONTRACT", GYM_V1_2_8_CONTRACT),
+              patch("scripts.neural.run_policy_repair_entry.load_repair_config", return_value=config),
               patch("scripts.neural.run_policy_repair_entry.load_emerald_rows", return_value=self.rows),
               patch("scripts.neural.run_policy_repair_entry.traceback.print_exc")):
             result = main(["--parent", str(self.parent), "--parent-sha", self.sha, "--rollouts", "/unused",
@@ -76,7 +79,8 @@ class EmeraldRepairTests(unittest.TestCase):
         config = self.parent.with_name("repair.toml")
         config.write_text("threads = 1\n")
         output = self.parent.with_name("repaired")
-        with patch("scripts.neural.run_policy_repair_entry.load_emerald_rows", return_value=self.rows):
+        with patch("scripts.neural.run_policy_repair_entry.load_emerald_rows", return_value=self.rows), \
+                patch("scripts.neural.run_policy_repair_entry.PINNED_CONTRACT", GYM_V1_2_8_CONTRACT):
             result = main(["--parent", str(self.parent), "--parent-sha", self.sha, "--rollouts", "/unused",
                            "--config", str(config), "--output", str(output)])
         self.assertEqual(result, 0)
@@ -88,7 +92,7 @@ class EmeraldRepairTests(unittest.TestCase):
         self.assertEqual(provenance["round"], 8)
         self.assertEqual(provenance["repair"], "emerald")
 
-        loaded = load_run_policy(output)
+        loaded = load_run_policy(output, expected_epoch=LEGACY)
         row = self.rows.holdout[0]
         logits = self.torch.tensor(loaded.scores(row.record, row.options, "emerald_reward"))
         self.assertGreaterEqual(logits.softmax(0)[row.chosen].item(), 0.95)

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from scripts.neural.run_policy_fixture_entry import FIXTURE_SCHEMA
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH as LEGACY
 from spire_learn.neural.run_record import CLONE_TYPES, OPTION_KINDS, STAGE2_TYPES, V3_TYPES, Option, RunStateRecord
 from tests.neural.test_run_policy import CONFIG, _torch, make_row
 
@@ -65,8 +66,8 @@ class RunPolicyV4Tests(unittest.TestCase):
         from spire_learn.neural.run_policy import RunPolicyPlayerModel, load_run_policy, transfer_from_v3
 
         root, summary_hash, vocab = self.fixture()
-        model, _ = transfer_from_v3(root, summary_hash, vocab, SETTINGS)
-        source = load_run_policy(root)
+        model, _ = transfer_from_v3(root, summary_hash, vocab, SETTINGS, expected_epoch=LEGACY)
+        source = load_run_policy(root, expected_epoch=LEGACY)
         target = RunPolicyPlayerModel(model, vocab)
         for index in range(50):
             row = make_row(index)
@@ -84,15 +85,15 @@ class RunPolicyV4Tests(unittest.TestCase):
 
         v4_dir = root.with_name("v4")
         write_policy(v4_dir, self.torch, model, vocab, 4)
-        self.assertEqual(load_run_policy(v4_dir).scores_and_value(row.state, options, kind),
+        self.assertEqual(load_run_policy(v4_dir, expected_epoch=LEGACY).scores_and_value(row.state, options, kind),
                          target.scores_and_value(row.state, options, kind))
 
     def test_transfer_report_lists_new_params(self):
         from spire_learn.neural.run_policy import load_run_policy, transfer_from_v3
 
         root, summary_hash, vocab = self.fixture()
-        model, report = transfer_from_v3(root, summary_hash, vocab, SETTINGS)
-        old = load_run_policy(root).model.state_dict()
+        model, report = transfer_from_v3(root, summary_hash, vocab, SETTINGS, expected_epoch=LEGACY)
+        old = load_run_policy(root, expected_epoch=LEGACY).model.state_dict()
         new = model.state_dict()
         grown = {"names.weight", "kinds.weight", "types.weight", "extras.weight",
                  "value.2.weight", "value.2.bias"}
@@ -110,7 +111,7 @@ class RunPolicyV4Tests(unittest.TestCase):
 
         root, _, vocab = self.fixture()
         with self.assertRaisesRegex(RunPolicyError, "summary.*SHA-256"):
-            transfer_from_v3(root, "0" * 64, vocab, SETTINGS)
+            transfer_from_v3(root, "0" * 64, vocab, SETTINGS, expected_epoch=LEGACY)
 
     def test_return_value_output_linear(self):
         from spire_learn.neural.run_policy import RunPolicy, RunPolicyPlayerModel
@@ -136,7 +137,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         self.assertEqual(fixture["schema"], FIXTURE_SCHEMA)
         self.assertEqual(fixture["policy_summary_sha256"], BASELINE_SHA)
         self.assertEqual(len(fixture["rows"]), 30)
-        player = load_run_policy(policy)
+        player = load_run_policy(policy, expected_epoch=LEGACY)
         for index, row in enumerate(fixture["rows"]):
             with self.subTest(index=index, kind=row["decision_type"]):
                 record = RunStateRecord.from_json(row["record"])
@@ -172,7 +173,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         dataset = expert / "ironclad.jsonl"
         write_rows(dataset, [make_row(0).to_json(), make_row(1, "selection").to_json(), {"split": "final"}])
         output = root / "round0"
-        summary = train_round0(config, rows, expert, adopted, output, adopted_sha=parent_sha)
+        summary = train_round0(config, rows, expert, adopted, output, adopted_sha=parent_sha, expected_epoch=LEGACY)
 
         self.assertEqual(summary, json.loads((output / SUMMARY).read_bytes()))
         self.assertEqual(summary["parents"]["v3_summary_sha256"], parent_sha)
@@ -184,7 +185,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         self.assertEqual(summary["return_censored_runs"], 1)
         self.assertEqual(summary["return_censored_rows"], 1)
         self.assertEqual(summary["chosen"]["selection_nll"], min(row["selection_nll"] for row in summary["history"]))
-        player = load_run_policy(output)
+        player = load_run_policy(output, expected_epoch=LEGACY)
         self.assertIn("emerald", player.vocab.names)
         self.assertNotIn("holdout_only", player.vocab.names)
         self.assertEqual(player.model.value_outputs, 3)

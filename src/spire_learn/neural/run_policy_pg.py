@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import tomllib
 
+from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
     RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _round0_batches,
     collate, encode, sha256_file, to_tensors,
@@ -114,14 +115,25 @@ def _jsonl_bytes(path: Path) -> Iterator[tuple[bytes, dict]]:
             yield line, data
 
 
+def rollout_epoch(directory: Path) -> object:
+    """A rollout chunk's recorded rules epoch (``provenance.rules_epoch``; None when the summary records none)."""
+    path = Path(directory) / SUMMARY
+    if not path.is_file():
+        raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
+    summary = json.loads(path.read_bytes())
+    provenance = summary.get("provenance") if isinstance(summary, dict) else None
+    return provenance.get("rules_epoch") if isinstance(provenance, dict) else None
+
+
 def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
-                combat_checkpoint_sha256: str) -> tuple[bytes, dict, int]:
+                combat_checkpoint_sha256: str, expected_epoch: str) -> tuple[bytes, dict, int]:
     path = directory / SUMMARY
     if not path.is_file():
         raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
     raw = path.read_bytes()
     summary = json.loads(raw)
     provenance = summary.get("provenance") or {}
+    require_epoch(provenance.get("rules_epoch"), expected_epoch, what=f"rollout chunk {directory}")
     panel = provenance.get("panel") or {}
     stage2 = provenance.get("stage2") or {}
     if (summary.get("schema") != "spire-learn-full-run-v1" or summary.get("status", "complete") != "complete"
@@ -172,10 +184,11 @@ def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str)
 
 
 def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: str,
-                      combat_checkpoint_sha256: str) -> RolloutRows:
+                      combat_checkpoint_sha256: str, expected_epoch: str) -> RolloutRows:
     """Join sampled train decisions to completed run returns in sorted chunk and source-line order.
 
-    Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``.
+    Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``, in the rules epoch
+    ``expected_epoch`` (its ``provenance.rules_epoch``).
     """
     if type(round) is not int or not 0 <= round < 64:
         raise RunPolicyError("rollout round must be an integer in [0, 64)")
@@ -190,7 +203,7 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     digest = hashlib.sha256()
     for directory in sorted(map(Path, chunk_dirs)):
         summary_raw, provenance, expected_count = _read_chunk(directory, round, parent_sha256,
-                                                              combat_checkpoint_sha256)
+                                                              combat_checkpoint_sha256, expected_epoch)
         run_path = directory / "runs.jsonl"
         returns, censored, seen = {}, set(), set()
         for _, data in _jsonl_bytes(run_path):

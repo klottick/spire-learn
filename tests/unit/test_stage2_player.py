@@ -18,6 +18,7 @@ from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, Noncomb
 from spire_learn.neural.run_policy_features import ALL_TYPES
 from spire_learn.neural.run_record import MECHANICAL, Decision, Mechanical, Option, RunObservationReader, RunRecordError, RunStateRecord, Stage2Error
 from spire_learn.neural import stage2_player
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT
 from spire_learn.neural.stage1_player import Stage1Player
 from tests.unit.test_run_record_stage2 import Boundary as PublicBoundary
 from tests.unit.test_stage1_player import FakeScorer, campfire, legal, player as stage1_player, treasure
@@ -26,6 +27,9 @@ from tests.unit.test_full_run_entry import (
 )
 
 
+# The live epoch the fake player loads under; summaries without ``rules_epoch`` are gym-1.2.4 (LEGACY).
+EPOCH = PINNED_CONTRACT.rules_epoch
+LEGACY = LEGACY_RUN_POLICY_EPOCH
 RECORD = RunStateRecord("ironclad", 20, 1, 1, 50, 80, 99, (), (), (), (False,) * 3, boss="slime_boss")
 OPTIONS = (Option("card", "bash", action=1), Option("skip", "skip", action=0))
 
@@ -40,7 +44,7 @@ class Stage2Tests(unittest.TestCase):
         with patch.object(stage2_player, "load_stage2_policy", return_value=scorer):
             player = stage2_player.Stage2Player(
                 Path("/policy"), expected_summary_sha256="a" * 64, sample=sample,
-                research_seed=2026120201, round=63, run_index=index)
+                research_seed=2026120201, round=63, run_index=index, expected_epoch=EPOCH)
         player.reader = Mock()
         player.reader.decision.return_value = Decision("card_reward", RECORD, OPTIONS)
         return player
@@ -120,14 +124,15 @@ class Stage2Tests(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             full.parse_noncombat_player("stage2:/policy,sample=on")
         with patch.object(Path, "read_bytes", return_value=data):
-            evidence = full._stage2_provenance(spec, 63, 2026120201)
+            evidence = full._stage2_provenance(spec, 63, 2026120201, expected_epoch=LEGACY)
             self.assertEqual(evidence["policy_summary_sha256"], sha)
             self.assertEqual(evidence["round"], 63)
             self.assertEqual(evidence["policy_round"], 62)
             self.assertTrue(evidence["sample"])
             self.assertRegex(evidence["mechanical_set_sha256"], r"^[a-f0-9]{64}$")
             with self.assertRaisesRegex(Stage2Error, "SHA-256"):
-                full._stage2_provenance(replace(spec, summary_sha256="0" * 64), 63, 2026120201)
+                full._stage2_provenance(replace(spec, summary_sha256="0" * 64), 63, 2026120201,
+                                        expected_epoch=LEGACY)
 
     def test_stage2_provenance_policy_round(self):
         # A selection panel has no panel round; the policy's own round is recorded separately.
@@ -135,7 +140,7 @@ class Stage2Tests(unittest.TestCase):
             data = json.dumps({"architecture": "run-policy-arch-v4", "provenance": provenance}).encode()
             spec = full.parse_noncombat_player(f"stage2:/policy,sha={hashlib.sha256(data).hexdigest()}")
             with patch.object(Path, "read_bytes", return_value=data):
-                return full._stage2_provenance(spec, None, 2026120101)
+                return full._stage2_provenance(spec, None, 2026120101, expected_epoch=LEGACY)
 
         recorded = evidence({"round": 8})
         self.assertEqual((recorded["round"], recorded["policy_round"]), (0, 8))

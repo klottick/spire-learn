@@ -6,12 +6,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.run_policy_pg import load_pg_config, load_rollout_rows
 from spire_learn.neural.run_record import Option, RunStateRecord
 
 
 PARENT = "a" * 64
+EPOCH = PINNED_CONTRACT.rules_epoch  # the chunks' recorded rules epoch, and the loads' expected one
 COMBAT = "c0" * 32
 RECORD = RunStateRecord("ironclad", 20, 1, 5, 50, 80, 100, (), (), (), (False,) * 3, boss="slime_boss")
 OPTIONS = (Option("key", "emerald_key"), Option("skip", "skip"))
@@ -30,12 +32,12 @@ def row_bytes(row):
 
 
 def write_chunk(directory: Path, rows, *, runs=1, censored=0, drop_return=False, panel_changes=None,
-                parent=PARENT, checkpoint=COMBAT, run_prefix="r") -> Path:
+                parent=PARENT, checkpoint=COMBAT, run_prefix="r", rules_epoch=EPOCH) -> Path:
     """A completed stage2-train chunk played by combat checkpoint ``checkpoint`` (None records no checkpoint)."""
     panel = {"name": "stage2-train", "partition": "train", "round": 1, "replica": 200}
     panel.update(panel_changes or {})
     summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": runs},
-               "provenance": {"partition": "train", "panel": panel, "stage2": {
+               "provenance": {"partition": "train", "panel": panel, "rules_epoch": rules_epoch, "stage2": {
                    "round": 1, "sample": True, "policy_summary_sha256": parent, "research_seed": 2026120201},
                    "checkpoint": None if checkpoint is None else {
                        "sha256": checkpoint, "files": {"model.pt": "d" * 64}}}}
@@ -57,7 +59,8 @@ class RolloutRowsTests(unittest.TestCase):
 
     def load(self, rows, *, pin=COMBAT, **chunk):
         write_chunk(self.root, rows, **chunk)
-        return load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=pin)
+        return load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=pin,
+                                 expected_epoch=EPOCH)
 
     row_bytes = staticmethod(row_bytes)
 
@@ -72,9 +75,11 @@ class RolloutRowsTests(unittest.TestCase):
         mixed = (write_chunk(self.root / "first", [decision("a0")], run_prefix="a"),
                  write_chunk(self.root / "second", [decision("b0")], run_prefix="b", checkpoint="b" * 64))
         with self.assertRaisesRegex(RunPolicyError, "combat checkpoint"):
-            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT)
+            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                              expected_epoch=EPOCH)
         with self.assertRaisesRegex(RunPolicyError, "combat checkpoint"):
-            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256="b" * 64)
+            load_rollout_rows(mixed, round=1, parent_sha256=PARENT, combat_checkpoint_sha256="b" * 64,
+                              expected_epoch=EPOCH)
 
     def test_refuses_non_train_rows(self):
         with self.assertRaisesRegex(RunPolicyError, "train partition"):

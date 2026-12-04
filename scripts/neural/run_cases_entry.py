@@ -57,7 +57,7 @@ def main(argv=None) -> int:
             manifest = run_cases.build_train_shards(chunks, cycle=args.cycle, out=out, builder=builder)
         else:
             manifest = run_cases.build_rs_panel(chunks, out=out, builder=builder)
-    except run_cases.RunCasesError as error:
+    except (run_cases.RunCasesError, run_cases.EpochMismatchError) as error:
         print(f"run_cases_entry: refused: {error}", file=sys.stderr)
         return 2
     print(json.dumps({"out": str(out), "role": manifest["role"], "counts": manifest["counts"],

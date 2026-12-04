@@ -179,6 +179,34 @@ def check_observation(dataset, schema, accepted_gym_revisions=None) -> None:
             raise ValueError(f"{chunk} was labelled under a different observation schema")
 
 
+def config_epoch(config) -> str:
+    """The rules epoch of the config's Gym revision (``[environment] gym_revision``)."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision
+
+    return epoch_of_revision(config.environment_revision)
+
+
+def check_chunk_epochs(chunks, expected_epoch: str) -> None:
+    """Refuse every label chunk outside the config's rules epoch (``EpochMismatchError`` names both epochs).
+
+    A chunk's epoch is its recorded ``provenance.rules_epoch``, which must also be the epoch of the revision it records
+    (``observation.gym_revision``); a chunk recording neither consistently is refused."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision, require_epoch
+
+    for chunk in chunks:
+        manifest = json.loads((Path(chunk) / "chunk-manifest.json").read_text())
+        provenance = manifest.get("provenance") if isinstance(manifest, dict) else None
+        observation = manifest.get("observation") if isinstance(manifest, dict) else None
+        recorded = provenance.get("rules_epoch") if isinstance(provenance, dict) else None
+        revision = observation.get("gym_revision") if isinstance(observation, dict) else None
+        try:
+            revision_epoch = epoch_of_revision(revision)
+        except ValueError:
+            revision_epoch = None
+        require_epoch(recorded, expected_epoch, what=f"label chunk {chunk}")
+        require_epoch(revision_epoch, expected_epoch, what=f"label chunk {chunk} (its observation's Gym revision)")
+
+
 def _check_output(output: Path, config) -> None:
     if not output.is_absolute():
         raise ValueError("--output must be an absolute path")
@@ -255,6 +283,7 @@ def main(argv=None) -> int:
     cpu_started = time.process_time()
     accepted = config.accepted_gym_revisions
     dataset = open_dataset(args.dataset, accepted_gym_revisions=accepted)
+    check_chunk_epochs(dataset.chunks, config_epoch(config))  # chunks outside the config's epoch are refused
     schema = load_schema(config, args.descriptor)
     check_observation(dataset, schema, accepted)
     verified_rows = verify_dataset(dataset, schema, accepted_gym_revisions=accepted)

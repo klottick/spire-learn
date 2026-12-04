@@ -157,7 +157,8 @@ class RecipeEvalNativeTests(unittest.TestCase):
                 self.assertEqual(recipe_eval.main(argv), 0)
                 summaries.append(json.loads((parent / name / "summary.json").read_text()))
             cases = [case for shard in panel["shards"]
-                     for case in run_cases.load_shard(manifest, shard["name"], role="rs-eval")]
+                     for case in run_cases.load_shard(manifest, shard["name"], role="rs-eval",
+                                                      expected_epoch=run_cases.PINNED_CONTRACT.rules_epoch)]
 
         summary = summaries[0]
         self.assertEqual(summary["schema"], "spire-learn-recipe-eval-v1")
@@ -215,8 +216,10 @@ class RecipeEvalNativeTests(unittest.TestCase):
                 self.assertEqual(recipe_eval.main(argv), 0)
                 summaries.append(json.loads((parent / name / "summary.json").read_text()))
             cases = [case for shard in panel["shards"]
-                     for case in run_cases.load_shard(manifest, shard["name"], role="rs-eval")]
-            jobs = {job["case_id"]: job for job in recipe_eval.load_panel(manifest)["jobs"]}
+                     for case in run_cases.load_shard(manifest, shard["name"], role="rs-eval",
+                                                      expected_epoch=run_cases.PINNED_CONTRACT.rules_epoch)]
+            jobs = {job["case_id"]: job for job in recipe_eval.load_panel(
+                manifest, expected_epoch=run_cases.PINNED_CONTRACT.rules_epoch)["jobs"]}
 
         summary = summaries[0]
         _, config_sha, _ = entry._teacher(teachers, "current-v2", None)

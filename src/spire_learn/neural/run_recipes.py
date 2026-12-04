@@ -44,9 +44,9 @@ INCOMPATIBLE_REPLAY = "incompatible_replay"
 CENSORED = "censored"
 START_CLASSES = (SUPPORTED, UNSUPPORTED_BOUNDARY, INCOMPATIBLE_REPLAY, CENSORED)
 
-# The Run-replay ``IncompatibleReplay`` texts of the pinned Gym (v1.2.8, spire-lab 6062571):
+# The Run-replay ``IncompatibleReplay`` texts of the pinned Gym (v1.2.9, spire-lab 7130cd1; unchanged from v1.2.8):
 # crates/spire-env/src/run_replay.rs (record parse and validation; ``incompatible()`` at :18) and
-# crates/spire-env/src/run_session.rs:1455-1458 (``RunSession::from_record``), the path a recipe load takes
+# crates/spire-env/src/run_session.rs:1465-1468 (``RunSession::from_record``), the path a recipe load takes
 # (crates/spire-env/src/standard_combat.rs:288-298). Python raises them as ``RunInputError(<text>)`` with the text alone
 # (crates/spire-python/src/run_env.rs:54), so the exact text is the only mark that tells them from ``Input`` errors.
 INCOMPATIBLE_REPLAY_MESSAGES = frozenset({

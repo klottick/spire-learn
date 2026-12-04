@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -74,13 +76,16 @@ class LearnerStateTests(unittest.TestCase):
             return {"status": "complete", "chosen": {}, "selection": {}}
 
         fake_torch = type("torch", (), {"__version__": "test"})
-        with patch.object(entry, "_learner_state", return_value={"revision": "e" * 40, "source": "runner"}), \
+        printed = io.StringIO()
+        with redirect_stdout(printed), \
+                patch.object(entry, "_learner_state", return_value={"revision": "e" * 40, "source": "runner"}), \
                 patch.dict("sys.modules", {"torch": fake_torch}), \
                 patch("spire_learn.neural.run_policy.load_run_policy_config", return_value=None), \
                 patch("spire_learn.neural.run_policy.train_run_policy", side_effect=train), \
                 patch.object(entry, "_check_output", return_value=None):
             code = entry.main(["--config", "c.toml", "--dataset", "d.jsonl", "--output", "/abs/out"])
         self.assertEqual(code, 0)
+        self.assertEqual(json.loads(printed.getvalue()), {"status": "complete", "chosen": {}, "selection_top1": {}})
         self.assertEqual(recorded["learner"], {"revision": "e" * 40, "source": "runner"})
 
 

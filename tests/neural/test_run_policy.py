@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 from spire_learn.neural.expert_decisions import DecisionRow
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH as LEGACY
 from spire_learn.neural.run_record import Option, RunStateRecord
 
 CARDS = ("anger", "cleave", "clash", "headbutt", "iron_wave", "pommel_strike", "shrug_it_off", "twin_strike")
@@ -161,10 +162,11 @@ class RunPolicyTests(unittest.TestCase):
             self.assertEqual(set(summary["hashes"]),
                              {"dataset_sha256", "config_sha256", "vocab_sha256", "checkpoint_sha256"})
             self.assertEqual(summary["chosen"]["checkpoint"], "checkpoint-best.pt")
-            player = load_run_policy(output)
+            player = load_run_policy(output, expected_epoch=LEGACY)
             row = make_row(100, "selection")
             first = player.scores(row.state, row.options, row.type)
-            self.assertEqual(first, load_run_policy(output).scores(row.state, row.options, row.type))
+            reloaded = load_run_policy(output, expected_epoch=LEGACY)
+            self.assertEqual(first, reloaded.scores(row.state, row.options, row.type))
             self.assertEqual(len(first), len(row.options))
             self.assertEqual(self.torch.get_num_threads(), 1)
             for name in ("vocab.json", "config.toml", "checkpoint-best.pt"):
@@ -172,9 +174,9 @@ class RunPolicyTests(unittest.TestCase):
                 original = path.read_bytes()
                 path.write_bytes(original + b"\n")
                 with self.subTest(name=name), self.assertRaises(RunPolicyError):
-                    load_run_policy(output)
+                    load_run_policy(output, expected_epoch=LEGACY)
                 path.write_bytes(original)
-            load_run_policy(output)
+            load_run_policy(output, expected_epoch=LEGACY)
 
     def test_non_finite_score_raises(self):
         from spire_learn.neural.run_policy import RunPolicy, RunPolicyError, RunPolicyPlayerModel, V3FeatureVocab
@@ -199,7 +201,7 @@ class RunPolicyTests(unittest.TestCase):
                 edit(data)
                 path.write_text(json.dumps(data))
                 with self.assertRaises(RunPolicyError):
-                    load_run_policy(output)
+                    load_run_policy(output, expected_epoch=LEGACY)
 
             tampered(lambda d: d["chosen"].pop("checkpoint"))
             tampered(lambda d: d.pop("chosen"))
@@ -208,7 +210,7 @@ class RunPolicyTests(unittest.TestCase):
             tampered(lambda d: d["hashes"].update(config_sha256="xyz"))
             tampered(lambda d: d.update(schema="wrong"))
             path.write_text(original)
-            load_run_policy(output)
+            load_run_policy(output, expected_epoch=LEGACY)
 
     def test_load_refuses_retired_architecture(self):
         from spire_learn.neural.run_policy import RunPolicyError, load_run_policy
@@ -223,7 +225,7 @@ class RunPolicyTests(unittest.TestCase):
             data.pop("architecture")
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(RunPolicyError, "retired"):
-                load_run_policy(output)
+                load_run_policy(output, expected_epoch=LEGACY)
             path.write_text(original)
             # An old checkpoint whose hash is recorded in a (re-written) v3 summary is still refused.
             checkpoint = output / "checkpoint-best.pt"
@@ -237,7 +239,7 @@ class RunPolicyTests(unittest.TestCase):
             data["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(RunPolicyError, "retired"):
-                load_run_policy(output)
+                load_run_policy(output, expected_epoch=LEGACY)
 
     def test_load_refuses_arch_v2(self):
         from spire_learn.neural.run_policy import RunPolicyError, load_run_policy, sha256_file
@@ -249,7 +251,7 @@ class RunPolicyTests(unittest.TestCase):
                                architecture="run-policy-arch-v2")
             path.write_text(json.dumps(old_summary))
             with self.assertRaisesRegex(RunPolicyError, "summary.json.*retired.*run-policy-arch-v3.*retrain"):
-                load_run_policy(output)
+                load_run_policy(output, expected_epoch=LEGACY)
 
             checkpoint = output / "checkpoint-best.pt"
             payload = self.torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -258,7 +260,7 @@ class RunPolicyTests(unittest.TestCase):
             summary["hashes"]["checkpoint_sha256"] = sha256_file(checkpoint)
             path.write_text(json.dumps(summary))
             with self.assertRaisesRegex(RunPolicyError, "checkpoint.*retired.*run-policy-arch-v3.*retrain"):
-                load_run_policy(output)
+                load_run_policy(output, expected_epoch=LEGACY)
 
     def test_non_finite_selection_nll_names_the_epoch(self):
         from unittest import mock
@@ -333,7 +335,7 @@ class RunPolicyTests(unittest.TestCase):
             write_dataset(root / "rows.jsonl", rows)
             summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
             self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
-            player = load_run_policy(root / "out")
+            player = load_run_policy(root / "out", expected_epoch=LEGACY)
         base = campfire(5000, "selection", 0.5).state
         def gap(share: float) -> float:
             state = dataclasses.replace(base, hp=round(share * base.max_hp))
@@ -367,7 +369,7 @@ class RunPolicyTests(unittest.TestCase):
             write_dataset(root / "rows.jsonl", rows)
             summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
             self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
-            player = load_run_policy(root / "out")
+            player = load_run_policy(root / "out", expected_epoch=LEGACY)
 
         for example in paired_rows([5000], "selection"):
             scores = player.scores(example.state, example.options, example.type)

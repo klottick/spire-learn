@@ -179,6 +179,13 @@ def check_observation(dataset, schema, accepted_gym_revisions=None) -> None:
             raise ValueError(f"{chunk} was labelled under a different observation schema")
 
 
+def config_epoch(config) -> str:
+    """The rules epoch of the config's Gym revision (``[environment] gym_revision``)."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision
+
+    return epoch_of_revision(config.environment_revision)
+
+
 def _check_output(output: Path, config) -> None:
     if not output.is_absolute():
         raise ValueError("--output must be an absolute path")
@@ -254,7 +261,8 @@ def main(argv=None) -> int:
     started = time.monotonic()
     cpu_started = time.process_time()
     accepted = config.accepted_gym_revisions
-    dataset = open_dataset(args.dataset, accepted_gym_revisions=accepted)
+    # Each chunk is admitted only from the config's rules epoch, checked first (distill_train.discover_dataset).
+    dataset = open_dataset(args.dataset, accepted_gym_revisions=accepted, expected_epoch=config_epoch(config))
     schema = load_schema(config, args.descriptor)
     check_observation(dataset, schema, accepted)
     verified_rows = verify_dataset(dataset, schema, accepted_gym_revisions=accepted)

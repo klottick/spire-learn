@@ -25,6 +25,8 @@ from spire_learn.neural.run_recipes import recipe_entry_id
 
 # Recipe source chunks are recorded on the pinned Gym (gym_contracts.PINNED_CONTRACT).
 GYM = PINNED_CONTRACT.source_revision
+RULES_ID = PINNED_CONTRACT.standard_rules_id
+EPOCH = PINNED_CONTRACT.rules_epoch  # the epoch manifests are built in and loaded under
 MIB = 2**20
 CHECKPOINT = "c" * 64
 POLICY = "d" * 64
@@ -41,10 +43,13 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def make_record(tag: str, *, split: str = "train", size: int = 0) -> bytes:
-    """A fake record (``"seed": 424242`` marks privileged content) whose SHA puts its run in ``split``."""
+def make_record(tag: str, *, split: str = "train", size: int = 0, rules_id: str = RULES_ID) -> bytes:
+    """A fake record (``"seed": 424242`` marks privileged content) whose SHA puts its run in ``split``.
+
+    Like a Gym run record it carries a top-level ``rules_id``, the pinned Standard rules unless given."""
     for salt in range(10_000):
-        head = json.dumps({"seed": 424242, "steps": [0, 1], "tag": tag, "salt": salt}).encode()
+        head = json.dumps({"rules_id": rules_id, "seed": 424242, "steps": [0, 1], "tag": tag,
+                           "salt": salt}).encode()
         record = head + b" " * max(0, size - len(head))
         is_validation = hashlib.sha256(b"s3-val:" + sha(record).encode()).digest()[0] < 13
         if is_validation == (split == "validation"):
@@ -60,7 +65,7 @@ def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "
                 round_index: int | None = 33, seed: int | None = None, record_replay: bool = True,
                 fights=default_fights, splits=None, record_size: int = 0, gym: str = GYM,
                 policy: str = POLICY, student: str = STUDENT, checkpoint: str = CHECKPOINT,
-                summary: bool = True) -> Path:
+                summary: bool = True, rules_id: str = RULES_ID) -> Path:
     """One successful recording chunk (``summary=False``: a faulted one, which publishes no summary)."""
     chunk = root / name
     (chunk / "records").mkdir(parents=True)
@@ -71,7 +76,7 @@ def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "
     for index in range(first, first + count):
         run_id = f"run-{index:03d}"
         split = splits(index) if splits else "train"
-        record = make_record(f"{name}:{run_id}", split=split, size=record_size)
+        record = make_record(f"{name}:{run_id}", split=split, size=record_size, rules_id=rules_id)
         (chunk / "records" / f"{run_id}.record").write_bytes(record)
         records[run_id] = sha(record)
         sizes.append(len(record))
@@ -112,7 +117,7 @@ def manifest_of(out: Path) -> dict:
 
 def all_cases(out: Path, role: str = "train") -> list:
     return [case for shard in manifest_of(out)["shards"] for case in run_cases.load_shard(
-        out / "manifest.json", shard["name"], role=role)]
+        out / "manifest.json", shard["name"], role=role, expected_epoch=EPOCH)]
 
 
 class SelectionTests(unittest.TestCase):
@@ -221,15 +226,15 @@ class TrainManifestTests(unittest.TestCase):
             self.assertEqual(shard["catalog_sha256"], sha((files / "catalog.json").read_bytes()))
             self.assertEqual(shard["cases_sha256"], sha((files / "cases.json").read_bytes()))
             self.assertEqual(sorted(shard["records"]), sorted(path.stem for path in (files / "records").iterdir()))
-            cases = run_cases.load_shard(out / "manifest.json", shard["name"], role="train")
+            cases = run_cases.load_shard(out / "manifest.json", shard["name"], role="train", expected_epoch=EPOCH)
             self.assertEqual(len(cases), 12)
             self.assertTrue(all(sha(case.record) == case.entry["recipe"]["record_sha256"] for case in cases))
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(out / "manifest.json", shard["name"], role="rs-eval")
+                run_cases.load_shard(out / "manifest.json", shard["name"], role="rs-eval", expected_epoch=EPOCH)
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(out / "manifest.json", "shard-010001", role="train")
+                run_cases.load_shard(out / "manifest.json", "shard-010001", role="train", expected_epoch=EPOCH)
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(out / "manifest.json", "../shard-010000", role="train")
+                run_cases.load_shard(out / "manifest.json", "../shard-010000", role="train", expected_epoch=EPOCH)
 
             def refused_after(edit):
                 copy = root / "copy"
@@ -237,7 +242,7 @@ class TrainManifestTests(unittest.TestCase):
                 shutil.copytree(out, copy)
                 edit(copy / "shards" / shard["name"], copy / "manifest.json")
                 with self.assertRaises(run_cases.RunCasesError):
-                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train", expected_epoch=EPOCH)
 
             first_record = shard["records"][0]
             # A substituted record: different bytes under the same name.
@@ -263,9 +268,9 @@ class TrainManifestTests(unittest.TestCase):
             shutil.copytree(out, copy)
             relabel(None, copy / "manifest.json")
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(copy / "manifest.json", shard["name"], role="rs-eval")
+                run_cases.load_shard(copy / "manifest.json", shard["name"], role="rs-eval", expected_epoch=EPOCH)
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+                run_cases.load_shard(copy / "manifest.json", shard["name"], role="train", expected_epoch=EPOCH)
 
             def forge(field):
                 def edit(files, manifest_path):
@@ -442,7 +447,8 @@ class RsPanelTests(unittest.TestCase):
                                  environment_seed_for("selection", replica=0, ordinal=2**33 + 2**20 + i))
             self.assertEqual(len({case.case_id.split("/")[1] for case in cases}), 256)  # one per run
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(root / "rs" / "manifest.json", manifest["shards"][0]["name"], role="train")
+                run_cases.load_shard(root / "rs" / "manifest.json", manifest["shards"][0]["name"],
+                                     role="train", expected_epoch=EPOCH)
 
     def test_rs_pins_s1_checkpoint(self):
         self.assertEqual(run_cases.S1_CHECKPOINT_SHA256,
@@ -634,7 +640,8 @@ class MetadataTests(unittest.TestCase):
                     self.assertEqual(set(note), {"case_id", "run_id", "act", "floor", "kind", "boss", "encounter",
                                                  "steps", "source"})
             source = manifest["sources"][0]
-            self.assertEqual(set(source), {"chunk", "summary_sha256", "panel_identity", "runs", "learner"})
+            self.assertEqual(set(source), {"chunk", "summary_sha256", "panel_identity", "runs", "learner",
+                                           "gym_revision"})
             self.assertEqual(set(source["learner"]), {"revision", "dirty"})
 
 
@@ -648,7 +655,8 @@ class ReadOnceTests(unittest.TestCase):
             manifest = run_cases.build_train_shards([chunk], cycle=1, out=root / "out")
             (shard,) = manifest["shards"]
             files = root / "out" / "shards" / shard["name"]
-            expected = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+            expected = run_cases.load_shard(root / "out" / "manifest.json", shard["name"],
+                                            role="train", expected_epoch=EPOCH)
             originals = {path: path.read_bytes() for path in files.rglob("*") if path.is_file()}
             opened = Counter()
             real_open = Path.open
@@ -672,7 +680,8 @@ class ReadOnceTests(unittest.TestCase):
                 return handle
 
             with mock.patch.object(Path, "open", replacing_open):
-                cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+                cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"],
+                                             role="train", expected_epoch=EPOCH)
             self.assertEqual(cases, expected)
             self.assertTrue(all(sha(case.record) == case.entry["recipe"]["record_sha256"] for case in cases))
             # Every shard file is read exactly once.
@@ -721,7 +730,7 @@ class LoaderCapTests(unittest.TestCase):
                 opened.clear()
                 with mock.patch.object(Path, "open", counting_open), \
                         self.assertRaisesRegex(run_cases.RunCasesError, "cap|64 MiB|exceeds"):
-                    run_cases.load_shard(manifest_path, shard["name"], role="train")
+                    run_cases.load_shard(manifest_path, shard["name"], role="train", expected_epoch=EPOCH)
                 return list(opened)
 
             manifest_path = root / "out" / "manifest.json"
@@ -742,7 +751,7 @@ class LoaderCapTests(unittest.TestCase):
             # Within the caps the shard loads, every record read once.
             opened.clear()
             with mock.patch.object(Path, "open", counting_open):
-                cases = run_cases.load_shard(manifest_path, shard["name"], role="train")
+                cases = run_cases.load_shard(manifest_path, shard["name"], role="train", expected_epoch=EPOCH)
             self.assertEqual(len(cases), 6)
             self.assertEqual(len(opened), 6)
 
@@ -763,7 +772,8 @@ class AnnotationOrderTests(unittest.TestCase):
             self.assertEqual(case_order[:2], ["run-995_fight-000", "run-996_fight-000"])
             self.assertNotEqual(keys, case_order)  # text order puts run-1000.. before run-995..
             self.assertEqual(sorted(keys), sorted(case_order))
-            cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"], role="train")
+            cases = run_cases.load_shard(root / "out" / "manifest.json", shard["name"],
+                                         role="train", expected_epoch=EPOCH)
             self.assertEqual([case.entry_id for case in cases], case_order)
 
             def refused_with(edit):
@@ -778,7 +788,7 @@ class AnnotationOrderTests(unittest.TestCase):
                 data["shards"][0]["annotations_sha256"] = sha(path.read_bytes())  # re-pinned: only the key check
                 (copy / "manifest.json").write_text(json.dumps(data))
                 with self.assertRaisesRegex(run_cases.RunCasesError, "annotate exactly"):
-                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train")
+                    run_cases.load_shard(copy / "manifest.json", shard["name"], role="train", expected_epoch=EPOCH)
 
             refused_with(lambda notes: notes.pop("run-1000_fight-000"))  # a missing key
             refused_with(lambda notes: notes.update({"run-2000_fight-000": dict(notes["run-995_fight-000"])}))

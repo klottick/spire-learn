@@ -26,9 +26,17 @@ loaded by the Gym and is excluded with a counted reason. ``manifest.json`` (sche
 role (``train`` or ``rs-eval``), the source chunk summary SHAs, every shard's file SHAs and its record SHAs, counts by
 kind, act and split, and exclusions by reason.
 
+Rules epochs (Gym v1.2.9 re-pin): a manifest records ``rules_epoch`` and ``gym_revision`` (the sources' one pinned
+revision; each source names it too). ``parse_manifest`` and ``load_shard`` take the caller's ``expected_epoch``, with no
+default: a manifest from another epoch is refused (``EpochMismatchError``, naming both), and a manifest without
+``rules_epoch`` predates the field and belongs to gym-1.2.4. Every revision a manifest names must be in that epoch, and
+every record's ``rules_id`` must be the epoch's Standard rules ID before ``load_shard`` exposes it. The Gym's own replay
+admission stays the backstop.
+
 Privacy: record bytes are Gym inputs only. They are copied between files and carried on ``NeuralCase.record``, never
-parsed, logged or written into JSON; only their SHA-256 names them. Chunk ``seed`` and ``run_seeds`` (Ruling Z) are
-read for validation and never copied. Errors name chunks, runs, cases and SHAs, never record content.
+logged or written into JSON; only their SHA-256 names them. The one read of their content is ``record_rules_id``, which
+parses a record and keeps only its top-level ``rules_id``. Chunk ``seed`` and ``run_seeds`` (Ruling Z) are read for
+validation and never copied. Errors name chunks, runs, cases and SHAs, never record content.
 
 Importing this module touches no Gym, numpy or device.
 """
@@ -47,7 +55,10 @@ import shutil
 
 from spire_learn.neural import run_recipes
 from spire_learn.neural.cases import NeuralCase, environment_seed_for, load_neural_cases, parse_neural_cases
-from spire_learn.neural.gym_contracts import pinned_revisions
+from spire_learn.neural.gym_contracts import (
+    LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, EpochMismatchError, epoch_of_revision, epoch_of_standard_rules_id,
+    pinned_revisions, require_epoch, standard_rules_id_of_epoch,
+)
 
 SCHEMA = "spire-learn-run-cases-v1"
 CASES_SCHEMA = "spire-learn-neural-cases-v1"
@@ -80,6 +91,8 @@ S1_CHECKPOINT_SHA256 = "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaf
 # Records and recipes come only from the pinned Gym (gym_contracts.PINNED_CONTRACT); a recipe replays only on the
 # build that recorded it.
 RECIPE_GYM_REVISIONS = pinned_revisions()
+# A manifest that records no ``rules_epoch`` predates the field: every one was built in gym-1.2.4.
+LEGACY_MANIFEST_EPOCH = LEGACY_RUN_POLICY_EPOCH
 
 # The Gym's caps (docs/standard-run-api.md, "Reachable recipes"; the catalog bound).
 MAX_SHARD_ENTRIES = run_recipes.MAX_CATALOG_ENTRIES
@@ -121,6 +134,18 @@ _RS_RULES = {
 
 class RunCasesError(ValueError):
     """A source chunk, manifest or shard that may not be used (a refusal, never silently repaired)."""
+
+
+class RunCasesEpochError(RunCasesError, EpochMismatchError):
+    """A source chunk, manifest or record from another rules epoch: both a run-cases refusal and an epoch mismatch."""
+
+
+def _require_epoch(found, expected: str, *, what: str) -> None:
+    """``gym_contracts.require_epoch``, raising ``RunCasesEpochError`` (the message names both epochs)."""
+    try:
+        require_epoch(found, expected, what=what)
+    except EpochMismatchError as error:
+        raise RunCasesEpochError(str(error)) from None
 
 
 # --- pinned rules ----------------------------------------------------------------------------------------------
@@ -298,7 +323,7 @@ class _Chunk:
 
     def source(self) -> dict:
         return {"chunk": str(self.path), "summary_sha256": self.summary_sha256, "panel_identity": self.panel_identity,
-                "runs": list(self.runs), "learner": dict(self.learner)}
+                "runs": list(self.runs), "learner": dict(self.learner), "gym_revision": self.identity["gym_revision"]}
 
 
 def _check_provenance(path: Path, summary: object, *, panel: str, partition: str, seed: int) -> dict:
@@ -330,7 +355,19 @@ def _check_provenance(path: Path, summary: object, *, panel: str, partition: str
     # The research seed is compared, never copied or printed.
     if provenance.get("seed") != seed or type(provenance.get("seed")) is not int:
         raise RunCasesError(f"{path}: the chunk's research seed is not the pinned one for {panel}")
-    if provenance.get("gym_revision") not in RECIPE_GYM_REVISIONS:
+    # The rules epoch first (a refusal names both epochs), then the exact pinned revision. A revision that is not a
+    # registered Gym is refused without echoing it (a malformed field may hold anything).
+    revision = provenance.get("gym_revision")
+    try:
+        revision_epoch = epoch_of_revision(revision)
+    except ValueError:
+        raise RunCasesError(f"{path}: not recorded on a registered Gym") from None
+    _require_epoch(revision_epoch, PINNED_CONTRACT.rules_epoch,
+                   what=f"source chunk {path} (recorded on Gym {revision})")
+    if "rules_epoch" in provenance:
+        _require_epoch(provenance["rules_epoch"], PINNED_CONTRACT.rules_epoch,
+                       what=f"source chunk {path} (provenance.rules_epoch)")
+    if revision not in RECIPE_GYM_REVISIONS:
         raise RunCasesError(f"{path}: not recorded on the pinned Gym ({', '.join(RECIPE_GYM_REVISIONS)})")
     require(provenance.get("character") in _CHARACTERS, "provenance.character")
     require(_is_int(provenance.get("ascension"), 0, 20), "provenance.ascension")
@@ -567,6 +604,9 @@ def _publish(out: Path, build) -> dict:
     try:
         manifest = build(staging)
         _write_json(staging / "manifest.json", manifest)
+        # Self-check: the written manifest parses under the pinned epoch, as its consumers will read it.
+        parse_manifest((staging / "manifest.json").read_bytes(), staging / "manifest.json", role=manifest["role"],
+                       expected_epoch=PINNED_CONTRACT.rules_epoch)
         os.rename(staging, out)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -580,6 +620,7 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
     ``builder`` (optional) is recorded as is, for the build's own learner revision and dirty state."""
     round_index = collect_round(cycle)
     read = _read_chunks(chunks, panel=TRAIN_PANEL, partition=TRAIN_PARTITION, seed=S2_TRAIN_SEED)
+    epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
     for chunk in read:  # partition and replica 200 are checked with the summary
         if chunk.round != round_index:
             raise RunCasesError(f"{chunk.path}: not stage2-train round {round_index} (COLLECT_ROUND({cycle}))")
@@ -630,6 +671,7 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
             shards.append({"name": name, "index": index, "split": split, **block})
         return {
             "schema": SCHEMA, "role": TRAIN_ROLE, "cycle": cycle, "round": round_index, "identity": identity,
+            "rules_epoch": epoch, "gym_revision": identity["gym_revision"],
             "sources": [chunk.source() for chunk in read], "rules": _RULES,
             "caps": {"entries": MAX_SHARD_ENTRIES, "shard_record_bytes": MAX_SHARD_RECORD_BYTES,
                      "record_bytes": MAX_RECORD_BYTES},
@@ -647,6 +689,7 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
 def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None = None) -> dict:
     """RS-256 from the recorded ``selection-256`` chunks (the repaired policy, S1, ``R3_SEED``): one fight per run."""
     read = _read_chunks(chunks, panel=RS_PANEL, partition=RS_PARTITION, seed=R3_SEED)
+    epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
     identity = read[0].identity
     if identity["noncombat_player"] != "stage2" or identity["policy_summary_sha256"] != REPAIRED_POLICY_SHA256:
         raise RunCasesError("RS-256 chunks must be played by the repaired policy (summary a0710439...)")
@@ -700,6 +743,7 @@ def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None
             shards.append({"name": name, "index": k, "split": RS_PARTITION, **block})
         return {
             "schema": SCHEMA, "role": RS_ROLE, "panel": "RS-256", "identity": identity,
+            "rules_epoch": epoch, "gym_revision": identity["gym_revision"],
             "sources": [chunk.source() for chunk in read], "rules": _RS_RULES,
             "caps": {"entries": MAX_SHARD_ENTRIES, "shard_record_bytes": MAX_SHARD_RECORD_BYTES,
                      "record_bytes": MAX_RECORD_BYTES},
@@ -715,14 +759,57 @@ def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None
 
 # --- loading ---------------------------------------------------------------------------------------------------
 
-def read_manifest(manifest: Path, *, role: str) -> dict:
-    """The manifest of ``role`` (``train`` or ``rs-eval``); any other role, schema or shard list is refused."""
+def read_manifest(manifest: Path, *, role: str, expected_epoch: str) -> dict:
+    """The manifest of ``role`` (``train`` or ``rs-eval``) in rules epoch ``expected_epoch``; any other role, schema,
+    epoch or shard list is refused."""
     if role not in ROLE_SPLITS:
         raise RunCasesError(f"role must be {TRAIN_ROLE!r} or {RS_ROLE!r}")
-    return parse_manifest(_read_bytes(Path(manifest), "run-cases manifest"), manifest, role=role)
+    return parse_manifest(_read_bytes(Path(manifest), "run-cases manifest"), manifest, role=role,
+                          expected_epoch=expected_epoch)
 
 
-def parse_manifest(data: bytes, manifest: Path, *, role: str) -> dict:
+def _check_epoch(data: dict, manifest: Path, expected_epoch: str) -> None:
+    """The manifest's rules epoch (gym-1.2.4 when it records none) is ``expected_epoch``, and so is the epoch of every
+    Gym revision it names: its own, its identity's and (when recorded) each source chunk's. A manifest that records
+    its epoch names one revision throughout."""
+    _require_epoch(data.get("rules_epoch", LEGACY_MANIFEST_EPOCH), expected_epoch,
+                   what=f"run-cases manifest {manifest}")
+    current = "rules_epoch" in data
+    sources = data.get("sources")
+    if not isinstance(sources, list) or not sources or any(not isinstance(source, dict) for source in sources):
+        raise RunCasesError(f"{manifest} lists no source chunks")
+    named = [("its identity", data["identity"].get("gym_revision"))]
+    if current:
+        named.append(("the manifest", data.get("gym_revision")))
+    named += [(f"source chunk {number}", source.get("gym_revision")) for number, source in enumerate(sources)
+              if current or "gym_revision" in source]
+    for where, revision in named:
+        try:
+            epoch = epoch_of_revision(revision)
+        except ValueError:
+            raise RunCasesError(f"{manifest}: {where} names no registered Gym revision") from None
+        _require_epoch(epoch, expected_epoch,
+                       what=f"run-cases manifest {manifest}: {where}, recorded on Gym {revision},")
+    if current and len({revision for _, revision in named}) != 1:
+        raise RunCasesError(f"{manifest}: the manifest, its identity and its source chunks name different Gym "
+                            "revisions")
+
+
+def record_rules_id(data: bytes) -> str:
+    """A run record's top-level ``rules_id``: the record is parsed and nothing else in it is read or kept.
+
+    Refusals name no record content (the caller names the case and the record SHA)."""
+    try:
+        record = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        raise RunCasesError("a run record is not strict JSON") from None
+    rules_id = record.get("rules_id") if isinstance(record, dict) else None
+    if not isinstance(rules_id, str) or not rules_id:
+        raise RunCasesError("a run record has no top-level rules_id text")
+    return rules_id
+
+
+def parse_manifest(data: bytes, manifest: Path, *, role: str, expected_epoch: str) -> dict:
     """``read_manifest`` over manifest bytes the caller has already read (and hashed): one snapshot for both."""
     if role not in ROLE_SPLITS:
         raise RunCasesError(f"role must be {TRAIN_ROLE!r} or {RS_ROLE!r}")
@@ -743,6 +830,7 @@ def parse_manifest(data: bytes, manifest: Path, *, role: str) -> dict:
     identity = data.get("identity")
     if not isinstance(identity, dict):
         raise RunCasesError(f"{manifest} has no identity")
+    _check_epoch(data, Path(manifest), expected_epoch)
     if role == TRAIN_ROLE:
         cycle = _cycle(data.get("cycle"))
         if data.get("round") != collect_round(cycle):
@@ -795,8 +883,10 @@ def _read_shard_files(directory: Path, shard: dict) -> tuple[bytes, bytes, bytes
     return catalog, cases, annotations, records
 
 
-def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes | None = None) -> list[NeuralCase]:
-    """One shard's cases, each carrying its run record, after every SHA and the pinned identity are verified.
+def load_shard(manifest: Path, shard: str, *, role: str, expected_epoch: str,
+               manifest_bytes: bytes | None = None) -> list[NeuralCase]:
+    """One shard's cases, each carrying its run record, after every SHA, the pinned identity and the rules epoch
+    (``expected_epoch``: the manifest's, every revision's it names and every record's ``rules_id``) are verified.
 
     Refuses a role mismatch (the labeller loads ``train``, the recipe evaluator ``rs-eval``), an unknown shard, a
     substituted, missing or extra record, and any edited catalog, cases or annotations file. Each file is read once;
@@ -804,8 +894,8 @@ def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes |
     as the caller already read and hashed it: it is parsed instead of reading ``manifest`` again (whose directory
     still locates the shards), so one snapshot serves the caller's SHA and every shard."""
     manifest = Path(manifest).resolve()
-    data = (read_manifest(manifest, role=role) if manifest_bytes is None
-            else parse_manifest(manifest_bytes, manifest, role=role))
+    data = (read_manifest(manifest, role=role, expected_epoch=expected_epoch) if manifest_bytes is None
+            else parse_manifest(manifest_bytes, manifest, role=role, expected_epoch=expected_epoch))
     matches = [block for block in data["shards"] if block["name"] == shard]
     if not isinstance(shard, str) or len(matches) != 1:
         raise RunCasesError(f"{manifest} has no such shard")
@@ -873,6 +963,20 @@ def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes |
                 or case.entry_id != entry_id
                 or (case.character, case.ascension) != (identity.get("character"), identity.get("ascension"))):
             raise RunCasesError(f"{directory}: case {local} does not carry its pinned identity and reset seed")
+    # Each record is from the expected epoch (its rules_id) before any case exposes it.
+    rules_id = standard_rules_id_of_epoch(expected_epoch)
+    found = {}
+    for case in cases:
+        digest = case.entry["recipe"]["record_sha256"]
+        if digest not in found:
+            try:
+                found[digest] = record_rules_id(records[digest])
+            except RunCasesError as error:
+                raise RunCasesError(f"{directory}: case {case.case_id}'s record {digest}: {error}") from None
+        if found[digest] != rules_id:
+            found_epoch = epoch_of_standard_rules_id(found[digest])
+            _require_epoch(found_epoch if found_epoch not in (None, expected_epoch) else "unregistered",
+                           expected_epoch, what=f"{directory}: case {case.case_id}'s record {digest}")
     # ``records`` holds the bytes that were hashed; replace() checks each against its entry once more.
     try:
         return [replace(case, record=records[case.entry["recipe"]["record_sha256"]]) for case in cases]
@@ -881,6 +985,8 @@ def load_shard(manifest: Path, shard: str, *, role: str, manifest_bytes: bytes |
 
 
 __all__ = [
+    "EpochMismatchError",
+    "RunCasesEpochError",
     "RunCasesError",
     "build_rs_panel",
     "build_train_shards",
@@ -889,6 +995,7 @@ __all__ = [
     "load_shard",
     "parse_manifest",
     "read_manifest",
+    "record_rules_id",
     "rs_choice",
     "rs_reset_seed",
     "select_fights",

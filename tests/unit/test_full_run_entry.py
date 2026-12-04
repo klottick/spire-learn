@@ -502,9 +502,16 @@ class HarnessPanelTests(unittest.TestCase):
         from spire_learn.neural.elite_probe import PROBE_PARTITION
 
         self.assertEqual(PROBE_PARTITION, "selection")
-        with patch.object(full.label, "_file_sha256", return_value="sha"):
-            full_arm = full._stage1_provenance(full.parse_noncombat_player("stage1:/abs/p"), "selection-256")
-            card = full._stage1_provenance(full.parse_noncombat_player("stage1:/abs/p,arm=card-only"), "final-512")
+        with tempfile.TemporaryDirectory() as directory:
+            # A summary without rules_epoch is a gym-1.2.4 policy: its provenance is read under that epoch.
+            summary = Path(directory) / "summary.json"
+            summary.write_text("{}")
+            with patch.object(full.label, "_file_sha256", return_value="sha"):
+                full_arm = full._stage1_provenance(full.parse_noncombat_player(f"stage1:{directory}"), "selection-256",
+                                                   expected_epoch="gym-1.2.4")
+                card = full._stage1_provenance(full.parse_noncombat_player(f"stage1:{directory},arm=card-only"),
+                                               "final-512", expected_epoch="gym-1.2.4")
+        self.assertEqual(full_arm["policy_summary_sha256"], hashlib.sha256(b"{}").hexdigest())
         self.assertEqual(full_arm["probe"], {"fights_per_elite": full.PROBE_FIGHTS,
                                              "research_seed": full.PROBE_RESEARCH_SEED, "partition": "selection"})
         self.assertIsNone(card["probe"])

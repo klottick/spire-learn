@@ -20,6 +20,7 @@ CARD = {"kind": "stage1", "policy": "/p", "arm": "card-only", "keys": "off"}
 
 # The current pair gates accept only arms played on the pinned Gym (gym_contracts.PINNED_CONTRACT).
 PINNED = PINNED_CONTRACT.source_revision
+EPOCH = PINNED_CONTRACT.rules_epoch
 
 
 def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dict:
@@ -268,7 +269,7 @@ class RunGatesTest(GateTestCase):
 class PairGateTest(GateTestCase):
     def pair_arm(self, name, floors=lambda i: 20, **over):
         options = {"noncombat": FULL, "seed": 2026120101, "turn_cap": 500, "fight_cap": 10000,
-                   "run_cap": 100000, "rules_epoch": "epoch", "config_sha256": "config", **over}
+                   "run_cap": 100000, "rules_epoch": EPOCH, "config_sha256": "config", **over}
         return write_arm(self.root, name, floors, **options)
 
     def run_pair(self, a, b, name="pair", gate=None, b_sha=None):
@@ -433,7 +434,7 @@ class PairGateTest(GateTestCase):
             "combat_player": "student", "config_sha256": "config", "fight_cap": 10000,
             "gym_build_dirty": False, "gym_revision": PINNED, "learner_dirty": False,
             "panel_identity": "pid", "panel_name": "selection-256", "partition": "selection",
-            "research_seed": 2026120101, "rules_epoch": "epoch", "run_cap": 100000, "turn_cap": 500,
+            "research_seed": 2026120101, "rules_epoch": EPOCH, "run_cap": 100000, "turn_cap": 500,
         }
         clean = {**identity, "learner_revision": "a" * 40}
         spec = {"kind": "stage1", "policy": "/p", "arm": "full", "keys": "on"}
@@ -443,7 +444,8 @@ class PairGateTest(GateTestCase):
             "censoring": {key: {"by_reason": {}, "total": 0} for key in ("a", "b")},
             "gate": "R3", "higher": 0, "lower": 256, "mean_floor_diff": -1.0,
             "mean_floor_diff_ci95": [-1.0, -1.0], "n": 256, "p": 1.727233711018889e-77,
-            "provenance": {**identity, "identities": {"a": clean, "b": clean},
+            # Since the Gym v1.2.9 re-pin, R3 arms share one learner revision, which the shared provenance records.
+            "provenance": {**clean, "identities": {"a": clean, "b": clean},
                            "noncombat_player": {"a": spec, "b": spec},
                            "stage1": {"a": {"policy_summary_sha256": "candidate"},
                                       "b": {"policy_summary_sha256": "baseline"}}},
@@ -472,7 +474,7 @@ class PairGateTest(GateTestCase):
     def test_pair_refuses_extended_identity_mismatches(self):
         stage1 = {"path_rules_sha256": "paths", "act_elites_sha256": "elites"}
         identity = {"turn_cap": 500, "fight_cap": 1024, "run_cap": 10000,
-                    "rules_epoch": "gym-1.2.4", "config_sha256": None}
+                    "rules_epoch": EPOCH, "config_sha256": None}
         baseline = self.pair_arm("b", stage1=stage1, **identity)
         for key in (*stage1, *identity):
             with self.subTest(key=key):
@@ -517,18 +519,21 @@ class PairGateTest(GateTestCase):
                 self.assertEqual(code, 2)
                 self.assertIn(identity_key, err)
 
-    def test_pair_allows_only_revision_to_differ(self):
+    def test_pair_allows_only_the_policy_path_to_differ(self):
+        """R3 compares two policy paths; since the Gym v1.2.9 re-pin both arms share one learner revision."""
         baseline = self.pair_arm("b")
-        learner = {"revision": "b" * 40, "dirty": False}
-        candidate = self.pair_arm("a", learner=learner, noncombat={**FULL, "policy": "/other"})
+        candidate = self.pair_arm("a", noncombat={**FULL, "policy": "/other"})
         self.assertEqual(self.run_pair(candidate, baseline)[0], 0)
         out = self.root / "pair.json"
         contents = out.read_text()
         identities = json.loads(contents)["provenance"]["identities"]
-        self.assertEqual(identities["a"]["learner_revision"], "b" * 40)
-        self.assertEqual(identities["b"]["learner_revision"], "a" * 40)
-        self.assertEqual({**identities["a"], "learner_revision": "a" * 40}, identities["b"])
+        self.assertEqual(identities["a"], identities["b"])
         self.assertEqual(self.run_pair(candidate, baseline)[0], 2)
+        learner = {"revision": "b" * 40, "dirty": False}
+        other = self.pair_arm("a-other-learner", learner=learner, noncombat={**FULL, "policy": "/other"})
+        code, err = self.run_pair(other, baseline, "learner")
+        self.assertEqual(code, 2)
+        self.assertIn("learner_revision", err)
         self.assertEqual(out.read_text(), contents)
         path = Path(candidate[0]) / "summary.json"
         chunk = json.loads(path.read_text())
@@ -628,7 +633,7 @@ class S3GateTest(GateTestCase):
         seed = over.get("seed", rg.R3_SEED)
         panel = "final-512" if over.get("partition") == "final" else "selection-256"
         options = {"noncombat": {"kind": "stage2", "policy": f"/{policy}", "sample": False},
-                   "seed": seed, "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "rules_epoch": "epoch",
+                   "seed": seed, "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "rules_epoch": EPOCH,
                    "config_sha256": None, "gym_revision": PINNED, "schema": "spire-learn-full-run-v1",
                    "gym_build": {"revision": PINNED, "dirty": False, "profile": "release", "file_digest": "fd"},
                    "panel": {"identity": full.panel_identity(panel), "name": panel, "size": full.panel_size(panel),

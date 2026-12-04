@@ -19,6 +19,7 @@ from time import perf_counter, process_time
 import tomllib
 from typing import Any
 
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, require_epoch
 from spire_learn.neural.run_policy_features import (
     ALL_TYPES, EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES,
     FeatureVocab, V3FeatureVocab,
@@ -404,14 +405,26 @@ class RunPolicyPlayerModel:
         return scores, value[0].tolist()
 
 
-def load_run_policy(directory: Path) -> RunPolicyPlayerModel:
+def run_policy_epoch(summary: Mapping) -> object:
+    """A run-policy summary's rules epoch: its ``rules_epoch``, or gym-1.2.4 for a summary that predates the field."""
+    return summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH) if isinstance(summary, Mapping) else None
+
+
+def require_run_policy_epoch(summary: Mapping, expected_epoch: str, *, what: str) -> None:
+    """Refuse a run-policy summary from another rules epoch (``EpochMismatchError``, naming both)."""
+    require_epoch(run_policy_epoch(summary), expected_epoch, what=what)
+
+
+def load_run_policy(directory: Path, *, expected_epoch: str) -> RunPolicyPlayerModel:
     """Load the chosen checkpoint after checking the config, vocab and checkpoint hashes against the summary."""
     directory = Path(directory)
     summary = json.loads((directory / SUMMARY).read_bytes())
-    return _load_run_policy(directory, summary)
+    return _load_run_policy(directory, summary, expected_epoch=expected_epoch)
 
 
-def _load_run_policy(directory: Path, summary: dict) -> RunPolicyPlayerModel:
+def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str) -> RunPolicyPlayerModel:
+    """Every run-policy load: the summary's rules epoch must be ``expected_epoch`` (checked before torch loads)."""
+    require_run_policy_epoch(summary, expected_epoch, what=f"run policy {directory}")
     import torch
 
     architecture = summary.get("architecture")
@@ -471,7 +484,7 @@ class TransferReport:
 
 
 def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: FeatureVocab,
-                     settings: Mapping[str, Any]) -> tuple[Any, TransferReport]:
+                     settings: Mapping[str, Any], *, expected_epoch: str) -> tuple[Any, TransferReport]:
     """Copy a pinned v3 checkpoint into v4, zeroing the added parameter regions."""
     directory = Path(v3_dir)
     summary_bytes = (directory / SUMMARY).read_bytes()
@@ -481,7 +494,7 @@ def transfer_from_v3(v3_dir: Path, expected_summary_sha256: str, vocab: FeatureV
     summary = json.loads(summary_bytes)
     if summary.get("architecture") != ARCHITECTURE:
         raise RunPolicyError("transfer requires an arch-v3 source summary")
-    source = _load_run_policy(directory, summary)
+    source = _load_run_policy(directory, summary, expected_epoch=expected_epoch)
 
     if vocab.extra_features != EXTRA_FEATURES:
         raise RunPolicyError("transfer requires a v4 policy vocabulary")
@@ -701,7 +714,8 @@ def _clone_census(counts: Mapping[str, int]) -> dict:
 
 
 def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir: Path, adopted_dir: Path,
-                 output: Path, *, adopted_sha: str = ADOPTED_V3_SHA, provenance: Mapping | None = None) -> dict:
+                 output: Path, *, adopted_sha: str = ADOPTED_V3_SHA, provenance: Mapping | None = None,
+                 expected_epoch: str) -> dict:
     """Transfer the pinned v3 policy and train the clone, expert anchor and return objectives on CPU."""
     if isinstance(config, Round0Config):
         config = _run_policy_config(asdict(config), Round0Config)
@@ -733,6 +747,7 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     summary = json.loads((adopted_dir / SUMMARY).read_bytes())
     if sha256_file(adopted_dir / SUMMARY) != adopted_sha or summary.get("architecture") != ARCHITECTURE:
         raise RunPolicyError("adopted policy must have the pinned v3 summary SHA-256")
+    require_run_policy_epoch(summary, expected_epoch, what=f"adopted policy {adopted_dir}")
     v3 = FeatureVocab.from_json(json.loads((adopted_dir / VOCAB).read_bytes()))
     # Reuse the record-name collection used by the expert trainer. Keep the v3 boss table.
     names = FeatureVocab.build(_CloneVocabRow(row.record, row.options) for row in clone_train).names
@@ -747,7 +762,7 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
 
     settings = {name: getattr(config, name) for name in ("embed", "hidden", "layers")}
     torch.manual_seed(config.seed)
-    model, transfer = transfer_from_v3(adopted_dir, adopted_sha, vocab, settings)
+    model, transfer = transfer_from_v3(adopted_dir, adopted_sha, vocab, settings, expected_epoch=expected_epoch)
     torch.set_num_threads(config.threads)  # transfer's loader pins one thread
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     shuffler = torch.Generator().manual_seed(config.seed)

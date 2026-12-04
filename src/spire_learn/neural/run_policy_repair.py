@@ -10,7 +10,10 @@ import math
 from pathlib import Path
 import tomllib
 
-from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, to_tensors
+from spire_learn.neural.gym_contracts import require_epoch
+from spire_learn.neural.run_policy import (
+    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, require_run_policy_epoch, to_tensors,
+)
 from spire_learn.neural.run_policy_features import FeatureVocab, UNKNOWN_ID, collate, encode
 from spire_learn.neural.run_policy_pg import _jsonl_bytes
 from spire_learn.neural.run_record import Option, RunStateRecord
@@ -80,8 +83,11 @@ def _canonical(data) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
-    """Relabel emerald decisions and reserve a deterministic 10% run-level hash split."""
+def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> EmeraldRows:
+    """Relabel emerald decisions and reserve a deterministic 10% run-level hash split.
+
+    Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
+    same bytes that admit the chunk)."""
     train, holdout = [], []
     digest = hashlib.sha256()
     directories = sorted(map(Path, chunks))
@@ -92,7 +98,9 @@ def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
         if not path.is_file():
             raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
         summary = json.loads(path.read_bytes())
-        provenance = summary.get("provenance") or {}
+        provenance = (summary.get("provenance") if isinstance(summary, dict) else None) or {}
+        require_epoch(provenance.get("rules_epoch") if isinstance(provenance, dict) else None, expected_epoch,
+                      what=f"emerald rollout chunk {directory}")
         panel = provenance.get("panel") or {}
         stage2 = provenance.get("stage2") or {}
         if (summary.get("status", "complete") != "complete" or provenance.get("partition") != "train"
@@ -132,7 +140,8 @@ def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
     return EmeraldRows(tuple(train), tuple(holdout), digest.hexdigest(), tuple(map(str, directories)))
 
 
-def read_repair_parent(parent_dir: Path, parent_sha256: str) -> dict:
+def read_repair_parent(parent_dir: Path, parent_sha256: str, *, expected_epoch: str) -> dict:
+    """The pinned v4 parent summary, whose rules epoch must be ``expected_epoch``."""
     raw = (parent_dir / SUMMARY).read_bytes()
     if hashlib.sha256(raw).hexdigest() != parent_sha256:
         raise RunPolicyError("parent summary SHA-256 does not match")
@@ -140,17 +149,22 @@ def read_repair_parent(parent_dir: Path, parent_sha256: str) -> dict:
     round_index = (summary.get("provenance") or {}).get("round")
     if summary.get("architecture") != ARCHITECTURE_V4 or type(round_index) is not int or round_index < 0:
         raise RunPolicyError("emerald repair requires a v4 parent with a recorded round")
+    require_run_policy_epoch(summary, expected_epoch, what=f"repair parent {parent_dir}")
     return summary
 
 
-def repair_emerald(parent_dir: Path, parent_sha256: str, rows: EmeraldRows, config: RepairConfig):
-    """Train only newly appended embedding rows and return a policy only after passing holdout."""
+def repair_emerald(parent_dir: Path, parent_sha256: str, rows: EmeraldRows, config: RepairConfig, *,
+                   expected_epoch: str):
+    """Train only newly appended embedding rows and return a policy only after passing holdout.
+
+    The parent must be from ``expected_epoch``; that is checked before torch loads."""
+    if not rows.train or not rows.holdout:
+        raise RunPolicyError("emerald repair needs both train and holdout rows")
+    parent = _load_run_policy(parent_dir, read_repair_parent(parent_dir, parent_sha256, expected_epoch=expected_epoch),
+                              expected_epoch=expected_epoch)
     import torch
     import torch.nn.functional as F
 
-    if not rows.train or not rows.holdout:
-        raise RunPolicyError("emerald repair needs both train and holdout rows")
-    parent = _load_run_policy(parent_dir, read_repair_parent(parent_dir, parent_sha256))
     torch.set_num_threads(config.threads)
     shuffler = torch.Generator().manual_seed(config.seed)
 

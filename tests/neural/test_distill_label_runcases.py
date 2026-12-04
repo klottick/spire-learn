@@ -139,7 +139,8 @@ class RunCasesLabelNativeTests(unittest.TestCase):
     def first_train_shard(self):
         data = json.loads(self.manifest.read_text())
         block = next(shard for shard in data["shards"] if shard["split"] == "train")
-        cases = self.run_cases.load_shard(self.manifest, block["name"], role="train")
+        cases = self.run_cases.load_shard(self.manifest, block["name"], role="train",
+                                          expected_epoch=self.run_cases.PINNED_CONTRACT.rules_epoch)
         self.assertGreaterEqual(len(cases), LABEL_FIGHTS, "too few selected fights in the first train shard")
         self.assertGreaterEqual(len(block["records"]), 2, "the first train shard holds fewer than two runs")
         return block, cases
@@ -213,7 +214,8 @@ class RunCasesLabelNativeTests(unittest.TestCase):
             recipe_sha256=None, states_table_sha256=None,
             mixed_checkpoint_sha256=self.run_cases.S1_CHECKPOINT_SHA256, mixed_every=2, roundtrip_every=1,
             gym_revision=revision, rules_epoch=contract_for_revision(revision).rules_epoch, case_limit=LABEL_FIGHTS,
-            **label.run_cases_expectation(self.manifest, index, 1, sha256=label._file_sha256(self.manifest)))
+            **label.run_cases_expectation(self.manifest, index, 1, sha256=label._file_sha256(self.manifest),
+                                          expected_epoch=self.run_cases.PINNED_CONTRACT.rules_epoch))
         manifest = label.verify_chunk(output, expected)
         self.assertEqual(manifest["observation"]["gym_revision"], self.run_cases.RECIPE_GYM_REVISIONS[0])
         counts = manifest["counts"]

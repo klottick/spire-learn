@@ -392,6 +392,52 @@ def pinned_revisions() -> tuple[str, ...]:
     return tuple(PINNED_CONTRACT.runtime_revisions)
 
 
+# A run-policy summary (or a run-cases manifest) that records no ``rules_epoch`` predates the field: every one was
+# written in the gym-1.2.4 epoch (Gym v1.2.4 through v1.2.8).
+LEGACY_RUN_POLICY_EPOCH = "gym-1.2.4"
+
+
+class EpochMismatchError(ValueError):
+    """An artifact from one rules epoch offered for use in another (only a receipted Ruling-1 import may cross)."""
+
+
+def require_epoch(found: str | None, expected: str, *, what: str) -> None:
+    """Refuse ``what`` unless its recorded rules epoch ``found`` is ``expected``; the error names both epochs.
+
+    ``found`` None (or any non-text value) is an unrecorded epoch and never matches."""
+    if not isinstance(expected, str) or not expected:
+        raise ValueError("the expected rules epoch must be non-empty text")
+    if found != expected:
+        shown = found if isinstance(found, str) and found else "unrecorded"
+        raise EpochMismatchError(f"{what} is from rules epoch {shown}, not {expected}; "
+                                 "cross-epoch use needs a receipted Ruling-1 import")
+
+
+def epoch_of_revision(revision: str) -> str:
+    """The rules epoch of a registered Gym revision; an unregistered revision, or one without an epoch, raises."""
+    contract = CONTRACTS_BY_REVISION.get(revision) if type(revision) is str else None
+    if contract is None:
+        raise ValueError(f"unregistered Gym revision {revision!r}")
+    if contract.rules_epoch is None:
+        raise ValueError(f"Gym revision {revision} has no rules epoch")
+    return contract.rules_epoch
+
+
+def standard_rules_id_of_epoch(epoch: str) -> str:
+    """The Standard rules ID every registered release of ``epoch`` reports (exactly one; otherwise it raises)."""
+    rules_ids = {contract.standard_rules_id for contract in supported_contracts() if contract.rules_epoch == epoch}
+    if len(rules_ids) != 1 or None in rules_ids:
+        raise ValueError(f"rules epoch {epoch!r} has no single Standard rules ID")
+    return rules_ids.pop()
+
+
+def epoch_of_standard_rules_id(rules_id: str) -> str | None:
+    """The one rules epoch whose releases report Standard rules ``rules_id``; None when none or several do."""
+    epochs = {contract.rules_epoch for contract in supported_contracts()
+              if contract.standard_rules_id is not None and contract.standard_rules_id == rules_id}
+    return epochs.pop() if len(epochs) == 1 else None
+
+
 def supported_contracts() -> tuple[GymContract, ...]:
     """List the registered contracts once, even when a contract has runtime aliases."""
     return tuple(dict.fromkeys(CONTRACTS_BY_REVISION.values()))

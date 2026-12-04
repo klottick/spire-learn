@@ -93,6 +93,7 @@ from scripts.neural import distill_label_entry as label
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural import run_cases
 from spire_learn.neural.config import model_config_hash_payload
+from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_evidence import MemoryEvidence
 from spire_learn.neural.scenario_support import json_value
 from spire_learn.neural.search_value_blend import ValueBlendConfig, search_payload_sha256
@@ -161,10 +162,13 @@ def _public_kind(notes: Mapping, case, block_name: str, local: int, panel_index:
     return kind, act
 
 
-def load_panel(manifest: Path, kinds=None, *, annotate: bool = False) -> dict:
-    """The ``rs-eval`` manifest and its cases as plain jobs in panel order, every shard verified by ``load_shard``.
+def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: bool = False,
+               manifest_bytes: bytes | None = None) -> dict:
+    """The ``rs-eval`` manifest of rules epoch ``expected_epoch`` and its cases as plain jobs in panel order, every
+    shard verified by ``load_shard``.
 
-    The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot.
+    The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot
+    (``manifest_bytes``, when the caller already read it to check the header).
     The whole panel is loaded and checked; ``kinds`` (``check_kinds``) then keeps only the cases of those public
     annotation kinds. Each case's public kind and act are read, and required, only when ``annotate`` (teacher mode) or
     ``kinds`` is given: the unfiltered student path asks nothing more of the annotations than ``load_shard`` does.
@@ -176,12 +180,13 @@ def load_panel(manifest: Path, kinds=None, *, annotate: bool = False) -> dict:
     kinds = check_kinds(kinds)
     annotate = bool(annotate) or kinds is not None
     manifest = Path(manifest).resolve()
-    raw = manifest.read_bytes()
-    data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE)
+    raw = manifest.read_bytes() if manifest_bytes is None else manifest_bytes
+    data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE, expected_epoch=expected_epoch)
     identity = label.run_cases_identity(data["identity"])
     jobs = []
     for block in data["shards"]:
-        cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, manifest_bytes=raw)
+        cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, expected_epoch=expected_epoch,
+                                     manifest_bytes=raw)
         notes = _annotations(manifest, block) if annotate else None
         for local, case in enumerate(cases):
             match = _RS_CASE_ID.fullmatch(case.case_id)
@@ -458,8 +463,9 @@ def _default_dependencies() -> dict:
     from spire_learn.neural.schema import parse_combat_descriptor
     from spire_learn.neural.snapshot import snapshot_common
 
-    return {"check_gym": label._check_gym, "resolve_student": full.resolve_student,
-            "student_model": full.student_model, "template": full.STUDENT_TEMPLATE, "open_env": _open_env,
+    return {"live_contract": label._live_contract, "check_gym": label._check_gym,
+            "resolve_student": full.resolve_student, "student_model": full.student_model,
+            "template": full.STUDENT_TEMPLATE, "open_env": _open_env,
             "parse_schema": lambda descriptor, revision: parse_combat_descriptor(descriptor, revision=revision),
             "make_player": _make_player, "snapshot": snapshot_common, "learner": label._learner_state}
 
@@ -509,6 +515,20 @@ def _kind_fields(panel: Mapping, cases: Mapping) -> dict:
             "counts_by_kind": dict(sorted(by_kind.items()))}
 
 
+def _gate_manifest(manifest: Path, deps: Mapping, teacher) -> tuple:
+    """Before any shard loads: resolve the live contract, check the manifest header against its rules epoch (a
+    mismatch names both epochs), then the exact-build replay check (``check_gym``) on the same manifest bytes.
+
+    Returns ``(manifest bytes, gym_build, live_revision, live, mapping)``; the shards then load from those bytes."""
+    manifest = Path(manifest).resolve()
+    raw = manifest.read_bytes()
+    live_epoch = deps["live_contract"]().rules_epoch
+    header = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE, expected_epoch=live_epoch)
+    gym_build, live_revision, live, mapping = deps["check_gym"](header, teacher)
+    require_epoch(live.rules_epoch, live_epoch, what=f"the live Gym {live_revision}")
+    return raw, gym_build, live_revision, live, mapping
+
+
 def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None,
              output_created: bool = False) -> dict:
     """Play every RS-256 case (of ``kinds``, when given) once with the student; writes ``summary.json`` last.
@@ -520,9 +540,9 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
 
     deps = _default_dependencies() if dependencies is None else dict(dependencies)
     wall_start, cpu_start = perf_counter(), process_time()
-    panel = load_panel(manifest, kinds)
+    raw, gym_build, live_revision, live, mapping = _gate_manifest(manifest, deps, None)
+    panel = load_panel(manifest, kinds, expected_epoch=live.rules_epoch, manifest_bytes=raw)
     data = panel["data"]
-    gym_build, live_revision, live, mapping = deps["check_gym"](data, None)
     record = deps["resolve_student"](str(student))
     identity, model_config = deps["student_model"]()
     if dict(identity.accepted_raw_mode_mappings).get("standard-standalone") != mapping:
@@ -606,7 +626,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
 def _teacher_dependencies() -> dict:
     from spire_learn.neural.schema import parse_combat_descriptor
 
-    return {"check_gym": label._check_gym, "learner": label._learner_state,
+    return {"live_contract": label._live_contract, "check_gym": label._check_gym, "learner": label._learner_state,
             "parse_schema": lambda descriptor, revision: parse_combat_descriptor(descriptor, revision=revision)}
 
 
@@ -646,9 +666,9 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
     config, config_sha, calibrated = entry._teacher(teachers, teacher, None, data=teachers_bytes)
     if not calibrated and not allow_uncalibrated:
         raise RecipeEvalError(f"{teacher} is uncalibrated; pass --allow-uncalibrated")
-    panel = load_panel(manifest, kinds, annotate=True)
+    raw, gym_build, live_revision, live, _ = _gate_manifest(manifest, deps, config)
+    panel = load_panel(manifest, kinds, expected_epoch=live.rules_epoch, annotate=True, manifest_bytes=raw)
     data = panel["data"]
-    gym_build, live_revision, live, _ = deps["check_gym"](data, config)
     learner = deps["learner"]()
     split = run_cases.ROLE_SPLITS[run_cases.RS_ROLE]
     context = TeacherContext(teacher=config, expected_view=live.standard_compact_fingerprints[STANDARD_COMPACT_PRESET],

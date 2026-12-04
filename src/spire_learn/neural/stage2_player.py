@@ -10,31 +10,35 @@ from pathlib import Path
 import random
 
 from spire_learn.neural.noncombat_heuristic import Choice
-from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy
+from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy, require_run_policy_epoch
 from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
 
 
-def stage2_summary(policy_dir: Path, expected_summary_sha256: str) -> dict:
+def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str) -> dict:
+    """The pinned v4 summary, whose rules epoch must be ``expected_epoch`` (the live contract's)."""
     data = (policy_dir / SUMMARY).read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_summary_sha256:
         raise Stage2Error("stage2 policy summary SHA-256 does not match the expected SHA-256")
     summary = json.loads(data)
     if summary.get("architecture") != ARCHITECTURE_V4:
         raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")
+    require_run_policy_epoch(summary, expected_epoch, what=f"stage2 policy {policy_dir}")
     return summary
 
 
 @lru_cache(maxsize=4)
-def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str):
-    return _load_run_policy(policy_dir, stage2_summary(policy_dir, expected_summary_sha256))
+def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str):
+    return _load_run_policy(policy_dir, stage2_summary(policy_dir, expected_summary_sha256,
+                                                       expected_epoch=expected_epoch),
+                            expected_epoch=expected_epoch)
 
 
 class Stage2Player:
     """Choose using a pinned v4 policy and a reader bound to the live public descriptor."""
 
     def __init__(self, policy_dir: Path, *, expected_summary_sha256: str, sample: bool,
-                 research_seed: int, round: int, run_index: int):
-        self.scorer = load_stage2_policy(Path(policy_dir), expected_summary_sha256)
+                 research_seed: int, round: int, run_index: int, expected_epoch: str):
+        self.scorer = load_stage2_policy(Path(policy_dir), expected_summary_sha256, expected_epoch=expected_epoch)
         self.reader = None
         self.sample = sample
         digest = hashlib.sha256(f"{research_seed}:{round}:{run_index}".encode()).digest()

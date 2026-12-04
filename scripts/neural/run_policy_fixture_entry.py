@@ -77,6 +77,7 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        from spire_learn.neural.gym_contracts import PINNED_CONTRACT
         from spire_learn.neural.run_policy import SUMMARY, load_run_policy, sha256_file
 
         if args.output.exists() or args.output.is_symlink():
@@ -84,7 +85,7 @@ def main(argv=None) -> int:
         _check_output(args.output)
 
         summary_hash = sha256_file(args.policy / SUMMARY)
-        model = load_run_policy(args.policy)
+        model = load_run_policy(args.policy, expected_epoch=PINNED_CONTRACT.rules_epoch)  # a host tool
         fixture = {
             "schema": FIXTURE_SCHEMA,
             "policy_summary_sha256": summary_hash,

@@ -35,6 +35,7 @@ from tests.unit.test_run_cases import scratch, sha, write_chunk
 from tests.unit.test_search_teacher_entry import TURN, public
 
 GYM = run_cases.RECIPE_GYM_REVISIONS[0]
+EPOCH = run_cases.PINNED_CONTRACT.rules_epoch  # the pinned epoch: manifests' and the live Gym's
 RECORD_MARK = b'"seed": 424242'
 RUN_SEEDS = [10**12 + 77 + index for index in range(64)]  # write_chunk's per-run seeds
 TEACHER = {"samples": 32, "playout_steps": 80, "value_rule": ValueRule("resource-v2"), "playout_policy": "no-potions-v2"}
@@ -42,7 +43,7 @@ TEACHERS = label._ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-v2.js
 SEED = 2026120601
 SCHEMA = SimpleNamespace(schema_id="spire-gym-standard-combat-compact-v1", schema_fingerprint="f" * 64,
                          descriptor_digest="d" * 64, gym_revision=GYM)
-LIVE = SimpleNamespace(rules_epoch="gym-1.2.4")
+LIVE = SimpleNamespace(rules_epoch=EPOCH)
 
 
 def _descriptor():
@@ -230,6 +231,7 @@ def labelling(preflight=None):
     FakePlayer.reseeds = []
     with patch.dict(sys.modules, {"spire_learn.neural.distill_data": fake_distill_data()}), \
             patch.object(entry, "_teacher", return_value=(TEACHER, "c" * 64, False)), \
+            patch.object(label, "_live_contract", return_value=LIVE), \
             patch.object(label, "_check_gym", return_value=({"revision": GYM}, GYM, LIVE, student_mapping())), \
             patch.object(entry, "preflight", side_effect=fake_preflight), \
             patch("spire_learn.neural.schema.parse_combat_descriptor", return_value=SCHEMA), \
@@ -265,7 +267,7 @@ class RunCaseJobTests(unittest.TestCase):
             names = [(shard["name"], shard["index"], shard["split"]) for shard in manifest["shards"]]
             self.assertEqual(names, [("shard-010000", 10000, "train"), ("shard-010001", 10001, "validation")])
 
-            source = label.load_run_cases(manifest_path, 10000, 2)
+            source = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
             self.assertEqual(source["sha256"], label._file_sha256(manifest_path))
             jobs = label.plan_run_case_jobs(source["shards"], seed=SEED, mixed_every=5)
             # Global indices, ordered by (shard, local); a validation shard labels into validation.
@@ -291,20 +293,21 @@ class RunCaseJobTests(unittest.TestCase):
             self.assertFalse(validation_runs & {job.run_id for job in jobs if job.series == "train"})
             # One shard of the range alone, and a case limit per shard.
             self.assertEqual({job.shard for job in label.plan_run_case_jobs(
-                label.load_run_cases(manifest_path, 10001, 1)["shards"], seed=SEED, mixed_every=5)}, {10001})
+                label.load_run_cases(manifest_path, 10001, 1, expected_epoch=EPOCH)["shards"], seed=SEED,
+                mixed_every=5)}, {10001})
             limited = label.plan_run_case_jobs(source["shards"], seed=SEED, mixed_every=5, case_limit=2)
             self.assertEqual([(job.shard, job.local) for job in limited],
                              [(10000, 0), (10000, 1), (10001, 0), (10001, 1)])
 
             # A range outside the manifest, an rs-eval manifest and a moved reset seed are refused.
             with self.assertRaisesRegex(ValueError, "no shard-010002"):
-                label.load_run_cases(manifest_path, 10001, 2)
+                label.load_run_cases(manifest_path, 10001, 2, expected_epoch=EPOCH)
             with self.assertRaisesRegex(ValueError, "no shard-001000"):
-                label.load_run_cases(manifest_path, 1000, 1)
+                label.load_run_cases(manifest_path, 1000, 1, expected_epoch=EPOCH)
             forged = dict(manifest, role="rs-eval")
             (root / "rs.json").write_text(json.dumps(forged))
             with self.assertRaises(run_cases.RunCasesError):
-                label.load_run_cases(root / "rs.json", 10000, 1)
+                label.load_run_cases(root / "rs.json", 10000, 1, expected_epoch=EPOCH)
             block, cases = source["shards"][0]
             moved = [dataclasses.replace(cases[0], environment_seed=cases[0].environment_seed + 1), *cases[1:]]
             with self.assertRaisesRegex(ValueError, "pinned reset seed"):
@@ -322,8 +325,8 @@ class RunCaseJobTests(unittest.TestCase):
                 first_shard=10000, shard_count=2, seed=SEED, teacher="current-v2", config_sha256="c" * 64,
                 recipe_sha256=None, states_table_sha256=None,
                 mixed_checkpoint_sha256=label.checkpoint_sha256(student / "checkpoint-best")["sha256"], mixed_every=2,
-                roundtrip_every=1, gym_revision=GYM, rules_epoch="gym-1.2.4",
-                **label.run_cases_expectation(manifest_path, 10000, 2))
+                roundtrip_every=1, gym_revision=GYM, rules_epoch=EPOCH,
+                **label.run_cases_expectation(manifest_path, 10000, 2, expected_epoch=EPOCH))
             self.assertEqual(expected["run_cases_sha256"], label._file_sha256(manifest_path))
             self.assertEqual(label.verify_chunk(output, expected), manifest)
             self.assertEqual(manifest["schema"], label.CHUNK_SCHEMA)
@@ -352,9 +355,9 @@ class RunCaseJobTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shard descriptors"):
                 label.verify_chunk(output, {**expected, "run_cases_shards": None})
             with self.assertRaisesRegex(ValueError, "SHA-256"):
-                label.run_cases_expectation(manifest_path, 10000, 2, sha256="0" * 64)
+                label.run_cases_expectation(manifest_path, 10000, 2, sha256="0" * 64, expected_epoch=EPOCH)
             with self.assertRaisesRegex(ValueError, "no shard-010002"):
-                label.run_cases_expectation(manifest_path, 10001, 2)
+                label.run_cases_expectation(manifest_path, 10001, 2, expected_epoch=EPOCH)
 
             def tampered(name, edit):
                 copy = root / name
@@ -474,8 +477,8 @@ class MixedStudentTests(unittest.TestCase):
             self.assertEqual(outputs[0], outputs[1])
             self.assertEqual(reseeds[0], reseeds[1])
             self.assertNotEqual(reseeds[0], reseeds[2])
-            jobs = label.plan_run_case_jobs(label.load_run_cases(manifest_path, 10000, 2)["shards"], seed=SEED,
-                                            mixed_every=2)
+            source = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
+            jobs = label.plan_run_case_jobs(source["shards"], seed=SEED, mixed_every=2)
             # Each mixed fight reseeds the player once, from its own mixed stream, independent of scheduling.
             self.assertEqual(reseeds[0], [random.Random(job.mixed_seed).getrandbits(63) for job in jobs if job.mixed])
             manifest = json.loads((root / "a" / label.CHUNK_MANIFEST).read_text())
@@ -660,8 +663,8 @@ class RecordsTests(unittest.TestCase):
             student = write_student(root)
             with labelling() as calls:
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), root / "chunk")
-            jobs = label.plan_run_case_jobs(label.load_run_cases(manifest_path, 10000, 2)["shards"], seed=SEED,
-                                            mixed_every=2)
+            source = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
+            jobs = label.plan_run_case_jobs(source["shards"], seed=SEED, mixed_every=2)
             # One preflight per case, in job order, each with that case's record alone.
             self.assertEqual(calls, [([job.case], "train", {"records": [[job.record]]}) for job in jobs])
 
@@ -715,7 +718,7 @@ class SnapshotTests(unittest.TestCase):
             other["identity"]["policy_sample"] = not other["identity"]["policy_sample"]
             patcher, reads = snapshot_reads(self, manifest_path, json.dumps(other).encode())
             with patcher:
-                source = label.load_run_cases(manifest_path, 10000, 2)
+                source = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
             self.assertEqual(len(reads), 1)
             self.assertEqual(source["sha256"], sha(original))
             self.assertEqual(source["data"], json.loads(original))
@@ -724,7 +727,7 @@ class SnapshotTests(unittest.TestCase):
             manifest_path.write_bytes(original)
             patcher, reads = snapshot_reads(self, manifest_path, json.dumps(other).encode())
             with patcher:
-                expectation = label.run_cases_expectation(manifest_path, 10000, 2)
+                expectation = label.run_cases_expectation(manifest_path, 10000, 2, expected_epoch=EPOCH)
             self.assertEqual((len(reads), expectation["run_cases_sha256"]), (1, sha(original)))
 
     def test_load_shard_accepts_verified_manifest_bytes(self):
@@ -732,15 +735,18 @@ class SnapshotTests(unittest.TestCase):
             root = Path(directory)
             manifest_path = build_manifest(root)
             raw = manifest_path.read_bytes()
-            expected = run_cases.load_shard(manifest_path, "shard-010000", role="train")
+            expected = run_cases.load_shard(manifest_path, "shard-010000", role="train", expected_epoch=EPOCH)
             manifest_path.unlink()  # the bytes are the manifest: the file is never read again
-            given = run_cases.load_shard(manifest_path, "shard-010000", role="train", manifest_bytes=raw)
+            given = run_cases.load_shard(manifest_path, "shard-010000",
+                                         role="train", expected_epoch=EPOCH, manifest_bytes=raw)
             self.assertEqual([(case.case_id, case.record) for case in given],
                              [(case.case_id, case.record) for case in expected])
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(manifest_path, "shard-010000", role="rs-eval", manifest_bytes=raw)
+                run_cases.load_shard(manifest_path, "shard-010000",
+                                     role="rs-eval", expected_epoch=EPOCH, manifest_bytes=raw)
             with self.assertRaises(run_cases.RunCasesError):
-                run_cases.load_shard(manifest_path, "shard-010000", role="train", manifest_bytes=b"{not json")
+                run_cases.load_shard(manifest_path, "shard-010000",
+                                     role="train", expected_epoch=EPOCH, manifest_bytes=b"{not json")
 
 
 EXTRA_SEED = 777_777_777_777
@@ -786,7 +792,7 @@ class PrivacyTests(unittest.TestCase):
             output = root / "chunk"
             with labelling():
                 label.run_chunk(chunk_args(manifest_path, student, (10000, 2)), output)
-            loaded = label.load_run_cases(manifest_path, 10000, 2)
+            loaded = label.load_run_cases(manifest_path, 10000, 2, expected_epoch=EPOCH)
             cases = [case for _, shard in loaded["shards"] for case in shard]
             records = {case.record for case in cases}
             reset_seeds = {case.environment_seed for case in cases}

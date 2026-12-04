@@ -16,6 +16,7 @@ if __package__ in (None, ""):
     sys.path[:0] = [str(_repo / "src"), str(_repo)]
 
 from scripts.neural.run_policy_train_entry import _check_output, _learner_state
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import save_run_policy_v4, sha256_file
 from spire_learn.neural.run_policy_repair import load_emerald_rows, load_repair_config, read_repair_parent, repair_emerald
 
@@ -33,10 +34,12 @@ def main(argv=None) -> int:
             raise ValueError("--output must be a new directory")
         _check_output(args.output.resolve())
         config = load_repair_config(args.config)
-        parent = read_repair_parent(args.parent, args.parent_sha)
-        rows = load_emerald_rows(args.rollouts)
+        # A host tool: the parent must be from the pinned contract's rules epoch.
+        epoch = PINNED_CONTRACT.rules_epoch
+        parent = read_repair_parent(args.parent, args.parent_sha, expected_epoch=epoch)
+        rows = load_emerald_rows(args.rollouts, expected_epoch=epoch)
         cpu_start, wall_start = process_time(), perf_counter()
-        model, vocab, report = repair_emerald(args.parent, args.parent_sha, rows, config)
+        model, vocab, report = repair_emerald(args.parent, args.parent_sha, rows, config, expected_epoch=epoch)
         round_index = parent["provenance"]["round"]
         parents = {"parent_summary_sha256": args.parent_sha}
         reference_sha = (parent.get("parents") or {}).get("reference_summary_sha256")

@@ -10,7 +10,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
+from scripts.neural import run_policy_pg_entry
 from scripts.neural.run_policy_pg_entry import main
+from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT, LEGACY_RUN_POLICY_EPOCH as LEGACY
 from spire_learn.neural.run_policy import (
     RunPolicy, RunPolicyPlayerModel, load_run_policy, save_run_policy_v4, sha256_file,
 )
@@ -89,14 +93,17 @@ class PolicyGradientTests(unittest.TestCase):
         virtual = decision(policy_summary_sha256=parent_sha, logp=logp, scores=logits)
         physical = decision(policy_summary_sha256=parent_sha, type="potion_reward", rule="policy:potion_reward",
                             virtual=False, chosen=0, options=[OPTIONS[1].to_json()], scores=[0.0], logp=0.0)
-        write_chunk(chunk, [], parent=parent_sha)
+        write_chunk(chunk, [], parent=parent_sha, rules_epoch=LEGACY)
         raw = "".join(json.dumps(row) + "\n" for row in (virtual, physical)).encode()
         (chunk / "policy_decisions.jsonl").write_bytes(raw)
         config = root / "pg.toml"
         config.write_text("threads = 1\nrollout_runs = 1\n")
-        self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
-                               "--config", str(config), "--round", "1", "--combat-checkpoint", COMBAT,
-                               "--output", str(output)]), 0)
+        # PG is held in gym-1.2.9 (test_epoch_guards); the update itself is exercised in its historical epoch.
+        with patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), \
+                patch.object(run_policy_pg_entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT):
+            self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
+                                   "--config", str(config), "--round", "1", "--combat-checkpoint", COMBAT,
+                                   "--output", str(output)]), 0)
         return json.loads((output / "summary.json").read_text()), parent_sha, raw, output
 
     def test_pg_summary_marks_stale_heads(self):
@@ -114,4 +121,4 @@ class PolicyGradientTests(unittest.TestCase):
             self.assertEqual(saved["provenance"]["round"], 1)
             self.assertEqual(saved["provenance"]["pg_report"]["seed"], 20261203)
             self.assertEqual(saved["provenance"]["censored_runs"], 0)
-            self.assertEqual(load_run_policy(output).model.value_outputs, 3)
+            self.assertEqual(load_run_policy(output, expected_epoch=LEGACY).model.value_outputs, 3)

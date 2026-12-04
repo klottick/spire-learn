@@ -58,6 +58,7 @@ class CapturedFixtureTests(unittest.TestCase):
 class CaptureScriptTests(unittest.TestCase):
     def test_capture_mode_never_resets(self):
         closes = []
+        profiles = []
 
         class Env:
             def __init__(self, *args, **kwargs):
@@ -89,6 +90,16 @@ class CaptureScriptTests(unittest.TestCase):
                 return _fixture("standard-run-environment")
 
         class RunEnv(RunVectorEnv):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.profile = kwargs.get("profile")
+                profiles.append((args, self.profile))
+
+            def environment_spec(self):
+                if self.profile == "m9-ironclad-act3":
+                    return {"profile_id": "m9-ironclad-act3", "rules_id": "spire-gym-native-m9-rules-v8"}
+                return super().environment_spec()
+
             def combat_observation_spec(self):
                 return _fixture("standard-combat")
 
@@ -104,17 +115,21 @@ class CaptureScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 sys.modules, {"spire_lab": package, "spire_lab.gymnasium": gymnasium}):
             result = capture.capture(Path(directory), V1)
+            constructed = list(profiles)
             for cls in (StandardCombatVectorEnv, RunEnv, IroncladCombatVectorEnv):
                 with self.subTest(cls=cls.__name__), self.assertRaisesRegex(
                         RuntimeError, "unpatched"):
                     cls().reset()
             written = sorted(path.name for path in Path(directory).iterdir())
         self.assertEqual(result["fingerprints"], PUBLISHED)
+        self.assertEqual(result["rules_ids"], {"standard": _fixture("standard-run-environment").get("rules_id"),
+                                               "m9": "spire-gym-native-m9-rules-v8"})
+        self.assertEqual(constructed, [(("ironclad", 0), "standard"), (("ironclad", 0), "m9-ironclad-act3")])
         self.assertEqual(sorted(closes), sorted([
-            "StandardCombatVectorEnv", "RunVectorEnv", "RunEnv", "IroncladCombatVectorEnv"]))
+            "StandardCombatVectorEnv", "RunVectorEnv", "RunEnv", "RunEnv", "IroncladCombatVectorEnv"]))
         self.assertEqual(written, sorted(f"{name}-1929e18.json" for name in (
             "common", "standard-combat", "standard-combat-catalog",
-            "standard-combat-environment", "standard-run", "standard-run-environment")))
+            "standard-combat-environment", "standard-run", "standard-run-environment", "m9-run-environment")))
 
     def test_reset_during_capture_fails(self):
         class StandardCombatVectorEnv:

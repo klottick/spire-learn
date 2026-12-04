@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import random
 
-from spire_learn.neural.epoch_import import require_loadable
+from spire_learn.neural.epoch_import import expected_import_context, require_loadable
 from spire_learn.neural.noncombat_heuristic import Choice
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
@@ -32,7 +32,8 @@ def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_e
             require_epoch(found, expected_epoch,
                           what=f"stage2 policy {policy_dir} (summary SHA-256 does not match the expected SHA-256)")
         raise Stage2Error(f"stage2 policy summary SHA-256 does not match the expected SHA-256 (summary rules epoch "
-                          f"{found if isinstance(found, str) else 'unreadable'}; expected {expected_epoch})")
+                          f"{found if isinstance(found, str) else 'unreadable'}; expected {expected_epoch}"
+                          f"{expected_import_context(expected_epoch, summary_sha256=expected_summary_sha256)})")
     summary = json.loads(data)
     if summary.get("architecture") != ARCHITECTURE_V4:
         raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")

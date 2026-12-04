@@ -276,7 +276,8 @@ class PublicationDurabilityError(RuntimeError):
         self.path, self.receipt_sha256 = Path(path), receipt_sha256
         super().__init__(f"published {path}, durability unconfirmed (parent directory fsync failed: {error!r}); "
                          f"before recovery verify its receipt {Path(path) / RECEIPT_NAME} (SHA-256 {receipt_sha256}) "
-                         f"with `scripts/neural/epoch_import_entry.py --verify --name <name> --dest {path}`")
+                         f"with `scripts/neural/epoch_import_entry.py --verify --name <name> --dest {path} "
+                         f"--receipt-sha {receipt_sha256}`")
 
 
 def _build(dest: Path, build) -> str:
@@ -527,21 +528,72 @@ def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoc
     return receipt
 
 
-def verify_published(name: str, dest: Path) -> Receipt:
-    """Verify a published import at ``dest`` against its own receipt (no pin needed): the ruled fields, the target
-    files and digests. For recovery after ``PublicationDurabilityError`` and before writing the pins."""
+# The exact files a published import of each kind holds besides its receipt.
+_TARGET_FILES = MappingProxyType({
+    "student": frozenset({SUMMARY, f"{STUDENT_CHECKPOINT}/metadata.json", f"{STUDENT_CHECKPOINT}/model.pt"}),
+    "run-policy": frozenset({SUMMARY, RUN_POLICY_CONFIG, RUN_POLICY_VOCAB, RUN_POLICY_CHECKPOINT}),
+})
+
+
+def verify_published(name: str, dest: Path, *, receipt_sha256: str) -> Receipt:
+    """Verify a published import at ``dest`` before any recovery or pinning (no pin exists yet).
+
+    ``receipt_sha256`` is the receipt SHA-256 the importer reported when it published (exit 0 or 3); the receipt must
+    be that file, so a consistent replacement of receipt and payload is refused. Then the receipt must agree with the
+    ruling, the tree must hold exactly the kind's artifact files with the receipt's digests, and the embedded
+    ``epoch_import`` markers (and a policy summary's file hashes) must be the import's."""
     ruled = ruled_import(name)
     dest = Path(dest)
+    pair = _pair(name, ruled, ruled.target_epoch)
+    if not isinstance(receipt_sha256, str) or len(receipt_sha256) != 64:
+        raise ValueError("verify_published needs the 64-hex receipt SHA-256 reported at publication")
     path = dest / RECEIPT_NAME
     if path.is_symlink() or not path.is_file():
-        raise EpochImportError(f"{dest} has no receipt {RECEIPT_NAME}{_pair(name, ruled, ruled.target_epoch)}")
+        raise EpochImportError(f"{dest} has no receipt {RECEIPT_NAME}{pair}")
     data = path.read_bytes()
+    if _sha256(data) != receipt_sha256:
+        raise EpochImportError(f"receipt {path} is not the one reported at publication ({receipt_sha256}){pair}")
     receipt = _loads(data, f"receipt {path}")
-    pin = {"receipt_sha256": _sha256(data), "target_summary_sha256": receipt.get("target_summary_sha256")}
+    recorded = receipt.get("target_files")
+    if not isinstance(recorded, dict) or set(recorded) != _TARGET_FILES[ruled.kind] or any(
+            not isinstance(digest, str) or len(digest) != 64 for digest in recorded.values()):
+        raise EpochImportError(f"receipt {path} does not list exactly the {ruled.kind} files "
+                               f"{sorted(_TARGET_FILES[ruled.kind])}{pair}")
+    pin = {"receipt_sha256": receipt_sha256, "target_summary_sha256": recorded[SUMMARY]}
     if ruled.kind == "student":
-        pin["target_checkpoint_sha256"] = receipt.get("target_checkpoint_sha256")
-    _verify_receipt(dest, name, pin, ruled.target_epoch)
-    return Receipt(path=path, sha256=pin["receipt_sha256"], document=MappingProxyType(receipt))
+        pin["target_checkpoint_sha256"] = checkpoint_sha256(dest / STUDENT_CHECKPOINT)["sha256"]
+    _verify_receipt(dest, name, pin, ruled.target_epoch)  # fields, the exact tree and the digests
+    block = epoch_import_block(name, ruled)
+    summary = _loads((dest / SUMMARY).read_bytes(), f"published {dest / SUMMARY}")
+    if summary.get("epoch_import") != block or summary.get("rules_epoch") != ruled.target_epoch:
+        raise EpochImportError(f"published {dest / SUMMARY} does not carry the epoch_import marker{pair}")
+    if ruled.kind == "student":
+        metadata = _loads((dest / STUDENT_CHECKPOINT / "metadata.json").read_bytes(), "published metadata.json")
+        if metadata.get("parent_checkpoint") != {"sha256": ruled.source_checkpoint_sha256,
+                                                 "rules_epoch": ruled.source_epoch, "epoch_import": block}:
+            raise EpochImportError(f"published {dest / STUDENT_CHECKPOINT} does not carry the import marker{pair}")
+    else:
+        hashes = summary.get("hashes") or {}
+        for file, key in ((RUN_POLICY_CONFIG, "config_sha256"), (RUN_POLICY_VOCAB, "vocab_sha256"),
+                          (RUN_POLICY_CHECKPOINT, "checkpoint_sha256")):
+            if hashes.get(key) != recorded[file]:
+                raise EpochImportError(f"published {dest / file} does not match the summary's {key}{pair}")
+    return Receipt(path=path, sha256=receipt_sha256, document=MappingProxyType(receipt))
+
+
+def expected_import_context(expected_epoch: str, *, summary_sha256: str | None = None) -> str:
+    """For a refusal in a receipt-only epoch: which import (and its source epoch) the expected digest pins, or which
+    source epochs that epoch admits. Empty in a historical epoch."""
+    if expected_epoch not in RECEIPT_ONLY_EPOCHS:
+        return ""
+    for name, pin in PINNED_IMPORTS.items():
+        ruled = RULED_IMPORTS.get(name)
+        if ruled is not None and summary_sha256 is not None and pin.get("target_summary_sha256") == summary_sha256:
+            return (f"; the expected SHA-256 pins Ruling-1 import {name}, from rules epoch {ruled.source_epoch} into "
+                    f"{ruled.target_epoch}")
+    sources = ", ".join(sorted({ruled.source_epoch for ruled in RULED_IMPORTS.values()
+                                if ruled.target_epoch == expected_epoch})) or "no epoch"
+    return f"; rules epoch {expected_epoch} loads only the receipted Ruling-1 imports from {sources}"
 
 
 def _require_pinned(kind: str, path: Path, expected_epoch: str, purpose: str) -> None:
@@ -604,5 +656,5 @@ __all__ = [
     "RECEIPT_SCHEMA", "RULED_IMPORTS", "RULING_1", "STUDENT_TEMPLATES", "EpochImportError",
     "PublicationDurabilityError", "Receipt", "RuledImport",
     "epoch_import_block", "identity_epoch", "import_run_policy", "import_student", "mapping_epoch",
-    "require_loadable", "ruled_import", "template_identity", "verify_published",
+    "expected_import_context", "require_loadable", "ruled_import", "template_identity", "verify_published",
 ]

@@ -466,6 +466,16 @@ class StudentImportTests(_Imports):
         self.pinned(**{"stage2-policy": receipt})
         target_sha = receipt.document["target_summary_sha256"]
         stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        # The summary edited but still labelled gym-1.2.9, offered with the original pinned SHA: the refusal names the
+        # import's source epoch and the expected epoch.
+        original = (dest / "summary.json").read_bytes()
+        edited = json.loads(original)
+        edited["provenance"]["round"] = 9
+        (dest / "summary.json").write_text(json.dumps(edited))
+        with self.assertRaisesRegex(Stage2Error, f"rules epoch {NEW}; expected {NEW}; the expected SHA-256 pins "
+                                                 f"Ruling-1 import stage2-policy, from rules epoch {OLD} into {NEW}"):
+            stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        (dest / "summary.json").write_bytes(original)
         (dest / "train_log.jsonl").write_text("{}\n")
         with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
             stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
@@ -744,7 +754,8 @@ class ImporterHardeningTests(_Imports):
                         self.assertNotIsInstance(error, ValueError)  # not a refusal
                         self.assertEqual(error.path, dest)
                         self.assertIn("durability unconfirmed", str(error))
-                        self.assertIn("--verify", str(error))
+                        self.assertIn(f"--verify --name <name> --dest {dest} --receipt-sha {error.receipt_sha256}",
+                                      str(error))
                         receipt_sha = error.receipt_sha256
                     else:
                         out, err = io.StringIO(), io.StringIO()
@@ -757,15 +768,61 @@ class ImporterHardeningTests(_Imports):
                         receipt_sha = printed["receipt_sha256"]
                     self.assertTrue((dest / ei.RECEIPT_NAME).is_file())
                     self.assertEqual(list(dest.parent.glob(f"{dest.name}.partial-*")), [])
-                    self.assertEqual(ei.verify_published("s1", dest).sha256, receipt_sha)
+                    self.assertEqual(ei.verify_published("s1", dest, receipt_sha256=receipt_sha).sha256, receipt_sha)
                     out = io.StringIO()
                     with redirect_stdout(out):
-                        self.assertEqual(import_entry.main(["--verify", "--name", "s1", "--dest", str(dest)]), 0)
+                        self.assertEqual(import_entry.main(["--verify", "--name", "s1", "--dest", str(dest),
+                                                            "--receipt-sha", receipt_sha]), 0)
                     self.assertEqual(json.loads(out.getvalue())["receipt_sha256"], receipt_sha)
                     # verify_published refuses a published tree that no longer matches its receipt.
                     (dest / "summary.json").write_text("{}")
                     with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
-                        ei.verify_published("s1", dest)
+                        ei.verify_published("s1", dest, receipt_sha256=receipt_sha)
+
+    def test_recovery_verification_needs_the_reported_receipt(self):
+        """Review round 2: recovery verification is bound to the receipt SHA reported at publication, and requires the
+        kind's exact artifact files, digests and markers."""
+        _, student, student_receipt = self.import_student()
+        _, policy, policy_receipt = self.import_policy()
+        self.pinned(s1=student_receipt, **{"stage2-policy": policy_receipt})  # the fakes' source SHAs (F6(ii))
+        for name, dest, receipt in (("s1", student, student_receipt), ("stage2-policy", policy, policy_receipt)):
+            self.assertEqual(ei.verify_published(name, dest, receipt_sha256=receipt.sha256).document,
+                             receipt.document)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):  # --verify without the reported SHA
+            import_entry.main(["--verify", "--name", "s1", "--dest", str(student)])
+        # A consistent replacement of both the payload and the receipt: self-consistent, but not the one reported.
+        summary = json.loads((policy / "summary.json").read_text())
+        summary["provenance"]["round"] = 9
+        (policy / "summary.json").write_text(json.dumps(summary))
+        (policy / ei.RECEIPT_NAME).unlink()
+        _, replaced_sha = ei._write_receipt(policy, "stage2-policy", ei.RULED_IMPORTS["stage2-policy"])
+        self.assertEqual(ei.verify_published("stage2-policy", policy, receipt_sha256=replaced_sha).sha256,
+                         replaced_sha)  # only the reported SHA tells them apart
+        with self.assertRaisesRegex(ei.EpochImportError, f"not the one reported at publication.*{PAIR}"):
+            ei.verify_published("stage2-policy", policy, receipt_sha256=policy_receipt.sha256)
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = import_entry.main(["--verify", "--name", "stage2-policy", "--dest", str(policy),
+                                      "--receipt-sha", policy_receipt.sha256])
+        self.assertEqual(code, 2)
+        self.assertIn("not the one reported at publication", err.getvalue())
+        # An empty tree: a run-policy receipt with the ruled fields, no target files and no summary digest.
+        empty = self.root / "out/empty-policy"
+        empty.mkdir()
+        ruled = ei.RULED_IMPORTS["stage2-policy"]
+        document = {"schema": ei.RECEIPT_SCHEMA, "name": "stage2-policy", "kind": ruled.kind,
+                    "source_epoch": ruled.source_epoch, "target_epoch": ruled.target_epoch, "ruling": ruled.ruling,
+                    "source_summary_sha256": ruled.source_summary_sha256, "source_checkpoint_sha256": None,
+                    "target_checkpoint_sha256": None, "target_files": {}}
+        (empty / ei.RECEIPT_NAME).write_text(json.dumps(document))
+        with self.assertRaisesRegex(ei.EpochImportError, f"does not list exactly the run-policy files.*{PAIR}"):
+            ei.verify_published("stage2-policy", empty, receipt_sha256=sha(empty / ei.RECEIPT_NAME))
+        # A student tree missing its model (receipt rewritten to match): not the kind's files.
+        (student / "checkpoint-best/model.pt").unlink()
+        (student / ei.RECEIPT_NAME).unlink()
+        _, partial_sha = ei._write_receipt(student, "s1", ei.RULED_IMPORTS["s1"])
+        with self.assertRaisesRegex(ei.EpochImportError, f"does not list exactly the student files.*{PAIR}"):
+            ei.verify_published("s1", student, receipt_sha256=partial_sha)
 
 
 class EntryTests(_Imports):

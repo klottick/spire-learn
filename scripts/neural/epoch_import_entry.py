@@ -9,8 +9,8 @@ the receipt SHA-256 and the target digests, which the pins PR records in ``PINNE
 Refused, with exit 2 and the reason: a name outside ``RULED_IMPORTS``, a source whose SHAs are not the ruled ones,
 and an existing ``--dest``. If the rename succeeded but the parent directory's fsync failed, the import is published
 with its durability unconfirmed: exit 3, naming the published path and the receipt SHA-256. Verify it with
-``--verify --name NAME --dest DIR`` (the published files against their own receipt) before any recovery; never re-run
-the import over it. Host-only and stdlib-only: it loads no model and needs no Gym.
+``--verify --name NAME --dest DIR --receipt-sha SHA`` (the reported receipt, then the kind's files against it)
+before any recovery; never re-run the import over it. Host-only and stdlib-only: it loads no model and needs no Gym.
 """
 
 from __future__ import annotations
@@ -44,13 +44,16 @@ def main(argv=None) -> int:
     parser.add_argument("--name", required=True, help=f"one of {', '.join(sorted(epoch_import.RULED_IMPORTS))}")
     parser.add_argument("--source", type=Path, help="the gym-1.2.4 source directory (not with --verify)")
     parser.add_argument("--dest", required=True, type=Path, help="a fresh destination directory, or the published one")
-    parser.add_argument("--verify", action="store_true", help="verify a published import against its own receipt")
+    parser.add_argument("--verify", action="store_true", help="verify a published import (needs --receipt-sha)")
+    parser.add_argument("--receipt-sha", help="with --verify: the receipt SHA-256 reported when it was published")
     args = parser.parse_args(argv)
     if args.verify == (args.source is not None):
         parser.error("give --source to import, or --verify without --source")
+    if args.verify != (args.receipt_sha is not None):
+        parser.error("--verify needs --receipt-sha (the SHA reported at publication), and only --verify takes it")
     try:
         if args.verify:
-            receipt = epoch_import.verify_published(args.name, args.dest.absolute())
+            receipt = epoch_import.verify_published(args.name, args.dest.absolute(), receipt_sha256=args.receipt_sha)
             _print(args.name, receipt, verified=True)
             return 0
         ruled = epoch_import.ruled_import(args.name)

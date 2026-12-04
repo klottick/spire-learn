@@ -17,10 +17,13 @@ under a new rules epoch `gym-1.2.9`. The named Python entry points under
 **Learn changes** read the pinned revision from one registry,
 `gym_contracts.PINNED_CONTRACT`; the runtime profile and the templates in
 `configs/neural/gym-1.2.9/` carry explicit pins, and historical gates keep their
-own pin sets. At `d8047e8` the epoch refusal of shards and other cross-epoch
-artifacts, and the admission of the two receipted imports of the user's
-Ruling 1 (2026-12-03), are not yet enforced. They are planned work for Tasks 2
-and 3 of the re-pin plan (`docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`).
+own pin sets. At `d8047e8` the recipe-revision check
+(`recipes.require_recipe_revision`) and the checkpoint mode-mapping check
+already refuse cross-epoch inputs between `gym-1.2.4` and `gym-1.2.9` in both
+directions. Still pending: epoch enforcement on shards and manifests, and the
+other consumer guards, are Task 2 work; admitting the two receipted imports of
+the user's Ruling 1 (2026-12-03) is Task 3 work. Both tasks are in the re-pin
+plan (`docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`).
 
 | Item | Value |
 | --- | --- |

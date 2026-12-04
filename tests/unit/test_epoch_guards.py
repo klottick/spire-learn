@@ -16,31 +16,38 @@ import io
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from scripts.neural import distill_label_entry as label
 from scripts.neural import distill_train_entry as distill_train
 from scripts.neural import full_run_entry as full
+from scripts.neural import recipe_eval_entry as recipe_eval
 from scripts.neural import run_policy_diagnostics_entry as diagnostics_entry
 from scripts.neural import run_policy_pg_entry as pg_entry
 from scripts.neural import run_policy_repair_entry as repair_entry
+from scripts.neural import search_teacher_entry as search_entry
 from spire_learn.neural import run_cases, run_policy, run_policy_pg, run_policy_repair, stage2_player
-from spire_learn.neural.checkpoint import (
-    CheckpointCompatibilityError, preflight_checkpoint, validate_checkpoint_metadata,
-)
+from spire_learn.neural.checkpoint import CheckpointCompatibilityError, validate_checkpoint_metadata
 from spire_learn.neural.config import load_neural_config
+from spire_learn.neural.distill_train import build_dataset_manifest, open_dataset
 from spire_learn.neural.gym_contracts import (
-    GYM_V1_2_4_CONTRACT, GYM_V1_2_5_CONTRACT, GYM_V1_2_8_CONTRACT, GYM_V1_2_9_CONTRACT, LEGACY_RUN_POLICY_EPOCH,
+    GYM_V1_2_5_CONTRACT, GYM_V1_2_8_CONTRACT, GYM_V1_2_9_CONTRACT, LEGACY_RUN_POLICY_EPOCH,
     PINNED_CONTRACT, EpochMismatchError, epoch_of_revision, require_epoch,
 )
+from tests.unit import test_distill_label_runcases as labelling_tests
+from tests.unit import test_distill_revisions as revisions_tests
 from tests.unit import test_neural_gym_1_2_9 as pins
-from tests.unit import test_run_gates as gate_tests
-from tests.unit.test_neural_checkpoint import _metadata
 from tests.unit import test_run_cases as run_cases_tests
+from tests.unit import test_run_gates as gate_tests
+from tests.unit import test_search_teacher_entry as teacher_tests
+from tests.unit.test_neural_checkpoint import _metadata
 from tests.unit.test_run_cases import scratch, write_chunk
+from tests.unit.test_run_policy_clone import clone_row, write_rows
 from tests.unit.test_run_policy_diagnostics import campfire
 from tests.unit.test_run_policy_pg_rows import decision, write_chunk as write_rollout
 
@@ -67,6 +74,12 @@ def _refuse_torch(name, *args, **kwargs):
 
 class _PastEpochCheck(Exception):
     """The loader reached its torch import: the epoch check let the artifact through."""
+
+
+def _fail_with(error):
+    def called(*args, **kwargs):
+        raise error()
+    return called
 
 
 def _fail(what):
@@ -237,6 +250,49 @@ class RunPolicyEpochTests(unittest.TestCase):
         self.assertFalse((self.root / "diagnostics-out").exists())
 
 
+    def emerald_chunk(self, name: str, epoch: str | None) -> Path:
+        """A completed sampled stage2-train rollout chunk of emerald decisions recorded in ``epoch``."""
+        chunk = self.root / "train" / name / "runs"
+        chunk.mkdir(parents=True)
+        provenance = {"partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True}}
+        if epoch is not None:
+            provenance["rules_epoch"] = epoch
+        (chunk / "summary.json").write_text(json.dumps({"provenance": provenance}))
+        write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{index}", decision=1) for index in range(40)])
+        return chunk
+
+    def test_repair_rollouts_checked_per_chunk(self):
+        """Every emerald rollout chunk must be from the parent's (the pinned) epoch, checked from the summary bytes
+        that admit it: an archived chunk with a current parent is refused, and the reverse."""
+        current, old, legacy = (self.emerald_chunk(name, epoch)
+                                for name, epoch in (("current", NEW), ("old", OLD), ("legacy", None)))
+        self.assertTrue(run_policy_repair.load_emerald_rows([current], expected_epoch=NEW).train)
+        self.assertTrue(run_policy_repair.load_emerald_rows([old], expected_epoch=OLD).train)  # its own epoch
+        for chunks, expected, pattern in (([current, old], NEW, BOTH), ([old, current], OLD, REVERSED),
+                                          ([legacy], NEW, "unrecorded")):
+            with self.subTest(expected=expected, pattern=pattern), self.assertRaisesRegex(EpochMismatchError, pattern):
+                run_policy_repair.load_emerald_rows(chunks, expected_epoch=expected)
+
+        config = self.root / "repair.toml"
+        config.write_text("")
+        # A current parent with an archived chunk; then, pinned to gym-1.2.4, an archived parent with a current one.
+        for pinned, parent_epoch, chunk, pattern in ((PINNED_CONTRACT, NEW, old, BOTH),
+                                                     (GYM_V1_2_8_CONTRACT, OLD, current, REVERSED)):
+            directory, sha = write_policy(self.root / f"parent-{parent_epoch}", epoch=parent_epoch)
+            output = self.root / f"repair-{parent_epoch}"
+            errors = io.StringIO()
+            with self.subTest(parent=parent_epoch), patch.object(repair_entry, "PINNED_CONTRACT", pinned), \
+                    patch.object(repair_entry, "repair_emerald", side_effect=_fail("repair_emerald")), \
+                    redirect_stderr(errors):
+                status = repair_entry.main(["--parent", str(directory), "--parent-sha", sha, "--rollouts",
+                                            str(chunk), "--config", str(config), "--output", str(output)])
+            self.assertEqual(status, 1)
+            self.assertIn("EpochMismatchError", errors.getvalue())
+            self.assertRegex(errors.getvalue(), f"emerald rollout chunk {chunk} is from rules epoch {pattern}")
+            self.assertNotIn("repair_emerald was called", errors.getvalue())
+            self.assertFalse(output.exists())
+
+
 class PolicyGradientEpochTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -399,18 +455,29 @@ class RunCasesEpochTests(unittest.TestCase):
         self.assertEqual({run_cases.record_rules_id(case.record) for case in cases}, {RULES_V9})
 
     def test_mixed_revisions_refused_at_build(self):
+        """Source admission checks each chunk's rules epoch before its exact revision, through the normal builder."""
         new = write_chunk(self.root, "new", first=0, count=4)
         old = write_chunk(self.root, "old", first=4, count=4, gym=V128, rules_id=RULES_V9)
-        with self.assertRaisesRegex(run_cases.RunCasesError, "not recorded on the pinned Gym"):
-            run_cases.build_train_shards([new, old], cycle=1, out=self.root / "out")
-        # Even with both revisions admitted, sources at two revisions never share a manifest.
-        with patch.object(run_cases, "RECIPE_GYM_REVISIONS", (V129, V128)), \
-                self.assertRaisesRegex(run_cases.RunCasesError, "gym_revision"):
-            run_cases.build_train_shards([new, old], cycle=1, out=self.root / "out")
-        # And a source outside the pinned epoch is refused by its epoch, even if admitted by revision.
-        with patch.object(run_cases, "RECIPE_GYM_REVISIONS", (V128,)), \
-                self.assertRaisesRegex(EpochMismatchError, BOTH):
-            run_cases.build_train_shards([old], cycle=1, out=self.root / "out")
+        for chunks in ([new, old], [old]):
+            with self.subTest(chunks=len(chunks)), self.assertRaises(run_cases.RunCasesEpochError) as caught:
+                run_cases.build_train_shards(chunks, cycle=1, out=self.root / "out")
+            self.assertIsInstance(caught.exception, EpochMismatchError)
+            self.assertRegex(str(caught.exception), f"recorded on Gym {V128}.*{BOTH}")
+        # A chunk whose provenance records another epoch than its revision's is refused too.
+        relabelled = write_chunk(self.root, "relabelled", first=8, count=4)
+        path = relabelled / "summary.json"
+        summary = json.loads(path.read_text())
+        summary["provenance"]["rules_epoch"] = OLD
+        path.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(run_cases.RunCasesEpochError, f"provenance.rules_epoch.*{BOTH}"):
+            run_cases.build_train_shards([relabelled], cycle=1, out=self.root / "out")
+        # Within one epoch, two admitted revisions still never share a manifest (the same-revision check).
+        a = write_chunk(self.root, "v128", first=12, count=4, gym=V128, rules_id=RULES_V9)
+        b = write_chunk(self.root, "v125", first=16, count=4, gym=V125, rules_id=RULES_V9)
+        with patch.object(run_cases, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT), \
+                patch.object(run_cases, "RECIPE_GYM_REVISIONS", (V128, V125)), \
+                self.assertRaisesRegex(run_cases.RunCasesError, "differs .* in gym_revision"):
+            run_cases.build_train_shards([a, b], cycle=1, out=self.root / "out")
         self.assertFalse((self.root / "out").exists())
 
     def test_source_on_another_revision_refused_at_load(self):
@@ -456,27 +523,74 @@ class RunCasesEpochTests(unittest.TestCase):
 class ArchivedArtifactTests(unittest.TestCase):
     """Each archived gym-1.2.4 artifact kind is refused under the gym-1.2.9 config, naming both epochs."""
 
+    def label_chunk(self, root: Path, first: int, revision: str, epoch: str | None) -> Path:
+        """A dataset-v1 label chunk recorded on ``revision``, its provenance in rules epoch ``epoch``."""
+        chunk = revisions_tests.write_chunk(root / f"label-{first}", first, 1, revisions_tests.observation(revision))
+        path = chunk / "chunk-manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["provenance"] = {"gym_revision": revision, **({} if epoch is None else {"rules_epoch": epoch})}
+        path.write_text(json.dumps(manifest))
+        return chunk
+
+    @staticmethod
+    def dataset(root: Path, name: str, chunks) -> Path:
+        path = root / f"{name}.json"
+        path.write_text(json.dumps(build_dataset_manifest(chunks, relative_to=root)))
+        return path
+
+    def test_label_chunks_checked_at_dataset_admission(self):
+        """The trainer admits each label chunk only from its config's rules epoch, from the chunk-manifest snapshot
+        that discovers its shards, before the observation and revision-policy checks."""
+        with scratch() as directory:
+            root = Path(directory)
+            archived = self.label_chunk(root, 1000, V125, OLD)  # recorded on v1.2.5 in gym-1.2.4
+            current = self.label_chunk(root, 10000, V129, NEW)
+            relabelled = self.label_chunk(root, 20000, V125, NEW)  # an epoch its revision contradicts
+            unrecorded = self.label_chunk(root, 30000, V129, None)
+            refusals = (
+                ("archived", [archived], (V129,), BOTH),  # not "not an accepted Gym revision"
+                ("mixed", [current, archived], None, BOTH),  # not "different observation schemas"
+                ("relabelled", [relabelled], (V129,), f"observation's Gym revision.*{BOTH}"),
+                ("unrecorded", [unrecorded], (V129,), "unrecorded"),
+            )
+            for name, chunks, accepted, pattern in refusals:
+                with self.subTest(dataset=name), self.assertRaisesRegex(EpochMismatchError, pattern):
+                    open_dataset(self.dataset(root, name, chunks), accepted_gym_revisions=accepted,
+                                 expected_epoch=NEW)
+            self.assertEqual([ref.index for ref in open_dataset(self.dataset(root, "current", [current]),
+                                                                accepted_gym_revisions=(V129,),
+                                                                expected_epoch=NEW).train], [10000])
+            # Historical chunks stay loadable under their own epoch.
+            self.assertEqual([ref.index for ref in open_dataset(self.dataset(root, "historical", [archived]),
+                                                                accepted_gym_revisions=(V125,),
+                                                                expected_epoch=OLD).train], [1000])
+
+            # Through the trainer entry: the epoch is checked before the schema loads.
+            config = SimpleNamespace(device="cpu", environment_revision=V129, accepted_gym_revisions=(V129,))
+
+            class Admitted(Exception):
+                pass
+
+            for name, pattern in (("archived", BOTH), ("current", None)):
+                argv = ["--config", str(root / "s.toml"), "--dataset", str(root / f"{name}.json"),
+                        "--output", str(root / "out")]
+                with self.subTest(entry=name), \
+                        patch("spire_learn.neural.config.load_distill_config", return_value=config), \
+                        patch("spire_learn.neural.device.plan_runtime_device"), \
+                        patch("spire_learn.neural.device.require_runtime_execution_gate"), \
+                        patch.object(distill_train, "_check_output"), \
+                        patch.object(distill_train, "raise_open_file_limit"), \
+                        patch.object(distill_train, "load_schema", side_effect=Admitted):
+                    if pattern is None:
+                        with self.assertRaises(Admitted):
+                            distill_train.main(argv)
+                    else:
+                        with self.assertRaisesRegex(EpochMismatchError, pattern):
+                            distill_train.main(argv)
+
     def test_archived_artifacts_refused(self):
         with scratch() as directory:
             root = Path(directory)
-            # A dataset-v1 label chunk: recorded on v1.2.5 in gym-1.2.4.
-            chunk = root / "label" / "chunk"
-            chunk.mkdir(parents=True)
-            (chunk / "chunk-manifest.json").write_text(json.dumps({
-                "schema": "spire-learn-distill-label-chunk-v1",
-                "observation": {"gym_revision": V125, "schema_fingerprint": COMPACT},
-                "provenance": {"gym_revision": V125, "rules_epoch": OLD}}))
-            config_epoch = distill_train.config_epoch(SimpleNamespace(environment_revision=V129))
-            self.assertEqual(config_epoch, NEW)
-            with self.assertRaisesRegex(EpochMismatchError, BOTH):
-                distill_train.check_chunk_epochs([chunk], config_epoch)
-            distill_train.check_chunk_epochs([chunk], OLD)  # loadable under its own epoch
-            # A chunk whose recorded epoch disagrees with its own revision is refused under either.
-            (chunk / "chunk-manifest.json").write_text(json.dumps({
-                "observation": {"gym_revision": V125}, "provenance": {"gym_revision": V125, "rules_epoch": NEW}}))
-            with self.assertRaises(EpochMismatchError):
-                distill_train.check_chunk_epochs([chunk], NEW)
-
             # A train-role run-cases manifest from gym-1.2.4.
             source = write_chunk(root, "s3-source", first=0, count=4)
             run_cases.build_train_shards([source], cycle=1, out=root / "s3")
@@ -502,16 +616,73 @@ class ArchivedArtifactTests(unittest.TestCase):
         blends = [spec for spec in teachers["teachers"].values() if spec.get("kind") == "value-blend"]
         self.assertTrue(blends)
         self.assertEqual({spec["checkpoint_sha256"] for spec in blends}, {run_cases.S1_CHECKPOINT_SHA256})
+
+    def value_student(self, root: Path, mapping: str) -> tuple[Path, str, str]:
+        """A finished distillation output (S1's shape) whose checkpoint records the ``mapping`` raw-mode mapping
+        and is otherwise a valid preflight: the template identity, a real archive and its payload hashes."""
         identity, _ = full.student_model()
-        s1 = dataclasses.replace(identity, accepted_raw_mode_mappings={
-            "standard-standalone": GYM_V1_2_8_CONTRACT.raw_mode_mappings_for_view(COMPACT)["standard-standalone"]})
+        student = root / f"student-{mapping.rsplit('+', 1)[-1]}"
+        checkpoint = student / "checkpoint-best"
+        checkpoint.mkdir(parents=True)
+        with zipfile.ZipFile(checkpoint / "model.pt", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("model/data.bin", b"named state")
+        payload = (checkpoint / "model.pt").read_bytes()
+        metadata = _metadata(identity=dataclasses.replace(
+            identity, accepted_raw_mode_mappings={"standard-standalone": mapping}))
+        metadata["run_metadata"]["mode"] = "standard-standalone"
+        metadata["payload_inventory"]["model.pt"] = {"size_bytes": len(payload),
+                                                     "sha256": hashlib.sha256(payload).hexdigest()}
+        (checkpoint / "metadata.json").write_text(json.dumps(metadata))
+        summary = json.dumps({
+            "schema": "spire-learn-distill-train-summary-v1", "status": "complete",
+            "identity": {**{key: getattr(identity, key) for key in ("model_id", "features_id", "action_id",
+                                                                    "objective_id")},
+                         "config_hashes": dict(identity.config_hashes)},
+            "chosen": {"step": 300, "checkpoint": "/elsewhere/checkpoint-best", "tied_steps": []},
+            "final": {"step": 400, "checkpoint": "/elsewhere/checkpoint-final"},
+            "run_metadata": {"standard_view_fingerprint": teacher_tests.S1_FINGERPRINT}}).encode()
+        (student / "summary.json").write_bytes(summary)
+        return student, label.checkpoint_sha256(checkpoint)["sha256"], hashlib.sha256(summary).hexdigest()
+
+    def test_archived_value_teacher_refused_by_its_loader(self):
+        """The real value-teacher load (``_teacher`` -> ``value_fn_for`` -> ``load_value_fn`` -> student resolution
+        -> ``CheckpointPlayer`` -> ``load_checkpoint``'s preflight) refuses a gym-1.2.4 student checkpoint under
+        gym-1.2.9, naming both epochs. Only the Gym (contract, descriptor) and torch are stubbed; a gym-1.2.9
+        checkpoint passes the preflight and reaches ``torch.load``."""
+        source = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
+        teachers = json.loads(source.read_text())
+        identity, _ = full.student_model()
+        mappings = {epoch: contract.raw_mode_mappings_for_view(COMPACT)["standard-standalone"]
+                    for epoch, contract in ((OLD, GYM_V1_2_8_CONTRACT), (NEW, PINNED_CONTRACT))}
+        self.assertEqual(dict(identity.accepted_raw_mode_mappings)["standard-standalone"], mappings[NEW])
+
+        class TorchLoaded(Exception):
+            pass
+
+        fake_torch = SimpleNamespace(get_num_threads=lambda: 1, get_num_interop_threads=lambda: 1,
+                                     load=_fail_with(TorchLoaded))
         with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / "checkpoint-best"
-            checkpoint.mkdir()
-            (checkpoint / "metadata.json").write_text(json.dumps(_metadata(identity=s1)))
-            with patch("builtins.__import__", side_effect=_refuse_torch), \
-                    self.assertRaisesRegex(CheckpointCompatibilityError, BOTH):
-                preflight_checkpoint(checkpoint, identity, purpose="evaluate")
+            root = Path(directory)
+            for epoch, expected in ((OLD, CheckpointCompatibilityError), (NEW, TorchLoaded)):
+                student, checkpoint_sha, summary_sha = self.value_student(root, mappings[epoch])
+                spec = {**teachers["teachers"]["value-s1-l100"], "student": str(student),
+                        "checkpoint_sha256": checkpoint_sha, "training_summary_sha256": summary_sha}
+                path = root / f"teachers-{epoch}.json"
+                path.write_text(json.dumps({"teachers": {"value-s1-l100": spec}}))
+                teacher, _, _ = search_entry._teacher(path, "value-s1-l100", None, allow_uncalibrated=True)
+                with self.subTest(epoch=epoch), \
+                        patch.dict(search_entry._VALUE_FNS, clear=True), \
+                        patch.object(search_entry.search_view, "_native_contract", return_value=PINNED_CONTRACT), \
+                        patch.object(search_entry, "_live_compact_descriptor",
+                                     return_value=json.loads(teacher_tests.COMPACT_FIXTURE.read_text())), \
+                        patch.dict(sys.modules, {"torch": fake_torch}):
+                    if expected is TorchLoaded:
+                        with self.assertRaises(TorchLoaded):
+                            search_entry.value_fn_for(teacher)
+                    else:
+                        with self.assertRaisesRegex(CheckpointCompatibilityError,
+                                                    f"raw-mode mapping.*saved rules epoch {OLD}.*expected {NEW}"):
+                            search_entry.value_fn_for(teacher)
 
     def test_checkpoint_message_names_epochs(self):
         for mode in pins.MODES:
@@ -526,6 +697,87 @@ class ArchivedArtifactTests(unittest.TestCase):
                     validate_checkpoint_metadata(_metadata(identity=new), old, purpose="evaluate")
                 # Same epoch: loads as before.
                 validate_checkpoint_metadata(_metadata(identity=new), new, purpose="evaluate")
+
+
+class LiveManifestEpochTests(unittest.TestCase):
+    """The live consumers (the labeller and both RS-256 evaluators) check the run-cases manifest header against the
+    live contract's rules epoch first; the exact-build replay check (``check_gym``) follows on the same bytes, and
+    only then do shards load."""
+
+    def setUp(self):
+        directory = scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    @staticmethod
+    def legacy(manifest: Path) -> Path:
+        """Rewrite ``manifest`` as a gym-1.2.4 one: no recorded epoch, a v1.2.8 identity."""
+        data = json.loads(manifest.read_text())
+        del data["rules_epoch"], data["gym_revision"]
+        data["identity"]["gym_revision"] = V128
+        for source in data["sources"]:
+            source.pop("gym_revision", None)
+        manifest.write_text(json.dumps(data))
+        return manifest
+
+    def train_manifest(self, name: str) -> Path:
+        chunk = write_chunk(self.root, f"chunk-{name}", first=0, count=4)
+        run_cases.build_train_shards([chunk], cycle=1, out=self.root / name)
+        return self.root / name / "manifest.json"
+
+    def rs_manifest(self, name: str) -> Path:
+        chunks = run_cases_tests.RsPanelTests.rs_chunks(None, self.root / f"rs-chunks-{name}",
+                                                        lambda index: [{"kind": "elite", "act": 1}])
+        run_cases.build_rs_panel(chunks, out=self.root / name)
+        return self.root / name / "manifest.json"
+
+    def evaluators(self, manifest: Path, deps: dict):
+        """Each live consumer of ``manifest``, as a thunk, with ``deps`` (``live_contract``, ``check_gym``)."""
+        def student_eval():
+            recipe_eval.run_eval(manifest, self.root / "student", self.root / "never-student", dependencies=deps)
+
+        def teacher_eval():
+            recipe_eval.run_teacher_eval(manifest, self.root / "never-teacher", teacher="current-v2",
+                                         teachers=labelling_tests.TEACHERS, seed=1, allow_uncalibrated=True,
+                                         dependencies=deps)
+        return {"run_eval": student_eval, "run_teacher_eval": teacher_eval}
+
+    def label(self, manifest: Path, contract, check_gym):
+        index = json.loads(manifest.read_text())["shards"][0]["index"]
+        with labelling_tests.labelling(), patch.object(label, "_live_contract", return_value=contract), \
+                patch.object(label, "_check_gym", side_effect=check_gym):
+            label.run_chunk(labelling_tests.chunk_args(manifest, None, (index, 1)), self.root / "never-label")
+
+    def test_header_checked_against_the_live_epoch_first(self):
+        current_rs, legacy_rs = self.rs_manifest("rs"), self.legacy(self.rs_manifest("rs-legacy"))
+        current_train, legacy_train = self.train_manifest("train"), self.legacy(self.train_manifest("train-legacy"))
+        # A v1.2.9 manifest on a v1.2.8 runtime, and a gym-1.2.4 manifest on the pinned one: the epoch refusal
+        # names both epochs, before the exact-build check or any shard load.
+        cases = ((current_rs, current_train, GYM_V1_2_8_CONTRACT, REVERSED),
+                 (legacy_rs, legacy_train, PINNED_CONTRACT, BOTH))
+        with patch.object(run_cases, "load_shard", side_effect=_fail("load_shard")):
+            for rs, train, contract, pattern in cases:
+                deps = {"live_contract": lambda contract=contract: contract, "check_gym": _fail("check_gym")}
+                for name, thunk in self.evaluators(rs, deps).items():
+                    with self.subTest(consumer=name, live=contract.rules_epoch), \
+                            self.assertRaisesRegex(EpochMismatchError, f"manifest.*{pattern}"):
+                        thunk()
+                with self.subTest(consumer="label", live=contract.rules_epoch), \
+                        self.assertRaisesRegex(EpochMismatchError, f"manifest.*{pattern}"):
+                    self.label(train, contract, _fail("check_gym"))
+
+            # Same epoch: the exact-build check runs next (here it refuses), still before any shard loads.
+            class ExactBuild(Exception):
+                pass
+
+            deps = {"live_contract": lambda: PINNED_CONTRACT, "check_gym": _fail_with(ExactBuild)}
+            for name, thunk in self.evaluators(current_rs, deps).items():
+                with self.subTest(consumer=name, live=NEW), self.assertRaises(ExactBuild):
+                    thunk()
+            with self.subTest(consumer="label", live=NEW), self.assertRaises(ExactBuild):
+                self.label(current_train, PINNED_CONTRACT, _fail_with(ExactBuild))
+        for name in ("never-student", "never-teacher", "never-label"):
+            self.assertFalse((self.root / name).exists())
 
 
 class ComparisonArmTests(gate_tests.GateTestCase):

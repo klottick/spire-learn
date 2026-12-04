@@ -136,6 +136,18 @@ class RunCasesError(ValueError):
     """A source chunk, manifest or shard that may not be used (a refusal, never silently repaired)."""
 
 
+class RunCasesEpochError(RunCasesError, EpochMismatchError):
+    """A source chunk, manifest or record from another rules epoch: both a run-cases refusal and an epoch mismatch."""
+
+
+def _require_epoch(found, expected: str, *, what: str) -> None:
+    """``gym_contracts.require_epoch``, raising ``RunCasesEpochError`` (the message names both epochs)."""
+    try:
+        require_epoch(found, expected, what=what)
+    except EpochMismatchError as error:
+        raise RunCasesEpochError(str(error)) from None
+
+
 # --- pinned rules ----------------------------------------------------------------------------------------------
 
 def _cycle(cycle: object) -> int:
@@ -343,7 +355,19 @@ def _check_provenance(path: Path, summary: object, *, panel: str, partition: str
     # The research seed is compared, never copied or printed.
     if provenance.get("seed") != seed or type(provenance.get("seed")) is not int:
         raise RunCasesError(f"{path}: the chunk's research seed is not the pinned one for {panel}")
-    if provenance.get("gym_revision") not in RECIPE_GYM_REVISIONS:
+    # The rules epoch first (a refusal names both epochs), then the exact pinned revision. A revision that is not a
+    # registered Gym is refused without echoing it (a malformed field may hold anything).
+    revision = provenance.get("gym_revision")
+    try:
+        revision_epoch = epoch_of_revision(revision)
+    except ValueError:
+        raise RunCasesError(f"{path}: not recorded on a registered Gym") from None
+    _require_epoch(revision_epoch, PINNED_CONTRACT.rules_epoch,
+                   what=f"source chunk {path} (recorded on Gym {revision})")
+    if "rules_epoch" in provenance:
+        _require_epoch(provenance["rules_epoch"], PINNED_CONTRACT.rules_epoch,
+                       what=f"source chunk {path} (provenance.rules_epoch)")
+    if revision not in RECIPE_GYM_REVISIONS:
         raise RunCasesError(f"{path}: not recorded on the pinned Gym ({', '.join(RECIPE_GYM_REVISIONS)})")
     require(provenance.get("character") in _CHARACTERS, "provenance.character")
     require(_is_int(provenance.get("ascension"), 0, 20), "provenance.ascension")
@@ -454,16 +478,6 @@ def _read_chunk(path: Path, *, panel: str, partition: str, seed: int) -> _Chunk:
         raise RunCasesError(f"{path}: fight_starts.jsonl does not match the summary's start classes")
     return _Chunk(path, hashlib.sha256(summary_bytes).hexdigest(), checked["identity"], checked["panel_identity"],
                   checked["round"], checked["runs"], checked["learner"], run_ids, dict(records), sizes, starts)
-
-
-def _sources_epoch(chunks: Sequence[_Chunk]) -> str:
-    """The pinned epoch, which every source chunk's (shared, pinned) revision must be in; the manifest records it."""
-    epoch = PINNED_CONTRACT.rules_epoch
-    for chunk in chunks:
-        revision = chunk.identity["gym_revision"]
-        require_epoch(epoch_of_revision(revision), epoch,
-                      what=f"source chunk {chunk.path} (recorded on Gym {revision})")
-    return epoch
 
 
 def _read_chunks(chunks: Sequence[Path], *, panel: str, partition: str, seed: int) -> list[_Chunk]:
@@ -606,7 +620,7 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
     ``builder`` (optional) is recorded as is, for the build's own learner revision and dirty state."""
     round_index = collect_round(cycle)
     read = _read_chunks(chunks, panel=TRAIN_PANEL, partition=TRAIN_PARTITION, seed=S2_TRAIN_SEED)
-    epoch = _sources_epoch(read)
+    epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
     for chunk in read:  # partition and replica 200 are checked with the summary
         if chunk.round != round_index:
             raise RunCasesError(f"{chunk.path}: not stage2-train round {round_index} (COLLECT_ROUND({cycle}))")
@@ -675,7 +689,7 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
 def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None = None) -> dict:
     """RS-256 from the recorded ``selection-256`` chunks (the repaired policy, S1, ``R3_SEED``): one fight per run."""
     read = _read_chunks(chunks, panel=RS_PANEL, partition=RS_PARTITION, seed=R3_SEED)
-    epoch = _sources_epoch(read)
+    epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
     identity = read[0].identity
     if identity["noncombat_player"] != "stage2" or identity["policy_summary_sha256"] != REPAIRED_POLICY_SHA256:
         raise RunCasesError("RS-256 chunks must be played by the repaired policy (summary a0710439...)")
@@ -758,7 +772,8 @@ def _check_epoch(data: dict, manifest: Path, expected_epoch: str) -> None:
     """The manifest's rules epoch (gym-1.2.4 when it records none) is ``expected_epoch``, and so is the epoch of every
     Gym revision it names: its own, its identity's and (when recorded) each source chunk's. A manifest that records
     its epoch names one revision throughout."""
-    require_epoch(data.get("rules_epoch", LEGACY_MANIFEST_EPOCH), expected_epoch, what=f"run-cases manifest {manifest}")
+    _require_epoch(data.get("rules_epoch", LEGACY_MANIFEST_EPOCH), expected_epoch,
+                   what=f"run-cases manifest {manifest}")
     current = "rules_epoch" in data
     sources = data.get("sources")
     if not isinstance(sources, list) or not sources or any(not isinstance(source, dict) for source in sources):
@@ -773,8 +788,8 @@ def _check_epoch(data: dict, manifest: Path, expected_epoch: str) -> None:
             epoch = epoch_of_revision(revision)
         except ValueError:
             raise RunCasesError(f"{manifest}: {where} names no registered Gym revision") from None
-        require_epoch(epoch, expected_epoch,
-                      what=f"run-cases manifest {manifest}: {where}, recorded on Gym {revision},")
+        _require_epoch(epoch, expected_epoch,
+                       what=f"run-cases manifest {manifest}: {where}, recorded on Gym {revision},")
     if current and len({revision for _, revision in named}) != 1:
         raise RunCasesError(f"{manifest}: the manifest, its identity and its source chunks name different Gym "
                             "revisions")
@@ -960,8 +975,8 @@ def load_shard(manifest: Path, shard: str, *, role: str, expected_epoch: str,
                 raise RunCasesError(f"{directory}: case {case.case_id}'s record {digest}: {error}") from None
         if found[digest] != rules_id:
             found_epoch = epoch_of_standard_rules_id(found[digest])
-            require_epoch(found_epoch if found_epoch not in (None, expected_epoch) else "unregistered", expected_epoch,
-                          what=f"{directory}: case {case.case_id}'s record {digest}")
+            _require_epoch(found_epoch if found_epoch not in (None, expected_epoch) else "unregistered",
+                           expected_epoch, what=f"{directory}: case {case.case_id}'s record {digest}")
     # ``records`` holds the bytes that were hashed; replace() checks each against its entry once more.
     try:
         return [replace(case, record=records[case.entry["recipe"]["record_sha256"]]) for case in cases]
@@ -971,6 +986,7 @@ def load_shard(manifest: Path, shard: str, *, role: str, expected_epoch: str,
 
 __all__ = [
     "EpochMismatchError",
+    "RunCasesEpochError",
     "RunCasesError",
     "build_rs_panel",
     "build_train_shards",

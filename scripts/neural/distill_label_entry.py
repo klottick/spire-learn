@@ -319,12 +319,14 @@ def _shard_descriptor(block: dict) -> dict:
             "cases_sha256": block["cases_sha256"], "block_sha256": content_sha256(block)}
 
 
-def load_run_cases(path: Path, first: int, count: int, *, expected_epoch: str) -> dict:
+def load_run_cases(path: Path, first: int, count: int, *, expected_epoch: str,
+                   manifest_bytes: bytes | None = None) -> dict:
     """The ``train`` run-cases manifest of rules epoch ``expected_epoch`` and its shards ``first .. first+count-1``
     (global indices), all verified.
 
     The manifest is read once: its SHA, its parsed content and every shard's load (``load_shard(manifest_bytes=)``)
-    come from that one byte snapshot. Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted
+    come from that one byte snapshot (``manifest_bytes``, when the caller already read it to check the header).
+    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted
     identity) and ``shards`` (``(block, cases)`` pairs in index order).
     """
     import hashlib
@@ -332,7 +334,7 @@ def load_run_cases(path: Path, first: int, count: int, *, expected_epoch: str) -
     from spire_learn.neural import run_cases
 
     path = Path(path).resolve()
-    raw = path.read_bytes()
+    raw = path.read_bytes() if manifest_bytes is None else manifest_bytes
     data = run_cases.parse_manifest(raw, path, role=run_cases.TRAIN_ROLE, expected_epoch=expected_epoch)
     identity = run_cases_identity(data["identity"])
     shards = [(block, run_cases.load_shard(path, block["name"], role=run_cases.TRAIN_ROLE,
@@ -687,6 +689,13 @@ def _write_json_atomic(path: Path, document) -> None:
     os.rename(temporary, path)
 
 
+def _live_contract():
+    """The live Gym's registered contract (its build revision); an unregistered revision raises."""
+    from spire_learn.neural.search_view import _native_contract
+
+    return _native_contract()
+
+
 def _check_gym(recipe, teacher):
     """The live Gym's build, revision and contract, checked as the teacher entry checks them.
 
@@ -773,13 +782,18 @@ def run_chunk(args, output: Path) -> dict:
     first, count = args.shards
     run_cases_path = getattr(args, "run_cases", None)
     if run_cases_path is not None:
-        from spire_learn.neural.gym_contracts import PINNED_CONTRACT, require_epoch
+        from spire_learn.neural import run_cases
+        from spire_learn.neural.gym_contracts import require_epoch
 
-        # _check_gym needs the manifest (records replay only on the build that recorded them), so the shards load
-        # under the pinned epoch first; the live contract's epoch must then be that one.
-        source = load_run_cases(run_cases_path, first, count, expected_epoch=PINNED_CONTRACT.rules_epoch)
-        gym_build, live_revision, live, mapping = _check_gym(source["data"], teacher)
-        require_epoch(live.rules_epoch, PINNED_CONTRACT.rules_epoch, what=f"the live Gym {live_revision}")
+        # Before any shard loads: the manifest header against the live contract's rules epoch (a mismatch names both
+        # epochs), then the exact-build replay check on the same bytes; the shards then load from those bytes.
+        manifest_path = Path(run_cases_path).resolve()
+        raw = manifest_path.read_bytes()
+        live_epoch = _live_contract().rules_epoch
+        header = run_cases.parse_manifest(raw, manifest_path, role=run_cases.TRAIN_ROLE, expected_epoch=live_epoch)
+        gym_build, live_revision, live, mapping = _check_gym(header, teacher)
+        require_epoch(live.rules_epoch, live_epoch, what=f"the live Gym {live_revision}")
+        source = load_run_cases(manifest_path, first, count, expected_epoch=live.rules_epoch, manifest_bytes=raw)
         mixed = mixed_player(args, mapping)
         jobs = plan_run_case_jobs(source["shards"], seed=args.seed, mixed_every=args.mixed_every,
                                   case_limit=args.case_limit)

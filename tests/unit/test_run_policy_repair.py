@@ -5,9 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.run_policy_repair import load_emerald_rows
 from tests.unit.test_run_policy_clone import clone_row, write_rows
+
+EPOCH = PINNED_CONTRACT.rules_epoch  # the rollouts' recorded epoch and the loads' expected one
 
 
 class EmeraldRowsTests(unittest.TestCase):
@@ -18,6 +21,7 @@ class EmeraldRowsTests(unittest.TestCase):
             summary = chunk / "summary.json"
             summary.write_text(json.dumps({"provenance": {
                 "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
+                "rules_epoch": EPOCH,
             }}))
             data = chunk / "policy_decisions.jsonl"
             recorded = [clone_row(f"run{i}", decision=j) for i in range(100) for j in (1, 2)]
@@ -25,7 +29,7 @@ class EmeraldRowsTests(unittest.TestCase):
                 row["options"].reverse()
                 row["chosen"] = 0
             write_rows(data, recorded + [{"type": "card_reward"}])
-            rows = load_emerald_rows([chunk])
+            rows = load_emerald_rows([chunk], expected_epoch=EPOCH)
             self.assertTrue(rows.train)
             self.assertTrue(rows.holdout)
             self.assertEqual(len(rows.train) + len(rows.holdout), 200)
@@ -36,23 +40,24 @@ class EmeraldRowsTests(unittest.TestCase):
             self.assertFalse({row.run for row in rows.train} & {row.run for row in rows.holdout})
             self.assertEqual(len(rows.dataset_sha256), 64)
             data.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in recorded))
-            self.assertEqual(load_emerald_rows([chunk]), rows)
+            self.assertEqual(load_emerald_rows([chunk], expected_epoch=EPOCH), rows)
 
             write_rows(data, [])
             with self.assertRaisesRegex(RunPolicyError, "zero emerald"):
-                load_emerald_rows([chunk])
+                load_emerald_rows([chunk], expected_epoch=EPOCH)
             write_rows(data, recorded)
             for partition, panel, sample in (("selection", "stage2-train", True),
                                               ("train", "selection", True), ("train", "stage2-train", False)):
                 with self.subTest(partition=partition, panel=panel, sample=sample):
                     summary.write_text(json.dumps({"provenance": {
                         "partition": partition, "panel": {"name": panel}, "stage2": {"sample": sample},
+                        "rules_epoch": EPOCH,
                     }}))
                     with self.assertRaises(RunPolicyError):
-                        load_emerald_rows([chunk])
+                        load_emerald_rows([chunk], expected_epoch=EPOCH)
             summary.unlink()
             with self.assertRaisesRegex(RunPolicyError, "missing summary.json"):
-                load_emerald_rows([chunk])
+                load_emerald_rows([chunk], expected_epoch=EPOCH)
 
 
     def test_same_chunk_name_in_distinct_rounds_uses_distinct_split_groups(self):
@@ -62,10 +67,12 @@ class EmeraldRowsTests(unittest.TestCase):
                 chunk.mkdir(parents=True)
                 (chunk / "summary.json").write_text(json.dumps({"provenance": {
                     "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
+                    "rules_epoch": EPOCH,
                 }}))
                 write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{i}") for i in range(100)])
 
-            first, second = (load_emerald_rows([chunk]) for chunk in chunks)
+            first, second = (load_emerald_rows([chunk], expected_epoch=EPOCH) for chunk in chunks)
             self.assertNotEqual({row.run for row in first.holdout}, {row.run for row in second.holdout})
             self.assertNotEqual(first.dataset_sha256, second.dataset_sha256)
-            self.assertEqual(load_emerald_rows(chunks), load_emerald_rows(chunks[::-1]))
+            self.assertEqual(load_emerald_rows(chunks, expected_epoch=EPOCH),
+                             load_emerald_rows(chunks[::-1], expected_epoch=EPOCH))

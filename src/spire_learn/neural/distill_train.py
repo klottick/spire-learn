@@ -277,15 +277,36 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
     return tuple(chunks), hashlib.sha256(raw).hexdigest()
 
 
-def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | None = None) -> Dataset:
-    """Load a dataset manifest, check its chunk hashes and discover the shards (stdlib only)."""
+def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | None = None,
+                 expected_epoch: str | None = None) -> Dataset:
+    """Load a dataset manifest, check its chunk hashes and discover the shards (stdlib only).
+
+    ``expected_epoch``: see ``discover_dataset``."""
     chunks, digest = load_dataset_manifest(path)
-    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions)
+    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions, expected_epoch=expected_epoch)
     return Dataset(dataset.chunks, dataset.chunk_manifest_sha256, dataset.train, dataset.validation,
                    manifest_sha256=digest)
 
 
-def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[str, ...] | None = None) -> Dataset:
+def _require_chunk_epoch(chunk: Path, manifest: Mapping, expected_epoch: str) -> None:
+    """A label chunk's rules epoch, from the chunk-manifest snapshot that admits it: its ``provenance.rules_epoch``
+    and the epoch of its ``observation.gym_revision`` must both be ``expected_epoch`` (``EpochMismatchError`` names
+    both epochs)."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision, require_epoch
+
+    provenance, observation = manifest.get("provenance"), manifest.get("observation")
+    recorded = provenance.get("rules_epoch") if isinstance(provenance, dict) else None
+    revision = observation.get("gym_revision") if isinstance(observation, dict) else None
+    try:
+        revision_epoch = epoch_of_revision(revision)
+    except ValueError:
+        revision_epoch = None
+    require_epoch(recorded, expected_epoch, what=f"label chunk {chunk}")
+    require_epoch(revision_epoch, expected_epoch, what=f"label chunk {chunk} (its observation's Gym revision)")
+
+
+def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[str, ...] | None = None,
+                     expected_epoch: str | None = None) -> Dataset:
     """Finished chunks' train and validation shards, sorted by shard index (stdlib only).
 
     Each chunk must hold its ``chunk-manifest.json`` (written last by the labeller); every shard
@@ -295,6 +316,10 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
     Every chunk records the same observation schema. With ``accepted_gym_revisions`` the chunks
     may differ in ``gym_revision`` only, and each recorded revision must be listed; the live
     schema is checked later (``observation_matches``).
+
+    With ``expected_epoch`` (the trainer's: its config's rules epoch) each chunk is admitted only from that epoch,
+    checked first, before the observation and revision-policy checks. Without it no epoch is checked: only the
+    read-only statistics tools (``distill_export``'s critic scale, ``distill_tau_entry``) omit it.
     """
     accepted = _policy(accepted_gym_revisions)
     shards: dict[str, dict[int, ShardRef]] = {series: {} for series in SERIES}
@@ -309,6 +334,8 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
             raise DistillError(f"{chunk} is not a finished label chunk: {error}") from None
         if not isinstance(manifest, dict) or manifest.get("schema") != CHUNK_SCHEMA:
             raise DistillError(f"{chunk} is not a distillation label chunk")
+        if expected_epoch is not None:
+            _require_chunk_epoch(chunk, manifest, expected_epoch)
         recorded = manifest.get("observation")
         if accepted is None:
             if observation is None:

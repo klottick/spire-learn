@@ -1,7 +1,9 @@
 """Offline contract and profile checks for Spire Gym 1.2.7, a third drop-in in the gym-1.2.4 rules epoch."""
 
+from contextlib import redirect_stdout
 import dataclasses
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -199,7 +201,10 @@ class GymV127Tests(unittest.TestCase):
                         summary["provenance"]["gym_build"] = build if revision == REVISION else {
                             "revision": revision, "dirty": False}
                         (path / "summary.json").write_text(json.dumps(summary))
-            run_main(fixture.root, fixture.argv())
+            printed = io.StringIO()
+            with redirect_stdout(printed):
+                run_main(fixture.root, fixture.argv())
+            self.assertIn("Strength against budget, selection panel:", printed.getvalue())
             provenance = json.loads((fixture.root / "artifacts/report.json").read_text())["provenance"]
             self.assertEqual(provenance["rules_epoch"], "gym-1.2.4")
             self.assertEqual(provenance["runs"]["tree-3x:boss"]["gym_build"], build)

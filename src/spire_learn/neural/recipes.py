@@ -88,8 +88,9 @@ def gym_validator(what: str = "fuzzed shards", recipe: Recipe | None = None, *,
             raise ValueError("the loaded Spire Gym's build_info reports no revision, so it cannot be "
                              "matched against the Standard recipe's table revision")
         if isinstance(recipe, StandardRecipe) and checked and not accepts_recorded_revision(live, recipe.gym_revision):
-            raise ValueError(f"the loaded Spire Gym is revision {live}, but the Standard recipe's run-states "
-                             f"table is for Gym {recipe.gym_revision}; run it in that Gym's runtime")
+            raise ValueError(f"the loaded Spire Gym is revision {live} ({_epoch_label(live)}), but the Standard "
+                             f"recipe's run-states table is for Gym {recipe.gym_revision} "
+                             f"({_epoch_label(recipe.gym_revision)}); run it in that Gym's runtime")
         return _VALIDATOR
 
 
@@ -138,8 +139,19 @@ def load_recipe(path: Path) -> Recipe:
 def require_recipe_revision(recipe: Recipe, gym_revision: str) -> None:
     """A Standard recipe's table was built for one Gym revision; a config outside its rules epoch must not use it."""
     if isinstance(recipe, StandardRecipe) and not accepts_recorded_revision(gym_revision, recipe.gym_revision):
-        raise ValueError(f"the Standard recipe's run-states table is for Gym {recipe.gym_revision}, "
-                         f"but the configuration is for Gym {gym_revision}")
+        raise ValueError(f"the Standard recipe's run-states table is for Gym {recipe.gym_revision} "
+                         f"({_epoch_label(recipe.gym_revision)}), but the configuration is for Gym {gym_revision} "
+                         f"({_epoch_label(gym_revision)}); cross-epoch use needs a receipted Ruling-1 import")
+
+
+def _epoch_label(revision: object) -> str:
+    """``rules epoch E`` for a registered revision, else a fixed label (never the raw value of an unknown field)."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision
+
+    try:
+        return f"rules epoch {epoch_of_revision(revision)}"
+    except ValueError:
+        return "no registered rules epoch"
 
 
 def generate_shard(recipe: Recipe, *, split: str, shard_index: int, arm: str) -> ScenarioShard:

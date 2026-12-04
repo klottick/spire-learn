@@ -134,7 +134,7 @@ def dependencies(root: Path, record: dict, **overrides) -> dict:
     template = root / "template.toml"
     template.write_text("# template\n")
     identity = SimpleNamespace(accepted_raw_mode_mappings={"standard-standalone": MAPPING})
-    return {"check_gym": lambda data, teacher: ({"revision": GYM}, GYM, LIVE, MAPPING),
+    return {"live_contract": lambda: LIVE, "check_gym": lambda data, teacher: ({"revision": GYM}, GYM, LIVE, MAPPING),
             "resolve_student": lambda directory: record,
             "student_model": lambda: (identity, ModelConfig(16, 64, 10_000_000, 3)), "template": template,
             "open_env": Env, "parse_schema": lambda descriptor, revision: SCHEMA,
@@ -229,7 +229,7 @@ class PanelTestCase(unittest.TestCase):
                 gym_calls.append(config)
             return {"revision": GYM}, GYM, LIVE, MAPPING
 
-        deps = {"check_gym": check_gym, "learner": lambda: dict(LEARNER),
+        deps = {"live_contract": lambda: LIVE, "check_gym": check_gym, "learner": lambda: dict(LEARNER),
                 "parse_schema": lambda descriptor, revision: SCHEMA}
         with patch.object(entry, "_fight_env", partial(fight_env, env_class=env, descriptor=descriptor)), \
                 patch.object(entry, "_decision", decisions):
@@ -682,6 +682,7 @@ class TeacherModeTests(PanelTestCase):
         with patch.object(entry, "_fight_env", leaky_load), self.assertRaises(WorkerFault) as caught:
             recipe_eval.run_teacher_eval(self.manifest, self.root / "leak", teacher="current-v2",
                                          teachers=TEACHERS_V2, seed=SEED, allow_uncalibrated=True, dependencies={
+                                             "live_contract": lambda: LIVE,
                                              "check_gym": lambda data, config: ({"revision": GYM}, GYM, LIVE, MAPPING),
                                              "learner": lambda: dict(LEARNER),
                                              "parse_schema": lambda descriptor, revision: SCHEMA})

@@ -37,7 +37,7 @@ def main(argv=None) -> int:
         # A host tool: the parent must be from the pinned contract's rules epoch.
         epoch = PINNED_CONTRACT.rules_epoch
         parent = read_repair_parent(args.parent, args.parent_sha, expected_epoch=epoch)
-        rows = load_emerald_rows(args.rollouts)
+        rows = load_emerald_rows(args.rollouts, expected_epoch=epoch)
         cpu_start, wall_start = process_time(), perf_counter()
         model, vocab, report = repair_emerald(args.parent, args.parent_sha, rows, config, expected_epoch=epoch)
         round_index = parent["provenance"]["round"]

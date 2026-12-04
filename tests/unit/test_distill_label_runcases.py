@@ -231,6 +231,7 @@ def labelling(preflight=None):
     FakePlayer.reseeds = []
     with patch.dict(sys.modules, {"spire_learn.neural.distill_data": fake_distill_data()}), \
             patch.object(entry, "_teacher", return_value=(TEACHER, "c" * 64, False)), \
+            patch.object(label, "_live_contract", return_value=LIVE), \
             patch.object(label, "_check_gym", return_value=({"revision": GYM}, GYM, LIVE, student_mapping())), \
             patch.object(entry, "preflight", side_effect=fake_preflight), \
             patch("spire_learn.neural.schema.parse_combat_descriptor", return_value=SCHEMA), \

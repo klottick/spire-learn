@@ -233,8 +233,9 @@ class GymV129Tests(unittest.TestCase):
             root = Path(directory)
             for revision in (V128, V125):
                 chunk = write_chunk(root, f"gym-{revision[:7]}", first=0, count=4, gym=revision)
+                # Refused at source admission by its rules epoch (Task 2), naming both epochs.
                 with self.subTest(chunk=revision[:7]), \
-                        self.assertRaisesRegex(run_cases.RunCasesError, "not recorded on the pinned Gym"):
+                        self.assertRaisesRegex(run_cases.RunCasesEpochError, "gym-1.2.4, not gym-1.2.9"):
                     run_cases.build_train_shards([chunk], cycle=1, out=root / f"out-{revision[:7]}")
                 self.assertFalse((root / f"out-{revision[:7]}").exists())
 

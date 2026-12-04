@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import tomllib
 
+from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
     ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, require_run_policy_epoch, to_tensors,
 )
@@ -82,8 +83,11 @@ def _canonical(data) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
-    """Relabel emerald decisions and reserve a deterministic 10% run-level hash split."""
+def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> EmeraldRows:
+    """Relabel emerald decisions and reserve a deterministic 10% run-level hash split.
+
+    Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
+    same bytes that admit the chunk)."""
     train, holdout = [], []
     digest = hashlib.sha256()
     directories = sorted(map(Path, chunks))
@@ -94,7 +98,9 @@ def load_emerald_rows(chunks: Sequence[Path]) -> EmeraldRows:
         if not path.is_file():
             raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
         summary = json.loads(path.read_bytes())
-        provenance = summary.get("provenance") or {}
+        provenance = (summary.get("provenance") if isinstance(summary, dict) else None) or {}
+        require_epoch(provenance.get("rules_epoch") if isinstance(provenance, dict) else None, expected_epoch,
+                      what=f"emerald rollout chunk {directory}")
         panel = provenance.get("panel") or {}
         stage2 = provenance.get("stage2") or {}
         if (summary.get("status", "complete") != "complete" or provenance.get("partition") != "train"

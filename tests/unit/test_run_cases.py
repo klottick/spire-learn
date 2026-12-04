@@ -20,9 +20,11 @@ from unittest import mock
 
 from spire_learn.neural import run_cases
 from spire_learn.neural.cases import environment_seed_for
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_recipes import recipe_entry_id
 
-GYM = "6062571f6023f14ba64276776e4a65f5967a0189"
+# Recipe source chunks are recorded on the pinned Gym (gym_contracts.PINNED_CONTRACT).
+GYM = PINNED_CONTRACT.source_revision
 MIB = 2**20
 CHECKPOINT = "c" * 64
 POLICY = "d" * 64
@@ -181,10 +183,12 @@ class TrainManifestTests(unittest.TestCase):
             unrecorded = write_chunk(root, "unrecorded", first=8, count=4, record_replay=False)
             wrong_seed = write_chunk(root, "seed", first=8, count=4, seed=7)
             other_gym = write_chunk(root, "gym", first=8, count=4, gym="731fca0e0341d80e7cf08a8be7a03be1fa32c3f1")
+            old_epoch = write_chunk(root, "gym-1.2.8", first=8, count=4, gym="6062571f6023f14ba64276776e4a65f5967a0189")
             other_student = write_chunk(root, "student", first=8, count=4, student="9" * 64)
             for name, chunks in (("selection chunk", [good, selection]), ("wrong round", [wrong_round]),
                                  ("duplicate run indices", [good, overlap]), ("not recorded", [unrecorded]),
                                  ("wrong research seed", [wrong_seed]), ("another Gym", [other_gym]),
+                                 ("the gym-1.2.4 epoch", [old_epoch]),
                                  ("mixed players", [good, other_student]), ("same chunk twice", [good, good])):
                 with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
                     run_cases.build_train_shards(chunks, cycle=1, out=root / f"out-{name.replace(' ', '-')}")

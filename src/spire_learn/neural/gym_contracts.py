@@ -5,6 +5,7 @@ descriptor fingerprints and the checkpoint mapping IDs derived from them.
 """
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
 
@@ -337,15 +338,58 @@ GYM_V1_2_8_CONTRACT = replace(
         "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
     ),
 )
+# Its own rules epoch: every descriptor fingerprint is v1.2.8's, but the rules change (Act 2 draws all three bosses;
+# Standard rules v10, M10 and Gym66 rules v7, M9 rules v8), so mappings, tables, recipes and records do not cross from
+# gym-1.2.4. Checkpoints cross only as the receipted imports of user Ruling 1 (2026-12-03).
+GYM_V1_2_9_CONTRACT = GymContract(
+    "7130cd19d52d5af6d19c87ed84bf268258029173",
+    ("7130cd19d52d5af6d19c87ed84bf268258029173",),
+    "4c73f7de04d7b2875f473f8034c1cbacf984ea2d52d0a9428289c30cf1dff463",
+    "28d92d89c437eea7fdc260240585bca466dee1fd74b9b3eb38513d2b34b0be64",
+    "effbb810d345e906f6e20b47bd972e35d72ef48141378d54bd28b54afac5f406",
+    BuildIdentity(
+        "7130cd19d52d5af6d19c87ed84bf268258029173",
+        "4a76cd42f6fd7012830cd839b4254c0bf46cbe56632d20bd9657bed3af6813d1",
+        "fa4e752296898880e17c159965c2e87f5d95967c10297949ce76b15e0e1807cb",
+        "release",
+        ("spire-python/extension",),
+    ),
+    standard_combat_fingerprint="5d8147e13ded030c7faa501a8202eb2588915c2e1330b30cac5b06afc9f9916e",
+    standard_run_fingerprint="bf8e1d111bbf2171594231b99d8d6b701244249abfbb90a11e86c4b4a405f7ae",
+    rules_epoch="gym-1.2.9",
+    m10_rules_id="spire-gym-native-m10-rules-v7",
+    standard_rules_id="spire-gym-native-standard-rules-v10",
+    standard_compact_combat_fingerprint="49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8",
+    standard_compact_combat_play_fingerprint="fbfade07003bd64ad6071243ec3a52e23413c88c5758ca702a515945935439ae",
+    entry_resources_fingerprint="4eafca3b0089e15735fb6aef24d594a084030438daa9738a1ac8cf6eab75dc5a",
+    run_states_table_schemas=(RUN_STATES_TABLE_V1,),
+    standard_stream_smoke_tests=(
+        "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_9",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+    ),
+    tiered_playouts=True,
+)
 CONTRACTS_BY_REVISION: dict[str, GymContract] = {
     revision: contract
     for contract in (
         LEGACY_CONTRACT, CURRENT_CONTRACT, GYM_V1_CONTRACT, GYM_8726D467_CONTRACT,
         GYM_V1_1_0_CONTRACT, GYM_V1_1_1_CONTRACT, GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT,
         GYM_V1_2_5_CONTRACT, GYM_V1_2_6_CONTRACT, GYM_V1_2_7_CONTRACT, GYM_V1_2_8_CONTRACT,
+        GYM_V1_2_9_CONTRACT,
     )
     for revision in contract.runtime_revisions
 }
+
+# The pin registry: the one Gym release the current runtime paths accept (the full-run harness, run-cases recipe
+# sources, the current pair gates) and the student-eval template they use. Historical gates keep their own pin sets.
+PINNED_CONTRACT = GYM_V1_2_9_CONTRACT
+PINNED_STUDENT_TEMPLATE = Path("configs/neural/gym-1.2.9/student-eval-template.toml")
+
+
+def pinned_revisions() -> tuple[str, ...]:
+    """The runtime revisions of the pinned Gym release."""
+    return tuple(PINNED_CONTRACT.runtime_revisions)
 
 
 def supported_contracts() -> tuple[GymContract, ...]:

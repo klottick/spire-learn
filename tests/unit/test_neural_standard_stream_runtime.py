@@ -2,7 +2,8 @@
 
 Host tests use synthetic run-state tables and fake Gym validators. The gated smoke test
 (``SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1``) trains two updates at 16 rows against the real
-Gym in the runtime container, via ``scripts/neural/standard_stream_smoke_entry.py``.
+Gym in the runtime container, via ``scripts/neural/standard_stream_smoke_entry.py``; the
+v1.2.9 smoke only resets and steps with fresh weights (no update and no checkpoint).
 """
 from __future__ import annotations
 
@@ -42,10 +43,14 @@ STANDARD_STREAM_TEMPLATE_1_2_5 = ROOT / "configs/neural/gym-1.2.5/standard-strea
 STANDARD_STREAM_TEMPLATE_1_2_6 = ROOT / "configs/neural/gym-1.2.6/standard-stream.toml"
 STANDARD_STREAM_TEMPLATE_1_2_7 = ROOT / "configs/neural/gym-1.2.7/standard-stream.toml"
 STANDARD_STREAM_TEMPLATE_1_2_8 = ROOT / "configs/neural/gym-1.2.8/standard-stream.toml"
+STANDARD_STREAM_TEMPLATE_1_2_9 = ROOT / "configs/neural/gym-1.2.9/standard-stream.toml"
 GYM_1_2_5 = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"  # a drop-in in the gym-1.2.4 rules epoch
 GYM_1_2_6 = "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1"  # a drop-in in the gym-1.2.4 rules epoch
 GYM_1_2_7 = "07445ce7173f1367cf0d292540870e2f0ff33c67"  # a drop-in in the gym-1.2.4 rules epoch
 GYM_1_2_8 = "6062571f6023f14ba64276776e4a65f5967a0189"  # a drop-in in the gym-1.2.4 rules epoch
+GYM_1_2_9 = "7130cd19d52d5af6d19c87ed84bf268258029173"  # its own rules epoch, gym-1.2.9
+# The v1.2.9 smoke plays this many sampled steps of every row per shard (no update, no checkpoint).
+NO_CHECKPOINT_SMOKE_STEPS = 16
 _RUN_NATIVE = os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") == "1"
 
 # The unmodified M10 pins (tests/unit/test_neural_scenario_stream_v2.py).
@@ -760,16 +765,39 @@ class StandardStreamSmokeTest(unittest.TestCase):
             "layout": "compact", "preset": "standard-combat-compact-v1",
             "fingerprint": "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"})
 
-    def _smoke(self, revision: str, template_text: str, *, table_revision: str | None = None) -> dict:
-        from spire_learn.neural.runner import RuntimeOperationLimits
+    def test_standard_stream_smoke_gym_1_2_9(self):
+        """The v1.2.9 smoke (rules epoch gym-1.2.9): a synthetic v1.2.9 table, compact view, reset and step only.
+
+        It saves and loads no checkpoint: in gym-1.2.9 only the receipted imports load, and the stream's
+        ``save_checkpoint`` and ``run_stream_segment`` paths each preflight with ``purpose="resume"``. Fresh
+        in-memory weights sample a fixed number of decisions on shard 0 (level 0) and fuzzed shard 1.
+        """
+        if _live_gym_revision() != GYM_1_2_9:
+            self.skipTest("the v1.2.9 smoke needs the Gym v1.2.9 runtime")
+        template_text = STANDARD_STREAM_TEMPLATE_1_2_9.read_text()
+        self.assertIn('standard_view_layout = "compact"', template_text)
+        evidence = self._step_smoke(GYM_1_2_9, template_text)
+        self.assertEqual(evidence["table_gym_revision"], GYM_1_2_9)
+        self.assertEqual(evidence["standard_view"], {
+            "layout": "compact", "preset": "standard-combat-compact-v1",
+            "fingerprint": "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"})
+        self.assertIsNone(evidence["checkpoints"])
+        for segment in evidence["segments"]:
+            self.assertEqual(segment["decisions"], NO_CHECKPOINT_SMOKE_STEPS * segment["rows"])
+            self.assertEqual(segment["mapping"],
+                             "spire-learn-standard-combat-compact-v1@"
+                             "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8+gym-1.2.9")
+        self.assertGreater(evidence["segments"][1]["fuzzed_cases"], 0)
+
+    def _smoke_recipe(self, revision: str, table_revision: str) -> tuple[Path, object, dict]:
+        """A fresh smoke root with a synthetic table recorded under ``table_revision`` and its stream recipe."""
         from spire_learn.neural.standard_catalog import validate_entries
-        from spire_learn.neural.stream_runner import prepare_stream, run_stream_segment
         previous = recipes.bind_validator(None)  # the real Gym, bound lazily in this process
         self.addCleanup(recipes.bind_validator, previous)
         ss.clear_shard_cache()
         root = WORK / f"standard-stream-smoke-{revision[:7]}-{os.getpid()}"
         root.mkdir()
-        _, table_sha = write_table(root, smoke_states(), revision=table_revision or revision)
+        _, table_sha = write_table(root, smoke_states(), revision=table_revision)
         recipe_path = root / "recipe.json"
         recipe_path.write_text(json.dumps(recipe_document(
             table_sha, shard_size=32, redraw_bound=4,
@@ -779,10 +807,81 @@ class StandardStreamSmokeTest(unittest.TestCase):
         _, rejected = validate_entries([dict(json_value(s["entry"])) for s in recipe.states_for("train")],
                                        recipes.gym_validator())
         self.assertEqual(rejected, [])
-        template = root / "template.toml"
-        template.write_text(template_text)
         evidence = {"gym_revision": revision, "recipe_sha256": recipe.sha256, "table_sha256": table_sha,
                     "segments": []}
+        return root, recipe, evidence
+
+    def _step_smoke(self, revision: str, template_text: str) -> dict:
+        """Prepare shards 0 and 1, then reset and step their cases with fresh weights; no update or checkpoint."""
+        import torch
+        from spire_learn.neural.envs import make_driver
+        from spire_learn.neural.model import build_policy
+        from spire_learn.neural.stream_runner import prepare_stream
+        root, recipe, evidence = self._smoke_recipe(revision, revision)
+        evidence.update(table_gym_revision=revision, checkpoints=None)
+        template = root / "template.toml"
+        template.write_text(template_text)
+        for index in (0, 1):
+            prepared = prepare_stream(root / "recipe.json", root / f"shard-{index}", arm="mixed", split="train",
+                                      shard_index=index, template=template)
+            config = load_neural_config(root / f"shard-{index}/config.toml")
+            identity = config.accepted_identities[0]
+            evidence["standard_view"] = {"layout": config.standard_view_layout,
+                                         "preset": config.standard_view_preset,
+                                         "fingerprint": config.standard_view_fingerprint}
+            cases = config.cases.for_mode(config.mode)
+            started = time.monotonic()
+            driver = make_driver(config, config.cases)
+            try:
+                rows = driver.batch_size
+                policy = build_policy(driver.schema, config.model, seed=config.seed_streams.policy, device="cpu",
+                                      objective_id=identity.objective_id, model_id=identity.model_id,
+                                      features_id=identity.features_id)
+                generator = torch.Generator(device="cpu").manual_seed(config.seed_streams.policy)
+                served = rows
+                row_cases = [cases[slot % len(cases)] for slot in range(rows)]
+                frames = [row.frame for row in driver.reset(
+                    seeds=[case.environment_seed for case in row_cases],
+                    entry_ids=[case.entry_id for case in row_cases])]
+                decisions = episodes = 0
+                for _ in range(NO_CHECKPOINT_SMOKE_STEPS):
+                    choices = policy.act(frames, generator=generator)
+                    transitions = driver.step([choice.original_action_index for choice in choices])
+                    decisions += rows
+                    frames = [transition.successor.frame for transition in transitions]
+                    ended = [transition.terminated or transition.truncated for transition in transitions]
+                    if any(ended):
+                        episodes += sum(ended)
+                        for slot, flag in enumerate(ended):
+                            if flag:
+                                row_cases[slot] = cases[served % len(cases)]
+                                served += 1
+                        reset = driver.reset(
+                            seeds=[case.environment_seed for case in row_cases],
+                            entry_ids=[case.entry_id if flag else None for case, flag in zip(row_cases, ended)],
+                            reset_mask=ended)
+                        frames = [row.frame for row in reset]  # unselected rows keep their current boundary
+            finally:
+                driver.close()
+            annotations = json_value(recipes.generate_shard(recipe, split="train", shard_index=index,
+                                                            arm="mixed").annotations)
+            evidence["segments"].append({
+                "shard_index": index, "levels": prepared["levels"], "level_counts": prepared["level_counts"],
+                "skipped": prepared["skipped"], "manifest_sha256": prepared["manifest_sha256"], "rows": rows,
+                "decisions": decisions, "ended_episodes": episodes, "cases_served": served,
+                "mapping": identity.accepted_raw_mode_mappings["standard-standalone"],
+                "seconds": round(time.monotonic() - started, 1),
+                "fuzzed_cases": sum(row["level"] > 0 for row in annotations.values())})
+        (root / "smoke-evidence.json").write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        return evidence
+
+    def _smoke(self, revision: str, template_text: str, *, table_revision: str | None = None) -> dict:
+        from spire_learn.neural.runner import RuntimeOperationLimits
+        from spire_learn.neural.stream_runner import prepare_stream, run_stream_segment
+        root, recipe, evidence = self._smoke_recipe(revision, table_revision or revision)
+        recipe_path = root / "recipe.json"
+        template = root / "template.toml"
+        template.write_text(template_text)
         if table_revision is not None:
             evidence["table_gym_revision"] = table_revision
         parent = None

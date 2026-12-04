@@ -17,6 +17,7 @@ from scripts.neural.boss_winnability import _is_train
 from spire_learn.neural.contracts import BufferArray
 from spire_learn.neural.gym_contracts import GYM_V1_2_0_CONTRACT, GYM_V1_2_4_CONTRACT
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT as GYM_V1_2_8
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.search_one_move import ActionStat
 from spire_learn.neural.search_teacher import TeacherConfig, TeacherResult
 from spire_learn.neural.search_value import RootContext, ValueRule
@@ -1082,7 +1083,10 @@ class ValueBlendDecisionTests(unittest.TestCase):
 
 
 class ValueFnLoadingTests(unittest.TestCase):
-    """``load_value_fn``'s pins and ``ValueFn.check_arena`` (torch-free: the checkpoint player is a fake)."""
+    """``load_value_fn``'s pins and ``ValueFn.check_arena`` (torch-free: the checkpoint player is a fake).
+
+    The live contract is the pinned Gym's, whose compact mapping the student-eval template declares.
+    """
 
     def setUp(self):
         from scripts.neural import full_run_entry as full
@@ -1092,7 +1096,7 @@ class ValueFnLoadingTests(unittest.TestCase):
         self.descriptor = json.loads(COMPACT_FIXTURE.read_text())
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.contract = self.enterContext(patch.object(entry.search_view, "_native_contract",
-                                                       return_value=GYM_V1_2_8))
+                                                       return_value=PINNED_CONTRACT))
         self.enterContext(patch.object(entry, "_live_compact_descriptor", return_value=self.descriptor))
         self.player = SimpleNamespace(identity={"accepted_raw_mode_mappings": {"standard-standalone": self.mapping}},
                                       realised_v2_values=Mock(return_value=(0.25,)))
@@ -1157,15 +1161,17 @@ class ValueFnLoadingTests(unittest.TestCase):
         tampered = {**self.descriptor, "capacities": {**self.descriptor["capacities"], "actions": 1}}
         cases = {
             "fingerprint": (dict(fingerprint="0" * 64), self.descriptor),
-            "mapping": (dict(mapping=self.mapping.replace("+gym-1.2.4", "+gym-1.2.0")), self.descriptor),
+            "mapping": (dict(mapping=self.mapping.replace(f"+{PINNED_CONTRACT.rules_epoch}", "+gym-1.2.0")),
+                        self.descriptor),
             "contract-epoch": (dict(contract=GYM_V1_2_0_CONTRACT), self.descriptor),
+            "contract-gym-1.2.4": (dict(contract=GYM_V1_2_8), self.descriptor),
             "contract-no-compact": (dict(contract=GYM_V1_1_1_CONTRACT), self.descriptor),
             "unauthenticated": ({}, tampered),
         }
         for name, (change, descriptor) in cases.items():
             with self.subTest(mismatch=name):
                 fields = {"schema": schema, "fingerprint": S1_FINGERPRINT, "mapping": self.mapping,
-                          "contract": GYM_V1_2_8, **change}
+                          "contract": PINNED_CONTRACT, **change}
                 with self.assertRaises(ValueError):
                     entry.ValueFn(self.player, **fields).check_arena(descriptor)
         # Loading refuses the same mismatches before any score: the student's view, mapping and the live contract.
@@ -1177,7 +1183,7 @@ class ValueFnLoadingTests(unittest.TestCase):
                     fingerprint="0" * 64 if name == "fingerprint" else S1_FINGERPRINT)
                 with self.assertRaises(ValueError):
                     entry.load_value_fn(student, checkpoint_sha, summary_sha)
-        self.contract.configure_mock(return_value=GYM_V1_2_8)
+        self.contract.configure_mock(return_value=PINNED_CONTRACT)
         self.player.identity["accepted_raw_mode_mappings"]["standard-standalone"] = "other"
         student, checkpoint_sha, summary_sha = self.student()
         with self.assertRaisesRegex(ValueError, "mapping"):
@@ -1191,7 +1197,7 @@ class ValueFnLoadingTests(unittest.TestCase):
             with self.subTest(construct=mapping):
                 with self.assertRaisesRegex(ValueError, "raw-mode mapping"):
                     entry.ValueFn(self.player, schema=schema, fingerprint=S1_FINGERPRINT, mapping=mapping,
-                                  contract=GYM_V1_2_8)
+                                  contract=PINNED_CONTRACT)
         for mapping in (None, ""):
             with self.subTest(load=mapping):
                 mappings = self.player.identity["accepted_raw_mode_mappings"]

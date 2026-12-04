@@ -47,7 +47,7 @@ manifest is read once: its SHA, its content and every shard's load come from tha
 preflighted alone. Any error of a record-backed env (preflight, load, reset, steps, searches, close) keeps only its
 type, operation and the case's global shard, local index and case id (``RecordFault``), so the controller can exclude
 the shard. ``verify_chunk`` compares the chunk's shard descriptors with ``run_cases_expectation`` (trusted, from the
-pinned manifest). Records replay only on the Gym build that recorded them (v1.2.8). The mixed player is
+pinned manifest). Records replay only on the Gym build that recorded them (the pinned Gym). The mixed player is
 ``--mixed-student DIR`` (the cycle's current student), resolved as ``student_eval_entry.load_student`` does (through
 ``full_run_entry.resolve_student`` and its student-eval template) and played as a ``CheckpointPlayer`` that samples
 from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
@@ -689,7 +689,7 @@ def _check_gym(recipe, teacher):
 
     ``recipe`` is a Standard recipe (its table's revision or one in its rules epoch) or a run-cases manifest (a
     mapping): run records replay only on the Gym build that recorded them, so the live revision must be the
-    manifest's, a v1.2.8 revision. ``teacher`` None (the recipe evaluator) skips the playout check.
+    manifest's, a pinned-Gym revision. ``teacher`` None (the recipe evaluator) skips the playout check.
     """
     from spire_lab import _native
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_recorded_revision, contract_for_revision
@@ -701,7 +701,7 @@ def _check_gym(recipe, teacher):
 
         recorded = (recipe.get("identity") or {}).get("gym_revision")
         if recorded not in RECIPE_GYM_REVISIONS:
-            raise ValueError("Run-sourced recipes must be recorded on Gym v1.2.8")
+            raise ValueError("Run-sourced recipes must be recorded on the pinned Gym")
         gym_build = dict(_native.build_info())
         live_revision = gym_build.get("revision")
         if live_revision != recorded:
@@ -930,7 +930,7 @@ def _check_provenance(what, provenance, expected):
 
 def _check_run_cases(manifest, names, expected):
     """A run-sourced chunk's ``run_cases`` block: the expected manifest, exactly the chunk's shards, each labelled
-    into its own split only, on the v1.2.8 build; a recipe chunk has no block."""
+    into its own split only, on the pinned Gym build; a recipe chunk has no block."""
     from spire_learn.neural.run_cases import RECIPE_GYM_REVISIONS
 
     block = manifest.get("run_cases")
@@ -947,7 +947,7 @@ def _check_run_cases(manifest, names, expected):
         raise ChunkError("the chunk's run_cases shard descriptors differ from the pinned manifest's")
     revision = manifest["observation"]["gym_revision"]
     if revision not in RECIPE_GYM_REVISIONS or revision != expected["gym_revision"]:
-        raise ChunkError(f"a run-sourced chunk's observation gym_revision is {revision!r}, not v1.2.8")
+        raise ChunkError(f"a run-sourced chunk's observation gym_revision is {revision!r}, not the pinned Gym's")
     for name in names:
         split = shards[name].get("split")
         if split not in SERIES:

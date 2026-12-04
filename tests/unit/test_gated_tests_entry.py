@@ -510,6 +510,33 @@ class StandardTurnCapGateTests(unittest.TestCase):
             self.assertNotIn(module, entry.MODULES)
         self.assertEqual(entry.MODULES, MODULES)
 
+    def test_repin_129_gym_selects_the_v1_2_9_smoke_tests_across_modules(self):
+        from scripts.neural import gated_tests_entry as entry
+        from spire_learn.neural.gym_contracts import GYM_V1_2_9_CONTRACT
+
+        names = GYM_V1_2_9_CONTRACT.standard_stream_smoke_tests
+        self.assertEqual(len({name.rsplit(".", 2)[0] for name in names}), 2)  # two modules
+        with patch.dict(os.environ, {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
+             patch.object(unittest.defaultTestLoader, "loadTestsFromName") as single, \
+             patch.object(unittest.defaultTestLoader, "loadTestsFromNames", return_value=_Suite(3)) as load:
+            self.assertEqual(entry.main(["--repin-129-gym"]), 0)
+        load.assert_called_once_with(names)
+        single.assert_not_called()
+        self.assertFalse(set(names) & set(entry.MODULES))
+        # The real loader resolves the names to exactly these tests (each skips off the v1.2.9 runtime).
+        suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+        self.assertEqual(sorted(test.id() for test in entry._test_cases(suite)), sorted(names))
+
+        def skip():
+            raise unittest.SkipTest("not the v1.2.9 runtime")
+
+        # A skip fails the selector, as for every native route.
+        skipping = unittest.TestSuite([unittest.FunctionTestCase(lambda: None), unittest.FunctionTestCase(skip)])
+        with patch.dict(os.environ, {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
+             patch.object(unittest.defaultTestLoader, "loadTestsFromNames", return_value=skipping), \
+             redirect_stderr(io.StringIO()):
+            self.assertEqual(entry.main(["--repin-129-gym"]), 1)
+
     def test_native_route_requires_opt_in(self):
         from scripts.neural import gated_tests_entry as entry
 

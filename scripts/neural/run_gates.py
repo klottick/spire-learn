@@ -32,8 +32,9 @@ S2-ROUND`` checks it when given. The stage2-round command pins each baseline wit
 the required ``--previous-sha`` and ``--round0-sha``.
 
 Stage 3 adds four ``pair`` modes. Both arms are stage-2 players (argmax) with a
-student combat player, on Gym v1.2.8, sharing one clean learner revision; every
-mode keeps the censor stop and adds ``improves`` (higher > lower and p < 0.05).
+student combat player, on the pinned Gym (``gym_contracts.PINNED_CONTRACT``),
+sharing one clean learner revision; every mode keeps the censor stop and adds
+``improves`` (higher > lower and p < 0.05).
 Checkpoints are pinned by ``provenance.checkpoint.sha256`` and policies by
 ``stage2.policy_summary_sha256``. A pin flag a mode does not take is refused.
   S3-COMBAT  --a-checkpoint --b-checkpoint --policy-sha: only the checkpoint may
@@ -519,10 +520,11 @@ def _flag(name: str) -> str:
     return "--" + name.replace("_", "-")
 
 
-def _gym_v1_2_8() -> tuple[str, ...]:
-    from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
+def _gym_pinned() -> tuple[str, ...]:
+    """The pinned Gym's revisions (gym_contracts' pin registry); arms played on any other build are refused."""
+    from spire_learn.neural.gym_contracts import pinned_revisions
 
-    return tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
+    return pinned_revisions()
 
 
 def _play_identity(provenance: dict, *, combat_may_differ: bool, search_may_differ: bool = False) -> dict:
@@ -604,8 +606,9 @@ def _check_s3_play(arms: dict[str, dict], panel_name: str, *, combat_may_differ:
 
 def _check_stage3_pair(candidate: dict, baseline: dict, gate: str, pins: dict[str, str], *,
                        search_may_differ: bool = False) -> tuple[dict, dict, dict]:
-    """The stage-3 preconditions: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner
-    revision, with the same play provenance. Returns the shared identity, the stage2 blocks and the paired compare."""
+    """The stage-3 preconditions: both arms stage-2 (argmax) with a student, pinned, on the pinned Gym at one clean
+    learner revision, with the same play provenance. Returns the shared identity, the stage2 blocks and the paired
+    compare."""
     required = GATE_PINS[gate]
     extra = sorted(set(pins) - set(required))
     if extra:
@@ -623,8 +626,9 @@ def _check_stage3_pair(candidate: dict, baseline: dict, gate: str, pins: dict[st
         if identity["combat_player"] != "student":
             raise GateInputError(f"arm {name} must record a student combat player "
                                  f"(got {identity['combat_player']!r})")
-        if identity["gym_revision"] not in _gym_v1_2_8():
-            raise GateInputError(f"arm {name} was played on Gym {identity['gym_revision']!r}, not v1.2.8")
+        if identity["gym_revision"] not in _gym_pinned():
+            raise GateInputError(f"arm {name} was played on Gym {identity['gym_revision']!r}, not the pinned Gym "
+                                 f"({', '.join(_gym_pinned())})")
         if len(arm["rows"]) != runs:
             raise GateInputError(f"{gate} requires {runs} paired runs (arm {name} has {len(arm['rows'])})")
     checkpoint_pins = ({"a": pins["checkpoint"], "b": pins["checkpoint"]} if "checkpoint" in pins
@@ -661,7 +665,8 @@ def _check_stage3_pair(candidate: dict, baseline: dict, gate: str, pins: dict[st
 
 
 def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str]) -> dict:
-    """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on v1.2.8 at one clean learner revision."""
+    """A stage-3 pair: both arms stage-2 (argmax) with a student, pinned, on the pinned Gym at one clean learner
+    revision."""
     shared, stage2, paired = _check_stage3_pair(candidate, baseline, gate, pins)
     arms = {"a": candidate, "b": baseline}
     censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}

@@ -286,27 +286,64 @@ class HistoricalG5Tests(g5_tests.G5TestCase):
 
 
 class PinnedPairGateTests(gate_tests.GateTestCase):
-    """``run_gates pair`` accepts arms on the pinned Gym and refuses v1.2.8 and v1.2.5 arms."""
+    """Every ``run_gates pair`` mode accepts arms on the pinned Gym and refuses v1.2.8 and v1.2.5 arms."""
 
+    pair_arm = gate_tests.PairGateTest.pair_arm
+    stage2_arm = gate_tests.PairGateTest.stage2_arm
     s3_arm = gate_tests.S3GateTest.s3_arm
-    run_s3 = gate_tests.S3GateTest.run_s3
-    arms = gate_tests.S3GateTest.arms
 
-    def test_pair_accepts_only_the_pinned_gym(self):
-        pins = gate_tests.S3_CASES["S3-COMBAT"][0]
-        for revision, accepted in ((V129, True), (V128, False), (V125, False)):
-            over = {"gym_revision": revision, "gym_build": {"revision": revision, "dirty": False,
-                                                            "profile": "release", "file_digest": "fd"}}
-            with self.subTest(revision=revision[:7]):
-                a, b = self.arms("S3-COMBAT", a_over=over, b_over=over, tag=revision[:7])
-                code, err, doc = self.run_s3("S3-COMBAT", a, b, pins)
-                if accepted:
-                    self.assertEqual(code, 0, err)
-                    self.assertEqual(doc["gate"], "S3-COMBAT")
-                else:
-                    self.assertEqual(code, 2, err)
-                    self.assertIsNone(doc)
-                    self.assertIn("not the pinned Gym", err)
+    def _modes(self):
+        """gate -> (make arms(tag, over) -> (a, b), the gate's pin arguments): a pair that passes on the pinned Gym."""
+        stage1 = {"policy_summary_sha256": "baseline"}
+        final = gate_tests.FINAL_S2
+        modes = {
+            "R3": (lambda t, o: (self.pair_arm(f"r3-a{t}", **o), self.pair_arm(f"r3-b{t}", stage1=stage1, **o)), ()),
+            "R4": (lambda t, o: (self.stage2_arm(f"r4-a{t}", **o), self.pair_arm(f"r4-b{t}", stage1=stage1, **o)),
+                   ()),
+            "S2-ROUND": (lambda t, o: (self.stage2_arm(f"s2r-a{t}", round_index=1, **o),
+                                       self.stage2_arm(f"s2r-b{t}", **o)), ()),
+            "S2-FINAL": (lambda t, o: (self.stage2_arm(f"s2f-a{t}", **o, **final),
+                                       self.pair_arm(f"s2f-b{t}", stage1=stage1, **o, **final)),
+                         ("--b-sha", "baseline")),
+            "BOSS-SEARCH": (lambda t, o: (self.s3_arm(f"bs-a{t}", lambda i: 21, search=gate_tests.SEARCH, **o),
+                                          self.s3_arm(f"bs-b{t}", **o)),
+                            tuple(item for pair in gate_tests.BOSS_PINS.items() for item in pair)),
+        }
+        for gate, (pins, a_default, b_default) in gate_tests.S3_CASES.items():
+            modes[gate] = ((lambda t, o, gate=gate, a_default=a_default, b_default=b_default: (
+                self.s3_arm(f"{gate}-a{t}", **{**a_default, **o}), self.s3_arm(f"{gate}-b{t}", **{**b_default, **o}))),
+                tuple(item for pair in pins.items() for item in pair))
+        return modes
+
+    def test_every_pair_mode_accepts_only_the_pinned_gym(self):
+        modes = self._modes()
+        self.assertEqual(set(modes), set(gate_tests.rg.PAIR_GATES))
+        for gate, (make, pins) in modes.items():
+            for revision, accepted in ((V129, True), (V128, False), (V125, False)):
+                over = {"gym_revision": revision, "gym_build": {"revision": revision, "dirty": False,
+                                                                "profile": "release", "file_digest": "fd"}}
+                tag = f"-{revision[:7]}"
+                with self.subTest(gate=gate, revision=revision[:7]):
+                    a, b = make(tag, over)
+                    out = self.root / f"{gate}{tag}.json"
+                    code, err = self.run_cli("pair", "--gate", gate, "--a", *a, "--b", *b, *pins, "--out", str(out))
+                    if accepted:
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(json.loads(out.read_text())["gate"], gate)
+                    else:
+                        self.assertEqual(code, 2, err)
+                        self.assertFalse(out.exists())
+                        self.assertIn("not the pinned Gym", err)
+            # One old-epoch arm is enough: the pin applies to each arm, not only to the shared identity.
+            with self.subTest(gate=gate, case="one old arm"):
+                old = {"gym_revision": V128, "gym_build": {"revision": V128, "dirty": False, "profile": "release",
+                                                           "file_digest": "fd"}}
+                a, _ = make("-mixed-old", old)
+                _, b = make("-mixed-new", {})
+                code, err = self.run_cli("pair", "--gate", gate, "--a", *a, "--b", *b, *pins,
+                                         "--out", str(self.root / f"{gate}-mixed.json"))
+                self.assertEqual(code, 2, err)
+                self.assertIn("arm a was played on Gym", err)
 
 
 if __name__ == "__main__":

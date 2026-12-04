@@ -18,6 +18,10 @@ FULL = {"kind": "stage1", "policy": "/p", "arm": "full", "keys": "on"}
 CARD = {"kind": "stage1", "policy": "/p", "arm": "card-only", "keys": "off"}
 
 
+# The current pair gates accept only arms played on the pinned Gym (gym_contracts.PINNED_CONTRACT).
+PINNED = PINNED_CONTRACT.source_revision
+
+
 def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dict:
     return {"index": i, "seed": 1000 + i, "floors_reached": floors, "heart_victory": heart,
             "censored": censored, "censor_reason": "run_cap" if censored else None}
@@ -26,10 +30,10 @@ def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dic
 def summary(noncombat="noncombat-heuristic-v1", **over) -> dict:
     prov = {"panel": {"identity": "pid", "name": "selection-256"}, "character": "ironclad",
             "combat_player": "student", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
-            "seed": rg.R2_SEED, "gym_revision": "rev", "partition": "selection",
+            "seed": rg.R2_SEED, "gym_revision": PINNED, "partition": "selection",
             "noncombat_player": noncombat,
             "learner": {"revision": "a" * 40, "dirty": False, "dirty_paths": [], "source": "runner"},
-            "gym_build": {"revision": "rev", "dirty": False, "profile": "release"}}
+            "gym_build": {"revision": PINNED, "dirty": False, "profile": "release"}}
     prov.update(over)
     return {"schema": "s", "aggregates": {}, "provenance": prov}
 
@@ -427,7 +431,7 @@ class PairGateTest(GateTestCase):
         identity = {
             "character": "ironclad", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
             "combat_player": "student", "config_sha256": "config", "fight_cap": 10000,
-            "gym_build_dirty": False, "gym_revision": "rev", "learner_dirty": False,
+            "gym_build_dirty": False, "gym_revision": PINNED, "learner_dirty": False,
             "panel_identity": "pid", "panel_name": "selection-256", "partition": "selection",
             "research_seed": 2026120101, "rules_epoch": "epoch", "run_cap": 100000, "turn_cap": 500,
         }
@@ -502,7 +506,7 @@ class PairGateTest(GateTestCase):
     def test_pair_refuses_mixed_provenance(self):
         baseline = self.pair_arm("b")
         for field, value, identity_key in (
-            ("gym_revision", "other", "gym_revision"),
+            ("gym_revision", "other", "not the pinned Gym"),
             ("panel", {"identity": "other", "name": "selection-256"}, "panel_identity"),
             ("checkpoint", "other", "checkpoint"),
             ("combat_player", "other", "combat_player"),
@@ -589,8 +593,6 @@ class PairGateTest(GateTestCase):
 
 
 
-# The current pair gates accept only arms played on the pinned Gym (gym_contracts.PINNED_CONTRACT).
-PINNED = PINNED_CONTRACT.source_revision
 FINAL_OPTIONS = {"runs": 512, "partition": "final", "seed": 2026120701}
 # gate -> (pins that make a passing pair of the default arms, arm a overrides, arm b overrides)
 S3_CASES = {

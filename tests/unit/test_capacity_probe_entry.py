@@ -16,6 +16,11 @@ from unittest.mock import patch
 from scripts.neural import capacity_probe_entry as probe
 
 CAPACITY = {"group": "combat_cards", "required": 1025, "capacity": 1024}
+# The Gym v1.2.9 shapes: ``fault_cause()`` is a RunRecordError (``kind`` snake_case, spire-env run_session.rs), and a
+# batch slot record is a pool slot status (spire-python batch.rs ``status_dict``) with no capacity payload.
+CAUSE = {"kind": "capacity", "message": "Run capacity exceeded", "capacity": CAPACITY}
+SLOT = {"status": "faulted", "stage": "encode", "committed": True, "recoverable": False,
+        "message": "post-step combat encoding failed"}
 SPEC = {"tensors": [{"key": "actions", "fields": ["target", "verb"]}],
         "vocabularies": {"verb": ["end_turn", "play_card", "use_potion"]}}
 
@@ -52,7 +57,6 @@ class FakeGym:
         class StandardCombatEnv:
             def __init__(self, catalog, **kwargs):
                 gym.constructed.append(("StandardCombatEnv", catalog, kwargs))
-                self.frozen = False
 
             def observation_spec(self):
                 return SPEC
@@ -63,14 +67,10 @@ class FakeGym:
 
             def step(self, action):
                 gym.steps.append(("scalar", action))
-                if self.frozen:
-                    raise RunFaultError("Run is faulted")
-                self.frozen = True
-                error = RunFaultError("post-step combat encoding failed")
-                raise error
+                raise RunFaultError("post-step combat encoding failed")
 
             def fault_cause(self):
-                return {"kind": "Capacity", "message": "Run capacity exceeded", "capacity": dict(CAPACITY)}
+                return dict(CAUSE)
 
             def close(self):
                 gym.closed.append("StandardCombatEnv")
@@ -92,12 +92,12 @@ class FakeGym:
                 gym.steps.append(("vector", actions))
                 error = BatchFaultError("post-step combat encoding failed")
                 error.operation, error.policy = "step", "freeze"
-                error.slots = ({"slot": 0, "stage": "encode", "committed": True, "capacity": dict(CAPACITY)},)
+                error.slots = (dict(SLOT),)
                 raise error
 
             def fault_cause(self, slot):
                 assert slot == 0
-                return {"kind": "Capacity", "message": "Run capacity exceeded", "capacity": dict(CAPACITY)}
+                return dict(CAUSE)
 
             def close(self):
                 gym.closed.append("StandardCombatVectorEnv")
@@ -153,8 +153,8 @@ class CapacityProbeTests(unittest.TestCase):
                                          "observation": "compact", "capacity_preset": "standard-combat-compact-v1"}),
         ])
         self.assertTrue(all(catalog == probe.catalog() for _, catalog, _ in gym.constructed))
-        # Only the legal play_card is played: once per vector env; twice per scalar env (the second is refused).
-        self.assertEqual(gym.steps, [("scalar", 2), ("scalar", 2), ("scalar", 2), ("scalar", 2),
+        # One live step per env, the legal play_card only; the fault is recorded with its cause, then the env closes.
+        self.assertEqual(gym.steps, [("scalar", 2), ("scalar", 2),
                                      ("vector", ("array", "int64", [2])), ("vector", ("array", "int64", [2]))])
         self.assertEqual(gym.closed, ["StandardCombatEnv"] * 2 + ["StandardCombatVectorEnv"] * 2)
         scalar = document["cases"]["standalone-compact-bounds"]
@@ -162,17 +162,14 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(scalar["step"], {"raised": True, "exception_type": "RunFaultError",
                                           "exception_mro": ["RuntimeError", "Exception", "BaseException"],
                                           "message": "post-step combat encoding failed"})
-        self.assertEqual(scalar["fault_cause"]["value"]["capacity"], CAPACITY)
-        self.assertEqual(scalar["second_step"]["message"], "Run is faulted")
+        self.assertEqual(scalar["fault_cause"], {"raised": False, "value": CAUSE})
+        self.assertNotIn("second_step", scalar)
         self.assertEqual(scalar["close"], {"raised": False})
         vector = document["cases"]["vector-freeze-dense"]
         self.assertEqual(vector["step"]["exception_type"], "BatchFaultError")
         self.assertEqual((vector["step"]["operation"], vector["step"]["policy"]), ("step", "freeze"))
-        self.assertEqual(vector["step"]["slots"], [{"slot": 0, "stage": "encode", "committed": True,
-                                                    "capacity": CAPACITY}])
-        self.assertEqual(vector["fault_cause"], {"raised": False, "value": {
-            "kind": "Capacity", "message": "Run capacity exceeded", "capacity": CAPACITY}})
-        self.assertNotIn("second_step", vector)
+        self.assertEqual(vector["step"]["slots"], [SLOT])
+        self.assertEqual(vector["fault_cause"], {"raised": False, "value": CAUSE})
         self.assertEqual(vector["close"], {"raised": False})
 
     def test_a_close_failure_is_recorded(self):
@@ -189,9 +186,10 @@ class CapacityProbeTests(unittest.TestCase):
         (output / "probe.json").write_text("{}")
         with patch.dict(sys.modules, gym.modules), \
                 patch.dict(os.environ, {"SPIRE_LEARN_RUNNER_OUTPUT": str(output)}), \
-                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(FileExistsError):
-            probe.main([])
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(probe.main([]), 2)
         self.assertEqual((output / "probe.json").read_text(), "{}")
+        self.assertEqual(gym.constructed, [])  # refused before any env opens
 
 
 if __name__ == "__main__":

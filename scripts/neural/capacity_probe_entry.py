@@ -11,8 +11,9 @@ It records, for each layout, and writes ``probe.json`` to ``$SPIRE_LEARN_RUNNER_
   (a) ``StandardCombatEnv.step``, dense and compact Bounds: the exception class, its text and ``fault_cause()``;
   (b) ``StandardCombatVectorEnv(fault_policy="freeze")``: the batch fault, its slot records (``committed``,
       ``capacity``) and ``fault_cause(0)``;
-  (c) ``close()`` after the freeze (and, for the scalar env, a second step on the frozen session).
-Nothing is retried, and nothing else is played.
+  (c) ``close()`` after the freeze.
+Each env takes one live step only: the fault is recorded with its cause, then the env is closed. Nothing is retried,
+and nothing else is played.
 
     runtime_container.py --profile configs/neural/gym-1.2.9/runtime.json --entry capacity_probe_entry.py \\
         --output <abs dir> --cpus 2 --memory 4g --timeout 600 --authority ...
@@ -136,8 +137,6 @@ def probe_scalar(gymnasium, layout: str) -> dict:
             record["step"].update(rows=_rows(successor["combat_cards_occupied"].tolist()), reward=float(reward),
                                   terminated=bool(terminated), truncated=bool(truncated))
         _call(record, "fault_cause", env.fault_cause, keep=True)
-        if record["step"]["raised"]:
-            _call(record, "second_step", lambda: env.step(action))  # the frozen session refuses it
     finally:
         _call(record, "close", env.close)
     return record
@@ -196,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
     output = Path(os.environ["SPIRE_LEARN_RUNNER_OUTPUT"])
     if not output.is_dir():
         print(f"runner output {output} is not a directory", file=sys.stderr)
+        return 2
+    if (output / "probe.json").exists():  # refused before any env opens; the exclusive write below still guards
+        print(f"{output / 'probe.json'} already exists", file=sys.stderr)
         return 2
     document = run_probe()
     with (output / "probe.json").open("x") as stream:

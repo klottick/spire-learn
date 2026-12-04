@@ -6,6 +6,8 @@ the counts of runs the stage-1 arm ranks higher and lower (ties dropped). A
 capped (censored) run keeps its floors and is flagged and counted per arm.
 Each arm must record one clean learner revision and a clean Gym build. All arms
 share the Gym revision. R2 also requires one learner revision across arms.
+Every pair gate (``pair`` and ``stage2-round``) refuses arms not played on the
+pinned Gym (``gym_contracts.PINNED_CONTRACT``).
 
 Stdlib only. Usage:
   PYTHONPATH=. python3 scripts/neural/run_gates.py r2 --stage1 DIR [DIR...] \
@@ -442,6 +444,7 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
     """
     if gate not in PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
+    _require_pinned_gym({"a": candidate, "b": baseline})
     if gate != BOSS_SEARCH:
         _refuse_search({"a": candidate, "b": baseline}, gate)
     given = {name: value for name, value in (pins or {}).items() if value is not None}
@@ -525,6 +528,15 @@ def _gym_pinned() -> tuple[str, ...]:
     from spire_learn.neural.gym_contracts import pinned_revisions
 
     return pinned_revisions()
+
+
+def _require_pinned_gym(arms: dict[str, dict]) -> None:
+    """Every pair gate compares arms played on the pinned Gym only; an archived epoch's arms are refused."""
+    for name, arm in arms.items():
+        revision = arm["identity"].get("gym_revision")
+        if revision not in _gym_pinned():
+            raise GateInputError(f"arm {name} was played on Gym {revision!r}, not the pinned Gym "
+                                 f"({', '.join(_gym_pinned())})")
 
 
 def _play_identity(provenance: dict, *, combat_may_differ: bool, search_may_differ: bool = False) -> dict:
@@ -626,9 +638,6 @@ def _check_stage3_pair(candidate: dict, baseline: dict, gate: str, pins: dict[st
         if identity["combat_player"] != "student":
             raise GateInputError(f"arm {name} must record a student combat player "
                                  f"(got {identity['combat_player']!r})")
-        if identity["gym_revision"] not in _gym_pinned():
-            raise GateInputError(f"arm {name} was played on Gym {identity['gym_revision']!r}, not the pinned Gym "
-                                 f"({', '.join(_gym_pinned())})")
         if len(arm["rows"]) != runs:
             raise GateInputError(f"{gate} requires {runs} paired runs (arm {name} has {len(arm['rows'])})")
     checkpoint_pins = ({"a": pins["checkpoint"], "b": pins["checkpoint"]} if "checkpoint" in pins

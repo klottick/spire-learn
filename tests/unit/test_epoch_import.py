@@ -869,14 +869,26 @@ class EntryTests(_Imports):
         self.assertEqual(json.loads(out)["target_summary_sha256"], sha(self.root / "out/stage2-policy/summary.json"))
 
 
+def pinned_imports_present(imports: Path) -> bool:
+    """False only when the whole import tree is absent (a host without artifacts). If the tree exists, every pinned
+    import's directory and receipt must exist: a partial publication fails, it never skips."""
+    if not os.path.lexists(imports):
+        return False
+    missing = [name for name in ei.PINNED_IMPORTS if not (imports / name / ei.RECEIPT_NAME).is_file()]
+    if missing:
+        raise AssertionError(f"{imports} exists but the pinned imports {missing} are missing or have no receipt")
+    return True
+
+
 class PinsTests(unittest.TestCase):
     def test_pins_match_receipts(self):
-        """The pinned receipts are the published imports' (Step 6). Skipped without the imports under artifacts/
-        (they stay out of Git); wherever they are present it must pass: each verifies against its pinned receipt SHA,
-        loads through the default paths in gym-1.2.9, and is refused in gym-1.2.4."""
+        """The pinned receipts are the published imports' (Step 6). Skipped only when the whole
+        ``epoch-import/gym-1.2.9`` tree is absent (it stays out of Git); if any of it exists, every import must be
+        there and pass: each verifies against its pinned receipt SHA, loads through the default paths in gym-1.2.9,
+        and is refused in gym-1.2.4."""
         imports = ROOT / ei.IMPORT_ROOT / NEW
-        if not all((imports / name / ei.RECEIPT_NAME).is_file() for name in ei.PINNED_IMPORTS):
-            self.skipTest(f"the Ruling-1 imports are not under {imports}")
+        if not pinned_imports_present(imports):
+            self.skipTest(f"no Ruling-1 import tree at {imports}")
         self.assertEqual(set(ei.PINNED_IMPORTS), set(ei.RULED_IMPORTS))
         for name, pin in ei.PINNED_IMPORTS.items():
             with self.subTest(name=name):
@@ -903,6 +915,25 @@ class PinsTests(unittest.TestCase):
             ei.require_loadable("student", s1, expected_epoch=OLD, purpose="evaluate")
         with self.assertRaisesRegex(EpochMismatchError, BOTH):
             stage2_player.stage2_summary(policy, policy_sha, expected_epoch=OLD)
+
+
+    def test_partial_publication_fails_rather_than_skips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            imports = Path(directory) / NEW
+            self.assertFalse(pinned_imports_present(imports))  # no tree at all: the one skip case
+            (imports / "s1").mkdir(parents=True)
+            (imports / "s1" / ei.RECEIPT_NAME).write_text("{}")
+            with self.assertRaisesRegex(AssertionError, r"\['stage2-policy'\] are missing"):
+                pinned_imports_present(imports)
+            (imports / "stage2-policy").mkdir()  # a directory without its receipt is still incomplete
+            with self.assertRaisesRegex(AssertionError, r"\['stage2-policy'\] are missing"):
+                pinned_imports_present(imports)
+            (imports / "s1" / ei.RECEIPT_NAME).unlink()
+            (imports / "stage2-policy" / ei.RECEIPT_NAME).write_text("{}")
+            with self.assertRaisesRegex(AssertionError, r"\['s1'\] are missing"):
+                pinned_imports_present(imports)
+            (imports / "s1" / ei.RECEIPT_NAME).write_text("{}")
+            self.assertTrue(pinned_imports_present(imports))  # present: then verify_published decides
 
 
 def _fail_torch_load(*args, **kwargs):

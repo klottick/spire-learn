@@ -12,7 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 ELITES = ROOT / "configs/neural/run-decisions/act-elites.json"
-S1 = ROOT / "artifacts/development/neural-combat/distill/train/s1-pilot"
+# The receipted Ruling-1 import of S1 (epoch_import.PINNED_IMPORTS["s1"]): the only S1 loadable in gym-1.2.9.
+S1 = ROOT / "artifacts/development/neural-combat/epoch-import/gym-1.2.9/s1"
 STARTER = tuple(sorted([("bash", 0, 0)] + [("defend", 0, 0)] * 4 + [("strike", 0, 0)] * 5))
 RESEARCH_SEED = 2026113002
 
@@ -27,7 +28,7 @@ def _modules():
 
 
 def s1_directory() -> Path:
-    """The S1 distillation output holding ``summary.json`` (the pilot directory, or its ``run-1/train``)."""
+    """The S1 import holding ``summary.json`` (the import directory itself; ``run-1/train`` for an old layout)."""
     for candidate in (S1, S1 / "run-1" / "train"):
         if (candidate / "summary.json").is_file():
             return candidate

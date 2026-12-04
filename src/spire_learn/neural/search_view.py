@@ -150,7 +150,8 @@ def _native_contract():
     return contract_for_revision(_native.build_info().get('revision'))
 
 
-# Every root refusal class ``refusal_class`` can return for a Gym v1.2.5 through v1.2.8 (rules epoch gym-1.2.4)
+# Every root refusal class ``refusal_class`` can return for a Gym v1.2.5 through v1.2.8 (rules epoch gym-1.2.4) or
+# v1.2.9 (gym-1.2.9; belief.rs is unchanged from v1.2.8, and all 25 texts occur in its belief.rs or public_search.rs)
 # ``UnsupportedBoundary`` at a public search root: the reasons of spire-core ``combat::belief::Unsupported``
 # (``reason()``) and its ``DisallowedContinuation`` labels, all under 80 characters. A ``state: `` class or
 # any other text is outside this set.

@@ -1,6 +1,6 @@
 # Spire Gym 1.0.0 and Standard adoption
 
-Updated **2026-11-30** (current release `v1.2.7`, build `07445ce`, and `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, all drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
+Updated **2026-12-04** (current release `v1.2.9`, build `7130cd1`, in its own rules epoch `gym-1.2.9`; `v1.2.8`, build `6062571`, `v1.2.7`, build `07445ce`, and `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, all drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
 and supports the Gym 1.0.0 common, Standard combat and Standard Run contracts.
 The native extension revision is
 `1929e18b9f44372e020877bd62f2a5c9dee3e64e` (tag `v1.0.0` is `fc3c0118`,
@@ -8,6 +8,118 @@ documentation/data only). The release build identity is `release`, clean, with
 feature `spire-python/extension`, source digest
 `d4b3121226cfbb030b89731ed7ea3773f5c2b44988c9ec01c2355d53f2dfa9b2` and file
 digest `dce682976f221f5686d16beda7ced03f0221624da0a9b83e8b5969f7300f60ce`.
+
+## Re-pin to release v1.2.9 (2026-12-04)
+
+Learn's newest templates are `configs/neural/gym-1.2.9/`. They pin Gym release
+`v1.2.9`, revision `7130cd19d52d5af6d19c87ed84bf268258029173` (PRs 141 to 143),
+under a new rules epoch `gym-1.2.9`. Every pin site now derives from one
+registry, `gym_contracts.PINNED_CONTRACT`; historical gates keep their own pin
+sets. Cross-epoch artifacts are refused except the two receipted imports of the
+user's Ruling 1 (2026-12-03), which later tasks of the re-pin plan
+(`docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`) carry across.
+
+| Item | Value |
+| --- | --- |
+| Packet | `~/.local/share/spire-gym/evidence/builds/7130cd1/packet/` (read-only; never the network). `sha256sum -c MANIFEST.sha256` in place: 53 OK, 0 failures |
+| Wheel SHA-256 | `5e2f9d76626e3ad0b37c32231397baba03d38fdc96c6dfe0aa72b285a6f8ada2` |
+| `_native` SHA-256 | `0fb0e359e556fdc3927b91a21a7032adb8c3830619277f531c38c7cc69a5964b` |
+| `delivery_manifest_sha256` (SHA-256 of `DELIVERY.md`) | `747c25a602ed4c7d953fae9d387e4b894fc297344ea240939d19a51f1f01875a` |
+| `build_info()` | version `1.2.9`, `dirty=false`, `release`, feature `spire-python/extension`, Rust `1.99.0` |
+| `source_digest` / `file_digest` | `4a76cd42f6fd7012830cd839b4254c0bf46cbe56632d20bd9657bed3af6813d1` / `fa4e752296898880e17c159965c2e87f5d95967c10297949ce76b15e0e1807cb` |
+| Overlay file list | `gym-1.2.9/inputs/overlay-files.json`, SHA-256 `62b8c6a01ed8c76ff5729d6539e3deeff8d8e289613a8ebede438377043f4fd0`: 35 files, 34 hashed `RECORD` rows all verified, no symlinks, read-only |
+| Rules IDs | Standard `spire-gym-native-standard-rules-v10` (was v9); M10/Gym66 `spire-gym-native-m10-rules-v7` (was v6; from the packet's `delivery.json`, controller ruling T1-C6); M9 `spire-gym-native-m9-rules-v8` (was v7; live M9 capture) |
+| Fingerprints | All unchanged from v1.2.8 (`delivery.json` reports all match the previous build; the captures below agree) |
+| `rules_epoch` | `gym-1.2.9`; compact mapping `spire-learn-standard-combat-compact-v1@49cd162a…+gym-1.2.9` |
+
+**Learn changes** (PR #171, merge `d8047e8`):
+- `GYM_V1_2_9_CONTRACT` with the identities above, and the registry
+  `PINNED_CONTRACT`, `pinned_revisions()` and `PINNED_STUDENT_TEMPLATE`.
+  `full_run_entry`, `run_cases.RECIPE_GYM_REVISIONS` and every pair gate
+  (`run_gates.evaluate_pair`, all nine `PAIR_GATES`) read the registry.
+- The seven `configs/neural/gym-1.2.9/` files (runtime profile, five templates
+  and the student evaluation template).
+- `scripts/neural/capture_gym_descriptors.py` also captures the M9 Run
+  environment and returns its rules ID.
+- `scripts/neural/capacity_probe_entry.py`: probe cases (a) to (c) of Task 4 on
+  a standalone fixture (998 `strike` plus `transmutation`, energy 26,
+  `jaw_worm`, HP 999, A20, two potion slots). Each case takes one live step,
+  reads `fault_cause`, then closes.
+- Gated selector `gated_tests_entry.py --repin-129-gym`: the v1.2.9 stream
+  smoke and the two gated compact tests.
+
+**Source checks** (tag `v1.2.9`, staged `source-ref` at `7130cd1`):
+- All 25 `search_view.ROOT_REFUSAL_CLASSES` texts occur in
+  `crates/spire-core/src/combat/belief.rs` or
+  `crates/spire-env/src/public_search.rs`, and
+  `git diff v1.2.8 v1.2.9 -- crates/spire-core/src/combat/belief.rs` is empty.
+  There is no new root refusal class.
+- All 10 `run_recipes.INCOMPATIBLE_REPLAY_MESSAGES` texts occur in
+  `crates/spire-env/src/run_replay.rs` or `run_session.rs`. The cited
+  `run_session.rs` lines moved to 1465-1468.
+- The comments on both constants now name v1.2.9.
+
+**Gated verification** (controller, runtime container, 2026-12-04; learner
+`d8047e8`, clean, on the gated root; CPU only). Every run exited 0 with
+`learner_changed` false. `R` is the learner root, `A` is
+`$R/artifacts/development/neural-combat/gym-1.2.9` and `RC` is
+`python3.12 $R/scripts/neural/runtime_container.py --profile $R/configs/neural/gym-1.2.9/runtime.json --root $R --authority "<user authority>"`.
+
+```
+RC --entry capture_gym_descriptors.py --output $A/descriptors --cpus 2 --memory 4g -- \
+   $A/descriptors --revision 7130cd19d52d5af6d19c87ed84bf268258029173 --compact
+RC --entry qualify_gym_v1.py --output $A/qualification --cpus 2 --memory 4g -- \
+   --output $A/qualification --profile-dir $R/configs/neural/gym-1.2.9
+RC --entry standard_names_probe.py --output $A/card-metadata --cpus 2 --memory 4g -- \
+   $R/configs/neural/standard/name-aliases.json
+RC --entry soak_gym_v1.py --output $A/soak --cpus 2 --memory 4g --timeout 3600 -- \
+   --steps 3000 --output $A/soak --profile-dir $R/configs/neural/gym-1.2.9 --characters
+RC --entry gated_tests_entry.py --output $A/gated-repin-129-gym --cpus 4 --memory 8g --timeout 3600 -- --repin-129-gym
+RC --entry capacity_probe_entry.py --output $A/capacity-probe --cpus 2 --memory 4g
+```
+
+- **Identity.** `verify_profile` passed on the wheel, `_native` and overlay in
+  every run, and every capture's `build_info()` equals the profile's
+  `build_identity`. `probe_gym_release.py` was not run: it is a one-use script
+  pinned to the 1.0.0 contract and release layout.
+- **Descriptors.** Common, Standard combat, catalog, compact Bounds, compact
+  Play and Standard Run are byte-identical to `gym-1.2.8/descriptors`. The four
+  environment descriptors (Standard combat, compact, compact Play and Standard
+  Run) differ only in `rules_id` (Standard v9 to v10); with the wrapper fields
+  removed their payloads are byte-identical. The new M9 capture reports
+  `spire-gym-native-m9-rules-v8`.
+- **Act 2 bosses.** The Standard combat environment's `support.encounters`
+  include `champ`, `collector` and `bronze_automaton`, as expected.
+- **Qualification.** `qualified_one_reset_per_mode` in all four modes: 4 reset
+  calls, 0 step calls.
+- **Card metadata.** Fingerprint `effbb810…`, 0 alias rejections.
+- **Soak** (3,000 uniformly random legal steps per mode and per Standard Run
+  character and ascension). Every entry has status `ok`. Terminals: 755
+  standalone, 41 run, 635 Standard standalone and 43 Standard Run; the eight
+  character runs (A0 and A20) ended 41 to 92 Runs each.
+- **Gated selector `--repin-129-gym`.** 3 tests, OK, no skips (393 s): the
+  v1.2.9 stream smoke (2 shards, 0 skipped), compact and dense byte-identical
+  policy outputs for all four characters (2,400 Bounds and 480 Play decisions),
+  and the 120-card reset overflow as a driver fault.
+- **Capacity probe** (`probe.json` SHA-256
+  `cf9092f4618d74de2f4ae03d77bdecebbb70a96744630cb1147a9d36da9b4488`). Each
+  case reset with 999 `combat_cards` rows and played action 0 once. The step
+  that creates the 1,025th card raised; `close()` then succeeded.
+
+| Case | Exception and text | `fault_cause()` | Batch slot record |
+| --- | --- | --- | --- |
+| (a) standalone, dense | `RunFaultError` "Run capacity combat_cards: 1025 > 1024" | `{"kind": "capacity", "message": "Run capacity exceeded", "capacity": {"group": "combat_cards", "required": 1025, "capacity": 1024}}` | none |
+| (a) standalone, compact Bounds | `RunFaultError` "post-step combat encoding failed" | the same | none |
+| (b) vector `freeze`, dense | `BatchFaultError` "native combat fault: batch step failed" (operation `step`, policy `freeze`) | `fault_cause(0)`: the same | `status` `faulted`, `stage` `encode`, `committed` true, `recoverable` false, message "Run capacity combat_cards: 1025 > 1024" |
+| (b) vector `freeze`, compact Bounds | as dense | the same | as dense, message "post-step combat encoding failed" |
+
+The cause's `kind` is lowercase `capacity`. The dense scalar text is the same
+format the Gym documents for reset and autoreset overflow, so the text alone
+does not show the step committed; the vector slot does (`committed` true, stage
+`encode`). Task 4 decides how the scalar commit rule reads these shapes.
+
+**Verdict.** Gym v1.2.9 is pinned in rules epoch `gym-1.2.9`. This pass
+qualifies the pin only; the selector runs again against the final code.
 
 ## Drop-in v1.2.7 (2026-11-30)
 

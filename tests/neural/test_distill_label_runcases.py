@@ -26,6 +26,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from spire_learn.neural.epoch_import import PINNED_IMPORTS
 from tests.integration.test_full_run_native import ROOT, S1_STUDENT, TEACHERS, _output_parent
 
 REPAIRED_POLICY = "artifacts/development/neural-combat/run-decisions/s2-round8-emerald/train"
@@ -212,7 +213,7 @@ class RunCasesLabelNativeTests(unittest.TestCase):
         expected = label.chunk_expectation(
             first_shard=index, shard_count=1, seed=LABEL_SEED, teacher="current-v2", config_sha256=teacher_sha,
             recipe_sha256=None, states_table_sha256=None,
-            mixed_checkpoint_sha256=self.run_cases.S1_CHECKPOINT_SHA256, mixed_every=2, roundtrip_every=1,
+            mixed_checkpoint_sha256=PINNED_IMPORTS["s1"]["target_checkpoint_sha256"], mixed_every=2, roundtrip_every=1,
             gym_revision=revision, rules_epoch=contract_for_revision(revision).rules_epoch, case_limit=LABEL_FIGHTS,
             **label.run_cases_expectation(self.manifest, index, 1, sha256=label._file_sha256(self.manifest),
                                           expected_epoch=self.run_cases.PINNED_CONTRACT.rules_epoch))
@@ -223,7 +224,7 @@ class RunCasesLabelNativeTests(unittest.TestCase):
         self.assertGreater(counts["player_moves"], 0)
         self.assertEqual(manifest["shards"]["validation"][label.shard_name(index)]["rows"], 0)
         self.assertEqual(manifest["provenance"]["mixed_player"]["training_summary_sha256"],
-                         self.run_cases.S1_TRAINING_SUMMARY_SHA256)
+                         PINNED_IMPORTS["s1"]["target_summary_sha256"])  # S1_STUDENT is the import
 
         report = json.loads((output / label.REPORT).read_text())
         self.assertEqual([(row["shard"], row["local"]) for row in report["fight_timings"]],

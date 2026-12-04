@@ -41,6 +41,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from spire_learn.neural.epoch_import import PINNED_IMPORTS
 from tests.integration.test_full_run_native import ROOT, S1_STUDENT, _output_parent
 from tests.integration.test_search_teacher_entry_native import assert_memory_resolved
 from tests.neural.test_distill_label_runcases import (
@@ -164,12 +165,14 @@ class RecipeEvalNativeTests(unittest.TestCase):
         self.assertEqual(summary["schema"], "spire-learn-recipe-eval-v1")
         self.assertEqual(summary["result"], "complete")
         self.assertEqual(summary["manifest_sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
-        self.assertEqual(summary["checkpoint_sha256"], run_cases.S1_CHECKPOINT_SHA256)
+        # S1_STUDENT is the receipted import (Step 6), so its digests are the pinned ones (run_cases keeps the
+        # source SHAs, F3).
+        self.assertEqual(summary["checkpoint_sha256"], PINNED_IMPORTS["s1"]["target_checkpoint_sha256"])
         self.assertEqual(summary["gym_revision"], run_cases.RECIPE_GYM_REVISIONS[0])
         self.assertRegex(summary["learner_revision"], r"^[0-9a-f]{40}$")
         self.assertIs(type(summary["dirty"]), bool)
         self.assertEqual(summary["provenance"]["student"]["training_summary_sha256"],
-                         run_cases.S1_TRAINING_SUMMARY_SHA256)
+                         PINNED_IMPORTS["s1"]["target_summary_sha256"])
         self.assertEqual(summary["counts"]["cases"], RUNS)
         self.assertEqual(sum(summary["counts"][word] for word in recipe_eval.OUTCOME_WORDS), RUNS)
         self.assertEqual(set(summary["cases"]), {case.case_id for case in cases})

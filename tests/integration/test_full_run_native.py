@@ -385,7 +385,8 @@ class SmokeTests(unittest.TestCase):
             "refused_roots": sum(row["refused_roots"] for row in rows),
             "floors_reached": [row["floors_reached"] for row in rows]}}, sort_keys=True))
 
-S1_STUDENT = "artifacts/development/neural-combat/distill/train/s1-pilot/run-1/train"
+# The receipted Ruling-1 import of S1 (epoch_import.PINNED_IMPORTS["s1"]): the only S1 loadable in gym-1.2.9.
+S1_STUDENT = "artifacts/development/neural-combat/epoch-import/gym-1.2.9/s1"
 POLICY = "artifacts/development/neural-combat/run-decisions/seedcheck/v2-s20261201/train"
 POLICY_SUMMARY_SHA256 = "3dd4092381b464baba43f8e08c29333419d91d57233999ff8252bf99a4c8bede"
 ALIASES = ROOT / "configs/neural/standard/name-aliases.json"

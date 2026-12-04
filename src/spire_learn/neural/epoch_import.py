@@ -94,9 +94,23 @@ RULED_IMPORTS: Mapping[str, RuledImport] = MappingProxyType({
         source_summary_sha256="a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"),
 })
 
-# name -> {"receipt_sha256", "target_summary_sha256"[, "target_checkpoint_sha256"]}. Empty until the pins PR
-# (Task 3 Step 6) records the receipts of the imports run at the code merge.
-PINNED_IMPORTS: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+# name -> {"receipt_sha256", "target_summary_sha256"[, "target_checkpoint_sha256"]}: the receipts of the imports run
+# on the host at the code merge c415e65 (Task 3 Step 5), into artifacts/development/neural-combat/epoch-import/
+# gym-1.2.9/{s1,stage2-policy}, each checked with ``epoch_import_entry.py --verify --receipt-sha``. Source SHAs are
+# in RULED_IMPORTS (S1 dc05eaf0…/2140e04d…, the repaired stage-2 policy a0710439…).
+PINNED_IMPORTS: Mapping[str, Mapping[str, str]] = MappingProxyType({
+    "s1": MappingProxyType({
+        "receipt_sha256": "9c457ec9c517116aca33182ae0a4302208a58b4918df8795ecef7ec3391b02be",
+        "target_summary_sha256": "d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e",
+        "target_checkpoint_sha256": "b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da",
+    }),
+    "stage2-policy": MappingProxyType({
+        "receipt_sha256": "e9789b8e57165c450c1fb3badd19143553b95174e9b5cf174a28e2c125d1ec45",
+        "target_summary_sha256": "fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39",
+    }),
+})
+# Where the pinned imports live, relative to the repository root (the gated root holds them; they stay out of Git).
+IMPORT_ROOT = Path("artifacts/development/neural-combat/epoch-import")
 
 
 @dataclass(frozen=True)
@@ -652,7 +666,7 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 
 __all__ = [
-    "EPOCH_IMPORT_SCHEMA", "LOADABLE_KINDS", "PINNED_IMPORTS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS",
+    "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LOADABLE_KINDS", "PINNED_IMPORTS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS",
     "RECEIPT_SCHEMA", "RULED_IMPORTS", "RULING_1", "STUDENT_TEMPLATES", "EpochImportError",
     "PublicationDurabilityError", "Receipt", "RuledImport",
     "epoch_import_block", "identity_epoch", "import_run_policy", "import_student", "mapping_epoch",

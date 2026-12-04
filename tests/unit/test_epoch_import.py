@@ -228,7 +228,15 @@ class RulingTests(unittest.TestCase):
                 kind="run-policy", source_epoch=OLD, target_epoch=NEW, ruling=ruling,
                 source_summary_sha256="a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"),
         })
-        self.assertEqual(dict(ei.PINNED_IMPORTS), {})  # until the pins PR (Step 6)
+        # The pins PR (Step 6): the receipts of the host imports at the code merge c415e65.
+        self.assertEqual({name: dict(pin) for name, pin in ei.PINNED_IMPORTS.items()}, {
+            "s1": {"receipt_sha256": "9c457ec9c517116aca33182ae0a4302208a58b4918df8795ecef7ec3391b02be",
+                   "target_summary_sha256": "d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e",
+                   "target_checkpoint_sha256": "b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da"},
+            "stage2-policy": {
+                "receipt_sha256": "e9789b8e57165c450c1fb3badd19143553b95174e9b5cf174a28e2c125d1ec45",
+                "target_summary_sha256": "fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39"},
+        })
 
     def test_module_is_stdlib_only(self):
         code = ("import sys; import spire_learn.neural.epoch_import, spire_learn.neural.checkpoint_digest; "
@@ -859,6 +867,42 @@ class EntryTests(_Imports):
                                           "--dest", str(self.root / "out/stage2-policy"))
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["target_summary_sha256"], sha(self.root / "out/stage2-policy/summary.json"))
+
+
+class PinsTests(unittest.TestCase):
+    def test_pins_match_receipts(self):
+        """The pinned receipts are the published imports' (Step 6). Skipped without the imports under artifacts/
+        (they stay out of Git); wherever they are present it must pass: each verifies against its pinned receipt SHA,
+        loads through the default paths in gym-1.2.9, and is refused in gym-1.2.4."""
+        imports = ROOT / ei.IMPORT_ROOT / NEW
+        if not all((imports / name / ei.RECEIPT_NAME).is_file() for name in ei.PINNED_IMPORTS):
+            self.skipTest(f"the Ruling-1 imports are not under {imports}")
+        self.assertEqual(set(ei.PINNED_IMPORTS), set(ei.RULED_IMPORTS))
+        for name, pin in ei.PINNED_IMPORTS.items():
+            with self.subTest(name=name):
+                ruled = ei.RULED_IMPORTS[name]
+                document = ei.verify_published(name, imports / name, receipt_sha256=pin["receipt_sha256"]).document
+                self.assertEqual(document["target_summary_sha256"], pin["target_summary_sha256"])
+                self.assertEqual(document["target_checkpoint_sha256"], pin.get("target_checkpoint_sha256"))
+                self.assertEqual((document["source_epoch"], document["target_epoch"], document["ruling"],
+                                  document["source_summary_sha256"], document["source_checkpoint_sha256"]),
+                                 (ruled.source_epoch, ruled.target_epoch, ruled.ruling, ruled.source_summary_sha256,
+                                  ruled.source_checkpoint_sha256))
+        s1, policy = imports / "s1", imports / "stage2-policy"
+        record = full.resolve_student(str(s1))
+        self.assertEqual((record["checkpoint"], record["training_summary_sha256"]),
+                         (str(s1 / "checkpoint-best"), ei.PINNED_IMPORTS["s1"]["target_summary_sha256"]))
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        for purpose in ("evaluate", "warm_start"):
+            preflight_checkpoint(s1 / "checkpoint-best", identity, purpose=purpose)
+        with self.assertRaises(CheckpointCompatibilityError):
+            preflight_checkpoint(s1 / "checkpoint-best", identity, purpose="resume")
+        policy_sha = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
+        self.assertEqual(stage2_player.stage2_summary(policy, policy_sha, expected_epoch=NEW)["rules_epoch"], NEW)
+        with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            ei.require_loadable("student", s1, expected_epoch=OLD, purpose="evaluate")
+        with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            stage2_player.stage2_summary(policy, policy_sha, expected_epoch=OLD)
 
 
 def _fail_torch_load(*args, **kwargs):

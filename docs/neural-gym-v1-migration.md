@@ -13,11 +13,14 @@ digest `dce682976f221f5686d16beda7ced03f0221624da0a9b83e8b5969f7300f60ce`.
 
 Learn's newest templates are `configs/neural/gym-1.2.9/`. They pin Gym release
 `v1.2.9`, revision `7130cd19d52d5af6d19c87ed84bf268258029173` (PRs 141 to 143),
-under a new rules epoch `gym-1.2.9`. Every pin site now derives from one
-registry, `gym_contracts.PINNED_CONTRACT`; historical gates keep their own pin
-sets. Cross-epoch artifacts are refused except the two receipted imports of the
-user's Ruling 1 (2026-12-03), which later tasks of the re-pin plan
-(`docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`) carry across.
+under a new rules epoch `gym-1.2.9`. The named Python entry points under
+**Learn changes** read the pinned revision from one registry,
+`gym_contracts.PINNED_CONTRACT`; the runtime profile and the templates in
+`configs/neural/gym-1.2.9/` carry explicit pins, and historical gates keep their
+own pin sets. At `d8047e8` the epoch refusal of shards and other cross-epoch
+artifacts, and the admission of the two receipted imports of the user's
+Ruling 1 (2026-12-03), are not yet enforced. They are planned work for Tasks 2
+and 3 of the re-pin plan (`docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`).
 
 | Item | Value |
 | --- | --- |
@@ -25,11 +28,12 @@ user's Ruling 1 (2026-12-03), which later tasks of the re-pin plan
 | Wheel SHA-256 | `5e2f9d76626e3ad0b37c32231397baba03d38fdc96c6dfe0aa72b285a6f8ada2` |
 | `_native` SHA-256 | `0fb0e359e556fdc3927b91a21a7032adb8c3830619277f531c38c7cc69a5964b` |
 | `delivery_manifest_sha256` (SHA-256 of `DELIVERY.md`) | `747c25a602ed4c7d953fae9d387e4b894fc297344ea240939d19a51f1f01875a` |
-| `build_info()` | version `1.2.9`, `dirty=false`, `release`, feature `spire-python/extension`, Rust `1.99.0` |
+| Package version | `1.2.9` (wheel `METADATA` and the packet's `package_version`; `build_info()` has no version field) |
+| `build_info()` | revision `7130cd19…`, `dirty=false`, `release`, feature `spire-python/extension`, Rust `1.99.0` |
 | `source_digest` / `file_digest` | `4a76cd42f6fd7012830cd839b4254c0bf46cbe56632d20bd9657bed3af6813d1` / `fa4e752296898880e17c159965c2e87f5d95967c10297949ce76b15e0e1807cb` |
 | Overlay file list | `gym-1.2.9/inputs/overlay-files.json`, SHA-256 `62b8c6a01ed8c76ff5729d6539e3deeff8d8e289613a8ebede438377043f4fd0`: 35 files, 34 hashed `RECORD` rows all verified, no symlinks, read-only |
 | Rules IDs | Standard `spire-gym-native-standard-rules-v10` (was v9); M10/Gym66 `spire-gym-native-m10-rules-v7` (was v6; from the packet's `delivery.json`, controller ruling T1-C6); M9 `spire-gym-native-m9-rules-v8` (was v7; live M9 capture) |
-| Fingerprints | All unchanged from v1.2.8 (`delivery.json` reports all match the previous build; the captures below agree) |
+| Fingerprints | The packet's `delivery.json` compares all 14 descriptor fingerprints with the intermediate build `3755c18`, and all match. The direct comparison with v1.2.8 covers only the captured descriptors listed under **Descriptors** below, and they agree |
 | `rules_epoch` | `gym-1.2.9`; compact mapping `spire-learn-standard-combat-compact-v1@49cd162a…+gym-1.2.9` |
 
 **Learn changes** (PR #171, merge `d8047e8`):
@@ -66,16 +70,17 @@ user's Ruling 1 (2026-12-03), which later tasks of the re-pin plan
 `python3.12 $R/scripts/neural/runtime_container.py --profile $R/configs/neural/gym-1.2.9/runtime.json --root $R --authority "<user authority>"`.
 
 ```
-RC --entry capture_gym_descriptors.py --output $A/descriptors --cpus 2 --memory 4g -- \
+RC --entry capture_gym_descriptors.py --output $A/descriptors --cpus 2 --memory 4g --timeout 1800 -- \
    $A/descriptors --revision 7130cd19d52d5af6d19c87ed84bf268258029173 --compact
-RC --entry qualify_gym_v1.py --output $A/qualification --cpus 2 --memory 4g -- \
+RC --entry qualify_gym_v1.py --output $A/qualification --cpus 2 --memory 4g --timeout 1800 -- \
    --output $A/qualification --profile-dir $R/configs/neural/gym-1.2.9
-RC --entry standard_names_probe.py --output $A/card-metadata --cpus 2 --memory 4g -- \
+RC --entry standard_names_probe.py --output $A/card-metadata --cpus 2 --memory 4g --timeout 1800 -- \
    $R/configs/neural/standard/name-aliases.json
 RC --entry soak_gym_v1.py --output $A/soak --cpus 2 --memory 4g --timeout 3600 -- \
    --steps 3000 --output $A/soak --profile-dir $R/configs/neural/gym-1.2.9 --characters
-RC --entry gated_tests_entry.py --output $A/gated-repin-129-gym --cpus 4 --memory 8g --timeout 3600 -- --repin-129-gym
-RC --entry capacity_probe_entry.py --output $A/capacity-probe --cpus 2 --memory 4g
+RC --entry gated_tests_entry.py --output $A/gated-repin-129-gym --cpus 4 --memory 8g --timeout 3600 \
+   --env SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1 -- --repin-129-gym
+RC --entry capacity_probe_entry.py --output $A/capacity-probe --cpus 2 --memory 4g --timeout 1800
 ```
 
 - **Identity.** `verify_profile` passed on the wheel, `_native` and overlay in
@@ -99,8 +104,8 @@ RC --entry capacity_probe_entry.py --output $A/capacity-probe --cpus 2 --memory 
   character runs (A0 and A20) ended 41 to 92 Runs each.
 - **Gated selector `--repin-129-gym`.** 3 tests, OK, no skips (393 s): the
   v1.2.9 stream smoke (2 shards, 0 skipped), compact and dense byte-identical
-  policy outputs for all four characters (2,400 Bounds and 480 Play decisions),
-  and the 120-card reset overflow as a driver fault.
+  policy outputs (Bounds: all four characters, 2,400 decisions; Play: Ironclad
+  only, 480 decisions), and the 120-card reset overflow as a driver fault.
 - **Capacity probe** (`probe.json` SHA-256
   `cf9092f4618d74de2f4ae03d77bdecebbb70a96744630cb1147a9d36da9b4488`). Each
   case reset with 999 `combat_cards` rows and played action 0 once. The step

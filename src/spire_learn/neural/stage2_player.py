@@ -9,13 +9,15 @@ import math
 from pathlib import Path
 import random
 
+from spire_learn.neural.epoch_import import require_loadable
 from spire_learn.neural.noncombat_heuristic import Choice
 from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY, _load_run_policy, require_run_policy_epoch
 from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
 
 
 def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str) -> dict:
-    """The pinned v4 summary, whose rules epoch must be ``expected_epoch`` (the live contract's)."""
+    """The pinned v4 summary, whose rules epoch must be ``expected_epoch`` (the live contract's), of a policy loadable
+    in that epoch (``epoch_import.require_loadable``)."""
     data = (policy_dir / SUMMARY).read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_summary_sha256:
         raise Stage2Error("stage2 policy summary SHA-256 does not match the expected SHA-256")
@@ -23,6 +25,8 @@ def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_e
     if summary.get("architecture") != ARCHITECTURE_V4:
         raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")
     require_run_policy_epoch(summary, expected_epoch, what=f"stage2 policy {policy_dir}")
+    # In gym-1.2.9 the only loadable run policy is the pinned Ruling-1 import (its receipt is checked here).
+    require_loadable("run-policy", policy_dir, expected_epoch=expected_epoch, purpose="evaluate")
     return summary
 
 

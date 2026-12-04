@@ -39,6 +39,7 @@ if __package__ in (None, ''):
 from spire_learn.neural.panel_eval import (  # noqa: E402  (after the sys.path set-up)
     Budget, GpuGate, Journal, Stop, evaluate_panel, json_safe,
 )
+from spire_learn.neural.epoch_import import identity_epoch, require_loadable  # noqa: E402
 
 PLAN_SCHEMA = 'spire-learn-student-eval-plan-v1'
 SUMMARY_SCHEMA = 'spire-learn-student-eval-summary-v1'
@@ -130,7 +131,8 @@ def check_template(template: Path, plan: Mapping) -> dict:
 
 
 def load_student(student: Path, identity: Mapping) -> dict:
-    """The finished distillation run's chosen checkpoint, checked against the template identity."""
+    """The finished distillation run's chosen checkpoint, checked against the template identity and loadable in its
+    rules epoch (``epoch_import.require_loadable``)."""
     student = Path(student)
     if not student.is_absolute():
         raise ValueError('--student must be an absolute path')
@@ -155,6 +157,10 @@ def load_student(student: Path, identity: Mapping) -> dict:
     checkpoint = student / name
     if not checkpoint.is_dir():
         raise ValueError(f'the chosen checkpoint is missing: {checkpoint}')
+    # Loadable in the template's rules epoch: in gym-1.2.9 only the pinned Ruling-1 import (S1), checked against its
+    # receipt; in a historical epoch, a student recorded in that epoch.
+    require_loadable('student', student, purpose='evaluate',
+                     expected_epoch=identity_epoch(identity.get('accepted_raw_mode_mappings') or {}))
     return {'training_output': str(student), 'training_summary_sha256': hashlib.sha256(data).hexdigest(),
             'chosen_step': chosen['step'], 'chosen_name': name, 'checkpoint': str(checkpoint),
             'tied_steps': chosen.get('tied_steps'), 'final_step': (summary.get('final') or {}).get('step'),

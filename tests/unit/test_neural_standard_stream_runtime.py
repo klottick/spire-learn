@@ -675,6 +675,65 @@ def _live_gym_revision() -> str | None:
     return _native.build_info().get("revision")
 
 
+class Gym129CheckpointTests(unittest.TestCase):
+    """Host-only (no torch, no Gym): why the v1.2.9 smoke saves and loads no checkpoint."""
+
+    def test_gym_1_2_9_resume_refused(self):
+        """A structurally valid native gym-1.2.9 PPO checkpoint (the v1.2.9 stream identity, training state, real
+        archives and payload hashes) is refused for resume and warm start by the stream's default runtime
+        (``create_runtime``, which ``run_stream_segment`` uses), with the receipt-only refusal and before any model
+        load: in gym-1.2.9 only the pinned Ruling-1 imports load, and nothing native exists yet."""
+        import builtins
+        import zipfile
+
+        from spire_learn.neural import runner
+        from spire_learn.neural.checkpoint import CHECKPOINT_SCHEMA_ID, identity_payload, validate_checkpoint_metadata
+        from spire_learn.neural.gym_contracts import EpochMismatchError
+
+        config = load_neural_config(STANDARD_STREAM_TEMPLATE_1_2_9)
+        identity = config.accepted_identities[0]
+        self.assertTrue(identity.accepted_raw_mode_mappings["standard-standalone"].endswith("+gym-1.2.9"))
+        real_import = builtins.__import__
+
+        def no_torch(name, *args, **kwargs):
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("torch imported: the refusal must come before any model load")
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "checkpoint-final"
+            checkpoint.mkdir()
+            inventory = {}
+            for name in ("model.pt", "training.pt"):
+                with zipfile.ZipFile(checkpoint / name, "w") as archive:
+                    archive.writestr("data/0", name.encode())
+                data = (checkpoint / name).read_bytes()
+                inventory[name] = {"size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            metadata = {
+                "schema_id": CHECKPOINT_SCHEMA_ID, "identity": identity_payload(identity),
+                "payload_inventory": inventory,
+                "model_tensors": [{"name": "layer.weight", "dtype": "float32", "shape": [2, 3], "sha256": "e" * 64}],
+                "training_state": {
+                    "optimizer_step": 2, "hyperparameter_id": identity.config_hashes["ppo"],
+                    "rng_domains": ["policy", "minibatch", "curriculum", "controller"],
+                    "counters": {"environment_actions": 64}, "update_id": "update-2", "behavior_policy_version": 2,
+                    "next_environment_seed_ordinal": 16, "next_decision_sequence": 64,
+                    "saved_inflight_record_count": 0},
+                "run_metadata": {"mode": "standard-standalone", "gym_revision": GYM_1_2_9},
+                "parent_checkpoint": None,
+            }
+            (checkpoint / "metadata.json").write_text(json.dumps(metadata))
+            # Structurally valid for both purposes: identity, mapping and resume state all pass.
+            for purpose in ("resume", "warm_start"):
+                validate_checkpoint_metadata(metadata, identity, purpose=purpose)
+            for purpose in ("resume", "warm_start"):
+                with self.subTest(purpose=purpose), \
+                        patch.object(runner, "load_checkpoint", side_effect=AssertionError("model loaded")), \
+                        patch.object(builtins, "__import__", no_torch), \
+                        self.assertRaisesRegex(EpochMismatchError, "gym-1.2.9.*receipted"):
+                    runner.create_runtime(config, purpose=purpose, checkpoint=checkpoint)
+
+
 @unittest.skipUnless(_RUN_NATIVE, "set SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1 in the approved runtime")
 class StandardStreamSmokeTest(unittest.TestCase):
     """One smoke per Gym release; each runs only in the runtime container of its own release."""

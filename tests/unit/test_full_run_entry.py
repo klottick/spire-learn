@@ -20,8 +20,10 @@ from scripts.neural import full_run_entry as full
 from spire_learn.neural import search_view
 from spire_learn.neural.config import model_config_hash
 from spire_learn.neural.cases import environment_seed_for
+from spire_learn.neural.gym_contracts import EpochMismatchError
 from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural.standard_stream import PANEL_SEED_OFFSET
+from tests.unit.test_epoch_import import pin_fixture_import
 from tests.unit.test_noncombat_heuristic import DESCRIPTOR, VOCAB, Boundary
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -753,6 +755,10 @@ class StudentResolveTests(unittest.TestCase):
 
     def test_chosen_checkpoint_resolved_with_summary_sha(self):
         root = self._directory()
+        # In gym-1.2.9 only the pinned Ruling-1 import resolves (tests.unit.test_epoch_import).
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            full.resolve_student(str(root))
+        pin_fixture_import(self, root)
         record = full.resolve_student(str(root))
         self.assertEqual(record["checkpoint"], str(root / "checkpoint-best"))
         self.assertEqual(record["training_summary_sha256"],

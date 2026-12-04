@@ -1121,7 +1121,10 @@ class ValueFnLoadingTests(unittest.TestCase):
         data = json.dumps(summary).encode()
         (self.directory / "summary.json").write_bytes(data)
         from scripts.neural import distill_label_entry as label
+        from tests.unit.test_epoch_import import pin_fixture_import
 
+        pin_fixture_import(self, self.directory)  # in gym-1.2.9 only the pinned Ruling-1 import resolves
+        data = (self.directory / "summary.json").read_bytes()
         return str(self.directory), label.checkpoint_sha256(checkpoint)["sha256"], entry.sha256(data).hexdigest()
 
     def test_s1_without_recorded_descriptor_accepted(self):

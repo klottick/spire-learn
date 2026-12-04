@@ -81,6 +81,7 @@ if __package__ in (None, ""):
 
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.config import model_config_hash_payload
+from spire_learn.neural.checkpoint_digest import checkpoint_sha256  # noqa: F401  (moved; re-exported)
 from spire_learn.neural.contracts import ModelConfig
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import terminal_score
@@ -609,15 +610,6 @@ def _file_sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
-
-
-def checkpoint_sha256(path: Path) -> dict:
-    """Every file of a checkpoint directory and the hash of that listing."""
-    path = Path(path)
-    if not path.is_dir():
-        raise ValueError(f"mixed checkpoint {path} is not a checkpoint directory")
-    files = {child.name: _file_sha256(child) for child in sorted(path.iterdir()) if child.is_file()}
-    return {"sha256": content_sha256(files), "files": files}
 
 
 def check_roundtrip(reader, expected) -> int:

@@ -1,0 +1,661 @@
+"""Receipted Ruling-1 imports (Gym v1.2.9 re-pin, Task 3).
+
+User Ruling 1 (2026-12-03) carries S1 and the repaired stage-2 run policy from gym-1.2.4 into gym-1.2.9 as starting
+weights. The importer verifies each source, writes the target, self-verifies it (``structural_only``), writes a
+detached receipt and publishes atomically. In gym-1.2.9 the only loadable checkpoints and run policies are the
+receipted imports pinned in ``PINNED_IMPORTS``; everything else is refused, naming both epochs.
+
+Fake checkpoint directories cannot hash to the ruled source SHAs, so the tests patch ``RULED_IMPORTS`` to the fakes'
+real hashes and ``PINNED_IMPORTS`` to the fixture receipts. The identities are the real templates':
+``configs/neural/distill-gym-1.2.8/student-eval-template.toml`` (source, gym-1.2.4) and
+``configs/neural/gym-1.2.9/student-eval-template.toml`` (target). Nothing here imports torch, numpy or the Gym.
+"""
+
+from __future__ import annotations
+
+import builtins
+from contextlib import redirect_stderr, redirect_stdout
+import dataclasses
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import MappingProxyType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from scripts.neural import distill_label_entry as label
+from scripts.neural import epoch_import_entry as import_entry
+from scripts.neural import full_run_entry as full
+from scripts.neural import student_eval_entry as student_eval
+from spire_learn.neural import checkpoint as checkpoint_module
+from spire_learn.neural import epoch_import as ei
+from spire_learn.neural import run_policy, stage2_player
+from spire_learn.neural.checkpoint import CheckpointCompatibilityError, identity_payload, preflight_checkpoint
+from spire_learn.neural.checkpoint_digest import checkpoint_sha256
+from spire_learn.neural.gym_contracts import (
+    GYM_V1_2_8_CONTRACT, PINNED_CONTRACT, STANDARD_COMPACT_PRESET, EpochMismatchError,
+)
+from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
+from spire_learn.neural.run_record import Stage2Error
+from tests.unit.test_neural_checkpoint import _metadata
+
+
+ROOT = Path(__file__).resolve().parents[2]
+OLD, NEW = "gym-1.2.4", "gym-1.2.9"
+BOTH = f"{OLD}.*{NEW}|{NEW}.*{OLD}"
+SOURCE_TEMPLATE = ROOT / "configs/neural/distill-gym-1.2.8/student-eval-template.toml"
+TARGET_TEMPLATE = ROOT / "configs/neural/gym-1.2.9/student-eval-template.toml"
+COMPACT = PINNED_CONTRACT.standard_compact_fingerprints[STANDARD_COMPACT_PRESET]
+OLD_MAPPING = GYM_V1_2_8_CONTRACT.raw_mode_mappings_for_view(COMPACT)["standard-standalone"]
+NEW_MAPPING = PINNED_CONTRACT.raw_mode_mappings_for_view(COMPACT)["standard-standalone"]
+V125 = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"
+_real_import = builtins.__import__
+REAL_RULED = ei.RULED_IMPORTS
+
+
+class TorchReached(Exception):
+    """A loader got past every check and reached torch."""
+
+
+def _refuse_torch(name, *args, **kwargs):
+    if name == "torch" or name.startswith("torch."):
+        raise TorchReached(name)
+    return _real_import(name, *args, **kwargs)
+
+
+def _fail(what):
+    def called(*args, **kwargs):
+        raise AssertionError(f"{what} was called")
+    return called
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write_archive(path: Path, content: bytes) -> dict:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("model/data.bin", content)
+    data = path.read_bytes()
+    return {"size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def distill_state(step: int = 300) -> dict:
+    return {"optimizer_step": step, "hyperparameter_id": "b" * 64,
+            "rng_domains": ["policy", "minibatch", "curriculum", "controller"],
+            "counters": {"optimizer_steps": step, "rows_seen": 10 * step, "policy_rows": 9 * step,
+                         "value_rows": 8 * step},
+            "update_id": f"step-{step}", "behavior_policy_version": step, "next_environment_seed_ordinal": 0,
+            "next_decision_sequence": 0, "saved_inflight_record_count": 0}
+
+
+def write_checkpoint(directory: Path, identity, *, weights: bytes = b"s1 weights", training: bool = True,
+                     run_metadata: dict | None = None) -> Path:
+    """A structurally valid checkpoint directory (real archives and payload hashes) declaring ``identity``."""
+    directory.mkdir(parents=True)
+    metadata = _metadata(identity=identity)
+    metadata["payload_inventory"] = {"model.pt": write_archive(directory / "model.pt", weights)}
+    if training:
+        metadata["payload_inventory"]["training.pt"] = write_archive(directory / "training.pt", b"optimizer")
+        metadata["training_state"] = distill_state()
+    metadata["run_metadata"] = run_metadata or {"mode": "standard-standalone", "gym_revision": V125, "step": 300}
+    (directory / "metadata.json").write_text(json.dumps(metadata, indent=1))
+    return directory
+
+
+def write_student_source(root: Path, *, name: str = "s1-source") -> Path:
+    """S1's shape: a complete distillation summary choosing ``checkpoint-best`` (plus a final checkpoint)."""
+    identity = ei.template_identity(SOURCE_TEMPLATE)
+    source = root / name
+    write_checkpoint(source / "checkpoint-best", identity)
+    write_checkpoint(source / "checkpoint-final", identity, weights=b"final weights")
+    trained = {key: getattr(identity, key) for key in ("model_id", "features_id", "action_id", "objective_id")}
+    summary = {"schema": "spire-learn-distill-train-summary-v1", "status": "complete",
+               "identity": {**trained, "config_hashes": dict(identity.config_hashes)},
+               "chosen": {"step": 300, "tied_steps": [], "regret": 0.1, "checkpoint": "/train/s1/checkpoint-best"},
+               "final": {"step": 400, "checkpoint": "/train/s1/checkpoint-final"},
+               "checkpoints": [{"step": 300, "checkpoint": "/train/s1/checkpoint-best"},
+                               {"step": 400, "path": "/train/s1/checkpoint-final"}],
+               "run_metadata": {"accepted_gym_revisions": [V125]}}
+    (source / "summary.json").write_text(json.dumps(summary, indent=2))
+    return source
+
+
+def write_policy_source(root: Path, *, name: str = "policy-source") -> Path:
+    """The repaired stage-2 policy's shape: an arch-v4 summary with the three hashed files beside it."""
+    source = root / name
+    source.mkdir(parents=True)
+    (source / "config.toml").write_text("seed = 1\n")
+    (source / "vocab.json").write_text(json.dumps({"schema": "vocab"}))
+    (source / "checkpoint-best.pt").write_bytes(b"policy weights")
+    (source / "train_log.jsonl").write_text("{}\n")  # not carried
+    summary = {"schema": run_policy.SUMMARY_SCHEMA_V4, "architecture": run_policy.ARCHITECTURE_V4,
+               "status": "complete", "chosen": {"checkpoint": "checkpoint-best.pt"},
+               "hashes": {"config_sha256": sha(source / "config.toml"), "vocab_sha256": sha(source / "vocab.json"),
+                          "checkpoint_sha256": sha(source / "checkpoint-best.pt")},
+               "provenance": {"round": 8}}
+    (source / "summary.json").write_text(json.dumps(summary, indent=2))
+    return source
+
+
+def ruled_for(name: str, source: Path) -> MappingProxyType:
+    """``RULED_IMPORTS`` with ``name``'s source SHAs set to the fake source's real hashes (F6(ii))."""
+    changes = {"source_summary_sha256": sha(source / "summary.json")}
+    if ei.RULED_IMPORTS[name].kind == "student":
+        changes["source_checkpoint_sha256"] = checkpoint_sha256(source / "checkpoint-best")["sha256"]
+    return MappingProxyType({**ei.RULED_IMPORTS, name: dataclasses.replace(ei.RULED_IMPORTS[name], **changes)})
+
+
+def pin_of(receipt: ei.Receipt) -> dict:
+    """The ``PINNED_IMPORTS`` entry Step 6 will write for ``receipt``."""
+    pin = {"receipt_sha256": receipt.sha256, "target_summary_sha256": receipt.document["target_summary_sha256"]}
+    if receipt.document["target_checkpoint_sha256"] is not None:
+        pin["target_checkpoint_sha256"] = receipt.document["target_checkpoint_sha256"]
+    return pin
+
+
+def pin_fixture_import(test: unittest.TestCase, root: Path, name: str = "s1") -> None:
+    """Make the fixture student or run policy at ``root`` the pinned Ruling-1 import ``name`` for the rest of ``test``.
+
+    For tests of other loader behaviour whose fixture is not a real import: the summary gains the import's
+    ``rules_epoch`` and ``epoch_import`` marker, a receipt (with the real ruled source SHAs) is written over the
+    directory's final files, and ``PINNED_IMPORTS`` holds it. Its checkpoint metadata is left as the fixture wrote it,
+    so a full checkpoint preflight still refuses it (that path is tested above with real imports)."""
+    ruled = ei.RULED_IMPORTS[name]
+    path = root / "summary.json"
+    summary = json.loads(path.read_text())
+    summary.update(rules_epoch=ruled.target_epoch, epoch_import=ei.epoch_import_block(name, ruled))
+    path.write_text(json.dumps(summary))
+    (root / ei.RECEIPT_NAME).unlink(missing_ok=True)  # a fixture rewritten in place is pinned afresh
+    document, receipt_sha = ei._write_receipt(root, name, ruled)
+    pin = {"receipt_sha256": receipt_sha, "target_summary_sha256": document["target_summary_sha256"]}
+    if document["target_checkpoint_sha256"] is not None:
+        pin["target_checkpoint_sha256"] = document["target_checkpoint_sha256"]
+    test.enterContext(patch.object(ei, "PINNED_IMPORTS", MappingProxyType({**ei.PINNED_IMPORTS, name: pin})))
+
+
+class _Imports(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="epoch-import-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def import_student(self, *, dest_name: str = "s1") -> tuple[Path, Path, ei.Receipt]:
+        source = write_student_source(self.root, name=f"{dest_name}-source")
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)):
+            receipt = ei.import_student("s1", source, self.root / "out" / dest_name, PINNED_CONTRACT)
+        return source, self.root / "out" / dest_name, receipt
+
+    def import_policy(self, *, dest_name: str = "stage2-policy") -> tuple[Path, Path, ei.Receipt]:
+        source = write_policy_source(self.root, name=f"{dest_name}-source")
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("stage2-policy", source)):
+            receipt = ei.import_run_policy("stage2-policy", source, self.root / "out" / dest_name, NEW)
+        return source, self.root / "out" / dest_name, receipt
+
+    def pinned(self, **receipts):
+        """Patch ``PINNED_IMPORTS`` (and the matching ``RULED_IMPORTS`` source SHAs) for the rest of the test."""
+        ruled = dict(ei.RULED_IMPORTS)
+        for name, receipt in receipts.items():
+            document = receipt.document
+            ruled[name] = dataclasses.replace(ruled[name], source_summary_sha256=document["source_summary_sha256"],
+                                              source_checkpoint_sha256=document["source_checkpoint_sha256"])
+        self.enterContext(patch.object(ei, "RULED_IMPORTS", MappingProxyType(ruled)))
+        self.enterContext(patch.object(ei, "PINNED_IMPORTS",
+                                       MappingProxyType({name: pin_of(r) for name, r in receipts.items()})))
+
+
+class RulingTests(unittest.TestCase):
+    def test_ruled_imports_are_exactly_ruling_1(self):
+        self.assertEqual(ei.EPOCH_IMPORT_SCHEMA, "spire-learn-epoch-import-v1")
+        self.assertEqual(ei.RECEIPT_SCHEMA, "spire-learn-epoch-import-receipt-v1")
+        self.assertEqual(ei.RECEIPT_ONLY_EPOCHS, frozenset({NEW}))
+        ruling = ("user Ruling 1, 2026-12-03: carry S1 and the repaired stage-2 policy into gym-1.2.9 as starting "
+                  "weights, then re-baseline")
+        self.assertEqual(dict(ei.RULED_IMPORTS), {
+            "s1": ei.RuledImport(
+                kind="student", source_epoch=OLD, target_epoch=NEW, ruling=ruling,
+                source_summary_sha256="2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c",
+                source_checkpoint_sha256="dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6"),
+            "stage2-policy": ei.RuledImport(
+                kind="run-policy", source_epoch=OLD, target_epoch=NEW, ruling=ruling,
+                source_summary_sha256="a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"),
+        })
+        self.assertEqual(dict(ei.PINNED_IMPORTS), {})  # until the pins PR (Step 6)
+
+    def test_module_is_stdlib_only(self):
+        code = ("import sys; import spire_learn.neural.epoch_import, spire_learn.neural.checkpoint_digest; "
+                "heavy = sorted(m for m in ('numpy', 'torch', 'spire_lab') if m in sys.modules); print(heavy)")
+        result = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path[:0] = ['{ROOT / 'src'}']; {code}"],
+                                capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(result.stdout.strip(), "[]")
+
+    def test_checkpoint_sha256_moved_not_copied(self):
+        """F4: one implementation, re-exported by the labeller for its existing callers."""
+        self.assertIs(label.checkpoint_sha256, checkpoint_sha256)
+
+    def test_structural_only_is_reserved_to_the_importer(self):
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = write_checkpoint(Path(directory) / "checkpoint-best", identity, training=False)
+            with self.assertRaisesRegex(ValueError, "structural_only.*epoch_import"):
+                preflight_checkpoint(checkpoint, identity, purpose="evaluate", structural_only=True)
+            # The runtime path (the same checkpoint, full preflight) is the receipt-only refusal.
+            with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
+                preflight_checkpoint(checkpoint, identity, purpose="evaluate")
+
+
+class StudentImportTests(_Imports):
+    def test_student_import_round_trip(self):
+        source, dest, receipt = self.import_student()
+        best, target = source / "checkpoint-best", dest / "checkpoint-best"
+        self.assertEqual((target / "model.pt").read_bytes(), (best / "model.pt").read_bytes())
+        self.assertEqual(sorted(path.name for path in target.iterdir()), ["metadata.json", "model.pt"])
+        self.assertEqual(sorted(path.name for path in dest.iterdir()),
+                         ["checkpoint-best", "epoch-import-receipt.json", "summary.json"])
+        old, new = (json.loads((path / "metadata.json").read_text()) for path in (best, target))
+        self.assertEqual(new["payload_inventory"], {"model.pt": old["payload_inventory"]["model.pt"]})
+        self.assertIsNone(new["training_state"])
+        block = {"schema": ei.EPOCH_IMPORT_SCHEMA, "name": "s1", "source_epoch": OLD, "target_epoch": NEW,
+                 "ruling": ei.RULED_IMPORTS["s1"].ruling}
+        self.assertEqual(new["parent_checkpoint"], {"sha256": checkpoint_sha256(best)["sha256"], "rules_epoch": OLD,
+                                                    "epoch_import": block})
+        # Only the mapping changed in the identity; tensors and run metadata are the source's.
+        self.assertEqual(old["identity"]["accepted_raw_mode_mappings"], {"standard-standalone": OLD_MAPPING})
+        self.assertEqual(new["identity"], {**old["identity"],
+                                           "accepted_raw_mode_mappings": {"standard-standalone": NEW_MAPPING}})
+        for key in ("schema_id", "model_tensors", "run_metadata"):
+            self.assertEqual(new[key], old[key])
+        summary = json.loads((dest / "summary.json").read_text())
+        source_summary = json.loads((source / "summary.json").read_text())
+        self.assertEqual(summary["rules_epoch"], NEW)
+        self.assertEqual(summary["epoch_import"], block)
+        self.assertEqual(summary["chosen"], {**source_summary["chosen"], "checkpoint": "checkpoint-best"})
+        self.assertEqual(summary["final"], {"step": 400, "checkpoint": None})
+        self.assertEqual(summary["checkpoints"], [{"step": 300, "checkpoint": None}, {"step": 400, "path": None}])
+        self.assertEqual(summary["identity"]["accepted_raw_mode_mappings"], {"standard-standalone": NEW_MAPPING})
+        self.assertEqual(receipt.path, dest / "epoch-import-receipt.json")
+        self.assertEqual(receipt.sha256, sha(receipt.path))
+
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        self.assertEqual(identity, full.student_model()[0])  # the pinned v1.2.9 template's identity
+        # Runtime use is the full preflight (never structural_only): refused until PINNED_IMPORTS holds the receipt.
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            preflight_checkpoint(target, identity, purpose="evaluate")
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            full.resolve_student(str(dest))
+        self.pinned(s1=receipt)
+        for purpose in ("evaluate", "warm_start"):
+            preflight_checkpoint(target, identity, purpose=purpose)
+        with self.assertRaises(CheckpointCompatibilityError):  # F2: the state check (no training.pt) runs first
+            preflight_checkpoint(target, identity, purpose="resume")
+        with self.assertRaisesRegex(EpochMismatchError, "resume is refused"):
+            ei.require_loadable("checkpoint", target, expected_epoch=NEW, purpose="resume")
+        # The positive pin-site check moved from Task 1: the default student resolution, on the v1.2.9 template.
+        record = full.resolve_student(str(dest))
+        self.assertEqual(record["checkpoint"], str(target))
+        self.assertEqual(record["training_summary_sha256"], receipt.document["target_summary_sha256"])
+        declared = student_eval.check_template(TARGET_TEMPLATE, {"gym_revision": full.GYM_REVISION, "gpu_wait": {}})
+        self.assertEqual(student_eval.load_student(dest, declared), record)
+        # The imported student is still refused under its source epoch.
+        with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            ei.require_loadable("student", dest, expected_epoch=OLD, purpose="evaluate")
+        with self.assertRaisesRegex(CheckpointCompatibilityError, BOTH):
+            preflight_checkpoint(target, ei.template_identity(SOURCE_TEMPLATE), purpose="evaluate")
+
+    def test_receipt_is_acyclic(self):
+        _, dest, receipt = self.import_student()
+        document = json.loads(receipt.path.read_text())
+        self.assertEqual(document, dict(receipt.document))
+        self.assertEqual(document["target_checkpoint_sha256"], checkpoint_sha256(dest / "checkpoint-best")["sha256"])
+        self.assertEqual(document["target_summary_sha256"], sha(dest / "summary.json"))
+        self.assertEqual(document["target_files"], {
+            "checkpoint-best/metadata.json": sha(dest / "checkpoint-best/metadata.json"),
+            "checkpoint-best/model.pt": sha(dest / "checkpoint-best/model.pt"),
+            "summary.json": sha(dest / "summary.json")})
+        for key in ("schema", "name", "kind", "source_epoch", "target_epoch", "ruling", "source_summary_sha256",
+                    "source_checkpoint_sha256"):
+            self.assertIn(key, document)
+        # The embedded provenance names only the sources and the target, never an output digest.
+        for text in ((dest / "summary.json").read_text(), (dest / "checkpoint-best/metadata.json").read_text()):
+            self.assertNotIn(document["target_checkpoint_sha256"], text)
+            self.assertNotIn(document["target_summary_sha256"], text)
+        receipt.path.write_text(receipt.path.read_text() + "\n")
+        self.assertEqual(checkpoint_sha256(dest / "checkpoint-best")["sha256"], document["target_checkpoint_sha256"])
+        self.assertEqual(sha(dest / "summary.json"), document["target_summary_sha256"])
+
+    def test_import_refusals(self):
+        _, dest, receipt = self.import_student()
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        pristine = self.root / "pristine"
+        shutil.copytree(dest, pristine)
+        self.pinned(s1=receipt)
+
+        def fresh() -> Path:
+            shutil.rmtree(dest)
+            shutil.copytree(pristine, dest)
+            return dest
+
+        def refused(error=EpochMismatchError, pattern=""):
+            target = dest / "checkpoint-best"
+            with self.assertRaisesRegex(error, pattern):
+                preflight_checkpoint(target, identity, purpose="evaluate")
+            with self.assertRaisesRegex(error, pattern):
+                full.resolve_student(str(dest))
+
+        for name, tamper in (
+                ("model.pt", lambda d: write_archive(d / "checkpoint-best/model.pt", b"other weights")),
+                ("metadata.json", lambda d: (d / "checkpoint-best/metadata.json").write_text(
+                    (d / "checkpoint-best/metadata.json").read_text() + " ")),
+                ("summary.json", lambda d: (d / "summary.json").write_text((d / "summary.json").read_text() + " "))):
+            with self.subTest(tampered=name):
+                tamper(fresh())
+                with self.assertRaises(EpochMismatchError):
+                    full.resolve_student(str(dest))
+                if name != "summary.json":
+                    with self.assertRaises(EpochMismatchError):
+                        preflight_checkpoint(dest / "checkpoint-best", identity, purpose="evaluate")
+                else:  # the checkpoint itself is intact, but its import tree no longer matches the receipt
+                    with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+                        preflight_checkpoint(dest / "checkpoint-best", identity, purpose="evaluate")
+        with self.subTest(receipt="missing"):
+            (fresh() / ei.RECEIPT_NAME).unlink()
+            refused(ei.EpochImportError, "no receipt")
+        with self.subTest(receipt="altered"):
+            path = fresh() / ei.RECEIPT_NAME
+            path.write_text(path.read_text().replace(NEW, "gym-1.2.10", 1))
+            refused(ei.EpochImportError, "pinned SHA-256")
+        with self.subTest(file="added"):
+            (fresh() / "checkpoint-best.extra").write_text("x")
+            refused(ei.EpochImportError, "does not match its receipt")
+        with self.subTest(receipt=f"targets {OLD}"):
+            path = fresh() / ei.RECEIPT_NAME
+            document = json.loads(path.read_text())
+            path.write_text(json.dumps({**document, "target_epoch": OLD}))
+            with patch.object(ei, "PINNED_IMPORTS", MappingProxyType({"s1": {**pin_of(receipt),
+                                                                              "receipt_sha256": sha(path)}})):
+                refused(ei.EpochImportError, f"receipt targets rules epoch {OLD}, not {NEW}")
+        fresh()
+
+        # A hand-relabelled gym-1.2.4 checkpoint: the mapping edited to +gym-1.2.9, no epoch_import, a v1.2.5
+        # training revision, and the rest of S1's shape (even a copied receipt beside it).
+        relabelled = write_student_source(self.root, name="relabelled")
+        metadata_path = relabelled / "checkpoint-best/metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["identity"]["accepted_raw_mode_mappings"] = {"standard-standalone": NEW_MAPPING}
+        metadata_path.write_text(json.dumps(metadata))
+        shutil.copy(dest / ei.RECEIPT_NAME, relabelled / ei.RECEIPT_NAME)
+        self.assertEqual(metadata["run_metadata"]["gym_revision"], V125)
+        with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
+            preflight_checkpoint(relabelled / "checkpoint-best", identity, purpose="evaluate")
+        with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
+            full.resolve_student(str(relabelled))
+
+        # Wrong source SHAs: the real ruled SHAs, which no fake source has.
+        source = write_student_source(self.root, name="unruled")
+        with patch.object(ei, "RULED_IMPORTS", REAL_RULED), \
+                self.assertRaisesRegex(ei.EpochImportError, "is not the ruled s1 summary"):
+            ei.import_student("s1", source, self.root / "out/unruled", PINNED_CONTRACT)
+        changed = dataclasses.replace(ruled_for("s1", source)["s1"], source_checkpoint_sha256="0" * 64)
+        with patch.object(ei, "RULED_IMPORTS", MappingProxyType({**ei.RULED_IMPORTS, "s1": changed})), \
+                self.assertRaisesRegex(ei.EpochImportError, "is not the ruled s1 checkpoint"):
+            ei.import_student("s1", source, self.root / "out/unruled", PINNED_CONTRACT)
+        # A source summary that does not choose checkpoint-best.
+        summary = json.loads((source / "summary.json").read_text())
+        summary["chosen"]["checkpoint"] = "/train/s1/checkpoint-final"
+        (source / "summary.json").write_text(json.dumps(summary))
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)), \
+                self.assertRaisesRegex(ei.EpochImportError, "checkpoint-best"):
+            ei.import_student("s1", source, self.root / "out/unruled", PINNED_CONTRACT)
+        self.assertFalse((self.root / "out/unruled").exists())
+        # A third artifact (the S3-C1 student, any other run policy): never ruled, so never imported.
+        for name in ("s3-c1", "s2-round0"):
+            with self.subTest(third=name), self.assertRaisesRegex(ei.EpochImportError, "not a Ruling-1 import"):
+                ei.import_student(name, source, self.root / "out/third", PINNED_CONTRACT)
+            with self.subTest(third=name), self.assertRaisesRegex(ei.EpochImportError, "not a Ruling-1 import"):
+                ei.import_run_policy(name, source, self.root / "out/third", NEW)
+        # The wrong kind for a ruled name, and the wrong target epoch.
+        with self.assertRaisesRegex(ei.EpochImportError, "run-policy"):
+            ei.import_student("stage2-policy", source, self.root / "out/third", PINNED_CONTRACT)
+        with self.assertRaisesRegex(ei.EpochImportError, f"targets {NEW}"):
+            ei.import_student("s1", source, self.root / "out/third", GYM_V1_2_8_CONTRACT)
+        self.assertFalse((self.root / "out/third").exists())
+        # An existing dest.
+        source = write_student_source(self.root, name="again")
+        before = sorted(path.relative_to(dest).as_posix() for path in dest.rglob("*"))
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)), \
+                self.assertRaisesRegex(ei.EpochImportError, "already exists"):
+            ei.import_student("s1", source, dest, PINNED_CONTRACT)
+        self.assertEqual(sorted(path.relative_to(dest).as_posix() for path in dest.rglob("*")), before)
+
+    def test_policy_refusals(self):
+        _, dest, receipt = self.import_policy()
+        # A policy directory whose checkpoint-best.pt differs from the summary's hash, under a valid summary.
+        source = write_policy_source(self.root, name="swapped")
+        ruled = ruled_for("stage2-policy", source)
+        (source / "checkpoint-best.pt").write_bytes(b"other weights")
+        with patch.object(ei, "RULED_IMPORTS", ruled), \
+                self.assertRaisesRegex(ei.EpochImportError, "checkpoint-best.pt.*does not match"):
+            ei.import_run_policy("stage2-policy", source, self.root / "out/swapped", NEW)
+        self.assertFalse((self.root / "out/swapped").exists())
+        # Wrong source SHAs, the wrong target epoch, an existing dest.
+        source = write_policy_source(self.root, name="unruled")
+        with self.assertRaisesRegex(ei.EpochImportError, "is not the ruled stage2-policy summary"):
+            ei.import_run_policy("stage2-policy", source, self.root / "out/unruled", NEW)
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("stage2-policy", source)):
+            with self.assertRaisesRegex(ei.EpochImportError, f"targets {NEW}"):
+                ei.import_run_policy("stage2-policy", source, self.root / "out/unruled", OLD)
+            with self.assertRaisesRegex(ei.EpochImportError, "already exists"):
+                ei.import_run_policy("stage2-policy", source, dest, NEW)
+        # Tampered import files (pinned): a copied file that the summary does not cover is caught by the receipt.
+        self.pinned(**{"stage2-policy": receipt})
+        target_sha = receipt.document["target_summary_sha256"]
+        stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        (dest / "train_log.jsonl").write_text("{}\n")
+        with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+            stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        (dest / "train_log.jsonl").unlink()
+        (dest / "checkpoint-best.pt").write_bytes(b"other weights")
+        with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt"):
+            stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+
+
+class DefaultEntryTests(_Imports):
+    """The real default entry points refuse relabels and stripped imports; history still loads in its own epoch."""
+
+    def full_run_checkpoint_player(self, checkpoint: Path, mapping: str):
+        """``full_run_entry._resources`` for a ``checkpoint:`` combat player (the worker's load), with the Gym's
+        descriptor, bridge and heuristic stubbed and torch faked: ``torch.load`` raises ``TorchReached``."""
+        context = full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint=str(checkpoint), mapping=mapping,
+                                   priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake",
+                                   rules_epoch=NEW)
+        env = SimpleNamespace(combat_observation_spec=lambda: None, observation_spec=lambda: None)
+        fake_torch = SimpleNamespace(get_num_threads=lambda: 1, get_num_interop_threads=lambda: 1,
+                                     load=_fail_torch_load)
+        with patch.dict(full._CACHE, clear=True), \
+                patch.object(full, "compact_descriptor", return_value={"fingerprint": COMPACT}), \
+                patch("spire_learn.neural.schema.parse_combat_descriptor", return_value=None), \
+                patch("spire_learn.neural.compact_bridge.CompactBridge", return_value=None), \
+                patch.object(full, "NoncombatHeuristic", return_value=None), \
+                patch.object(full.CardPriority, "load", return_value=None), \
+                patch.dict(sys.modules, {"torch": fake_torch}):
+            return full._resources(context, env)
+
+    def test_default_entries_refuse_relabels(self):
+        model_config = label.MIXED_MODEL_CONFIG
+        ppo = self.root / "ppo-checkpoint"
+        old_identity = standard_ff_identity(model_config, OLD_MAPPING)
+        write_checkpoint(ppo, dataclasses.replace(old_identity, config_hashes={**old_identity.config_hashes,
+                                                                               "ppo": "a" * 64}),
+                         run_metadata={"mode": "standard-standalone", "gym_revision": V125})
+        metadata = json.loads((ppo / "metadata.json").read_text())
+        metadata["training_state"]["counters"] = {"environment_actions": 1}  # a PPO state, not a distill one
+        metadata["identity"]["objective_id"] = old_identity.objective_id
+        (ppo / "metadata.json").write_text(json.dumps(metadata))
+        # The same historical checkpoint still loads under a gym-1.2.4 config: it reaches torch.load.
+        with self.assertRaises(TorchReached):
+            self.full_run_checkpoint_player(ppo, OLD_MAPPING)
+        preflight_checkpoint(ppo, old_identity, purpose="evaluate")
+        # Hand-edited to +gym-1.2.9: refused by the full-run checkpoint: player before any model load.
+        relabelled = self.root / "ppo-relabelled"
+        shutil.copytree(ppo, relabelled)
+        metadata["identity"]["accepted_raw_mode_mappings"] = {"standard-standalone": NEW_MAPPING}
+        (relabelled / "metadata.json").write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
+            self.full_run_checkpoint_player(relabelled, NEW_MAPPING)
+
+        # The receipted student and policy, pinned, load; with epoch_import stripped they are refused.
+        _, student, student_receipt = self.import_student()
+        _, policy, policy_receipt = self.import_policy()
+        self.pinned(s1=student_receipt, **{"stage2-policy": policy_receipt})
+        full.resolve_student(str(student))
+        policy_sha = policy_receipt.document["target_summary_sha256"]
+        with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+            run_policy.load_run_policy(policy, expected_epoch=NEW)
+        spec = full.parse_noncombat_player(f"stage2:{policy},sha={policy_sha}")
+        self.assertEqual(full._stage2_provenance(spec, None, 1, expected_epoch=NEW)["policy_summary_sha256"],
+                         policy_sha)
+        # A loader handed a summary that is not the file's is refused, even for the pinned import.
+        summary = json.loads((policy / "summary.json").read_text())
+        with patch.object(builtins, "__import__", _refuse_torch), \
+                self.assertRaisesRegex(EpochMismatchError, "not the directory's summary.json"):
+            run_policy._load_run_policy(policy, {**summary, "status": "edited"}, expected_epoch=NEW)
+
+        metadata_path = student / "checkpoint-best/metadata.json"
+        stripped = json.loads(metadata_path.read_text())
+        stripped["parent_checkpoint"] = None
+        metadata_path.write_text(json.dumps(stripped, indent=2))
+        summary = json.loads((student / "summary.json").read_text())
+        del summary["epoch_import"]
+        (student / "summary.json").write_text(json.dumps(summary, indent=2))
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            full.resolve_student(str(student))
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            preflight_checkpoint(student / "checkpoint-best", identity, purpose="evaluate")
+        with patch.dict(sys.modules, {"torch": SimpleNamespace(get_num_threads=lambda: 1,
+                                                               get_num_interop_threads=lambda: 1,
+                                                               load=_fail_torch_load)}), \
+                self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            CheckpointPlayer(student / "checkpoint-best", None, seed=0, expected_identity=identity,
+                             model_config=full.student_model()[1], deterministic=True)
+
+        summary = json.loads((policy / "summary.json").read_text())
+        del summary["epoch_import"]
+        (policy / "summary.json").write_text(json.dumps(summary, indent=2))
+        stripped_sha = sha(policy / "summary.json")
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            stage2_player.stage2_summary(policy, stripped_sha, expected_epoch=NEW)
+        spec = full.parse_noncombat_player(f"stage2:{policy},sha={stripped_sha}")
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            full._stage2_provenance(spec, None, 1, expected_epoch=NEW)
+        with patch.object(builtins, "__import__", _refuse_torch), \
+                self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            run_policy.load_run_policy(policy, expected_epoch=NEW)
+
+    def test_policy_import_round_trip(self):
+        source, dest, receipt = self.import_policy()
+        source_summary = json.loads((source / "summary.json").read_text())
+        summary = json.loads((dest / "summary.json").read_text())
+        self.assertEqual(summary["hashes"], source_summary["hashes"])
+        self.assertEqual(summary, {**source_summary, "rules_epoch": NEW, "epoch_import": {
+            "schema": ei.EPOCH_IMPORT_SCHEMA, "name": "stage2-policy", "source_epoch": OLD, "target_epoch": NEW,
+            "ruling": ei.RULED_IMPORTS["stage2-policy"].ruling}})
+        for name in ("config.toml", "vocab.json", "checkpoint-best.pt"):
+            self.assertEqual((dest / name).read_bytes(), (source / name).read_bytes())
+        self.assertEqual(sorted(path.name for path in dest.iterdir()),
+                         ["checkpoint-best.pt", "config.toml", "epoch-import-receipt.json", "summary.json",
+                          "vocab.json"])
+        document = receipt.document
+        self.assertEqual((document["kind"], document["target_checkpoint_sha256"], document["source_checkpoint_sha256"]),
+                         ("run-policy", None, None))
+        target_sha = document["target_summary_sha256"]
+        self.assertEqual(target_sha, sha(dest / "summary.json"))
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+            stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        self.pinned(**{"stage2-policy": receipt})
+        self.assertEqual(stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW), summary)
+        with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            stage2_player.stage2_summary(source, sha(source / "summary.json"), expected_epoch=NEW)
+        with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            stage2_player.stage2_summary(dest, target_sha, expected_epoch=OLD)
+        # The source still loads in its own epoch (it reaches torch).
+        stage2_player.stage2_summary(source, sha(source / "summary.json"), expected_epoch=OLD)
+        with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+            run_policy.load_run_policy(source, expected_epoch=OLD)
+
+    def test_publish_is_atomic(self):
+        for stage in ("publish", "receipt", "self-verify"):
+            with self.subTest(stage=stage):
+                source = write_student_source(self.root, name=f"atomic-{stage}")
+                dest = self.root / "out" / f"atomic-{stage}"
+                seams = {"publish": (checkpoint_module, "_rename_directory_noreplace"),
+                         "receipt": (ei, "_write_receipt"),
+                         "self-verify": (checkpoint_module, "validate_checkpoint_metadata")}
+                module, attribute = seams[stage]
+                original = getattr(module, attribute)
+                built = []
+
+                def failing(*args, **kwargs):
+                    partials = list(dest.parent.glob(f"{dest.name}.partial-*"))
+                    if stage != "self-verify" or kwargs.get("purpose") == "warm_start":
+                        built.extend(partials)
+                        raise OSError("injected failure")
+                    return original(*args, **kwargs)
+
+                with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)), \
+                        patch.object(module, attribute, failing), self.assertRaisesRegex(OSError, "injected"):
+                    ei.import_student("s1", source, dest, PINNED_CONTRACT)
+                self.assertEqual([path.name for path in built], [f"{dest.name}.partial-{os.getpid()}"])
+                self.assertFalse(dest.exists())
+                self.assertEqual(list(dest.parent.glob(f"{dest.name}*")), [])
+
+
+class EntryTests(_Imports):
+    def run_entry(self, *argv) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = import_entry.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_entry_imports_and_refuses(self):
+        source = write_student_source(self.root)
+        dest = self.root / "out/s1"
+        code, _, err = self.run_entry("--name", "s3-c1", "--source", str(source), "--dest", str(dest))
+        self.assertEqual(code, 2)
+        self.assertIn("not a Ruling-1 import", err)
+        code, _, err = self.run_entry("--name", "s1", "--source", str(source), "--dest", str(dest))
+        self.assertEqual(code, 2)
+        self.assertIn("is not the ruled s1 summary", err)
+        self.assertFalse(dest.exists())
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("s1", source)):
+            code, out, _ = self.run_entry("--name", "s1", "--source", str(source), "--dest", str(dest))
+            self.assertEqual(code, 0)
+            printed = json.loads(out)
+            self.assertEqual(printed["receipt_sha256"], sha(dest / ei.RECEIPT_NAME))
+            self.assertEqual(printed["receipt"], str(dest / ei.RECEIPT_NAME))
+            self.assertEqual(printed["target_checkpoint_sha256"],
+                             checkpoint_sha256(dest / "checkpoint-best")["sha256"])
+            code, _, err = self.run_entry("--name", "s1", "--source", str(source), "--dest", str(dest))
+            self.assertEqual(code, 2)
+            self.assertIn("already exists", err)
+        policy = write_policy_source(self.root)
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("stage2-policy", policy)):
+            code, out, _ = self.run_entry("--name", "stage2-policy", "--source", str(policy),
+                                          "--dest", str(self.root / "out/stage2-policy"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["target_summary_sha256"], sha(self.root / "out/stage2-policy/summary.json"))
+
+
+def _fail_torch_load(*args, **kwargs):
+    raise TorchReached("torch.load")
+
+
+if __name__ == "__main__":
+    unittest.main()

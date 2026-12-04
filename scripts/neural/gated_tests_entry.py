@@ -219,12 +219,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--distill-runcases": "tests.neural.test_distill_label_runcases",
         # Stage 3: the RS-256 recipe evaluator on a recorded selection-256 panel with S1.
         "--recipe-eval": "tests.neural.test_recipe_eval",
+        # The Gym v1.2.9 re-pin: the v1.2.9 no-checkpoint stream smoke and the two compact gated tests
+        # (GYM_V1_2_9_CONTRACT.standard_stream_smoke_tests).
+        "--repin-129-gym": (
+            "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_9",
+            "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+            "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+        ),
     }
     if len(argv) == 1 and argv[0] in native_suites:
         if os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") != "1":
             print(f"{argv[0]} requires SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1", file=sys.stderr)
             return 2
-        suite = unittest.defaultTestLoader.loadTestsFromName(native_suites[argv[0]])
+        selected = native_suites[argv[0]]
+        # A selector names one module, class or test, or a tuple of tests across modules.
+        suite = (unittest.defaultTestLoader.loadTestsFromName(selected) if isinstance(selected, str)
+                 else unittest.defaultTestLoader.loadTestsFromNames(selected))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1
 

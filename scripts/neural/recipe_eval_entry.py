@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate one distilled student, or one search teacher, on the run-sourced RS-256 panel (Gym v1.2.8, CPU).
+"""Evaluate one distilled student, or one search teacher, on the run-sourced RS-256 panel (the pinned Gym, CPU).
 
     recipe_eval_entry.py --manifest RS_MANIFEST --student DIR --out DIR [--kinds K,...]
     recipe_eval_entry.py --manifest RS_MANIFEST --teacher NAME --teachers FILE [--allow-uncalibrated] --seed N

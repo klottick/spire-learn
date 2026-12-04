@@ -11,10 +11,15 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.neural import run_gates as rg
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 
 
 FULL = {"kind": "stage1", "policy": "/p", "arm": "full", "keys": "on"}
 CARD = {"kind": "stage1", "policy": "/p", "arm": "card-only", "keys": "off"}
+
+
+# The current pair gates accept only arms played on the pinned Gym (gym_contracts.PINNED_CONTRACT).
+PINNED = PINNED_CONTRACT.source_revision
 
 
 def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dict:
@@ -25,10 +30,10 @@ def row(i: int, floors: int, heart: bool = False, censored: bool = False) -> dic
 def summary(noncombat="noncombat-heuristic-v1", **over) -> dict:
     prov = {"panel": {"identity": "pid", "name": "selection-256"}, "character": "ironclad",
             "combat_player": "student", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
-            "seed": rg.R2_SEED, "gym_revision": "rev", "partition": "selection",
+            "seed": rg.R2_SEED, "gym_revision": PINNED, "partition": "selection",
             "noncombat_player": noncombat,
             "learner": {"revision": "a" * 40, "dirty": False, "dirty_paths": [], "source": "runner"},
-            "gym_build": {"revision": "rev", "dirty": False, "profile": "release"}}
+            "gym_build": {"revision": PINNED, "dirty": False, "profile": "release"}}
     prov.update(over)
     return {"schema": "s", "aggregates": {}, "provenance": prov}
 
@@ -426,7 +431,7 @@ class PairGateTest(GateTestCase):
         identity = {
             "character": "ironclad", "checkpoint": "ckpt-hash", "checkpoint_model_config": {"m": 1},
             "combat_player": "student", "config_sha256": "config", "fight_cap": 10000,
-            "gym_build_dirty": False, "gym_revision": "rev", "learner_dirty": False,
+            "gym_build_dirty": False, "gym_revision": PINNED, "learner_dirty": False,
             "panel_identity": "pid", "panel_name": "selection-256", "partition": "selection",
             "research_seed": 2026120101, "rules_epoch": "epoch", "run_cap": 100000, "turn_cap": 500,
         }
@@ -501,7 +506,7 @@ class PairGateTest(GateTestCase):
     def test_pair_refuses_mixed_provenance(self):
         baseline = self.pair_arm("b")
         for field, value, identity_key in (
-            ("gym_revision", "other", "gym_revision"),
+            ("gym_revision", "other", "not the pinned Gym"),
             ("panel", {"identity": "other", "name": "selection-256"}, "panel_identity"),
             ("checkpoint", "other", "checkpoint"),
             ("combat_player", "other", "combat_player"),
@@ -588,7 +593,6 @@ class PairGateTest(GateTestCase):
 
 
 
-V128 = "6062571f6023f14ba64276776e4a65f5967a0189"
 FINAL_OPTIONS = {"runs": 512, "partition": "final", "seed": 2026120701}
 # gate -> (pins that make a passing pair of the default arms, arm a overrides, arm b overrides)
 S3_CASES = {
@@ -625,8 +629,8 @@ class S3GateTest(GateTestCase):
         panel = "final-512" if over.get("partition") == "final" else "selection-256"
         options = {"noncombat": {"kind": "stage2", "policy": f"/{policy}", "sample": False},
                    "seed": seed, "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "rules_epoch": "epoch",
-                   "config_sha256": None, "gym_revision": V128, "schema": "spire-learn-full-run-v1",
-                   "gym_build": {"revision": V128, "dirty": False, "profile": "release", "file_digest": "fd"},
+                   "config_sha256": None, "gym_revision": PINNED, "schema": "spire-learn-full-run-v1",
+                   "gym_build": {"revision": PINNED, "dirty": False, "profile": "release", "file_digest": "fd"},
                    "panel": {"identity": full.panel_identity(panel), "name": panel, "size": full.panel_size(panel),
                              "settings": full.panel_settings(panel)},
                    "smoke": False, "capacity_preset": "standard-combat-compact-v1", "compact_fingerprint": "cf",
@@ -708,8 +712,8 @@ class S3GateTest(GateTestCase):
             ("cycle: turn cap differs", "S3-CYCLE", cycle_pins, {"turn_cap": 501}, {}, "turn_cap"),
             ("cycle: stage1 arm", "S3-CYCLE", cycle_pins, {}, {"noncombat": FULL}, "stage2"),
             ("cycle: sampled play", "S3-CYCLE", cycle_pins, {"stage2": {"sample": True}}, {}, "argmax"),
-            ("combat: not v1.2.8", "S3-COMBAT", combat_pins, {"gym_revision": "rev"}, {"gym_revision": "rev"},
-             "v1.2.8"),
+            ("combat: not the pinned Gym", "S3-COMBAT", combat_pins, {"gym_revision": "rev"}, {"gym_revision": "rev"},
+             "not the pinned Gym"),
             ("combat: not a student", "S3-COMBAT", combat_pins, {"combat_player": "checkpoint"},
              {"combat_player": "checkpoint"}, "student"),
             ("run: R2 seed", "S3-RUN", run_pins, {"seed": rg.R2_SEED}, {"seed": rg.R2_SEED}, "2026120101"),
@@ -757,7 +761,7 @@ class S3GateTest(GateTestCase):
             ("combat view", "S3-RUN", {"combat_view_fingerprint": "other"}, "combat_view_fingerprint"),
             ("compact fingerprint", "S3-CYCLE", {"compact_fingerprint": "other"}, "compact_fingerprint"),
             ("thread pin", "S3-COMBAT", {"thread_pin": {"OMP_NUM_THREADS": "8", "torch_threads": 1}}, "thread_pin"),
-            ("gym build digest", "S3-RUN", {"gym_build": {"revision": V128, "dirty": False, "profile": "release",
+            ("gym build digest", "S3-RUN", {"gym_build": {"revision": PINNED, "dirty": False, "profile": "release",
                                                           "file_digest": "other"}}, "gym_build"),
             ("priority list", "S3-CYCLE", {"priority": {"id": "p", "sha256": "other"}}, "priority"),
             ("student template", "S3-COMBAT", {"student": {"template_sha256": "other"}}, "student"),
@@ -1011,7 +1015,7 @@ class BossSearchGateTest(GateTestCase):
                 self.assertIsNone(doc)
                 self.assertIn(needle, err)
         # The shared S3 preconditions apply to both arms alike.
-        for label, over, needle in (("not v1.2.8", {"gym_revision": "rev"}, "v1.2.8"),
+        for label, over, needle in (("not the pinned Gym", {"gym_revision": "rev"}, "not the pinned Gym"),
                                     ("sampled play", {"stage2": {"sample": True}}, "argmax"),
                                     ("stage1 arm", {"noncombat": FULL}, "stage2")):
             with self.subTest(label):

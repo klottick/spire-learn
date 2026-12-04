@@ -47,7 +47,7 @@ import shutil
 
 from spire_learn.neural import run_recipes
 from spire_learn.neural.cases import NeuralCase, environment_seed_for, load_neural_cases, parse_neural_cases
-from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
+from spire_learn.neural.gym_contracts import pinned_revisions
 
 SCHEMA = "spire-learn-run-cases-v1"
 CASES_SCHEMA = "spire-learn-neural-cases-v1"
@@ -77,8 +77,9 @@ RS_PREFERRED_KINDS = frozenset({"boss", "elite"})
 REPAIRED_POLICY_SHA256 = "a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"
 S1_TRAINING_SUMMARY_SHA256 = "2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c"
 S1_CHECKPOINT_SHA256 = "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6"
-# Records and recipes exist only on Gym v1.2.8; a recipe replays only on the build that recorded it.
-RECIPE_GYM_REVISIONS = tuple(GYM_V1_2_8_CONTRACT.runtime_revisions)
+# Records and recipes come only from the pinned Gym (gym_contracts.PINNED_CONTRACT); a recipe replays only on the
+# build that recorded it.
+RECIPE_GYM_REVISIONS = pinned_revisions()
 
 # The Gym's caps (docs/standard-run-api.md, "Reachable recipes"; the catalog bound).
 MAX_SHARD_ENTRIES = run_recipes.MAX_CATALOG_ENTRIES
@@ -330,7 +331,7 @@ def _check_provenance(path: Path, summary: object, *, panel: str, partition: str
     if provenance.get("seed") != seed or type(provenance.get("seed")) is not int:
         raise RunCasesError(f"{path}: the chunk's research seed is not the pinned one for {panel}")
     if provenance.get("gym_revision") not in RECIPE_GYM_REVISIONS:
-        raise RunCasesError(f"{path}: not recorded on Gym v1.2.8")
+        raise RunCasesError(f"{path}: not recorded on the pinned Gym ({', '.join(RECIPE_GYM_REVISIONS)})")
     require(provenance.get("character") in _CHARACTERS, "provenance.character")
     require(_is_int(provenance.get("ascension"), 0, 20), "provenance.ascension")
     # COLLECT_RUNS and RS-256 are both a stage-2 run policy with a student combat player.

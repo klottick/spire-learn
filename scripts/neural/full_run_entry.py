@@ -114,9 +114,10 @@ from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F4
 from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural import run_recipes
 from spire_learn.neural.scenario_support import content_sha256
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE
 
 # Pinned plan constants.
-GYM_REVISION = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"
+GYM_REVISION = PINNED_CONTRACT.source_revision  # the pin registry (gym_contracts), the one runtime pin
 RUN_PANEL_SIZE = 64
 RUN_PANEL_SEED_OFFSET = 2 ** 34
 TURN_CAP = 500
@@ -139,7 +140,7 @@ _TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision
 
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
-STUDENT_TEMPLATE = _ROOT / "configs/neural/distill-gym-1.2.5/student-eval-template.toml"
+STUDENT_TEMPLATE = _ROOT / PINNED_STUDENT_TEMPLATE
 CHARACTER = "ironclad"
 ASCENSION = 20
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/full-run")
@@ -575,10 +576,11 @@ class RunSearchRoot:
 def root_refusal(error: BaseException) -> str:
     """The class of a Run root refusal: the error text exactly, the one place it is normalised.
 
-    Gym v1.2.5 through v1.2.8 raise ``RunUnsupportedBoundaryError(u.reason())`` (crates/spire-python/src/run_env.rs:39) with
-    ``u.reason()`` a static class string (crates/spire-core/src/combat/belief.rs:61-75; mapped at
-    crates/spire-env/src/public_search.rs:32 and :34): no prefix, no detail and under 80 characters, so the text
-    is the class and ``search_view.refusal_class`` (which keeps the first 80 characters) returns the same string.
+    Gym v1.2.5 through v1.2.9 raise ``RunUnsupportedBoundaryError(u.reason())`` (crates/spire-python/src/run_env.rs:39
+    in v1.2.5, :54 from v1.2.6) with ``u.reason()`` a static class string (crates/spire-core/src/combat/belief.rs:61-75
+    in v1.2.5, :66-81 from v1.2.6; mapped at crates/spire-env/src/public_search.rs:32 and :34): no prefix, no detail
+    and under 80 characters, so the text is the class and ``search_view.refusal_class`` (which keeps the first 80
+    characters) returns the same string.
     """
     return str(error)
 

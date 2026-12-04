@@ -39,6 +39,9 @@ GYM_1_2_6 = "c5b79b9e60c41283760b7418ed26cc6b8edb2dd1"  # a drop-in in the gym-1
 GYM_1_2_7 = "07445ce7173f1367cf0d292540870e2f0ff33c67"  # a drop-in in the gym-1.2.4 rules epoch
 GYM_1_2_8 = "6062571f6023f14ba64276776e4a65f5967a0189"  # a drop-in in the gym-1.2.4 rules epoch
 EPOCH_1_2_4 = (GYM_1_2_4, GYM_1_2_5, GYM_1_2_6, GYM_1_2_7, GYM_1_2_8)
+GYM_1_2_9 = "7130cd19d52d5af6d19c87ed84bf268258029173"  # its own rules epoch, gym-1.2.9
+# Releases after v1.2.0 with the same compact view: the shipped v1.2.0 template retargeted to their epoch.
+RETARGETED = {**{revision: "gym-1.2.4" for revision in EPOCH_1_2_4}, GYM_1_2_9: "gym-1.2.9"}
 DENSE = "5d8147e13ded030c7faa501a8202eb2588915c2e1330b30cac5b06afc9f9916e"
 COMPACT = "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"
 COMPACT_PLAY = "fbfade07003bd64ad6071243ec3a52e23413c88c5758ca702a515945935439ae"
@@ -78,9 +81,9 @@ def _fixture(name: str) -> dict:
 
 def _retarget(text: str, revision: str) -> str:
     """The v1.2.0 template text for a later release (same compact view; revision, epoch and output)."""
-    if revision not in EPOCH_1_2_4:
+    if revision not in RETARGETED:
         return text
-    return text.replace(GYM_1_2_0, revision).replace("+gym-1.2.0", "+gym-1.2.4")
+    return text.replace(GYM_1_2_0, revision).replace("+gym-1.2.0", f"+{RETARGETED[revision]}")
 
 
 def compact_text(*, preset="standard-combat-compact-v1", fingerprint=COMPACT, mapping=COMPACT_MAPPING,
@@ -102,7 +105,7 @@ def compact_text(*, preset="standard-combat-compact-v1", fingerprint=COMPACT, ma
 def dense_text(**kwargs) -> str:
     """The same template on the dense layout (the v1.2.0 dense identity, both Standard modes)."""
     revision = kwargs.get("revision", GYM_1_2_0)
-    text = compact_text(**{**kwargs, "revision": GYM_1_2_0 if revision in EPOCH_1_2_4 else revision})
+    text = compact_text(**{**kwargs, "revision": GYM_1_2_0 if revision in RETARGETED else revision})
     lines = [line for line in text.splitlines()
              if not line.startswith(("standard_view_layout", "standard_view_preset"))]
     text = "\n".join(lines) + "\n"
@@ -218,6 +221,26 @@ class CompactConfigTests(unittest.TestCase):
                 contract.raw_mode_mappings_for_view(fingerprint)
         with self.assertRaises(ValueError):  # dense-only releases have no compact presets
             GYM_V1_1_1_CONTRACT.raw_mode_mappings_for_view(COMPACT)
+
+    def test_gated_configs_retarget_to_each_later_epoch(self):
+        """The gated tests' dense and compact (both presets) configs load on every later release, in its epoch."""
+        from spire_learn.neural.gym_contracts import contract_for_revision
+        for revision, epoch in RETARGETED.items():
+            contract = contract_for_revision(revision)
+            self.assertEqual(contract.rules_epoch, epoch)
+            texts = {"dense": dense_text(revision=revision), "compact": compact_text(revision=revision),
+                     "play": compact_text(revision=revision, preset="standard-combat-compact-play-v1",
+                                          fingerprint=COMPACT_PLAY, mapping=COMPACT_PLAY_MAPPING)}
+            expected = {"dense": dict(contract.raw_mode_mappings_for_view(DENSE)),
+                        "compact": dict(contract.raw_mode_mappings_for_view(COMPACT)),
+                        "play": dict(contract.raw_mode_mappings_for_view(COMPACT_PLAY))}
+            for name, text in texts.items():
+                with self.subTest(revision=revision[:7], config=name):
+                    config = load_text(text)
+                    self.assertEqual(config.environment_revision, revision)
+                    mappings = dict(config.accepted_identities[0].accepted_raw_mode_mappings)
+                    self.assertEqual(mappings, {mode: expected[name][mode] for mode in mappings})
+                    self.assertTrue(all(value.endswith(f"+{epoch}") for value in mappings.values()))
 
     def test_baselines_refuse_the_play_preset(self):
         from scripts.neural.baseline_entry import _refuse_overflowing_preset
@@ -485,9 +508,12 @@ def _cases_manifest(directory: Path, entries: list[dict]) -> Path:
 
 TABLE_1_2_0 = ARTIFACTS / "run-states/run-states-gym-1.2.0.json"
 TABLE_1_2_4 = ARTIFACTS / "run-states/run-states-gym-1.2.4.json"
-# The live runtime's revision -> its table; the v1.2.5 through v1.2.8 drop-ins play the gym-1.2.4 table.
+# The live runtime's revision -> its table; the v1.2.5 through v1.2.8 drop-ins play the gym-1.2.4 table. v1.2.9 also
+# reads its states: only their public entries, as combat starts for a view-identity check (dense against compact
+# bytes and policy outputs), never as a table or recipe, and the descriptors and entry resources are unchanged. The
+# gym-1.2.4 table is not rebuilt in this re-pin.
 TABLES = {GYM_1_2_0: TABLE_1_2_0, GYM_1_2_4: TABLE_1_2_4, GYM_1_2_5: TABLE_1_2_4, GYM_1_2_6: TABLE_1_2_4,
-          GYM_1_2_7: TABLE_1_2_4, GYM_1_2_8: TABLE_1_2_4}
+          GYM_1_2_7: TABLE_1_2_4, GYM_1_2_8: TABLE_1_2_4, GYM_1_2_9: TABLE_1_2_4}
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 
 
@@ -551,8 +577,8 @@ class GatedCompactTests(unittest.TestCase):
     def setUp(self):
         from spire_lab import _native
         self.revision = _native.build_info().get("revision")
-        if self.revision not in (GYM_1_2_0, *EPOCH_1_2_4):
-            self.skipTest("the compact view needs the Gym v1.2.0 or v1.2.4 through v1.2.8 runtime")
+        if self.revision not in (GYM_1_2_0, *RETARGETED):
+            self.skipTest("the compact view needs the Gym v1.2.0 or v1.2.4 through v1.2.9 runtime")
         self._tmp = tempfile.TemporaryDirectory(dir=WORK)
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)

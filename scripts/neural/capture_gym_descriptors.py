@@ -102,6 +102,12 @@ def capture(output: Path, revision: str, *, compact: bool = False) -> dict:
                 raise SystemExit("Standard Run combat view differs from the standalone view")
         finally:
             env.close()
+        # The M9 Run (Act 3 Ironclad profile): its environment identity only, for its rules ID (no Learn consumer).
+        env = RunEnv("ironclad", 0, profile="m9-ironclad-act3")
+        try:
+            files["m9-run-environment"] = env.environment_spec()
+        finally:
+            env.close()
         env = IroncladCombatVectorEnv(1, {"entries": [{
             "id": "capture-common", "encounter": "cultist", "hp": 80, "max_hp": 80,
             "deck": [{"card": "strike", "upgrades": 0}], "relics": [], "potions": [None] * 3}]})
@@ -117,7 +123,10 @@ def capture(output: Path, revision: str, *, compact: bool = False) -> dict:
     for name, value in files.items():
         (output / f"{name}-{short}.json").write_bytes(canonical(value) + b"\n")
     names = ("common", "standard-combat", "standard-run") + (tuple(COMPACT_PRESETS) if compact else ())
-    return {"build_info": info, "fingerprints": {name: files[name]["fingerprint"] for name in names}}
+    rules_ids = {"standard": files["standard-run-environment"].get("rules_id"),
+                 "m9": files["m9-run-environment"].get("rules_id")}
+    return {"build_info": info, "fingerprints": {name: files[name]["fingerprint"] for name in names},
+            "rules_ids": rules_ids}
 
 
 def main() -> None:

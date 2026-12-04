@@ -1,0 +1,38 @@
+{
+  "schema": "spire-learn-gym-runtime-profile-v2",
+  "gym_revision": "7130cd19d52d5af6d19c87ed84bf268258029173",
+  "native_sha256": "0fb0e359e556fdc3927b91a21a7032adb8c3830619277f531c38c7cc69a5964b",
+  "wheel_sha256": "5e2f9d76626e3ad0b37c32231397baba03d38fdc96c6dfe0aa72b285a6f8ada2",
+  "wheel_path": "artifacts/development/neural-combat/gym-1.2.9/inputs/spire_lab-1.2.9-cp312-cp312-manylinux_2_34_x86_64.whl",
+  "package_overlay": "artifacts/development/neural-combat/gym-1.2.9/site",
+  "dependency_venv": "artifacts/development/neural-combat/task-8/runtime-output/cuda-setup-20261028-a/install-work/venv-cuda",
+  "dependency_lock_sha256": "92022c4b8f68dd7c5bad091b558744ffb30c627292135b7ab18a179f2fd65b45",
+  "delivery_manifest_sha256": "747c25a602ed4c7d953fae9d387e4b894fc297344ea240939d19a51f1f01875a",
+  "common_view_fingerprint": "4c73f7de04d7b2875f473f8034c1cbacf984ea2d52d0a9428289c30cf1dff463",
+  "run_observation_fingerprint": "28d92d89c437eea7fdc260240585bca466dee1fd74b9b3eb38513d2b34b0be64",
+  "qualification_report": null,
+  "qualification_scope": null,
+  "historical_controls": "Existing one-use campaign controls remain pinned to their original runtime. These templates and this profile grant no execution authority.",
+  "card_metadata_fingerprint": "effbb810d345e906f6e20b47bd972e35d72ef48141378d54bd28b54afac5f406",
+  "checkpoint_policy": "fresh weights required, except the two receipted epoch imports of user Ruling 1 (2026-12-03), S1 dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6 and stage-2 policy a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc; no other cross-epoch evaluation, warm start or resume",
+  "qualification_process": null,
+  "qualification_tool_exit": null,
+  "standard_fingerprints": {
+    "combat": "5d8147e13ded030c7faa501a8202eb2588915c2e1330b30cac5b06afc9f9916e",
+    "run": "bf8e1d111bbf2171594231b99d8d6b701244249abfbb90a11e86c4b4a405f7ae",
+    "combat_compact": "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8",
+    "combat_compact_play": "fbfade07003bd64ad6071243ec3a52e23413c88c5758ca702a515945935439ae"
+  },
+  "build_identity": {
+    "dirty": false,
+    "extension": "spire-python",
+    "features": [
+      "spire-python/extension"
+    ],
+    "file_digest": "fa4e752296898880e17c159965c2e87f5d95967c10297949ce76b15e0e1807cb",
+    "profile": "release",
+    "revision": "7130cd19d52d5af6d19c87ed84bf268258029173",
+    "rust_version": "1.99.0",
+    "source_digest": "4a76cd42f6fd7012830cd839b4254c0bf46cbe56632d20bd9657bed3af6813d1"
+  }
+}

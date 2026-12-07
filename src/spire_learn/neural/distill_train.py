@@ -319,7 +319,7 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
 
     With ``expected_epoch`` (the trainer's: its config's rules epoch) each chunk is admitted only from that epoch,
     checked first, before the observation and revision-policy checks. Without it no epoch is checked: only the
-    read-only statistics tools (``distill_export``'s critic scale, ``distill_tau_entry``) omit it.
+    read-only ``distill_tau_entry`` omits it (``distill_export``'s critic scale checks the epoch itself).
     """
     accepted = _policy(accepted_gym_revisions)
     shards: dict[str, dict[int, ShardRef]] = {series: {} for series in SERIES}

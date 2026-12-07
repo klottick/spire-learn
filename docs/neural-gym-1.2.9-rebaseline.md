@@ -1,6 +1,6 @@
 # Gym v1.2.9 re-baseline (rules epoch `gym-1.2.9`)
 
-These are the results of Task 6 of `docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`. Task 7 (the stage-2 rollout and `final-512`) is reported separately. All results come from the simulator; none is an original-game transfer claim. Two qualifications apply as in earlier baselines:
+These are the results of Tasks 6 and 7 of `docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`: the `selection-256` arms, and the stage-2 policy on its training distribution and on `final-512` (see "Stage-2 policy" below). All results come from the simulator; none is an original-game transfer claim. Two qualifications apply as in earlier baselines:
 - **RNG-001.** Gym seeds map to outcomes differently from original-game seeds.
 - **TIME-001.** The simulator assumes the Secret Portal time requirement is met.
 
@@ -116,12 +116,78 @@ These shares are survivor-conditioned: a run only reaches Act 2 by surviving Act
 
 This comparison is descriptive. The paired BOSS-SEARCH gate stays deferred.
 
+## Stage-2 policy (Task 7)
+
+Both lanes ran at the same `G_RUN`, with the same imported S1 and stage-2 policy (`PSHA` checked), at 8 CPUs, without `--record-replay` and with no PG update.
+
+- **Rollout `stage2-r40`.**
+  - Panel `stage2-train`, round 40 (panel identity `fb6130d8…`), seed `2026120201`. Round 40 is an unused seed-ordinal round.
+  - 16 chunks × 256 runs, indices 0–4095, with sampled non-combat play (`sample=on`).
+- **`final512-repaired`.**
+  - Panel `final-512` (panel identity `945005dc…`), seed `2026120301`.
+  - 64 chunks × 8 runs, with argmax play.
+  - This is the repaired policy's first play on `final-512`. It is played once and is **report-only**.
+
+| | `stage2-r40` (sampled) | `final512-repaired` (argmax, report-only) |
+| --- | --- | --- |
+| Runs | 4,096 | 512 |
+| Mean floors (median) | **17.81** (16) | **19.07** (16) |
+| Act 1 boss cleared (reached Act 2) | 1,323 (32.3%) | 191 (37.3%) |
+| Act 2 boss cleared (reached Act 3) | 25 (0.6%) | 4 (0.8%) |
+| Wins | 0 | 0 |
+| Act 1 boss fights won / entered | 1,323 / 3,291 | 191 / 435 |
+| Act 1 elite | 1,938 / 2,400 | 222 / 268 |
+| Act 1 hallway | 23,746 / 24,144 | 2,997 / 3,040 |
+| Act 1 event | 165 / 192 | 2 / 2 |
+| Act 2 boss | 25 / 267 (9.4%) | 4 / 60 (6.7%) |
+| Act 2 elite | 182 / 436 | 28 / 60 |
+| Act 2 hallway | 4,184 / 4,987 | 665 / 770 |
+| Act 2 event | 56 / 81 | 5 / 10 |
+| Act 3 (boss / elite / hallway / event) | 0 / 1, 1 / 8, 60 / 75, 4 / 6 | — / 0 / 1, 5 / 8, — |
+| Censored runs | 5 (0.12%), all `fight_cap` | 0 |
+| Capacity / `issued_combat_cards` censors | 0 | 0 |
+| Entry CPU per run | 2.1 s | 2.9 s |
+| Counted container CPU (saved poller charge) | 2.48 core-h | 0.66 core-h |
+| Summed chunk wall time | 0.31 h | 0.09 h |
+
+Fight rows count victories per fight entered. Escapes and censored fights count as entered and not won.
+
+**Censors and PG.**
+- The rollout's 5 censored runs are all the existing per-fight `fight_cap` censor (4 Act 1 hallway fights, 1 Act 2 hallway fight). That is 0.12% of runs, well under PG's 2% cap.
+- No run was fault-censored, so no trajectory would be refused for Ruling 2. For comparison, v1.2.8 saw 3 `issued_combat_cards` faults in about 136k runs.
+- PG updates stay held in `gym-1.2.9` until the training plan.
+
+**ACT2-MIX, distribution mode on the rollout: PASS.**
+- Command: `act_boss_report.py --act2-mode distribution --min-n 1000` over the 16 explicit chunks.
+- 1,323 runs reached Act 2: Bronze Automaton 423 (32.0%), The Champ 442 (33.4%), The Collector 458 (34.6%). χ² = 1.39, p = 0.50 against uniform.
+- This is the first distribution-level evidence that Act 2 assignment is no longer Automaton-only.
+- The counts are still conditioned on clearing Act 1.
+
+`final-512` is **PRESENCE-PASS** (n = 191: 67 / 61 / 63).
+
+**Per-boss results.** Each cell is fights / losses / settled win share (95% CI); "assigned" counts runs whose act boss was that boss.
+
+| Act | Boss | `stage2-r40` assigned | `stage2-r40` | `final-512` assigned | `final-512` |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Guardian | 1,379 | 1,137 / 720 / 0.37 (0.34–0.40) | 167 | 141 / 85 / 0.40 (0.32–0.48) |
+| 1 | Hexaghost | 1,394 | 1,088 / 651 / 0.40 (0.37–0.43) | 176 | 152 / 79 / 0.48 (0.40–0.56) |
+| 1 | Slime Boss | 1,323 | 1,066 / 597 / 0.44 (0.41–0.47) | 169 | 142 / 80 / 0.44 (0.35–0.52) |
+| 2 | Bronze Automaton | 423 | 87 / 82 / 0.06 (0.02–0.13) | 67 | 23 / 22 / 0.04 (0.00–0.22) |
+| 2 | The Champ | 442 | 94 / 85 / 0.10 (0.04–0.17) | 61 | 13 / 12 / 0.08 (0.00–0.36) |
+| 2 | The Collector | 458 | 86 / 75 / 0.13 (0.07–0.22) | 63 | 24 / 22 / 0.08 (0.01–0.27) |
+| 3 | Awakened One | 9 | no fights | 3 | no fights |
+| 3 | Donu and Deca | 12 | 1 / 1 / 0.00 | — | — |
+| 3 | Time Eater | 4 | no fights | 1 | no fights |
+
+**Orientation only.** The nearest historical `final-512` figure is 19.09 floors. That was round 8 (`edd65bf5…`, the *unrepaired* parent policy) at `da20c55` on v1.2.8, epoch `gym-1.2.4`. It is a different policy in a different epoch and is not paired.
+
 ## Artifacts (local, not committed)
 
 Under `artifacts/development/neural-combat/full-run/gym-1.2.9/`:
 - `s1/chunk-{0..31}/run` and `s1-search/chunk-{0..31}/run`;
 - `determinism.json`;
 - `act-boss-report.json`. The per-boss seed lists are under `arms.<arm>.acts.<act>.seeds`.
+- `stage2-r40/chunk-{0..15}/run`, `final512-repaired/chunk-{0..63}/run`, `stage2-r40-act-boss.json` and `final512-act-boss.json`.
 
 The controller logs, CPU ledger and the descriptive stats script are in `~/scratch/spire-learn/repin-129/`.
 

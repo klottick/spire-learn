@@ -707,6 +707,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     fight = None
     censor = None
     fault = None  # Ruling 2: the step's FaultCensor, when a committed step's fault censored the run
+    fault_record = None  # the record read (bytes, document) that showed a recorded censor's commit flags
     censor_fight = None
     terminal_reason = None
 
@@ -839,7 +840,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         try:
             observation, reward, terminated, truncated, info = env.step(action)
         except Exception as error:
-            fault = _step_fault_censor(env, error, job, context)
+            fault, fault_record = _step_fault_censor(env, error, job, context)
             if fault is None:
                 raise
             # The faulting action committed (positive evidence): it is accepted, and no reward was delivered.
@@ -919,6 +920,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         result["policy_decisions"] = policy_rows
     if context.record_replay:
         result["fight_starts"] = starts
+    if fault_record is not None:
+        result["fault_record"] = fault_record  # privileged; _play_job pops it before anything is published
     return result
 
 
@@ -957,28 +960,42 @@ def _fault_flags(document: dict) -> tuple[bool | None, bool | None]:
 
 
 def _step_fault_censor(env, error: Exception, job: RunJob, context: PlayContext):
-    """Ruling 2: the censor for the exception ``env.step`` just raised, or None (the error stands).
+    """Ruling 2: ``(censor, record read)`` for the exception ``env.step`` just raised; ``(None, None)`` lets the error
+    stand.
 
-    The cause is ``fault_cause()``, read now; with recording on, the record's ``fault.committed`` and
-    ``gameplay_recorded`` are the commit evidence (an ``issued_combat_cards`` bound needs ``committed`` true; without a
-    record it fails closed). The scalar Capacity rule is ``censor.fault_censor``'s (T1-P1).
+    The retained cause (``fault_cause()``) is read first. Only a supported shape (a Gym ``RunFaultError`` whose cause
+    or bound ``censor.fault_censor`` would censor given commit evidence) is a candidate; anything else returns before
+    the record is touched, so a record export or parse error never replaces an unrelated fault. For a candidate with
+    recording on, the record is read once: its ``fault.committed`` and ``gameplay_recorded`` are the commit evidence,
+    and the same read is returned for ``_record_of`` to validate. Unrecorded, an ``issued_combat_cards`` bound fails
+    closed; the scalar Capacity rule is ``censor.fault_censor``'s (T1-P1).
     """
-    committed = recorded = None
-    if context.record_replay and fault_censors.is_native_run_fault(error):
-        committed, recorded = _fault_flags(_read_record(env, job)[1])
-    return fault_censors.scalar_step_censor(env, error, committed=committed, gameplay_recorded=recorded)
+    if not fault_censors.is_native_run_fault(error):
+        return None, None
+    cause = fault_censors.read_fault_cause(env)
+    step = fault_censors.STEP_PHASE
+    if fault_censors.fault_censor(error, cause, phase=step, committed=True) is None:
+        return None, None
+    if not context.record_replay:
+        return fault_censors.fault_censor(error, cause, phase=step), None
+    read = _read_record(env, job)
+    committed, recorded = _fault_flags(read[1])
+    found = fault_censors.fault_censor(error, cause, phase=step, committed=committed, gameplay_recorded=recorded)
+    return found, (read if found is not None else None)
 
 
-def _record_of(env, job: RunJob, decisions: int, fault_reason: str | None = None) -> bytes:
+def _record_of(env, job: RunJob, decisions: int, fault_reason: str | None = None,
+               read: tuple[bytes, dict] | None = None) -> bytes:
     """The finished run's record (privileged bytes): present, and holding exactly the run's accepted actions.
 
     A run censored by a fault (``fault_reason`` in ``FAULT_CENSOR_REASONS``) reads the record's ``fault.committed``
     and ``fault.gameplay_recorded`` too: a Capacity fault needs both true and ``decisions`` steps; an
     ``issued_combat_cards`` bound needs ``committed`` true, ``gameplay_recorded`` false and ``decisions - 1`` steps.
     Anything else raises ``RunFault``. Healthy and capped runs keep ``len(steps) == decisions`` and never read the
-    flags. Error messages name the run and counts only, never record content.
+    flags. ``read`` is the record the censor already read (``_step_fault_censor``), validated here without a second
+    export. Error messages name the run and counts only, never record content.
     """
-    record, document = _read_record(env, job)
+    record, document = _read_record(env, job) if read is None else read
     recorded = len(document["steps"])
     if fault_reason is None or fault_reason in CAP_CENSOR_REASONS:
         if recorded != decisions:
@@ -1022,9 +1039,12 @@ def _play_job(item):
     env = _open_run_env(context)
     try:
         result = play_run(env, job, context)
+        read = result.pop("fault_record", None)
         run = result["run"]
         fault_reason = run["censor_reason"] if run["censor_reason"] in fault_censors.FAULT_CENSOR_REASONS else None
-        record = _record_of(env, job, run["decisions"], fault_reason) if context.record_replay else None
+        if read is not None and fault_reason is None:
+            raise RunFault(f"{job.run_id}: a fault-censor record read without a fault censor")
+        record = _record_of(env, job, run["decisions"], fault_reason, read) if context.record_replay else None
     finally:
         # The only call after a censoring fault: the frozen session is closed, never reset or stepped again.
         env.close()

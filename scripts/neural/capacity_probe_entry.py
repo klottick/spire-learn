@@ -34,11 +34,15 @@ boundary within ``c0``) gives two shapes:
 
 Each shape is verified on a fresh ``RunEnv("ironclad", 20, profile="standard", partition="selection",
 capacities=..., record_replay=True)`` replaying the logged indices: every action before ``k`` succeeds, the first
-failure is the step at ``k``, and at default capacities the same step publishes the new rows. It records the
+failure is the step at ``k``, and at default capacities the same step publishes the new rows (a control replay per
+shape, whose healthy record also classifies the earlier starts). It records the
 exception class and text, ``fault_cause()``, ``censor.scalar_step_censor``, the record's ``fault.committed`` and
 ``fault.gameplay_recorded`` and its step count (never the record, its seed or ``fault.action``), each earlier fight
 start's ``run_recipes.classify_start`` class, that nothing was redispatched, ``close()``, and that a fresh env resets
-run 1 and takes one step. ``probe.json`` gains ``dense_run`` with a ``fixture`` block (panel, run index, run seed,
+run 1 and takes one step. A read fault (case (f)) records its cause and record flags too. ``shape_checks`` lists what
+each shape must show (group, stage, open-fight state, both record flags and ``k + 1`` steps, earlier starts as on
+the control, ``close()``, the control); the fixture is emitted only when both shapes and the fresh run pass every
+check, and is None otherwise. ``probe.json`` gains ``dense_run`` with a ``fixture`` block (panel, run index, run seed,
 ``N`` and ``k`` per shape, the S1 and policy target digests) for ``tests/fixtures/repin-129/dense-run.json``; the
 fixture PR adds the SHA-256 of ``probe.json``. A smaller ``N`` that fails earlier is never accepted.
 
@@ -333,7 +337,14 @@ def find_shapes(log: PlayLog) -> dict:
     raise ProbeError(f"no fight raised its combat_cards rows above its start count ({len(skipped)} skipped)")
 
 
-def _record_flags(env) -> dict:
+def _run_env(**options):
+    """A Standard ``RunEnv`` for ``ironclad`` at A20 on the selection partition (patched by the host tests)."""
+    from spire_lab.gymnasium import RunEnv
+
+    return RunEnv("ironclad", 20, profile="standard", partition="selection", **options)
+
+
+def _record_flags(env) -> tuple[dict, bytes]:
     """The record's step count and ``fault.committed`` / ``fault.gameplay_recorded``; never the record itself."""
     record = env.record()
     document = json.loads(record)
@@ -342,25 +353,53 @@ def _record_flags(env) -> dict:
             "committed": fault.get("committed"), "gameplay_recorded": fault.get("gameplay_recorded")}, record
 
 
-def verify_shape(actions: list[int], run_seed: int, capacity: int, k: int, earlier_starts: list[int]) -> dict:
-    """Replay ``actions[:k]`` at ``capacity``, reading ``combat_view()`` at every boundary as ``play_run`` does; the
-    step at ``k`` must be the first failure (``valid``). An earlier step or read failure is recorded as
-    ``first_failure`` (a read failure is probe case (f)); nothing is retried."""
-    from spire_lab.gymnasium import RunEnv
-    from spire_learn.neural import censor, run_recipes
-
-    document = {"combat_cards": capacity, "k": k, "valid": False}
-    env = RunEnv("ironclad", 20, profile="standard", partition="selection",
-                 capacities={COMBAT_CARDS: capacity}, record_replay=True)
+def _read_flags(document: dict, env) -> bytes | None:
+    """Record ``_record_flags`` in ``document["record"]`` (an export or parse failure is recorded, not raised)."""
     try:
-        env.reset(seed=run_seed)
-        for index in range(k + 1):
+        flags, record = _record_flags(env)
+    except Exception as error:  # recorded, never retried
+        document["record"] = {"error": type(error).__name__}
+        return None
+    document["record"] = flags
+    return record
+
+
+def _classify_starts(record: bytes, earlier_starts: list[int]) -> dict:
+    """Each earlier fight start's ``run_recipes.classify_start`` class (an error is recorded as ``error: <type>``)."""
+    from spire_learn.neural import run_recipes
+
+    starts = {}
+    for steps in earlier_starts:
+        try:
+            starts[str(steps)] = run_recipes.classify_start(record, steps, f"probe-start-{steps}",
+                                                            partition="selection")
+        except Exception as error:  # recorded, never retried
+            starts[str(steps)] = f"error: {type(error).__name__}"
+    return starts
+
+
+def verify_shape(actions: list[int], run_seed: int, capacity: int, k: int, earlier_starts: list[int]) -> dict:
+    """Replay ``actions[:k]`` at ``capacity``, reading ``combat_view()`` at every boundary as ``play_run`` does, then
+    step ``actions[k]``. Records the first failure (an earlier step, or a read: probe case (f)), its ``fault_cause()``
+    and the record's flags, the censor, the earlier starts' classes and ``close()``. Nothing is retried; validity is
+    ``shape_checks``'s, after cleanup."""
+    from spire_learn.neural import censor
+
+    document = {"combat_cards": capacity, "k": k}
+    record = None
+    env = _run_env(capacities={COMBAT_CARDS: capacity}, record_replay=True)
+    try:
+        _call(document, "reset", lambda: env.reset(seed=run_seed))
+        indices = range(k + 1)
+        if document["reset"]["raised"]:
+            document["first_failure"] = {"prefix": 0, "phase": "reset", "raised": True}
+            indices = ()
+        for index in indices:
             try:
                 view = env.combat_view()
             except Exception as error:
                 document["first_failure"] = {"prefix": index, "phase": "read", **_error(error)}
-                _call(document, "fault_cause", env.fault_cause, keep=True)
-                return document
+                break
             try:
                 env.step(actions[index])
             except Exception as error:
@@ -368,67 +407,113 @@ def verify_shape(actions: list[int], run_seed: int, capacity: int, k: int, earli
                            **_error(error)}
                 if index != k:
                     document["first_failure"] = failure
-                    return document
+                    break
                 document["step"] = failure
-                fault = censor.scalar_step_censor(env, error)
+                found = censor.scalar_step_censor(env, error)
+                document["censor"] = None if found is None else found.to_json()
                 break
         else:
-            document["first_failure"] = {"prefix": k, "phase": "none", "raised": False}
-            return document
-        _call(document, "fault_cause", env.fault_cause, keep=True)
-        flags, record = _record_flags(env)
-        document["record"] = flags
-        document["censor"] = None if fault is None else fault.to_json()
-        starts = {}
-        for steps in earlier_starts:
-            try:
-                starts[str(steps)] = run_recipes.classify_start(record, steps, f"probe-start-{steps}",
-                                                                partition="selection")
-            except Exception as error:  # recorded, never retried
-                starts[str(steps)] = f"error: {type(error).__name__}"
-        document["earlier_starts"] = starts
-        document["redispatched"] = False  # after the fault only fault_cause, record and close reach the env
-        document["valid"] = fault is not None
+            if indices:
+                document["first_failure"] = {"prefix": k, "phase": "none", "raised": False}
+        if "step" in document or document.get("first_failure", {}).get("raised", False):
+            # The step or read that faulted: its cause and its record flags (probe (f) needs the commit flag too).
+            _call(document, "fault_cause", env.fault_cause, keep=True)
+            record = _read_flags(document, env)
+        if "step" in document and record is not None:
+            document["earlier_starts"] = _classify_starts(record, earlier_starts)
+        document["redispatched"] = False  # after a fault only fault_cause, record and close reach the env
     finally:
         _call(document, "close", env.close)
     return document
 
 
-def default_publishes(actions: list[int], run_seed: int, k: int, key: str, c0: int) -> dict:
-    """At default capacities the step at ``k`` publishes rows above ``c0`` (the replay is the logged play's)."""
-    from spire_lab.gymnasium import RunEnv
-
-    env = RunEnv("ironclad", 20, profile="standard", partition="selection", record_replay=False)
+def default_control(actions: list[int], run_seed: int, k: int, key: str, capacity: int,
+                    earlier_starts: list[int]) -> dict:
+    """The control at default capacities: every step through ``k`` publishes, step ``k`` publishes more than
+    ``capacity`` occupied ``combat_cards`` rows, and the earlier starts classify on this healthy record."""
+    document = {"k": k}
+    env = _run_env(record_replay=True)
     try:
-        env.reset(seed=run_seed)
-        for index in range(k):
-            env.step(actions[index])
-        observation = env.step(actions[k])[0]
-        rows = _count(observation, key)
+        def play():
+            env.reset(seed=run_seed)
+            observation = None
+            for index in range(k + 1):
+                observation = env.step(actions[index])[0]
+            return _count(observation, key)
+
+        rows = _call(document, "play", play)
+        if rows is not None:
+            document["rows"] = rows
+            document["above_capacity"] = rows > capacity
+            try:
+                document["earlier_starts"] = _classify_starts(env.record(), earlier_starts)
+            except Exception as error:  # recorded, never retried
+                document["earlier_starts"] = {"error": type(error).__name__}
     finally:
-        env.close()
-    return {"k": k, "rows": rows, "above_c0": rows > c0}
+        _call(document, "close", env.close)
+    return document
 
 
 def fresh_next_run() -> dict:
     """A fresh env resets run 1 of the panel and takes one legal step."""
-    from spire_lab.gymnasium import RunEnv
     from scripts.neural import full_run_entry as full
 
     record = {}
-    env = RunEnv("ironclad", 20, profile="standard", partition="selection")
+    env = _run_env()
     try:
-        observation, _ = env.reset(seed=full.run_seed(DENSE_RUN_INDEX + 1, panel=DENSE_RUN_PANEL,
-                                                       character=full.CHARACTER))
-        legal = [index for index, flag in enumerate(_flat(_jsonable(observation["action_mask"]))) if flag]
-        _call(record, "step", lambda: env.step(legal[0]))
+        observation = _call(record, "reset", lambda: env.reset(seed=full.run_seed(
+            DENSE_RUN_INDEX + 1, panel=DENSE_RUN_PANEL, character=full.CHARACTER))[0])
+        if observation is not None:
+            legal = [index for index, flag in enumerate(_flat(_jsonable(observation["action_mask"]))) if flag]
+            _call(record, "step", lambda: env.step(legal[0]))
     finally:
         _call(record, "close", env.close)
     return record
 
 
+START_CLASSES = ("supported", "unsupported_boundary")
+
+
+def shape_checks(shape: dict, control: dict, *, capacity: int, k: int, active: bool) -> dict:
+    """Every check a shape must pass before it is pinned (all must be true):
+
+    - ``first_failure_at_k``: every earlier read and step succeeded and the step at ``k`` raised;
+    - ``active``: ``combat_view()`` before step ``k`` showed an open fight (``fight``) or none (``entering``);
+    - ``censor``: the scalar censor is ``capacity`` on group ``combat_cards`` at ``capacity`` (from the step);
+    - ``record``: the record holds ``k + 1`` steps and ``fault.committed`` and ``gameplay_recorded`` are both true;
+    - ``earlier_starts``: each earlier start classifies (``supported`` or ``unsupported_boundary``) as it does on the
+      default-capacity control's record;
+    - ``close``: ``close()`` succeeded;
+    - ``control``: at default capacities every step through ``k`` published, step ``k`` above ``capacity`` rows, and
+      the control env closed.
+    """
+    step = shape.get("step") or {}
+    found = shape.get("censor") or {}
+    detail = found.get("detail") or {}
+    starts, control_starts = shape.get("earlier_starts"), control.get("earlier_starts")
+    return {
+        "first_failure_at_k": ("first_failure" not in shape and step.get("prefix") == k
+                               and step.get("phase") == "step" and step.get("raised") is True),
+        "active": step.get("active") is active,
+        "censor": (found.get("reason") == "capacity" and detail.get("group") == COMBAT_CARDS
+                   and detail.get("capacity") == capacity and type(detail.get("required")) is int
+                   and detail["required"] > capacity),
+        "record": shape.get("record") == {"steps": k + 1, "fault_present": True, "committed": True,
+                                          "gameplay_recorded": True},
+        "earlier_starts": (isinstance(starts, dict) and starts == control_starts
+                           and all(value in START_CLASSES for value in starts.values())),
+        "close": shape.get("close") == {"raised": False},
+        "control": (control.get("play") == {"raised": False} and control.get("above_capacity") is True
+                    and control.get("close") == {"raised": False}),
+    }
+
+
 def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) -> dict:
-    """(d): the dense Run fight and entering shapes, verified; plus the fixture block."""
+    """(d): the dense Run fight and entering shapes, verified against their default-capacity controls, and (f).
+
+    The fixture block is emitted only when both shapes pass every ``shape_checks`` check and a fresh env plays the
+    next run; otherwise it is None and the dense Run path stays fake-tested (the gated selector needs both shapes).
+    """
     from spire_learn.neural.epoch_import import PINNED_IMPORTS
 
     actual = hashlib.sha256((policy / "summary.json").read_bytes()).hexdigest()
@@ -436,36 +521,45 @@ def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) 
         raise ProbeError(f"--policy-sha {policy_sha} is not the policy summary's SHA-256 {actual}")
     log, play = _play_logged(student, policy, policy_sha, output / "play")
     shapes = find_shapes(log)
-    fight, entering = shapes["fight"], shapes["entering"]
     result = {"panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "research_seed": DENSE_RUN_SEED,
               "run_seed": play["run_seed"], "accepted_actions": len(log.actions), "occupied_key": log.key,
               "search": {key: shapes[key] for key in ("visit", "c0", "start_boundary", "rise_boundary",
-                                                      "rows_after", "skipped")},
-              "default_publishes": default_publishes(log.actions, play["run_seed"], fight["k"], log.key,
-                                                     shapes["c0"])}
-    result["fight"] = verify_shape(log.actions, play["run_seed"], fight["combat_cards"], fight["k"],
-                                   shapes["earlier_starts"])
-    if entering["from_noncombat"] and entering["fits_before"]:
-        result["entering"] = verify_shape(log.actions, play["run_seed"], entering["combat_cards"], entering["k"],
-                                          shapes["earlier_starts"])
-    else:
-        result["entering"] = {"skipped": "the fight is not entered from a noncombat boundary within c0 - 1",
-                              **entering}
+                                                      "rows_after", "skipped")}}
+    checks = {}
+    for name, active in (("fight", True), ("entering", False)):
+        target = shapes[name]
+        if name == "entering" and not (target["from_noncombat"] and target["fits_before"]):
+            result[name] = {"skipped": "the fight is not entered from a noncombat boundary within c0 - 1",
+                            **target}
+            checks[name] = {"shape": False}
+            continue
+        capacity, k = target["combat_cards"], target["k"]
+        result[name] = verify_shape(log.actions, play["run_seed"], capacity, k, shapes["earlier_starts"])
+        result[name]["control"] = default_control(log.actions, play["run_seed"], k, log.key, capacity,
+                                                  shapes["earlier_starts"])
+        checks[name] = shape_checks(result[name], result[name]["control"], capacity=capacity, k=k, active=active)
     result["fresh_next_run"] = fresh_next_run()
-    reads = [shape.get("first_failure") for shape in (result["fight"], result["entering"])
-             if isinstance(shape.get("first_failure"), dict) and shape["first_failure"].get("phase") == "read"]
+    reads = [{"shape": name, **result[name]["first_failure"], "fault_cause": result[name].get("fault_cause"),
+              "record": result[name].get("record")}
+             for name in ("fight", "entering")
+             if isinstance(result[name].get("first_failure"), dict)
+             and result[name]["first_failure"].get("phase") == "read"]
     result["read_fault"] = {"found": bool(reads), "failures": reads}  # (f)
-    valid = {name: result[name].get("valid") is True for name in ("fight", "entering")}
+    fresh = result["fresh_next_run"]
+    checks["fresh_next_run"] = {"reset": fresh.get("reset") == {"raised": False},
+                                "step": fresh.get("step") == {"raised": False},
+                                "close": fresh.get("close") == {"raised": False}}
+    result["checks"] = checks
+    valid = {name: all(checks[name].values()) for name in checks}
     result["valid"] = valid
-    if not valid["fight"]:
+    if not all(valid.values()):
         result["fixture"] = None
         return result
     result["fixture"] = {
         "panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "run_seed": play["run_seed"],
         "research_seed": DENSE_RUN_SEED,
-        "shapes": {"fight": {"combat_cards": fight["combat_cards"], "k": fight["k"]},
-                   **({"entering": {"combat_cards": entering["combat_cards"], "k": entering["k"]}}
-                      if valid["entering"] else {})},
+        "shapes": {name: {"combat_cards": shapes[name]["combat_cards"], "k": shapes[name]["k"]}
+                   for name in ("fight", "entering")},
         "s1_target_checkpoint_sha256": PINNED_IMPORTS["s1"]["target_checkpoint_sha256"],
         "s1_target_summary_sha256": PINNED_IMPORTS["s1"]["target_summary_sha256"],
         "policy_target_summary_sha256": PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"],

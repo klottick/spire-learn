@@ -5,13 +5,15 @@
 energy 26, ``jaw_worm``, HP 999, A20; the first card play overflows ``combat_cards`` 1,025 > 1,024):
 
 - ``ScalarCensorTests``: the scalar ``StandardCombatEnv`` step, dense and compact Bounds, censors through
-  ``censor.scalar_step_censor`` (rule T1-P1); a capacity at reset never does; ``close()`` succeeds.
+  ``censor.scalar_step_censor`` (rule T1-P1); a typed Capacity fault at reset (the legal entry on a compact env with
+  ``combat_cards`` 512) never does; ``close()`` succeeds.
 - ``VectorCensorTests``: ``StandardCombatVectorEnv(fault_policy="freeze")`` censors through its slot status.
 - ``FightCensorTests``: ``search_teacher_entry.play_fight`` with a chooser that plays Transmutation, compact Bounds
   (``test_compact_bounds_fight_censored``) and dense (``test_dense_fight_censored``, probe (a)), gives ``censored``
   with ``censor_detail`` group ``combat_cards``, required 1,025, capacity 1,024.
 - ``PanelCensorTests.test_panel_case_censored``: a one-case ``panel_eval`` through the real ``envs`` driver, collector
-  and runner with the ``end-turn-last-v1`` reference policy (no checkpoint, so nothing is preflighted; F6(iii)).
+  and runner with the ``end-turn-last-v1`` reference policy (no checkpoint, so nothing is preflighted; F6(iii)); the
+  catalog check expects the Gym's normalized position descriptor (``_normalized_position``).
 
 ``--repin-129-dense-run`` (conditional on probe (d)): ``DenseRunTests`` reads ``tests/fixtures/repin-129/dense-run.json``
 (written by the fixture PR from ``capacity_probe_entry.py --case dense-run``), checks its S1 and policy digests against
@@ -40,6 +42,8 @@ FIXTURE = ROOT / "tests/fixtures/repin-129/capacity-standalone.json"
 DENSE_RUN_FIXTURE = ROOT / "tests/fixtures/repin-129/dense-run.json"
 TEMPLATE = ROOT / "configs/neural/gym-1.2.9/standard-standalone.toml"
 EXPECTED = {"group": "combat_cards", "required": 1025, "capacity": 1024}
+RESET_CAPACITY = 512  # compact combat_cards capacity below the fixture's 999 opening rows
+POSITION_SCHEMA_ID = "spire-gym-combat-position-v1"  # spire-core combat/position.rs line 15
 
 
 def _native():
@@ -77,6 +81,50 @@ def _catalog(entry):
     return {**probe.catalog(), "entries": [entry]}
 
 
+def _normalized_position(raw: dict) -> dict:
+    """The Gym's normalized catalog descriptor of a raw synthetic ``position`` (v1.2.9
+    ``crates/spire-env/src/standard_positions.rs`` ``position_json``, lines 107-120, published by
+    ``standard_combat.rs`` line 269): ``schema_id``; enemies by slot with explicit ``hp``/``block``/``powers``; every
+    player field explicit (null when unlisted); and, when piles are given, all five piles with each card's
+    ``upgrades``, ``misc`` and ``generated``, the unordered ``draw`` pile sorted by its compact JSON text (serde_json
+    without ``preserve_order``: sorted keys). The raw position stays the native input."""
+    def row(card):
+        return {"card": card["card"], "upgrades": card.get("upgrades", 0), "misc": card.get("misc", 0),
+                "generated": card.get("generated", False)}
+
+    player = raw.get("player") or {}
+    enemies = sorted(({"slot": enemy["slot"], "hp": enemy.get("hp"), "block": enemy.get("block"),
+                       "powers": dict(sorted((enemy.get("powers") or {}).items()))}
+                      for enemy in raw.get("enemies", [])), key=lambda enemy: enemy["slot"])
+    piles = raw.get("piles")
+    if piles is not None:
+        draw = sorted((row(card) for card in piles.get("draw", [])),
+                      key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+        piles = {"hand": [row(card) for card in piles.get("hand", [])],
+                 "draw_top": [row(card) for card in piles.get("draw_top", [])], "draw": draw,
+                 "discard": [row(card) for card in piles.get("discard", [])],
+                 "exhaust": [row(card) for card in piles.get("exhaust", [])]}
+    return {"schema_id": POSITION_SCHEMA_ID, "enemies": enemies,
+            "player": {"powers": dict(sorted((player.get("powers") or {}).items())), "block": player.get("block"),
+                       "energy": player.get("energy"), "stance": player.get("stance"), "mantra": player.get("mantra"),
+                       "orb_slots": player.get("orb_slots"), "orbs": player.get("orbs")},
+            "piles": piles}
+
+
+def _expects_gym_position(envs):
+    """Patch ``envs._normalized_standard_entry`` so a positioned entry's expected catalog row carries the Gym's
+    normalized position descriptor (Learn's verifier compares the whole entry and leaves ``position`` as given)."""
+    original = envs._normalized_standard_entry
+
+    def normalized(entry):
+        result = original(entry)
+        if "position" in result:
+            result["position"] = _normalized_position(result["position"])
+        return result
+
+    return patch.object(envs, "_normalized_standard_entry", normalized)
+
+
 def _play_card(spec, observation) -> int:
     from scripts.neural import capacity_probe_entry as probe
 
@@ -103,20 +151,35 @@ class ScalarCensorTests(unittest.TestCase):
                 env.close()
 
     def test_reset_capacity_never_censors(self):
+        """A typed Capacity fault at reset is an error, never a censor.
+
+        The legal 999-card fixture entry (the Gym admits at most 999 combat cards at entry: spire-core
+        ``run/training.rs`` ``STANDARD_COMBAT_MAX_DECK``, 198-199, checked at catalog admission by spire-env
+        ``standard_combat.rs`` 249-253) on a compact Bounds env whose ``combat_cards`` capacity (512) is below its 999
+        opening rows: reset publication fails, and ``combat_training.rs`` ``initialize_standard`` freezes with the
+        ``Capacity`` cause (``publish(target).map_err(|e| self.freeze(e))``), which ``fault_cause()`` returns.
+        """
         _, gymnasium = _native()
+        from scripts.neural import capacity_probe_entry as probe
         from spire_learn.neural import censor
 
-        _, entry = _fixture()
-        # 1,025 cards overflow the dense view at reset; a reset fault is an error.
-        large = {**entry, "deck": entry["deck"] + [{"card": "strike", "upgrades": 0, "misc": 0}] * 26,
-                 "position": {**entry["position"], "piles": {
-                     **entry["position"]["piles"],
-                     "draw": entry["position"]["piles"]["draw"] + [{"card": "strike", "upgrades": 0, "misc": 0}] * 26}}}
-        env = gymnasium.StandardCombatEnv(_catalog(large), partition="train")
+        document, entry = _fixture()
+        env = gymnasium.StandardCombatEnv(_catalog(entry), partition="train",
+                                          capacities={"combat_cards": RESET_CAPACITY},
+                                          **probe.LAYOUTS["compact-bounds"])
         try:
             with self.assertRaises(Exception) as raised:
-                env.reset(seed=7)
-            self.assertIsNone(censor.fault_censor(raised.exception, censor.read_fault_cause(env), phase="reset"))
+                env.reset(seed=document["probe"]["reset_seed"])
+            self.assertTrue(censor.is_native_run_fault(raised.exception), type(raised.exception).__mro__)
+            cause = censor.read_fault_cause(env)
+            self.assertEqual(cause["kind"], "capacity")
+            self.assertEqual((cause["capacity"]["group"], cause["capacity"]["capacity"]),
+                             ("combat_cards", RESET_CAPACITY))
+            self.assertGreater(cause["capacity"]["required"], RESET_CAPACITY)
+            # The reset classifier refuses this typed Capacity fault; the same evidence from a step would censor, so
+            # the refusal is the phase's.
+            self.assertIsNone(censor.fault_censor(raised.exception, cause, phase="reset"))
+            self.assertIsNotNone(censor.fault_censor(raised.exception, cause, phase="step"))
         finally:
             env.close()
 
@@ -206,7 +269,7 @@ class FightCensorTests(unittest.TestCase):
 class PanelCensorTests(unittest.TestCase):
     def test_panel_case_censored(self):
         _native()
-        from spire_learn.neural import panel_eval, runner, stream_runner
+        from spire_learn.neural import envs, panel_eval, runner, stream_runner
         from spire_learn.neural.cases import NeuralCase, NeuralCases
         from spire_learn.neural.config import load_neural_config
         from spire_learn.neural.scenario_support import content_sha256, json_value
@@ -215,7 +278,8 @@ class PanelCensorTests(unittest.TestCase):
         parent = _output_parent()
         directory = Path(tempfile.mkdtemp(prefix="panel-censor-", dir=parent))
         # Learn case manifests do not accept a synthetic position: the manifest carries the entry without it and
-        # the loaded config's case record is replaced by the positioned one.
+        # the loaded config's case record is replaced by the positioned one. The raw position is the native input;
+        # the catalog check expects the Gym's normalized descriptor of it (_expects_gym_position).
         plain = {key: value for key, value in entry.items() if key != "position"}
         case = {**document["case"], "entry": plain}
         manifest = {"schema": "spire-learn-neural-cases-v1", "split": "selection", "partition": "selection",
@@ -252,9 +316,10 @@ class PanelCensorTests(unittest.TestCase):
         budget = panel_eval.Budget(training=started + 3600, total=started + 3600)
         journal = panel_eval.Journal(directory / "journal.jsonl", time.monotonic, started)
         gate = panel_eval.GpuGate({}, {}, time.monotonic, journal, budget)
-        panel_eval.evaluate_panel(summary, deps, {"gym_revision": "unused", "evaluation": settings}, TEMPLATE,
-                                  directory / "recipe", directory / "out", budget, gate, time.monotonic, journal,
-                                  lambda: None, labels=["final"])
+        with _expects_gym_position(envs):
+            panel_eval.evaluate_panel(summary, deps, {"gym_revision": "unused", "evaluation": settings}, TEMPLATE,
+                                      directory / "recipe", directory / "out", budget, gate, time.monotonic, journal,
+                                      lambda: None, labels=["final"])
         evaluation = summary["evaluations"]["final"]
         row = evaluation["cases"][case["case_id"]]
         self.assertEqual((row["outcome"], row["censor_reason"], row["censor_detail"]),

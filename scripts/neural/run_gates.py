@@ -77,6 +77,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -234,18 +235,24 @@ FAULT_CENSOR_REASONS = ("capacity", "issued_combat_cards")
 OBSERVED_FLOORS = "observed floors"
 
 
+_DETAIL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
+
+
 def _detail_key(reason: str, detail: object) -> str:
-    """``censor.detail_key`` (stdlib copy; this script imports no package): ``capacity:<group>`` or
-    ``issued_combat_cards`` for a well-formed fault-censor detail."""
+    """``censor.detail_key`` (stdlib copy with the same rejections; this script imports nothing from ``spire_learn``):
+    ``capacity:<group>`` or ``issued_combat_cards`` for a well-formed fault-censor detail. A group must be an ASCII
+    identifier of at most 64 characters, ``required`` must exceed ``capacity`` and ``attempted`` must exceed
+    ``limit`` (exact non-negative ints)."""
     def count(value):
         return type(value) is int and value >= 0
     if isinstance(detail, dict):
-        group = detail.get("group")
-        if (reason == "capacity" and isinstance(group, str) and group.isidentifier() and group.isascii()
-                and count(detail.get("required")) and count(detail.get("capacity"))):
+        group, required, capacity = detail.get("group"), detail.get("required"), detail.get("capacity")
+        if (reason == "capacity" and isinstance(group, str) and _DETAIL_IDENTIFIER.fullmatch(group) is not None
+                and count(required) and count(capacity) and required > capacity):
             return f"capacity:{group}"
-        if (reason == "issued_combat_cards" and detail.get("counter") == reason and count(detail.get("limit"))
-                and count(detail.get("attempted"))):
+        limit, attempted = detail.get("limit"), detail.get("attempted")
+        if (reason == "issued_combat_cards" and detail.get("counter") == reason and count(limit)
+                and count(attempted) and attempted > limit):
             return reason
     raise ValueError(f"{reason} censor detail is malformed")
 

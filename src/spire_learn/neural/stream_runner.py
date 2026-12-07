@@ -402,6 +402,8 @@ def run_stream_segment(config: NeuralConfig, *, purpose: str, checkpoint: Path |
 
 
 CENSORED_STOP_REASON = 'fixed_case_budget_incomplete'
+# runner.evaluate_policy's status for a collection fault (summary and lifecycle receipt).
+COLLECTION_FAULT_STATUS = 'operational_failure'
 
 
 def is_censored_case_report(report: object) -> bool:
@@ -440,6 +442,12 @@ def fault_censor_of(report: object) -> FaultCensor | None:
     commit stage), exactly one faulted slot with an eligible censor (the collector copies only that one) and no
     driver close error; no uncertain environment slot; and a lifecycle receipt with no close or clock error. A failed
     cleanup, a reset or autoreset fault, another slot's fault, a missing status and a wrong stage stay errors.
+
+    The terminal status must be the collection fault's own: summary and receipt ``operational_failure`` with exit
+    code 1 (the report's too), no ``fatal_error``, and the receipt's ``operation_error`` equal to the summary's
+    ``fault``, the collector's ``DriverFault``. A later finalization failure (``runner.evaluate_policy`` keeps the
+    collection-fault summary when its failure summary cannot be rebuilt) stamps its own error on the receipt and is
+    refused; a collection fault's ordinary ``operation_error`` is not.
     """
     summary = getattr(report, 'summary', None)
     if not isinstance(summary, Mapping) or summary.get('operation') == 'train':
@@ -447,6 +455,13 @@ def fault_censor_of(report: object) -> FaultCensor | None:
     collection, lifecycle = summary.get('collection'), summary.get('lifecycle')
     if (summary.get('stop_reason') != 'collection_fault' or not isinstance(collection, Mapping)
             or not isinstance(lifecycle, Mapping) or 'lifecycle_receipt_error' in summary):
+        return None
+    operation_error = lifecycle.get('operation_error')
+    if (summary.get('status') != COLLECTION_FAULT_STATUS or lifecycle.get('status') != COLLECTION_FAULT_STATUS
+            or summary.get('exit_code') != 1 or lifecycle.get('exit_code') != 1
+            or getattr(report, 'exit_code', None) != 1 or summary.get('fatal_error') is not None
+            or not isinstance(operation_error, Mapping) or operation_error != summary.get('fault')
+            or operation_error.get('exception_type') != 'DriverFault'):
         return None
     fault = collection.get('fault')
     if (not isinstance(fault, Mapping) or fault.get('phase') != 'step' or fault.get('operation_slots') != 1

@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Determinism across the Gym v1.2.9 re-pin: the ``s1`` arm on v1.2.8 against the same arm on v1.2.9 (stdlib only).
+
+``repin_determinism.py --old DIR [DIR ...] --new DIR [DIR ...] --out FILE [--expect-runs N]``
+
+Each ``DIR`` is one chunk's explicit ``full_run_entry`` output directory (``summary.json``, ``runs.jsonl``,
+``fights.jsonl``, ``policy_decisions.jsonl``); a missing one is an error. Identities are checked first, and any
+failure raises ``DeterminismError`` with no report written:
+
+- **Old arm.** Gym ``6062571f`` (v1.2.8), epoch ``gym-1.2.4``, the repaired stage-2 policy ``a0710439``, S1 checkpoint
+  ``dc05eaf0``, ``--seed`` 2026120101, learner ``85ef1e8``.
+- **New arm.** The pinned v1.2.9 contract and epoch ``gym-1.2.9``, the Ruling-1 imports' targets
+  (``epoch_import.PINNED_IMPORTS``: the stage-2 summary, S1's checkpoint and training summary), whose ruled sources
+  (``epoch_import.RULED_IMPORTS``) are the old arm's, the same seed, and one clean learner revision.
+- Every old policy-decision row's ``policy_summary_sha256`` is ``a0710439`` and every new row's the imported target;
+  only then is the field normalised to ``"<policy>"``. Checkpoint SHAs in provenance are validated the same way.
+
+The comparison joins on ``(run index, seed)``. Both arms must hold exactly the same ``--expect-runs`` (default 256)
+pairs before any exception applies; a dropped, extra or duplicated pair fails it. Old runs that are censored (none
+in the v1.2.8 arm) are then excluded and listed; new censored runs are compared like any other and listed. For each
+compared run:
+
+- its Act 1 fight rows (``act == 1``), projected on ``FIGHT_FIELDS``, must be equal, in order;
+- its Act 1 ``policy_decisions`` rows, projected on ``DECISION_FIELDS``, must be equal, in order. A row's act is its
+  ``record.act``; a row without one (a virtual row included) inherits the act of the most recent row that has one,
+  or 1 at run start. Each arm's rows are compared up to the first row whose act is 2 or more;
+- when the old run died in Act 1, the whole run row projected on ``RUN_FIELDS`` must be equal.
+
+The ``*_FIELDS`` lists are the fields both schemas share. Timing, ``act_bosses``, ``censor_*``,
+``branch_censor_refusals``, ``branch_refusal_fallback``, ``fallbacks_by_kind`` and any new-only field are not compared.
+The report (``--out``, created exclusively) records the verdict (``PASS`` or ``FAIL``), every mismatch (run, what and
+the differing field names), the excluded and censored runs and the checked identities. Exit 0 on PASS, 1 on FAIL,
+2 when an identity or input check fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+import json
+from pathlib import Path
+import sys
+
+_ROOT = Path(__file__).resolve().parents[2]
+if __package__ in (None, ""):
+    sys.path[:0] = [str(_ROOT / "src"), str(_ROOT)]
+
+from spire_learn.neural.epoch_import import PINNED_IMPORTS, RULED_IMPORTS  # noqa: E402
+from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT, PINNED_CONTRACT  # noqa: E402
+
+SCHEMA = "spire-learn-repin-determinism-v1"
+SEED = 2026120101
+OLD_GYM = GYM_V1_2_8_CONTRACT.source_revision  # 6062571f...
+OLD_EPOCH = "gym-1.2.4"
+OLD_POLICY = "a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"
+OLD_CHECKPOINT = "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6"
+OLD_LEARNER = "85ef1e8"
+NEW_GYM = PINNED_CONTRACT.source_revision
+NEW_EPOCH = PINNED_CONTRACT.rules_epoch
+NEW_POLICY = PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
+NEW_CHECKPOINT = PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+NEW_S1_SUMMARY = PINNED_IMPORTS["s1"]["target_summary_sha256"]
+POLICY_PLACEHOLDER = "<policy>"
+EXPECT_RUNS = 256
+
+# The fields both schemas share (the v1.2.8 arm's, less censor_*; the v1.2.9 rows add act_bosses,
+# branch_censor_refusals, fallbacks_by_kind and, on a fault censor, censor_detail and censor_fight).
+RUN_FIELDS = (
+    "act3_cleared", "act_reached", "boss_entries", "branch_refusals", "censored", "combat_decisions", "death",
+    "decisions", "episode_return", "fallback_total", "fallbacks", "fight_outcomes", "fights", "floors_reached",
+    "heart_victory", "heuristic_rules", "index", "keys", "mechanical", "noncombat_decisions", "potions_discarded",
+    "potions_used", "refusal_classes", "refused_roots", "reward_events", "roots", "rule_played", "run_id", "seed",
+    "terminal_reason", "victory",
+)
+FIGHT_FIELDS = (
+    "act", "boss", "case_id", "encounter", "end_state", "floor", "hp_after_cleanup", "hp_start", "kind", "max_hp_end",
+    "max_hp_start", "outcome", "potion_hp_spent", "potions_end", "potions_start", "roots", "run", "run_id", "steps",
+)
+DECISION_FIELDS = (
+    "chosen", "decision", "logp", "options", "partition", "policy_summary_sha256", "return_before", "round", "rule",
+    "run", "sampled", "scores", "type",
+)
+# Shared fields a row of either schema may omit (a virtual row's flag; the public record, which ``act1_decisions``
+# also reads); compared with ``dict.get``, so presence on one side only is a mismatch, never a skip.
+OPTIONAL_DECISION_FIELDS = ("record", "virtual")
+
+
+class DeterminismError(ValueError):
+    """An arm whose identity, inputs or schema cannot be compared."""
+
+
+# --- loading ---------------------------------------------------------------------------------------------------------
+
+def _jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        raise DeterminismError(f"{path} is missing")
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def load_arm(label: str, directories: Sequence[Path]) -> dict:
+    """Every chunk's summary, run rows, fight rows (by run index) and policy rows (by run id), in file order."""
+    if not directories:
+        raise DeterminismError(f"the {label} arm names no chunk directory")
+    summaries, runs = [], []
+    fights, decisions = defaultdict(list), defaultdict(list)
+    for directory in map(Path, directories):
+        if not directory.is_dir() or not (directory / "summary.json").is_file():
+            raise DeterminismError(f"{label} chunk {directory} is missing or has no summary.json")
+        summaries.append((str(directory), json.loads((directory / "summary.json").read_text(encoding="utf-8"))))
+        runs.extend(_jsonl(directory / "runs.jsonl"))
+        for row in _jsonl(directory / "fights.jsonl"):
+            fights[row["run"]].append(row)
+        for row in _jsonl(directory / "policy_decisions.jsonl"):
+            decisions[row["run"]].append(row)
+    return {"label": label, "summaries": summaries, "runs": runs, "fights": dict(fights),
+            "decisions": dict(decisions)}
+
+
+# --- identities ------------------------------------------------------------------------------------------------------
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise DeterminismError(message)
+
+
+def check_identities(old: dict, new: dict) -> dict:
+    """Validate both arms' provenance; returns the identities the report records."""
+    _require(RULED_IMPORTS["stage2-policy"].source_summary_sha256 == OLD_POLICY
+             and RULED_IMPORTS["s1"].source_checkpoint_sha256 == OLD_CHECKPOINT,
+             "the Ruling-1 imports do not name the old arm's policy and checkpoint as their sources")
+    learners = set()
+    for directory, summary in old["summaries"]:
+        provenance = summary.get("provenance") or {}
+        where = f"old chunk {directory}"
+        _require(provenance.get("gym_revision") == OLD_GYM, f"{where} is not Gym {OLD_GYM[:8]}")
+        _require(provenance.get("rules_epoch") == OLD_EPOCH, f"{where} is not epoch {OLD_EPOCH}")
+        _require((provenance.get("stage2") or {}).get("policy_summary_sha256") == OLD_POLICY,
+                 f"{where} does not play the stage-2 policy {OLD_POLICY[:8]}")
+        _require((provenance.get("checkpoint") or {}).get("sha256") == OLD_CHECKPOINT,
+                 f"{where} does not play S1 checkpoint {OLD_CHECKPOINT[:8]}")
+        _require(provenance.get("seed") == SEED, f"{where} is not --seed {SEED}")
+        revision = (provenance.get("learner") or {}).get("revision") or ""
+        _require(revision.startswith(OLD_LEARNER), f"{where} is not learner {OLD_LEARNER}")
+    for directory, summary in new["summaries"]:
+        provenance = summary.get("provenance") or {}
+        where = f"new chunk {directory}"
+        _require(provenance.get("gym_revision") == NEW_GYM, f"{where} is not Gym {NEW_GYM[:8]}")
+        _require(provenance.get("rules_epoch") == NEW_EPOCH, f"{where} is not epoch {NEW_EPOCH}")
+        _require((provenance.get("stage2") or {}).get("policy_summary_sha256") == NEW_POLICY,
+                 f"{where} does not play the imported stage-2 policy {NEW_POLICY[:8]}")
+        _require((provenance.get("checkpoint") or {}).get("sha256") == NEW_CHECKPOINT,
+                 f"{where} does not play the imported S1 checkpoint {NEW_CHECKPOINT[:8]}")
+        _require((provenance.get("student") or {}).get("training_summary_sha256") == NEW_S1_SUMMARY,
+                 f"{where} does not play the imported S1 training summary {NEW_S1_SUMMARY[:8]}")
+        _require(provenance.get("seed") == SEED, f"{where} is not --seed {SEED}")
+        learner = provenance.get("learner") or {}
+        _require(bool(learner.get("revision")) and learner.get("dirty") is False,
+                 f"{where} does not record a clean learner revision")
+        learners.add(learner["revision"])
+    _require(len(learners) == 1, f"the new arm mixes learner revisions {sorted(learners)}")
+    for arm, expected in ((old, OLD_POLICY), (new, NEW_POLICY)):
+        for rows in arm["decisions"].values():
+            for row in rows:
+                _require(row.get("policy_summary_sha256") == expected,
+                         f"a {arm['label']} policy decision of {row.get('run')} names policy "
+                         f"{str(row.get('policy_summary_sha256'))[:8]}, not the authorised {expected[:8]}")
+    return {"old": {"gym_revision": OLD_GYM, "rules_epoch": OLD_EPOCH, "policy_summary_sha256": OLD_POLICY,
+                    "checkpoint_sha256": OLD_CHECKPOINT, "seed": SEED, "learner": OLD_LEARNER},
+            "new": {"gym_revision": NEW_GYM, "rules_epoch": NEW_EPOCH, "policy_summary_sha256": NEW_POLICY,
+                    "checkpoint_sha256": NEW_CHECKPOINT, "s1_training_summary_sha256": NEW_S1_SUMMARY, "seed": SEED,
+                    "learner": learners.pop()}}
+
+
+# --- projections -----------------------------------------------------------------------------------------------------
+
+def _project(row: Mapping, fields: Sequence[str], what: str, optional: Sequence[str] = ()) -> dict:
+    missing = [field for field in fields if field not in row]
+    if missing:
+        raise DeterminismError(f"{what} lacks shared field(s) {missing}")
+    projected = {field: row[field] for field in fields}
+    projected.update({field: row.get(field) for field in optional})
+    return projected
+
+
+def project_decision(row: Mapping, what: str) -> dict:
+    """A policy-decision row on ``DECISION_FIELDS``, its (already validated) policy SHA normalised."""
+    return {**_project(row, DECISION_FIELDS, what, OPTIONAL_DECISION_FIELDS),
+            "policy_summary_sha256": POLICY_PLACEHOLDER}
+
+
+def act1_decisions(rows: Sequence[Mapping]) -> list[Mapping]:
+    """The run's rows before the first row whose act is 2 or more. A row's act is ``record.act``; a row without one
+    (a virtual row included) inherits the most recent row's act, 1 at run start."""
+    act, out = 1, []
+    for row in rows:
+        record = row.get("record")
+        if isinstance(record, Mapping) and type(record.get("act")) is int:
+            act = record["act"]
+        if act >= 2:
+            break
+        out.append(row)
+    return out
+
+
+def _differing(one: Mapping, other: Mapping) -> list[str]:
+    return sorted(key for key in set(one) | set(other) if one.get(key) != other.get(key))
+
+
+def compare(old: dict, new: dict, *, expect_runs: int = EXPECT_RUNS) -> dict:
+    """The report (a dict). ``check_identities`` must have passed for both arms first."""
+    mismatches = []
+
+    def keyed(arm):
+        pairs = Counter((row["index"], row["seed"]) for row in arm["runs"])
+        duplicated = sorted(pair for pair, n in pairs.items() if n > 1)
+        return {(row["index"], row["seed"]): row for row in arm["runs"]}, duplicated
+
+    old_runs, old_dupes = keyed(old)
+    new_runs, new_dupes = keyed(new)
+    join = {"old_pairs": len(old_runs), "new_pairs": len(new_runs), "expected": expect_runs,
+            "only_old": sorted(old_runs.keys() - new_runs.keys()), "only_new": sorted(new_runs.keys() - old_runs.keys()),
+            "duplicated_old": old_dupes, "duplicated_new": new_dupes}
+    joined = (not join["only_old"] and not join["only_new"] and not old_dupes and not new_dupes
+              and len(old_runs) == expect_runs)
+    report = {"schema": SCHEMA, "join": join, "excluded_old": [], "new_censored": [], "compared": 0,
+              "mismatches": mismatches}
+    if not joined:
+        mismatches.append({"what": "join", "detail": "the arms do not hold exactly the same (index, seed) pairs"})
+        report["verdict"] = "FAIL"
+        return report
+    for key in sorted(old_runs):
+        index, seed = key
+        old_row, new_row = old_runs[key], new_runs[key]
+        if old_row.get("censored") or old_row.get("censor_reason") is not None:
+            report["excluded_old"].append({"index": index, "seed": seed, "censor_reason": old_row.get("censor_reason")})
+            continue
+        if new_row.get("censored"):
+            report["new_censored"].append({"index": index, "seed": seed, "censor_reason": new_row.get("censor_reason")})
+        report["compared"] += 1
+        where = f"run {index} (seed {seed})"
+        old_fights = [_project(row, FIGHT_FIELDS, f"old {where} fight") for row in old["fights"].get(index, ())
+                      if row.get("act") == 1]
+        new_fights = [_project(row, FIGHT_FIELDS, f"new {where} fight") for row in new["fights"].get(index, ())
+                      if row.get("act") == 1]
+        if old_fights != new_fights:
+            first = next((i for i, (a, b) in enumerate(zip(old_fights, new_fights)) if a != b), None)
+            mismatches.append({"index": index, "seed": seed, "what": "act1_fights",
+                               "detail": {"old_count": len(old_fights), "new_count": len(new_fights),
+                                          "first_differing": first,
+                                          "fields": _differing(old_fights[first], new_fights[first])
+                                          if first is not None else []}})
+        run_id = old_row["run_id"]
+        old_decisions = [project_decision(row, f"old {where} decision")
+                         for row in act1_decisions(old["decisions"].get(run_id, ()))]
+        new_decisions = [project_decision(row, f"new {where} decision")
+                         for row in act1_decisions(new["decisions"].get(new_row["run_id"], ()))]
+        if old_decisions != new_decisions:
+            first = next((i for i, (a, b) in enumerate(zip(old_decisions, new_decisions)) if a != b), None)
+            mismatches.append({"index": index, "seed": seed, "what": "act1_policy_decisions",
+                               "detail": {"old_count": len(old_decisions), "new_count": len(new_decisions),
+                                          "first_differing": first,
+                                          "fields": _differing(old_decisions[first], new_decisions[first])
+                                          if first is not None else []}})
+        death = old_row.get("death")
+        if old_row.get("terminal_reason") == "death" and isinstance(death, Mapping) and death.get("act") == 1:
+            projected_old = _project(old_row, RUN_FIELDS, f"old {where}")
+            projected_new = _project(new_row, RUN_FIELDS, f"new {where}")
+            if projected_old != projected_new:
+                mismatches.append({"index": index, "seed": seed, "what": "act1_death_run_row",
+                                   "detail": {"fields": _differing(projected_old, projected_new)}})
+    report["verdict"] = "FAIL" if mismatches else "PASS"
+    return report
+
+
+def run(old_dirs: Sequence[Path], new_dirs: Sequence[Path], *, expect_runs: int = EXPECT_RUNS) -> dict:
+    old, new = load_arm("old", old_dirs), load_arm("new", new_dirs)
+    identities = check_identities(old, new)
+    return {**compare(old, new, expect_runs=expect_runs), "identities": identities,
+            "old_dirs": [str(path) for path in old_dirs], "new_dirs": [str(path) for path in new_dirs]}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--old", type=Path, nargs="+", required=True)
+    parser.add_argument("--new", type=Path, nargs="+", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--expect-runs", type=int, default=EXPECT_RUNS)
+    args = parser.parse_args(argv)
+    try:
+        report = run(args.old, args.new, expect_runs=args.expect_runs)
+    except DeterminismError as error:
+        print(f"repin_determinism: {error}", file=sys.stderr)
+        return 2
+    with args.out.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=1, sort_keys=True, allow_nan=False)
+        stream.write("\n")
+    print(f"determinism {report['verdict']}: {report['compared']} runs compared, "
+          f"{len(report['mismatches'])} mismatches, {len(report['excluded_old'])} old runs excluded")
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

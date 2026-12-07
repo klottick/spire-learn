@@ -1,0 +1,25 @@
+{
+  "note": "Task 4 probe (d), attempt 2 at b3bf36d (rulings T4-P1, T4-P2): capacity_probe_entry --case dense-run scanned selection-256 runs in index order; run 0 had no qualifying fight and run 1 qualified. Both shapes passed every shape_checks check, as did their default-capacity controls and the fresh run. fight: combat_cards 13, the step at prefix 83 inside an open fight (required 19); entering: combat_cards 12, the map step at prefix 80 that enters that fight (required 13). Each record holds k + 1 steps, committed and gameplay_recorded both true.",
+  "panel": "selection-256",
+  "policy_target_summary_sha256": "fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39",
+  "probe": {
+    "learner_revision": "b3bf36d97156e84359f1e098c22c56fd9c5da010",
+    "path": "artifacts/development/neural-combat/gym-1.2.9/capacity-probe-dense-2/probe.json",
+    "sha256": "90f162db47961548dbcbeec0fbb3fa367ad12c98f51d2777c101b53430d101e1"
+  },
+  "research_seed": 2026120101,
+  "run_index": 1,
+  "run_seed": 1116691496961,
+  "s1_target_checkpoint_sha256": "b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da",
+  "s1_target_summary_sha256": "d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e",
+  "shapes": {
+    "entering": {
+      "combat_cards": 12,
+      "k": 80
+    },
+    "fight": {
+      "combat_cards": 13,
+      "k": 83
+    }
+  }
+}

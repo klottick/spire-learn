@@ -336,7 +336,10 @@ def teach(search, legal: Sequence[int], view: View, config: TeacherConfig, *,
     """Run a tree search on the caller's arena with its matching view.
 
     A min_root_visits value of 0 is treated as 1. ``resource-v2`` needs ``root``,
-    the context of the decision being searched.
+    the context of the decision being searched. A native playout's branch Capacity or
+    ``issued_combat_cards`` fault (``search_one_move.BranchCensorRefusal``, from the whole-batch scan in
+    ``playout_branches``) is not a refused simulation: it propagates, after every fork point and branch is
+    closed, and refuses the root (the caller's ``_decision``). Scalar ``branch.step`` faults stay errors.
     """
     start = process_time()
     if type(research_seed) is not int or not 0 <= research_seed < 2**64:

@@ -464,7 +464,8 @@ class SummaryAndRowsTest(ProbeTestCase):
                            annotations_file_sha256=hashlib.sha256(text.encode()).hexdigest())
 
     def test_decision_roots_are_the_entry_classes(self) -> None:
-        self.assertEqual(vpc.DECISION_ROOTS, {"searched", "single_legal"} | vpc.ROOT_REFUSAL_CLASSES)
+        self.assertEqual(vpc.DECISION_ROOTS, {"searched", "single_legal"} | vpc.ROOT_REFUSAL_CLASSES
+                         | {"branch_capacity", "branch_issued_combat_cards"})
         # Every documented root refusal class (with the explicit null cost) is accepted.
         roots = {("arm", "c0", 1): REFUSED, ("arm", "c4", 2): REFUSED_DISALLOWED}
         self.assertEqual(Probe(self.tmp / "valid", roots=roots).confirm()["rule_p"]["cost"]["arm"]
@@ -481,7 +482,7 @@ class SummaryAndRowsTest(ProbeTestCase):
             # A searched row relabelled with its CPU intact would drop its cost from rule P.
             "relabelled-single-legal": (relabel("single_legal"), "explicit null"),
             "relabelled-refusal": (relabel(REFUSED), "explicit null"),
-            "unknown-root": (relabel("fault", None), "not searched, single_legal or a documented"),
+            "unknown-root": (relabel("fault", None), "not searched, single_legal, a documented root refusal class or a branch refusal"),
             "state-refusal": (relabel("state: the session is closed", None), "documented root refusal"),
         }
         for label, (change, pattern) in cases.items():

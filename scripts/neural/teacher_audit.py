@@ -102,6 +102,7 @@ if __package__ in (None, ""):
 
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.gym_contracts import CONTRACTS_BY_REVISION, accepts_recorded_revision
+from spire_learn.neural.search_view import BRANCH_REFUSAL_ROOTS, ROOT_REFUSAL_CLASSES
 from scripts.neural.standard_results import KIND_ORDER, mcnemar_exact, paired, recorded_wins, root_table
 
 ENTRY_SCHEMA = "spire-learn-search-teacher-entry-v1"
@@ -166,8 +167,24 @@ def _load_summary(path, what):
     return summary
 
 
+# The roots ``search_teacher_entry._decision`` documents: a search, a single legal action, one of the Gym's root refusal
+# classes, or a root a search branch's Capacity or issued_combat_cards fault refused. Anything else is an input error.
+DECISION_ROOTS = frozenset({"searched", "single_legal"}) | ROOT_REFUSAL_CLASSES | BRANCH_REFUSAL_ROOTS
+
+
+def _require_root(root) -> None:
+    if root not in DECISION_ROOTS:
+        raise AuditInputError(f"decision root {root!r} is not searched, single_legal, a documented Gym root refusal "
+                              "class or a branch refusal")
+
+
 def check_decisions(what, summary, fight_steps, rows, by_case):
-    """Every decision case has one fight, each fight's step count is its decision count, roots match the summary."""
+    """Every decision case has one fight, each fight's step count is its decision count, roots match the summary and
+    are documented roots (``DECISION_ROOTS``)."""
+    for row in rows:
+        _require_root(row["root"])
+    for root in summary.get("roots") or {}:
+        _require_root(root)
     if (by_case.keys() - fight_steps.keys()
             or any(len(by_case.get(cid, ())) != steps for cid, steps in fight_steps.items())
             or len(fight_steps) != summary.get("cases")
@@ -244,6 +261,7 @@ def compare(recorded, choice_b, values_b):
 def _check_legal(row, legal):
     legal = sorted(legal)
     root, choice = row["root"], row["choice"]
+    _require_root(root)
     if root == "single_legal":
         matches = legal == [choice]
     elif root == "searched":
@@ -271,12 +289,11 @@ def audit_case(env, case, view, teacher, rows, sampled_steps):
             if row["root"] != "searched":
                 raise AuditInputError("Only searched decisions can be audited")
             seed = (row["research_seed"] + 1) % (1 << 64)
-            root, choice, values, cpu_seconds, refusals, simulations = entry._decision(
-                env, observation, legal, view, teacher, random.Random(seed), seed)
-            if root != "searched":
-                raise ReplayMismatch(f"Replayed decision at step {step} got no search root ({root})")
-            results.append({**compare(row, choice, values), "cpu_seconds": cpu_seconds,
-                            "simulations": simulations, "branch_refusals": refusals})
+            result = entry._decision(env, observation, legal, view, teacher, random.Random(seed), seed)
+            if result.root != "searched":
+                raise ReplayMismatch(f"Replayed decision at step {step} got no search root ({result.root})")
+            results.append({**compare(row, result.choice, result.values), "cpu_seconds": result.cpu_seconds,
+                            "simulations": result.simulations, "branch_refusals": result.refusals})
         observation, _, done, truncated, info = env.step(row["choice"])
         if truncated:
             raise ReplayMismatch("Unexpected truncation during replay")

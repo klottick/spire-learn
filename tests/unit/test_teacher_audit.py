@@ -734,7 +734,8 @@ class ConsistencyTests(unittest.TestCase):
 
         def same_choice(env, observation, legal, view, teacher, rng, seed):
             choice = {1: 1, 3: 1}[observation["step"]]
-            return "searched", choice, {str(a): [0.0 if a != choice else 1.0, 8] for a in legal}, 0.2, 0, 16
+            return audit.entry.DecisionResult("searched", choice,
+                                              {str(a): [0.0 if a != choice else 1.0, 8] for a in legal}, 0.2, 0, 16)
 
         _, _, results = self.run_case(same_choice)
         summary = audit.summarize_consistency(results)
@@ -770,7 +771,7 @@ class ConsistencyTests(unittest.TestCase):
 
     def test_replay_follows_recorded_prefix_and_searches_with_next_seed(self):
         def decide(env, observation, legal, view, teacher, rng, seed):
-            return "searched", legal[0], {str(a): [0.5, 8] for a in legal}, 0.2, 0, 16
+            return audit.entry.DecisionResult("searched", legal[0], {str(a): [0.5, 8] for a in legal}, 0.2, 0, 16)
 
         fight, mock, results = self.run_case(decide)
         self.assertEqual(fight.resets, ["c1"])
@@ -783,7 +784,7 @@ class ConsistencyTests(unittest.TestCase):
         self.assertAlmostEqual(results[1]["lost_a"], 0.3)
 
     def test_replay_divergence_is_an_error_never_skipped(self):
-        decide = lambda *args: ("searched", 0, {"0": [0.5, 8], "1": [0.5, 8]}, 0.1, 0, 16)
+        decide = lambda *args: audit.entry.DecisionResult("searched", 0, {"0": [0.5, 8], "1": [0.5, 8]}, 0.1, 0, 16)
         for name, legal in (
             ("recorded legal set differs", {0: [0], 1: [0, 1, 2], 2: [1, 2], 3: [0, 1, 2]}),
             ("single legal differs", {0: [0, 1], 1: [0, 1], 2: [1, 2], 3: [0, 1, 2]}),
@@ -793,7 +794,7 @@ class ConsistencyTests(unittest.TestCase):
                 self.run_case(decide, legal=legal)
 
         def refused(*args):
-            return "draw knowledge exceeds the exact model", 0, None, None, 0, None
+            return audit.entry.DecisionResult("draw knowledge exceeds the exact model", 0, None, None, 0, None)
 
         with self.assertRaises(audit.ReplayMismatch):
             self.run_case(refused, sampled=(1,))
@@ -894,7 +895,8 @@ class ConsistencyRunTests(unittest.TestCase):
 
         def decide(env, observation, legal, view, teacher, rng, seed):
             self.assertEqual(teacher, "teacher")
-            return "searched", 1, {str(a): [0.7 if a == 1 else 0.5, 8] for a in legal}, 0.25, 0, 16
+            return audit.entry.DecisionResult("searched", 1, {str(a): [0.7 if a == 1 else 0.5, 8] for a in legal},
+                                              0.25, 0, 16)
 
         gym = SimpleNamespace(_native=SimpleNamespace(build_info=lambda: self.build))
         argv = ["consistency", "--decisions", str(self.run / "decisions.jsonl"), "--sample", str(sample), "--seed", "4",

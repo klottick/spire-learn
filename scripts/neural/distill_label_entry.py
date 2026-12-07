@@ -29,7 +29,10 @@ most KEPT_PREFIX_MAX of them (none otherwise); a fight that hits the fight cap k
 Row r of every written shard with ``r % ROUNDTRIP_EVERY == 0`` (so row 0 of every non-empty
 shard) is re-read from disk and must expand to the Gym's compact observation byte for byte (by
 sha256 of the snapshot bytes taken in the worker); a mismatch is an error, as is any Gym fault and
-any root refusal outside ``search_view.ROOT_REFUSAL_CLASSES``. ``chunk-manifest.json``
+any root refusal outside ``search_view.ROOT_REFUSAL_CLASSES`` and ``search_view.BRANCH_REFUSAL_ROOTS`` (a root a
+search branch's Capacity or ``issued_combat_cards`` fault refused: the decision is played and sequenced but emits no
+label row at all, and is counted under ``branch_censor_refusals`` by ``capacity:<group>`` or
+``issued_combat_cards``, over all of the fight's decisions, never in ``refusal_classes``). ``chunk-manifest.json``
 (deterministic: hashes, counts, provenance) is written last; ``report.json`` holds run-time
 measurements. A failed call leaves no chunk manifest; rerun the chunk into a fresh --output under
 ``artifacts/development/neural-combat/distill/``. ``verify_chunk`` (stdlib only) checks a finished
@@ -88,7 +91,7 @@ from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import terminal_score
 from spire_learn.neural.search_value import RootContext
 from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F401
-from spire_learn.neural.search_view import ROOT_REFUSAL_CLASSES, View
+from spire_learn.neural.search_view import BRANCH_REFUSAL_ROOTS, ROOT_REFUSAL_CLASSES, View, branch_refusal_root
 from spire_learn.neural.standard_stream import run_split
 
 # Pinned plan constants.
@@ -376,11 +379,12 @@ def run_cases_block(source: dict) -> dict:
 # --- one fight -----------------------------------------------------------------------------
 
 def _root_kind(root: str) -> str:
+    """``searched``, ``single_legal`` or ``refused`` (a Gym root refusal class, or a branch refusal root)."""
     if root in ("searched", "single_legal"):
         return root
-    if root not in ROOT_REFUSAL_CLASSES:
-        raise RuntimeError(f"Unknown root class {root!r}: not a search root, a single legal action "
-                           "or a known Gym refusal")
+    if root not in ROOT_REFUSAL_CLASSES and root not in BRANCH_REFUSAL_ROOTS:
+        raise RuntimeError(f"Unknown root class {root!r}: not a search root, a single legal action, "
+                           "a known Gym refusal or a branch refusal")
     return "refused"
 
 
@@ -441,12 +445,17 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         frame = snapshot_common(observation, schema)
         by_player = coin is not None and coin.random() < 0.5
         pending.update(frame=frame, teacher=teacher_result, by_player=by_player)
-        return player.act(frame, legal) if by_player else teacher_result[1]
+        return player.act(frame, legal) if by_player else teacher_result.choice
 
     def observer(observation, decision, turn):
-        frame, (root, choice, values, *_), by_player = (pending.pop(key) for key in ("frame", "teacher", "by_player"))
+        frame, result, by_player = (pending.pop(key) for key in ("frame", "teacher", "by_player"))
+        root, choice, values = result.root, result.choice, result.values
         legal = view.legal(observation)
         kind = _root_kind(root)
+        branch = root in BRANCH_REFUSAL_ROOTS
+        if branch and (result.refusal_detail is None
+                       or branch_refusal_root(result.refusal_detail.reason) != root):
+            raise RuntimeError(f"Branch refusal root {root!r} without its matching refusal detail")
         ordered, samples, all_tie = None, 0, False
         if kind == "searched":
             if sorted(int(action) for action in values) != legal:
@@ -459,7 +468,8 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
             "digest": frame_digest(frame.schema_fingerprint, frame.tensors),
             "legal": legal, "values": ordered, "samples": samples,
             "choice": CHOICE_NONE if kind == "refused" else int(choice), "played": int(decision["choice"]),
-            "root": kind, "refusal": root if kind == "refused" else None, "all_tie": all_tie,
+            "root": kind, "refusal": root if kind == "refused" and not branch else None,
+            "branch_refusal": result.refusal_detail.key if branch else None, "all_tie": all_tie,
             "policy_ok": kind == "searched" and not all_tie, "research_seed": decision["research_seed"],
             "turn": turn, "by_player": by_player,
             "context": RootContext.from_observation(view, observation, rule),
@@ -483,13 +493,15 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         kept = prefix if len(prefix) <= KEPT_PREFIX_MAX else []
     else:
         kept = records
+    # A root a search branch refused is kept for fight sequencing and counted, but never emitted: no label row at all.
+    emitted = [record for record in kept if not record["branch_refusal"]]
     value_ok = censor is None and not job.mixed
     outcome = _OUTCOME_LABELS.get(fight["outcome"], "none")
     hp_kept = end["cleanup"] / fight["max_hp_start"] if value_ok and records else math.nan
     realised = end.get("realised_v2", [math.nan] * len(records))
     position = {id(record): index for index, record in enumerate(records)}
     rows = []
-    for record in kept:
+    for record in emitted:
         labels = DecisionLabels(
             legal=record["legal"], values=record["values"], samples=record["samples"], choice=record["choice"],
             played=record["played"], root=record["root"], outcome=outcome, hp_kept=hp_kept,
@@ -501,9 +513,12 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         "shard": job.shard, "local": job.local, "series": job.series,
         "fight_type": "mixed" if job.mixed else "teacher", "outcome": fight["outcome"], "censor_reason": censor,
         "decisions": len(records), "dropped": len(records) - len(kept), "rows": rows,
-        "roots": dict(Counter(record["root"] for record in kept)),
-        "refusals": dict(Counter(record["refusal"] for record in kept if record["refusal"])),
-        "all_tie": sum(record["all_tie"] for record in kept),
+        "roots": dict(Counter(record["root"] for record in emitted)),
+        "refusals": dict(Counter(record["refusal"] for record in emitted if record["refusal"])),
+        # Every branch refusal of the fight, emitted or not (a capped fight's dropped decisions included).
+        "branch_censor_refusals": dict(Counter(record["branch_refusal"] for record in records
+                                               if record["branch_refusal"])),
+        "all_tie": sum(record["all_tie"] for record in emitted),
         "player_moves": sum(record["by_player"] for record in records),
         "cpu_seconds": fight["cpu_seconds"], "wall_seconds": fight["wall_seconds"],
     }
@@ -651,6 +666,7 @@ def _empty_counts() -> dict:
         "decisions": dict.fromkeys(FIGHT_TYPES, 0), "rows": dict.fromkeys(SERIES, 0),
         "rows_by_fight_type": dict.fromkeys(FIGHT_TYPES, 0), "value_rows": 0,
         "roots": {"searched": 0, "single_legal": 0, "refused": 0}, "refusal_classes": {},
+        "branch_censor_refusals": {},
         "outcomes": {kind: {} for kind in FIGHT_TYPES},
         "censored": {cap: {kind: {"fights": 0, "kept": 0, "dropped": 0} for kind in FIGHT_TYPES} for cap in CAPS},
         "all_tie": {"rows": 0, "searched_rows": 0, "share": None}, "roundtrips": 0, "player_moves": 0,
@@ -669,6 +685,8 @@ def _count(counts: dict, result: dict) -> None:
         counts["roots"][root] += n
     for refusal, n in result["refusals"].items():
         counts["refusal_classes"][refusal] = counts["refusal_classes"].get(refusal, 0) + n
+    for key, n in result.get("branch_censor_refusals", {}).items():
+        counts["branch_censor_refusals"][key] = counts["branch_censor_refusals"].get(key, 0) + n
     outcomes = counts["outcomes"][kind]
     outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
     if result["censor_reason"] is not None:

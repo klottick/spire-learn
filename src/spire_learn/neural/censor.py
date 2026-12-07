@@ -244,6 +244,63 @@ def fault_censor(error: object, cause: object, *, phase: str, committed: bool | 
     return None
 
 
+# The keys a Gym v1.2.9 ``step_many``/``playout_many`` branch fault dict carries (``crates/spire-python/src/batch.rs``
+# ``branch_fault``, lines 861-883): ``stage``, a class-only ``message`` and ``committed`` always; ``bound`` for an engine
+# bound; ``fault_class`` for a redacted search core fault; ``capacity`` (compact searches only) for a Capacity error.
+# ``kind`` is not emitted there; a row that carries one must name its own cause.
+_BRANCH_FAULT_KEYS = frozenset({"stage", "message", "committed", "bound", "fault_class", "capacity", "kind"})
+_BRANCH_ENVELOPE = ("stage", "message", "committed")
+
+
+def _branch_envelope(detail: dict) -> bool:
+    """The tagged envelope every Gym branch fault row carries: ``stage`` (an identifier), ``message`` (a string) and
+    ``committed`` (either bool). A row missing one, or with another type, is malformed."""
+    if any(key not in detail for key in _BRANCH_ENVELOPE):
+        return False
+    stage, message, committed = (detail[key] for key in _BRANCH_ENVELOPE)
+    return (type(stage) is str and _IDENTIFIER.fullmatch(stage) is not None and type(message) is str
+            and type(committed) is bool)
+
+
+def branch_fault_censor(detail: object) -> FaultCensor | None:
+    """The search-branch refusal one ``step_many``/``playout_many`` fault row names, or None (the fault is an error).
+
+    Controller ruling (2026-12-04): a Capacity fault, or an ``issued_combat_cards`` engine bound, inside a search branch
+    refuses that root; it never censors the live fight. An eligible row carries the tagged envelope (``stage`` an
+    identifier, ``message`` a string, ``committed`` a bool, all present) and exactly one of ``capacity`` (a compact
+    search's ``{group, required, capacity}``, validated by ``_capacity_detail``) or ``bound`` with counter
+    ``issued_combat_cards`` (``bound_fields`` then ``_issued_detail``). A core fault (``fault_class``), any other bound
+    counter, both causes or neither, an unknown key, a ``kind`` that does not name the row's cause, or malformed values
+    give None, as does a missing or mistyped envelope field. The branch is discarded, so the value of ``committed`` is no
+    evidence either way (both bools are accepted). Never raises; never copies ``message``.
+    """
+    if type(detail) is not dict:
+        return None
+    if not set(detail) <= _BRANCH_FAULT_KEYS or "fault_class" in detail or not _branch_envelope(detail):
+        return None
+    has_capacity, has_bound = "capacity" in detail, "bound" in detail
+    if has_capacity == has_bound:
+        return None
+    try:
+        if has_capacity:
+            capacity = detail["capacity"]
+            if detail.get("kind", CAPACITY) != CAPACITY or type(capacity) is not dict:
+                return None
+            if set(capacity) != set(_CAPACITY_KEYS):
+                return None
+            found = _capacity_detail(capacity)
+            return None if found is None else FaultCensor(CAPACITY, found)
+        bound = detail["bound"]
+        if "kind" in detail or type(bound) is not dict or not set(bound) <= set(_BOUND_KEYS):
+            return None
+        if bound.get("power_id") is not None:
+            return None
+        found = _issued_detail(bound_fields(bound))
+        return None if found is None else FaultCensor(ISSUED_CARDS, found)
+    except (ValueError, TypeError):
+        return None
+
+
 def slot_status(record: object) -> tuple[str | None, bool | None, str | None]:
     """``(status, committed, stage)`` of one ``BatchFaultError`` slot record: exact strings and bools only."""
     if not isinstance(record, Mapping):
@@ -301,6 +358,6 @@ def tallies(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, int]]:
 
 __all__ = [
     "CAPACITY", "COMMIT_STAGES", "FAULT_CENSOR_REASONS", "FaultCensor", "ISSUED_CARDS", "bound_fields",
-    "censor_from_json", "detail_key", "fault_censor", "is_native_run_fault", "read_fault_cause",
+    "branch_fault_censor", "censor_from_json", "detail_key", "fault_censor", "is_native_run_fault", "read_fault_cause",
     "scalar_step_censor", "single_slot_censor", "slot_status", "tallies",
 ]

@@ -198,11 +198,11 @@ class Decisions:
         seeds = self.seeds.setdefault(env.case["case_id"], [])
         seeds.append(seed)
         if len(seeds) % 3 == 2:
-            return REFUSAL, legal[0], None, None, 0, None
+            return entry.DecisionResult(REFUSAL, legal[0], None, None, 0, None)
         payload = f"{env.case['case_id']}:{len(seeds) - 1}".encode()
         self.payloads.append(payload)
         search_log.append(SearchRecord(payload, self.telemetry))
-        return "searched", max(legal), {str(action): [0.1, 32] for action in legal}, 0.25, 1, 64
+        return entry.DecisionResult("searched", max(legal), {str(action): [0.1, 32] for action in legal}, 0.25, 1, 64)
 
 
 class PanelTestCase(unittest.TestCase):
@@ -751,7 +751,9 @@ TEACHER_SUMMARY_KEYS = {"schema", "result", "panel", "player", "manifest_sha256"
                         "teachers_sha256", "seed", "learner_revision", "dirty", "gym_revision", "counts", "kinds",
                         "panel_cases", "counts_by_kind", "cases", "timings", "timing", "provenance",
                         # Gym v1.2.9 re-pin, Task 4 (Ruling 2): every summary tallies its censors.
-                        "censored_by_reason", "censored_by_detail"}
+                        "censored_by_reason", "censored_by_detail",
+                        # Task 5: branch-refused roots, apart from the Gym's refusal classes.
+                        "branch_censor_refusals"}
 TELEMETRY = ValueTelemetry(created=64, scored_by_net=58, terminal=5, approximated=7, value_refused=1,
                            playout_simulations=0, value_rows=64, gap_sums=(0.25, 0.0, 0.0, 0.0),
                            gap_counts=(2, 0, 0, 0))

@@ -207,6 +207,9 @@ class ScriptedRun:
         self.boundaries, self.terminal, self.at = boundaries, terminal, 0
         self.actions = []
 
+    def observation_spec(self):
+        return DESCRIPTOR
+
     def reset(self, seed):
         self.at = 0
         return self.boundaries[0][0], {"creation": {"neow": "full", "seen_bosses": [[1, 2, 3]] * 3}}
@@ -881,7 +884,7 @@ class SearchHarness:
 
     def _fake_decision(self, search, compact, legal, view, teacher, rng, seed):
         self.calls.append((teacher, seed))
-        return "searched", 1, None, None, 0, None
+        return full.entry.DecisionResult("searched", 1, None, None, 0, None)
 
     def open_env(self, context):
         boundaries, self.owner = _fights_scenario(self.fights, adjacent=self.adjacent)
@@ -974,6 +977,12 @@ class NoSearchPlayerTests(unittest.TestCase):
         "teacher_config": None, "teachers_sha256": None, "turn_cap": 500, "uncalibrated_allowed": None,
         "victory_terminals": ["heart_victory"]}
     UNPINNED = ("learner", "thread_pin", "gym_build", "panel", "run_seeds")
+    # Task 5 of the Gym v1.2.9 re-pin adds these run-row and aggregate fields to every chunk (the map here never shows
+    # its boss, so act_bosses is empty); nothing else changes.
+    TASK5_RUN = {"act_bosses": {}, "branch_censor_refusals": {},
+                 "fallbacks_by_kind": {"public_root_refusal": 0, "s1_branch_refusal": 0}}
+    TASK5_AGGREGATES = {"branch_censor_refusals": {},
+                        "fallbacks_by_kind": {"public_root_refusal": 0, "s1_branch_refusal": 0}}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -984,11 +993,11 @@ class NoSearchPlayerTests(unittest.TestCase):
         harness = SearchHarness()
         summary = harness.run(self.output, SearchHarness.args(search=None))
         runs, fights = _jsonl(self.output / "runs.jsonl"), _untimed(_jsonl(self.output / "fights.jsonl"))
-        self.assertEqual(runs, [self.BASE_RUN])
+        self.assertEqual(runs, [{**self.BASE_RUN, **self.TASK5_RUN}])
         self.assertEqual([{key: value for key, value in row.items() if key != "kind"} for row in fights],
                          self.BASE_FIGHTS)
         self.assertEqual([row["kind"] for row in fights], ["hallway", "event", "elite", "boss"])
-        self.assertEqual(summary["aggregates"], self.BASE_AGGREGATES)
+        self.assertEqual(summary["aggregates"], {**self.BASE_AGGREGATES, **self.TASK5_AGGREGATES})
         provenance = summary["provenance"]
         self.assertEqual({key: value for key, value in provenance.items() if key not in self.UNPINNED},
                          self.BASE_PROVENANCE)

@@ -699,8 +699,9 @@ class ScaledOneMoveTests(unittest.TestCase):
                     return {action: ActionStat(0.5, kwargs["samples"], 0) for action in group}
 
                 with patch.object(entry, "View"), patch.object(entry, "one_move_values", side_effect=values):
-                    root, *_, simulations = entry._decision(env, observation, list(range(legal)), Mock(),
-                                                            {**CURRENT, "samples": samples}, random.Random(1), 3)
+                    result = entry._decision(env, observation, list(range(legal)), Mock(),
+                                             {**CURRENT, "samples": samples}, random.Random(1), 3)
+                    root, simulations = result.root, result.simulations
                 limits = env.public_search.call_args.kwargs["limits"]
                 self.assertEqual((root, seen, simulations), ("searched", groups, samples * legal))
                 self.assertEqual(limits["max_live_branches"], live)
@@ -999,7 +1000,8 @@ class ValueBlendDecisionTests(unittest.TestCase):
         log = []
         result = entry._decision(env, self.observation, [0, 1], self.view, self.teacher(), random.Random(3), 9,
                                  search_log=log)
-        root, choice, values, cpu, refusals, simulations = result
+        root, choice, values, cpu, refusals, simulations, detail = result
+        self.assertIsNone(detail)
         self.assertEqual((root, choice, values, refusals, simulations),
                          ("searched", 1, {"0": [0.1, 2], "1": [0.5, 2]}, 0, 0))
         self.assertGreaterEqual(cpu, 0)
@@ -1010,7 +1012,7 @@ class ValueBlendDecisionTests(unittest.TestCase):
                                                     unique_scored=4))
         self.assertTrue(arena.closed)
         self.loads.assert_called_once()
-        # Without a log the six-item return is unchanged and nothing is recorded.
+        # Without a log the return is unchanged and nothing is recorded.
         env, _ = self.env(self.vb.Arena(lambda action, sample: self.vb.live(hp=50 + action)))
         self.assertEqual(entry._decision(env, self.observation, [0, 1], self.view, self.teacher(), random.Random(3),
                                          9)[:3], result[:3])
@@ -1028,7 +1030,8 @@ class ValueBlendDecisionTests(unittest.TestCase):
                                      search_log=log)
             runs.append((result[:3] + result[4:], log, env.public_search.call_args))
         self.assertEqual(runs[0], runs[1])
-        (root, choice, values, refusals, simulations), (record,), _ = runs[0]
+        (root, choice, values, refusals, simulations, detail), (record,), _ = runs[0]
+        self.assertIsNone(detail)
         self.assertEqual((root, simulations), ("searched", 6))
         stats = {int(action): ActionStat(mean, visits, 0) for action, (mean, visits) in values.items()}
         self.assertEqual(record, SearchRecord(canonical_payload(choice, stats, [0, 1], 6), None))
@@ -1043,7 +1046,7 @@ class ValueBlendDecisionTests(unittest.TestCase):
         log = []
         result = entry._decision(env, observation, [0, 1], self.view, self.teacher(), random.Random(5), 9,
                                  search_log=log)
-        self.assertEqual(result, ("a pre-rolled value has no consistent set", 0, None, None, 0, None))
+        self.assertEqual(result, ("a pre-rolled value has no consistent set", 0, None, None, 0, None, None))
         self.assertEqual(log, [])
 
     def test_play_fight_and_run_case_return_the_search_records(self):
@@ -1238,7 +1241,9 @@ ENTRY_SUMMARY_KEYS = {"schema", "cases", "wins", "outcomes", "roots", "branch_re
                       "cpu_seconds_per_searched_decision", "fight_cpu_seconds", "fight_run_wall_seconds",
                       "provenance",
                       # Gym v1.2.9 re-pin, Task 4 (Ruling 2): every summary tallies its censors.
-                      "censored_by_reason", "censored_by_detail"}
+                      "censored_by_reason", "censored_by_detail",
+                      # Task 5: branch-refused roots, apart from the Gym's refusal classes.
+                      "branch_censor_refusals"}
 # The decision descriptor with the public turn column (``_run_case`` reads it).
 TURN_DESCRIPTOR = {**fakes.descriptor(), "tensors": [
     {"key": "player", "columns": [{"field": field} for field in (*fakes.PLAYER, "turn")]},
@@ -1404,7 +1409,7 @@ class EntryEvidenceTests(unittest.TestCase):
 
         def decision(env, observation, legal, view, teacher, rng, seed, *, search_log=None):
             search_log.append(SearchRecord(str(seed).encode(), None))
-            return "searched", 1, {"0": [0.0, 32], "1": [0.5, 32]}, 0.25, 0, 64
+            return entry.DecisionResult("searched", 1, {"0": [0.0, 32], "1": [0.5, 32]}, 0.25, 0, 64)
 
         recipe = Mock(spec=entry.StandardRecipe, gym_revision=GYM_V1_2_4_CONTRACT.source_revision,
                       table_sha256="table", character="ironclad", ascension=20)

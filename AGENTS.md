@@ -34,6 +34,7 @@
   truncation, training code refuses such trajectories. Faults at reset, on
   reads, inside search branches (which refuse the root instead) and every other
   fault keep their existing handling.
+- Gym re-pins and drop-ins follow `docs/gym-repin.md`.
 - Keep train/model-selection/final-evaluation cases separate. Record environment
   revision and dirty state, content/profile, schema, reward, learner config/seeds
   and resource budgets for experiments; distinguish simulator results from

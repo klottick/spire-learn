@@ -129,6 +129,23 @@ does not show the step committed; the vector slot does (`committed` true, stage
 **Verdict.** Gym v1.2.9 is pinned in rules epoch `gym-1.2.9`. This pass
 qualifies the pin only; the selector runs again against the final code.
 
+**Re-pin closed (2026-12-07).** The pending work above has landed:
+- the epoch guards on the named consumers (PR #173). `distill_export.critic_scale_record` is still unguarded (see `docs/gym-repin.md`);
+- the receipted Ruling-1 imports and their pins (PRs #174 and #175);
+- the Capacity censor (PRs #176 to #179);
+- the branch refusals and the comparison tools (PR #180).
+
+Results, receipts, censor counts, the budget and the caveats are in
+[the v1.2.9 re-baseline](neural-gym-1.2.9-rebaseline.md). The procedure for
+later releases is [`docs/gym-repin.md`](gym-repin.md).
+
+Two notes:
+- **Dense Run censor path.** It was not tested natively; the user's ruling of
+  2026-12-07 accepts simulated tests plus probe (d) (see the re-baseline).
+- **Historical gated suites.** On the v1.2.9 runtime, `--distill-runcases`,
+  `--recipe-eval` and `--full-run-native` refuse their gym-1.2.4 inputs. This
+  is expected.
+
 ## Drop-in v1.2.7 (2026-11-30)
 
 Learn's newest templates are `configs/neural/gym-1.2.7/`. They pin Gym release

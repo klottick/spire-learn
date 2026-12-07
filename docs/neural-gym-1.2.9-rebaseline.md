@@ -4,6 +4,78 @@ These are the results of Tasks 6 and 7 of `docs/superpowers/plans/2026-12-04-gym
 - **RNG-001.** Gym seeds map to outcomes differently from original-game seeds.
 - **TIME-001.** The simulator assumes the Secret Portal time requirement is met.
 
+## Summary
+
+The Gym v1.2.9 re-pin is complete. The plan is `docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`. The run ledger is `.superpowers/sdd/2026-12-04-gym-1.2.9-repin/progress.md` in the main checkout (local, not committed). The re-pin procedure is now [`docs/gym-repin.md`](gym-repin.md).
+
+- **Simulator.** Spire Gym v1.2.9, commit `7130cd19d52d5af6d19c87ed84bf268258029173`, `dirty=false`, rules epoch `gym-1.2.9` (Standard rules v10, M10/Gym66 v7, M9 v8). Every gameplay lane ran at `G_RUN` = `0fc27ef` (full SHA under "Identity").
+- **Receipts (Ruling 1).** These are pinned in `epoch_import.PINNED_IMPORTS`. Both pass `epoch_import_entry.py --verify`.
+
+  | Import | Receipt SHA-256 | Target summary SHA-256 | Target checkpoint |
+  | --- | --- | --- | --- |
+  | `s1` | `9c457ec9c517116aca33182ae0a4302208a58b4918df8795ecef7ec3391b02be` | `d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e` | `b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da` |
+  | `stage2-policy` | `e9789b8e57165c450c1fb3badd19143553b95174e9b5cf174a28e2c125d1ec45` | `fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39` (`PSHA`) | none (run policy) |
+
+- **Censors.**
+  - `s1` 0, `s1-search` 0, `stage2-r40` 5 (all the existing `fight_cap` censor), `final-512` 0.
+  - No run in any lane hit a Capacity or `issued_combat_cards` censor (Ruling 2).
+  - No search root in `s1-search` was refused for a branch Capacity or bound fault.
+- **ACT2-MIX.**
+  - `s1` and `s1-search` are PRESENCE-PASS (n = 97 and 135).
+  - `stage2-r40` is PASS in distribution mode (n = 1,323, χ² p = 0.50).
+  - `final-512` is PRESENCE-PASS (n = 191).
+  - Every count is conditioned on surviving Act 1. All three Act 2 bosses appear in every lane, so these samples rule out Automaton-only assignment, the `spire-dww` symptom.
+- **Act 2 boss wins** (fights won / entered, from the act-boss reports):
+
+  | Act 2 boss | `s1` | `s1-search` | `stage2-r40` | `final-512` |
+  | --- | --- | --- | --- | --- |
+  | Bronze Automaton | 0 / 16 | 3 / 24 | 5 / 87 | 1 / 23 |
+  | The Champ | 0 / 8 | 1 / 15 | 9 / 94 | 1 / 13 |
+  | The Collector | 0 / 5 | 1 / 7 | 11 / 86 | 2 / 24 |
+  | All | 0 / 29 | 5 / 46 (11%) | 25 / 267 (9.4%) | 4 / 60 (6.7%) |
+
+- **Determinism.** PASS: the Act 1 projection of `s1` matched v1.2.8 on 256 of 256 runs, with 0 mismatches (see "Determinism" below).
+- **Dense Run censor path: not tested natively.**
+  - The compact bridge refuses a dense view narrower than the 1,024-row compact view, so the `--repin-129-dense-run` selector errors before any censor check. Its failed run stays as evidence.
+  - By the user's ruling of 2026-12-07, this path is accepted on two kinds of evidence: the host-simulated tests, and probe (d)'s Gym evidence, recorded as the fixture `tests/fixtures/repin-129/dense-run.json`.
+  - The scalar and vector censor paths were tested natively (`--repin-129-censor`, 6 of 6).
+- **No GPU** was used.
+
+**Budget.** The columns:
+- "Counted CPU" is the plan poller's counted container CPU (see "Budget notes" below).
+- "Run wall time per run" is the mean `wall_seconds` of the run entries in each chunk's `report.json`. It is the time one run took inside a chunk of 8 parallel workers.
+- "Summed chunk wall time" is the lane's elapsed time. Chunks ran one at a time, so it measures lane throughput, not the time of one run.
+
+| Lane | Runs | Entry CPU per run | Run wall time per run | Counted CPU | Summed chunk wall time | Plan: central; reservation; elapsed |
+| --- | --- | --- | --- | --- | --- | --- |
+| Task 1 and Task 4 checks, `G_RUN` gated reruns | — | — | — | 2 core-h (charged at the reservation, Ruling T6-C2) | not tracked | < 1 core-h; 2; < 2 h |
+| `s1` | 256 | 2.9 s | 2.89 s | 0.35 core-h | 0.05 h | ≈ 1; 2; < 0.5 h |
+| `s1-search` | 256 | 68.7 s | 68.83 s | 5.07 core-h | 1.34 h | ≈ 5.1; 7; ≈ 1.4 h |
+| `stage2-r40` | 4,096 | 2.1 s | 2.11 s | 2.48 core-h | 0.31 h | ≈ 4.3; 6; ≈ 0.6 h |
+| `final-512` | 512 | 2.9 s | 2.87 s | 0.66 core-h | 0.09 h | ≈ 1; 1.5; ≈ 0.2 h |
+| **Total** | | | | **10.55 core-h**, within the 19 core-h cap | **1.78 h** of gameplay | ≈ 12.4; 18.5; ≈ 3.2 h |
+
+The totals are computed from unrounded values, so they differ slightly from the sums of the rounded rows.
+
+**Caveats.**
+- **RNG-001 and TIME-001** apply to every figure.
+- **Simulator only.** None of these results is an original-game transfer claim.
+- **Reused panels.** `selection-256` and `final-512` are the full-run panels of the `gym-1.2.4` work, reused here; `selection-256` was already used for model selection there. `stage2-train` round 40 is an unused round of the training panel. `final-512` was played once, report-only.
+- **Deferred to the plan that first needs them** (the inventory is in `docs/gym-repin.md`):
+  - the run-states table and the Baalorlord recipe;
+  - the Baalorlord selection, boss and final panels, and the `current-v2` search reference;
+  - the S1 and 10× teacher panel evaluations;
+  - RS-256 and its evaluations;
+  - the BOSS-SEARCH gate.
+
+  The `selection-256` run records were not re-recorded either. Until a plan rebuilds them, all of these stay archived in `gym-1.2.4` and are refused under `gym-1.2.9`.
+- **Unchanged RS-256 constants.** `run_cases.REPAIRED_POLICY_SHA256`, `S1_TRAINING_SUMMARY_SHA256` and `S1_CHECKPOINT_SHA256` still hold their gym-1.2.4 source values (Ruling F3). Re-pinning them is deferred to the RS-256 plan.
+- **An unguarded consumer.** `distill_export.critic_scale_record` opens a dataset with no epoch check, so it does not refuse an archived gym-1.2.4 dataset. The ledger leaves this open for the final review.
+- **gym-1.2.4 figures are orientation only.** The historical performance figures (floors, boss wins, `final-512` round 8) come from a different epoch and are never paired with these results. The one cross-epoch join is the scoped Act 1 determinism check, which pairs the old and new `s1` arms by seed.
+- **Ruling 2 in training.** The training half (fault censors as truncations) is deferred. PPO, combat-training and PG code refuse fault-censored trajectories until a training plan implements the truncation.
+- **PG.** PG updates stay held in `gym-1.2.9` (`run_policy_pg_entry.PG_HOLD_EPOCHS`). Defining a round-0 PG reference in the current epoch is for the training plan. Native gym-1.2.9 checkpoint saves also fail closed until that plan adds native acceptance.
+- **Historical gated suites.** On the v1.2.9 runtime, `--distill-runcases`, `--recipe-eval` and `--full-run-native` refuse their gym-1.2.4 inputs. This is expected (ledger Rulings T1-C4 to T1-C6), and none of them is a re-pin selector.
+
 ## Identity
 
 - **Gym.** v1.2.9, commit `7130cd19d52d5af6d19c87ed84bf268258029173`. Wheel `5e2f9d76…`, `.so` `0fb0e359…`, `dirty=false`. Rules: Standard v10, M10/Gym66 v7.

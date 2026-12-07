@@ -54,7 +54,7 @@ The runner checks only part of the profile. Before every container run, `scripts
 - in `load_profile`: the schema and the required keys;
 - in `verify_profile`: the wheel SHA, the overlay (read-only, no symlinks, one `_native` library and its SHA) and the dependency lock SHA.
 
-The runner does **not** check `delivery_manifest_sha256`, the descriptor fingerprints or the live `build_info()` against the profile. Those are checked separately in the gated verification below: the controller compares the capture outputs with the profile and the packet.
+The runner does **not** check `delivery_manifest_sha256`, the descriptor fingerprints or the live `build_info()` against the profile. Those are checked separately by the controller. `delivery_manifest_sha256` is checked at staging, against the staged packet's `DELIVERY.md`. The fingerprints and `build_info()` are checked in the gated verification below, by comparing the descriptor capture output with the profile and the packet.
 
 | Field | How it is computed |
 | --- | --- |
@@ -74,7 +74,7 @@ The runner does **not** check `delivery_manifest_sha256`, the descriptor fingerp
 
 Inputs come only from the local delivery packet, `~/.local/share/spire-gym/evidence/builds/<build>/packet/`. Never use the network.
 
-In this section and the next, `R` is the gated learner root and `A` is the base directory `$R/artifacts/development/neural-combat`. Release paths are written out as `$A/gym-<x>/…`. The migration doc's command blocks use `A` for the release directory itself (`…/neural-combat/gym-<x>`), so do not combine the two. Plan Task 1 Step 6 (v1.2.9) has the exact staging commands.
+In this section and the next, `R` is the gated learner root, given as an absolute path, and `A` is the base directory `$R/artifacts/development/neural-combat`. The examples leave `$A` and `$R` unquoted because the documented checkout paths contain no spaces. Quote them at the call sites if yours do. Release paths are written out as `$A/gym-<x>/…`. The migration doc's command blocks use `A` for the release directory itself (`…/neural-combat/gym-<x>`), so do not combine the two. Plan Task 1 Step 6 (v1.2.9) has the exact staging commands.
 - **Check the packet in place.** Run `(cd <packet> && sha256sum -c MANIFEST.sha256)`. Every line must be OK, the logs and the loose `.so` included.
 - **Copy the inputs.** Copy `DELIVERY.md`, `delivery.json`, `MANIFEST.sha256` and the wheel with `cp -p` (never a link) into `$A/gym-<x>/inputs/`.
   - Check `DELIVERY.md`, `delivery.json` and the wheel individually against their lines in `MANIFEST.sha256`.
@@ -158,7 +158,7 @@ This is the state after the v1.2.9 re-pin:
 | BOSS-SEARCH and the other pair-gate outputs | Archived; BOSS-SEARCH deferred | `run_gates._gym_pinned()` | `docs/neural-boss-time-search.md` |
 | S1 and the repaired stage-2 policy | Imported by receipt (Ruling 1) | `epoch_import.require_loadable` | — |
 | Train and validation case shards, label chunks, `dataset-v1`, `dataset-s3-c1` | Archived, refused by the guarded consumers (see the known gap above) | Manifest or chunk revision against the pinned epoch | Labels and `dataset-v1`: `docs/neural-distillation-gym-1.2.4.md`. Case shards, labels and `dataset-s3-c1`: `docs/neural-run-decisions-stage3.md` |
-| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | PPO and S1 training: `docs/neural-distillation-gym-1.2.4.md`. S3-C1: `docs/neural-run-decisions-stage3.md`. Run policies and `s2-round0`: `docs/neural-run-decisions-stage2.md`. No training runs in gym-1.2.9 until a training plan adds native checkpoint acceptance and lifts the PG hold |
+| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | PPO and S1 training: `docs/neural-distillation-gym-1.2.4.md`. S3-C1: `docs/neural-run-decisions-stage3.md`. Run policies and `s2-round0`: `docs/neural-run-decisions-stage2.md`. Two separate constraints apply in gym-1.2.9. Native checkpoint acceptance (saving and loading gym-1.2.9-native checkpoints) waits for a training plan. Separately, `PG_HOLD_EPOCHS` holds run-policy PG updates until that plan defines a current-epoch reference |
 | Value teachers in `teachers-value.json` (they load the source S1) | Archived, refused | Checkpoint mapping | `docs/neural-value-search-probe.md`; stays archived until a plan redefines them on the imported S1 |
 | Card metadata `card-metadata-gym-1.2.4.json` | Reused after the live fingerprint check | Fingerprint | — |
 | Teacher configs (for example `teachers-probe.json`) | Reused; pinned by config SHA | Config SHA | — |

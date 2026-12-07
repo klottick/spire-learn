@@ -21,9 +21,12 @@ becomes an empty comparison):
 - **Ownership.** Each chunk's run rows are exactly its recorded ``runs`` range with its recorded ``run_seeds``; its
   fight rows belong to its own runs (``run`` and ``run_id``) and its policy rows to its own run ids.
 - **Uniqueness.** A run index (whatever its seed) or run id appears once per arm.
-- **Completeness.** A run's fight rows are exactly ``fights`` rows ``<run_id>/fight-000`` onwards, in order; its
-  non-virtual policy rows number ``noncombat_decisions - mechanical`` (one per scored stage-2 decision; mechanical
-  routes write none), with non-decreasing ``decision`` below ``decisions``.
+- **Completeness.** A run's fight rows are exactly ``fights`` rows ``<run_id>/fight-000`` onwards, in order. Its
+  scored (non-virtual) policy rows number ``noncombat_decisions - mechanical``, one per scored stage-2 decision
+  (mechanical routes write none), with strictly increasing ``decision`` below ``decisions``. A virtual row (an Emerald
+  skip) shares its live decision's number, at most one per decision, written just before that decision's scored row;
+  at most ``mechanical`` virtual rows stand alone. The rows' ``policy:*`` rules must equal the run's
+  ``heuristic_rules`` counts, which include every virtual skip (``_check_policy_rows``).
 
 The comparison joins on ``(run index, seed)`` against the scheduled panel: the production command fixes it to the
 full ``selection-256`` panel (indices 0-255 and ``full_run_entry.run_seed``); only tests pass a smaller schedule to
@@ -48,7 +51,7 @@ the differing field names), the excluded and censored runs and the checked ident
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
@@ -133,13 +136,62 @@ def _check_run(label: str, run: Mapping, fights: Sequence[Mapping], decisions: S
     expected = [f"{run['run_id']}/fight-{k:03d}" for k in range(run["fights"])]
     if [row.get("case_id") for row in fights] != expected:
         raise DeterminismError(f"{where} has {len(fights)} fight rows, not its {run['fights']} fights in order")
-    scored = [row for row in decisions if not row.get("virtual")]
-    if len(scored) != run["noncombat_decisions"] - run["mechanical"]:
-        raise DeterminismError(f"{where} has {len(scored)} policy rows, not its "
+    _check_policy_rows(where, run, decisions)
+
+
+def _virtual_skip(row: Mapping) -> bool:
+    """stage2's virtual row is the Emerald skip it played before re-reading the live decision."""
+    options, chosen = row.get("options"), row.get("chosen")
+    return (row.get("rule") == "policy:emerald_reward" and isinstance(options, list) and type(chosen) is int
+            and 0 <= chosen < len(options) and isinstance(options[chosen], dict)
+            and options[chosen].get("kind") == "skip")
+
+
+def _check_policy_rows(where: str, run: Mapping, decisions: Sequence[Mapping]) -> None:
+    """The policy rows are exactly the run's recorded policy choices (``full_run_entry.play_run``'s format).
+
+    ``decision`` numbers every decision, combat included, so scored numbers are strictly increasing within
+    ``[0, decisions)`` but not contiguous: the run row does not record which numbers were combat or mechanical. What
+    it records is checked. There is one scored row per scored non-combat decision (``noncombat_decisions -
+    mechanical``). There is at most one virtual Emerald skip per live decision, written just before that decision's
+    scored row; it stands alone when the live choice was mechanical, which at most ``mechanical`` virtual rows can be.
+    ``heuristic_rules``, which counts every live choice and every virtual skip, equals the rows' ``policy:*`` rules.
+    """
+    rules = run.get("heuristic_rules")
+    if not (isinstance(rules, dict) and all(isinstance(rule, str) and _int(n) for rule, n in rules.items())):
+        raise DeterminismError(f"{where} does not record its heuristic_rules policy counts")
+    previous, unpaired = None, 0
+    for row in decisions:
+        number, virtual, rule = row.get("decision"), row.get("virtual", False), row.get("rule")
+        if not (_int(number) and number < run["decisions"] and type(virtual) is bool and isinstance(rule, str)
+                and rule.startswith("policy:")):
+            raise DeterminismError(f"{where} has a policy row without a decision within its decisions, a policy "
+                                   "rule or a boolean virtual flag")
+        if virtual and not _virtual_skip(row):
+            raise DeterminismError(f"{where}'s virtual policy row at decision {number} is not an Emerald skip")
+        key = (number, not virtual)  # a virtual row sorts just before its live decision's scored row
+        if previous is not None and key <= previous:
+            raise DeterminismError(f"{where}'s policy rows are not one scored row per decision in strictly "
+                                   f"increasing order with at most one virtual row before it (decision {number})")
+        if previous is not None and not previous[1] and previous[0] != number:
+            unpaired += 1  # the virtual row before this one had no scored row at its number
+        previous = key
+    if previous is not None and not previous[1]:
+        unpaired += 1
+    virtual = sum(1 for row in decisions if row.get("virtual"))
+    scored = len(decisions) - virtual
+    if scored != run["noncombat_decisions"] - run["mechanical"]:
+        raise DeterminismError(f"{where} has {scored} scored policy rows, not its "
                                f"{run['noncombat_decisions'] - run['mechanical']} scored non-combat decisions")
-    numbers = [row.get("decision") for row in decisions]
-    if not all(_int(number) and number < run["decisions"] for number in numbers) or numbers != sorted(numbers):
-        raise DeterminismError(f"{where}'s policy rows are not in decision order within its decisions")
+    if unpaired > run["mechanical"]:
+        raise DeterminismError(f"{where} has {unpaired} virtual policy rows without a live decision (a scored row "
+                               f"at their number, or one of its {run['mechanical']} mechanical decisions)")
+    recorded = Counter({rule: n for rule, n in rules.items() if rule.startswith("policy:") and n})
+    if (Counter(row["rule"] for row in decisions) != recorded
+            or sum(n for rule, n in rules.items() if rule.startswith("mechanical:")) != run["mechanical"]
+            or sum(rules.values()) != run["noncombat_decisions"] + virtual):
+        raise DeterminismError(f"{where}'s policy rows are not the policy choices its heuristic_rules record "
+                               f"({dict(recorded)}, {virtual} virtual)")
 
 
 def load_arm(label: str, directories: Sequence[Path]) -> dict:

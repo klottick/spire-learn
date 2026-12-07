@@ -31,8 +31,10 @@ def run_row(index, *, died_act1=False):
     row.update(index=index, seed=1_000 + index, run_id=f"run-{index:03d}", censored=False, censor_reason=None,
                terminal_reason="death", death={"act": 1 if died_act1 else 2, "floor": 9},
                act_reached=1 if died_act1 else 2, episode_return=0.5,
-               # Completeness evidence: three fights, four scored non-combat decisions (one more is virtual).
-               fights=3, decisions=10, noncombat_decisions=4, mechanical=0)
+               # Completeness evidence: three fights, four scored non-combat decisions and one virtual Emerald skip
+               # (counted in heuristic_rules, as full_run_entry counts it).
+               fights=3, decisions=10, noncombat_decisions=4, mechanical=0,
+               heuristic_rules={"policy:card_reward": 4, "policy:emerald_reward": 1})
     return row
 
 
@@ -45,23 +47,25 @@ def fight_row(index, act, step):
 
 def decision_row(index, decision, act, arm, *, record=True, virtual=False):
     row = {field: 0 for field in det.DECISION_FIELDS}
-    row.update(run=f"run-{index:03d}", decision=decision, scores=[0.25, 0.75],
+    row.update(run=f"run-{index:03d}", decision=decision, scores=[0.25, 0.75], rule="policy:card_reward",
                policy_summary_sha256=det.OLD_POLICY if arm == "old" else det.NEW_POLICY)
     if record:
         row["record"] = {"act": act, "floor": decision, "boss": "hexaghost"}
     if virtual:
-        row["virtual"] = True
+        # stage2's virtual row: the Emerald skip, written just before the live decision's row at the same number.
+        row.update(virtual=True, rule="policy:emerald_reward", options=[{"kind": "skip"}, {"kind": "relic"}],
+                   chosen=0)
     return row
 
 
 def arm_rows(arm):
-    """Run 0 died in Act 1; runs 1-3 reach Act 2. Each run: two Act 1 fights and one Act 2 fight; decisions with a
-    virtual row (no record) in Act 1, then Act 2 rows."""
+    """Run 0 died in Act 1; runs 1-3 reach Act 2. Each run: two Act 1 fights and one Act 2 fight; scored decisions
+    0, 2, 3 and 4 with a virtual row (no record) sharing decision 2 in Act 1, then Act 2 rows."""
     runs, fights, decisions = [], [], []
     for index in range(RUNS):
         runs.append(run_row(index, died_act1=index == 0))
         fights += [fight_row(index, 1, 0), fight_row(index, 1, 1), fight_row(index, 2, 2)]
-        decisions += [decision_row(index, 0, 1, arm), decision_row(index, 1, None, arm, record=False, virtual=True),
+        decisions += [decision_row(index, 0, 1, arm), decision_row(index, 2, None, arm, record=False, virtual=True),
                       decision_row(index, 2, 1, arm), decision_row(index, 3, 2, arm),
                       decision_row(index, 4, None, arm, record=False)]
     if arm == "new":
@@ -130,7 +134,7 @@ class DeterminismTests(unittest.TestCase):
         new = arm_rows("new")
         new[2][4]["scores"] = [0.5, 0.5]  # run 0's last row, recordless after an Act 2 row: Act 2
         self.assertEqual(self.compare(new=new)["verdict"], "PASS")
-        self.assertEqual([row["decision"] for row in det.act1_decisions(arm_rows("old")[2][:5])], [0, 1, 2])
+        self.assertEqual([row["decision"] for row in det.act1_decisions(arm_rows("old")[2][:5])], [0, 2, 2])
         self.assertEqual(len(det.act1_decisions([decision_row(0, 0, None, "old", record=False)])), 1)
 
         # A dropped (re-seeded) run fails the join before anything else.
@@ -279,6 +283,67 @@ class DeterminismTests(unittest.TestCase):
         # The same chunk named twice.
         with self.assertRaisesRegex(det.DeterminismError, "twice"):
             det.load_arm("new", [first, first])
+
+    def test_policy_rows_are_one_per_recorded_decision(self):
+        """Review fix 2, round 2: one scored row per decision in strictly increasing order, at most one virtual
+        Emerald skip per live decision (just before its row), and every policy rule count the run row records."""
+        def both(edit):
+            old, new = arm_rows("old"), arm_rows("new")
+            edit(old)
+            edit(new)
+            return {"old": old, "new": new}
+
+        # The fixture's virtual row shares its live decision's number (2) and passes.
+        self.assertEqual([(row["decision"], row.get("virtual", False)) for row in arm_rows("new")[2][:5]],
+                         [(0, False), (2, True), (2, False), (3, False), (4, False)])
+        self.assertEqual(self.compare()["verdict"], "PASS")
+
+        # A virtual row whose live decision was mechanical has no scored partner; it passes when the run records
+        # that mechanical decision (as Gym rounds record the Emerald skip before a mechanical proceed).
+        def mechanical_partner(rows):
+            for run in rows[0]:
+                run.update(noncombat_decisions=5, mechanical=1)
+                run["heuristic_rules"]["mechanical:proceed"] = 1
+            for row in rows[2]:
+                if row.get("virtual"):
+                    row["decision"] = 1
+        self.assertEqual(self.compare(**both(mechanical_partner))["verdict"], "PASS")
+
+        def duplicate_replaces_missing(rows):  # scored [0, 2, 3, 3] where [0, 2, 3, 4] was recorded
+            rows[2][4] = dict(rows[2][3])
+
+        def omit_virtual(rows):  # heuristic_rules still records the Emerald skip
+            del rows[2][1]
+
+        def orphan_virtual(rows):  # no scored row at 1 and no mechanical decision for it
+            rows[2][1]["decision"] = 1
+
+        def duplicate_virtual(rows):
+            rows[2].insert(1, dict(rows[2][1]))
+            rows[0][0]["heuristic_rules"]["policy:emerald_reward"] = 2
+
+        def virtual_after_live(rows):
+            rows[2][1], rows[2][2] = rows[2][2], rows[2][1]
+
+        def virtual_not_a_skip(rows):
+            rows[2][1]["chosen"] = 1
+
+        def miscounted_rule(rows):
+            rows[0][0]["heuristic_rules"]["policy:card_reward"] = 3
+            rows[0][0]["heuristic_rules"]["policy:neow"] = 1
+
+        def unrecorded_rules(rows):
+            del rows[0][0]["heuristic_rules"]
+
+        for edit in (duplicate_replaces_missing, omit_virtual, orphan_virtual, duplicate_virtual, virtual_after_live,
+                     virtual_not_a_skip, miscounted_rule, unrecorded_rules):
+            # Identical defects in both arms are refused, never a PASS; so is the defect in one arm.
+            with self.subTest(edit.__name__, arms="both"), self.assertRaisesRegex(det.DeterminismError, "policy"):
+                self.compare(**both(edit))
+            new = arm_rows("new")
+            edit(new)
+            with self.subTest(edit.__name__, arms="new"), self.assertRaisesRegex(det.DeterminismError, "policy"):
+                self.compare(new=new)
 
     def test_production_schedule_is_the_full_panel(self):
         from scripts.neural import full_run_entry as full

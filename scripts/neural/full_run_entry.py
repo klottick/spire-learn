@@ -1274,16 +1274,12 @@ def run_chunk(args, output: Path) -> dict:
     teacher = teacher_sha = calibrated = None
     checkpoint = student = None
     model_config = label.MIXED_MODEL_CONFIG
-    if kind == "student":
-        student = resolve_student(value)
-        model_config = student_model()[1]
-        checkpoint = label.checkpoint_sha256(Path(student["checkpoint"]))
-    elif kind == "teacher":
+    if kind == "teacher":
         if args.teachers is None:
             raise ValueError("teacher:<name> needs --teachers")
         teacher, teacher_sha, calibrated = entry._teacher(args.teachers, value, None, allow_uncalibrated=True)
         entry.refuse_value_blend(teacher, "full runs (teacher:<name>)")
-    else:
+    elif kind != "student":
         checkpoint = label.checkpoint_sha256(Path(value))
     search_teacher = None
     search_provenance = {}
@@ -1298,6 +1294,12 @@ def run_chunk(args, output: Path) -> dict:
             "branch_refusal_fallback": "combat_player"}
     # A teacher combat player and a search player are never both set (search_request_error).
     gym_build, live_revision, live, mapping = _check_gym(teacher if search_teacher is None else search_teacher)
+    if kind == "student":
+        # After _check_gym (the plan's order): the student loads in its template's rules epoch (the template is
+        # checked against GYM_REVISION), and _check_gym has just required the live Gym to be in that epoch.
+        student = resolve_student(value)
+        model_config = student_model()[1]
+        checkpoint = label.checkpoint_sha256(Path(student["checkpoint"]))
     priority = CardPriority.load(args.priority)
     if not relaxed and priority.sha256 != PRIORITY_SHA256:
         raise ValueError("--priority is not the pre-registered priority list (only --smoke may use another)")

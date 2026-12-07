@@ -199,7 +199,7 @@ def playout_branches(search, branches, *, max_steps: int, stream: int = 0, value
         options = {"rule": "uniform_exclude_verbs", "exclude_verbs": PLAYOUT_EXCLUDE_VERBS,
                    "max_steps": max_steps, "playout_seed": stream}
     elif playout_policy == "no-potions-v2":
-        require_tiered_playouts(search_view._native_contract())
+        require_tiered_playouts(search_view.native_contract())
         options = {"rule": "tiered_verbs", "never_verbs": PLAYOUT_NEVER_VERBS,
                    "last_resort_verbs": PLAYOUT_LAST_RESORT_VERBS, "max_steps": max_steps, "playout_seed": stream}
     else:

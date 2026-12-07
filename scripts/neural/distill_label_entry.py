@@ -711,9 +711,9 @@ def _write_json_atomic(path: Path, document) -> None:
 
 def _live_contract():
     """The live Gym's registered contract (its build revision); an unregistered revision raises."""
-    from spire_learn.neural.search_view import _native_contract
+    from spire_learn.neural.search_view import native_contract
 
-    return _native_contract()
+    return native_contract()
 
 
 def _check_gym(recipe, teacher):

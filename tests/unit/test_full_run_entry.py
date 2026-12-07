@@ -1110,6 +1110,19 @@ class SearchPlayerTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, re.escape(message)):
                 full.run_chunk(argparse.Namespace(**{**base, **change}), Path("/nonexistent/never-created"))
 
+    def test_run_chunk_checks_the_gym_before_the_student(self):
+        """The plan's order: _check_gym, then the student (which loads in the epoch _check_gym has required)."""
+        class GymChecked(Exception):
+            pass
+
+        args = argparse.Namespace(panel="selection-256", character="ironclad", smoke=False, runs=(0, 1), seed=1,
+                                  parallel=1, combat_player=("student", "/abs/train"),
+                                  noncombat_player=full.NoncombatSpec(), teachers=None, record_replay=False)
+        with patch.object(full, "_check_gym", side_effect=GymChecked), \
+                patch.object(full, "resolve_student", side_effect=AssertionError("student loaded first")), \
+                self.assertRaises(GymChecked):
+            full.run_chunk(args, Path("/nonexistent/never-created"))
+
     def test_value_blend_teachers_are_refused(self):
         """Value-blend support in full runs is deferred to the round machinery: as the combat player
         (``teacher:<name>``) and as the search player it is refused right after loading, before the Gym."""

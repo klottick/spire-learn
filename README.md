@@ -18,7 +18,7 @@ requirement is assumed met (TIME-001).
 | | |
 |---|---|
 | Character | Ironclad, Ascension 20 (A20), full runs |
-| Simulator | Spire Gym v1.2.8 (`6062571f`), rules epoch `gym-1.2.4` |
+| Simulator | Spire Gym v1.2.9 (`7130cd19`), rules epoch `gym-1.2.9` |
 | Combat player | **S1**, a small network distilled from a public-information search teacher. On the selection fight panel the adopted S1 wins as often as the teacher (233 of 256). On the boss panel it wins slightly less often (172 against 180). |
 | Run player | Learned heads make every real non-combat choice: map, cards, campfires, shops, events, Neow, boss relics and keys. Only forced or mechanical actions, such as routine relic pickups, are handled directly. It was trained by imitation, then by 8 rounds of reinforcement learning on simulated runs. |
 | Best result | Stage-2 round 8 averaged 19.1 floors on the 512-run final panel, against 14.6 for the stage-1 player. It cleared the Act 1 boss in 191 of 512 runs. Zero Act 3 clears and zero Heart wins. |
@@ -54,6 +54,7 @@ Newest first. Each doc gives the setup, the exact pins, the gates and the limits
 
 | Doc | What it shows |
 |---|---|
+| [Gym v1.2.9 re-baseline](docs/neural-gym-1.2.9-rebaseline.md) | The full-run agent (S1 with the imported repaired stage-2 policy) on Gym v1.2.9, rules epoch `gym-1.2.9`. Act 2 now draws all three bosses (ACT2-MIX PASS on 1,323 rollout survivors). Mean floors 19.21 (`s1`) and 21.32 (`s1-search`) on `selection-256`, and 19.07 on a report-only `final-512`; no wins. Act 1 determinism against v1.2.8 PASS. |
 | [Boss-wall probe and boss-time search](docs/neural-boss-time-search.md) | A one-move teacher with 10× samples wins 56–60% of Act 1 boss fights from our own runs' states, against 43% for S1 (replicated; 32× gives no more). Playing elites and bosses with it in full runs passes `BOSS-SEARCH`: +2.07 floors, Act 1 boss wins 44% to 58%. |
 | [Value-scored search probe](docs/neural-value-search-probe.md) | Scoring moves with S1's learned value is INCONCLUSIVE against the 10× teacher on 160 expert bosses: half value, half 32 play-outs wins 109 against 120 (−6.9 points, 95% CI −14.1 to 0.0) at about a quarter of the CPU per decision. The value alone played poorly (22 of 170 development bosses, against 67 for S1's policy); a bounded check found no implementation discrepancy. Next: the user's rule P decision on a second seed. |
 | [Run decisions, stage 3](docs/neural-run-decisions-stage3.md) | Closed after cycle 1. The student retrained on fights from the agent's own runs failed G5 on the selection panel (223 against S1's 233). The stage-2 policy with S1 remains the best agent. |

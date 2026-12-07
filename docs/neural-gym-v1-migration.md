@@ -1,6 +1,6 @@
 # Spire Gym 1.0.0 and Standard adoption
 
-Updated **2026-12-04** (current release `v1.2.9`, build `7130cd1`, in its own rules epoch `gym-1.2.9`; `v1.2.8`, build `6062571`, `v1.2.7`, build `07445ce`, and `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, all drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
+Updated **2026-12-07** (current release `v1.2.9`, build `7130cd1`, in its own rules epoch `gym-1.2.9`; `v1.2.8`, build `6062571`, `v1.2.7`, build `07445ce`, and `v1.2.6`, build `c5b79b9`, and `v1.2.5`, build `731fca0`, all drop-ins in the `gym-1.2.4` rules epoch; `v1.2.4`, build `673eb8f`, and `v1.2.0`, build `4d19806`, stay valid; see the re-pin sections). Originally written 2026-11-12 for build `1929e18b`. Spire Learn now selects Gym by the configured revision
 and supports the Gym 1.0.0 common, Standard combat and Standard Run contracts.
 The native extension revision is
 `1929e18b9f44372e020877bd62f2a5c9dee3e64e` (tag `v1.0.0` is `fc3c0118`,
@@ -130,7 +130,7 @@ does not show the step committed; the vector slot does (`committed` true, stage
 qualifies the pin only; the selector runs again against the final code.
 
 **Re-pin closed (2026-12-07).** The pending work above has landed:
-- the epoch guards on the named consumers (PR #173). `distill_export.critic_scale_record` is still unguarded (see `docs/gym-repin.md`);
+- the epoch guards on the named consumers (PR #173). `distill_export.critic_scale_record` was guarded in the final-review follow-up (see `docs/gym-repin.md`);
 - the receipted Ruling-1 imports and their pins (PRs #174 and #175);
 - the Capacity censor (PRs #176 to #179);
 - the branch refusals and the comparison tools (PR #180).

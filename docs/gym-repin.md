@@ -145,7 +145,7 @@ In a new epoch, each epoch-bound artifact is rebuilt, imported or archived.
   - `recipes.require_recipe_revision` raises `ValueError`;
   - checkpoint identity and mapping checks raise `CheckpointCompatibilityError`.
 - **Rebuilding** is the job of the plan that first needs the artifact. The last column points to the gym-1.2.4 precedent. Where there is none, the artifact stays archived until a training or evaluation plan defines a replacement.
-- **Known gap.** Not every consumer is guarded. `distill_export.critic_scale_record` calls `distill_train.open_dataset` with no expected epoch, so it does not refuse an archived dataset. This was left open in the v1.2.9 ledger for the final review.
+- **The critic-scale record.** `distill_export.critic_scale_record` opens its dataset in the template's rules epoch and records `rules_epoch`; `export` refuses another epoch's record. This closed the gap the v1.2.9 ledger left for the final review.
 
 This is the state after the v1.2.9 re-pin:
 
@@ -157,8 +157,8 @@ This is the state after the v1.2.9 re-pin:
 | RS-256 (`rs-eval` manifest and shards) and its evaluations | Archived, refused; deferred. The RS constants in `run_cases.py` still hold gym-1.2.4 source values (Ruling F3) | Manifest `rules_epoch` and `gym_revision`; the Gym's `IncompatibleReplay` | `docs/neural-run-decisions-stage3.md` |
 | BOSS-SEARCH and the other pair-gate outputs | Archived; BOSS-SEARCH deferred | `run_gates._gym_pinned()` | `docs/neural-boss-time-search.md` |
 | S1 and the repaired stage-2 policy | Imported by receipt (Ruling 1) | `epoch_import.require_loadable` | — |
-| Train and validation case shards, label chunks, `dataset-v1`, `dataset-s3-c1` | Archived, refused by the guarded consumers (see the known gap above) | Manifest or chunk revision against the pinned epoch | Labels and `dataset-v1`: `docs/neural-distillation-gym-1.2.4.md`. Case shards, labels and `dataset-s3-c1`: `docs/neural-run-decisions-stage3.md` |
-| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | PPO and S1 training: `docs/neural-distillation-gym-1.2.4.md`. S3-C1: `docs/neural-run-decisions-stage3.md`. Run policies and `s2-round0`: `docs/neural-run-decisions-stage2.md`. Two separate constraints apply in gym-1.2.9. Native checkpoint acceptance (saving and loading gym-1.2.9-native checkpoints) waits for a training plan. Separately, `PG_HOLD_EPOCHS` holds run-policy PG updates until that plan defines a current-epoch reference |
+| Train and validation case shards, label chunks, `dataset-v1`, `dataset-s3-c1` | Archived, refused by the guarded consumers | Manifest or chunk revision against the pinned epoch | Labels and `dataset-v1`: `docs/neural-distillation-gym-1.2.4.md`. Case shards, labels and `dataset-s3-c1`: `docs/neural-run-decisions-stage3.md` |
+| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | PPO and S1 training: `docs/neural-distillation-gym-1.2.4.md`. S3-C1: `docs/neural-run-decisions-stage3.md`. Run policies and `s2-round0`: `docs/neural-run-decisions-stage2.md`. Two separate constraints apply in gym-1.2.9. Native checkpoint acceptance (saving and loading gym-1.2.9-native checkpoints) waits for a training plan. Separately, `run_policy.TRAINING_HOLD_EPOCHS` holds run-policy training (PG, emerald repair, round-0 clone and v3 imitation) until that plan defines current-epoch references and Ruling 2's truncation |
 | Value teachers in `teachers-value.json` (they load the source S1) | Archived, refused | Checkpoint mapping | `docs/neural-value-search-probe.md`; stays archived until a plan redefines them on the imported S1 |
 | Card metadata `card-metadata-gym-1.2.4.json` | Reused after the live fingerprint check | Fingerprint | — |
 | Teacher configs (for example `teachers-probe.json`) | Reused; pinned by config SHA | Config SHA | — |

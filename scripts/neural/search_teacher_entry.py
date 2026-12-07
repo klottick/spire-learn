@@ -489,7 +489,7 @@ def load_value_fn(student_dir_abs, checkpoint_sha256, training_summary_sha256) -
     if label.checkpoint_sha256(Path(record["checkpoint"]))["sha256"] != checkpoint_sha256:
         raise ValueError(f"the student checkpoint {record['checkpoint']} differs from its pinned sha256")
     identity, model_config = full.student_model()
-    contract = search_view._native_contract()
+    contract = search_view.native_contract()
     descriptor = _live_compact_descriptor()
     schema = parse_combat_descriptor(descriptor, revision=contract.source_revision)
     player = _value_player(record["checkpoint"], schema, identity, model_config)

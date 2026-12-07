@@ -1214,6 +1214,55 @@ FINAL_S2 = {"runs": 512, "partition": "final", "seed": 2026120301,
             "panel": {"identity": "final-pid", "name": "final-512"}}
 
 
+class CensorVocabularyCopyTest(unittest.TestCase):
+    """run_gates keeps stdlib copies of the censor vocabularies (r2 runs without ``src`` on the path); they must
+    stay equal to the shared ones."""
+
+    def test_reason_lists_match_the_shared_ones(self):
+        from scripts.neural import full_run_entry
+        from spire_learn.neural import censor
+
+        self.assertEqual(rg.FAULT_CENSOR_REASONS, censor.FAULT_CENSOR_REASONS)
+        self.assertEqual(rg.CAP_CENSOR_REASONS, full_run_entry.CAP_CENSOR_REASONS)
+
+    def test_detail_validator_matches_censor_detail_key(self):
+        from spire_learn.neural import censor
+
+        group = "g" * 64
+        probes = [
+            ("capacity", {"group": "hand", "required": 11, "capacity": 10}),
+            ("capacity", {"group": group, "required": 1, "capacity": 0}),
+            ("capacity", {"group": group + "g", "required": 1, "capacity": 0}),
+            ("capacity", {"group": "9hand", "required": 11, "capacity": 10}),
+            ("capacity", {"group": "hand", "required": 10, "capacity": 10}),
+            ("capacity", {"group": "hand", "required": True, "capacity": 0}),
+            ("capacity", {"group": "hand", "required": -1, "capacity": -2}),
+            ("capacity", {"group": "hand", "required": 1.5, "capacity": 0}),
+            ("capacity", {"required": 11, "capacity": 10}),
+            ("capacity", None), ("capacity", []), ("capacity", "hand"),
+            ("issued_combat_cards", {"counter": "issued_combat_cards", "limit": 5, "attempted": 6}),
+            ("issued_combat_cards", {"counter": "issued_combat_cards", "limit": 5, "attempted": 6, "power_id": "x"}),
+            ("issued_combat_cards", {"counter": "issued_combat_cards", "limit": 5, "attempted": 5}),
+            ("issued_combat_cards", {"counter": "other", "limit": 5, "attempted": 6}),
+            ("issued_combat_cards", {"counter": "issued_combat_cards", "limit": False, "attempted": 6}),
+            ("issued_combat_cards", {"limit": 5, "attempted": 6}),
+            ("issued_combat_cards", {"group": "hand", "required": 11, "capacity": 10}),
+            ("capacity", {"counter": "issued_combat_cards", "limit": 5, "attempted": 6}),
+            ("turn_cap", {"group": "hand", "required": 11, "capacity": 10}),
+        ]
+        for reason, detail in probes:
+            with self.subTest(reason=reason, detail=detail):
+                try:
+                    expected = censor.detail_key(reason, detail)
+                except ValueError:
+                    expected = ValueError
+                try:
+                    found = rg._detail_key(reason, detail)
+                except ValueError:
+                    found = ValueError
+                self.assertEqual(found, expected)
+
+
 class ClusterBootstrapTest(unittest.TestCase):
     @staticmethod
     def _reference(diffs, labels, resamples, seed):

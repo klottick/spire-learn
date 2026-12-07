@@ -5,8 +5,10 @@
 
 ``DATASET`` is the strong-decision JSONL; final-split rows are dropped while reading and never used.
 ``OUTPUT`` must be absolute and fresh or empty (inside ``SPIRE_LEARN_RUNNER_OUTPUT`` when it is set). It
-receives ``summary.json`` (selection agreement and NLL per type, hashes), ``vocab.json``, ``config.toml``
-and ``checkpoint-best.pt``. A CUDA device in the config is refused. Faults exit 1; nothing is retried.
+receives ``summary.json`` (selection agreement and NLL per type, hashes, and the pinned contract's
+``rules_epoch``), ``vocab.json``, ``config.toml`` and ``checkpoint-best.pt``. A CUDA device in the config is
+refused. Training is held in a held rules epoch (``run_policy.TRAINING_HOLD_EPOCHS``; gym-1.2.9 until the
+training plan). Faults exit 1; nothing is retried.
 """
 
 from __future__ import annotations
@@ -64,13 +66,17 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        from spire_learn.neural.run_policy import load_run_policy_config, train_run_policy
+        from spire_learn.neural.gym_contracts import PINNED_CONTRACT
+        from spire_learn.neural.run_policy import check_training_hold, load_run_policy_config, train_run_policy
 
+        # A host tool: training runs in the pinned contract's rules epoch, unless that epoch is held.
+        epoch = PINNED_CONTRACT.rules_epoch
+        check_training_hold(epoch, what="run-policy imitation training")
         load_run_policy_config(args.config)  # refuses CUDA before anything is read
         _check_output(args.output)
         import torch
 
-        summary = train_run_policy(args.config, args.dataset, args.output, provenance={
+        summary = train_run_policy(args.config, args.dataset, args.output, rules_epoch=epoch, provenance={
             "learner": _learner_state(), "torch_version": torch.__version__, "config": str(args.config),
             "dataset": str(args.dataset),
             "note": "CPU supervised training is seeded; simulator results are not original-game transfer."})

@@ -233,9 +233,10 @@ class RunPolicyEpochTests(unittest.TestCase):
         config = self.root / "repair.toml"
         config.write_text("")
         errors = io.StringIO()
+        # The hold refuses every gym-1.2.9 repair; clear it so the legacy parent reaches the epoch check.
         with patch.object(repair_entry, "load_emerald_rows", side_effect=_fail("load_emerald_rows")), \
                 patch.object(repair_entry, "repair_emerald", side_effect=_fail("repair_emerald")), \
-                redirect_stderr(errors):
+                patch.object(run_policy, "TRAINING_HOLD_EPOCHS", frozenset()), redirect_stderr(errors):
             status = repair_entry.main(["--parent", str(directory), "--parent-sha", sha, "--rollouts",
                                         str(self.root), "--config", str(config), "--output",
                                         str(self.root / "repair-out")])
@@ -263,6 +264,7 @@ class RunPolicyEpochTests(unittest.TestCase):
             provenance["rules_epoch"] = epoch
         (chunk / "summary.json").write_text(json.dumps({"provenance": provenance}))
         write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{index}", decision=1) for index in range(40)])
+        write_rows(chunk / "runs.jsonl", [{"run_id": f"run{index}", "censored": False} for index in range(40)])
         return chunk
 
     def test_repair_rollouts_checked_per_chunk(self):
@@ -287,7 +289,7 @@ class RunPolicyEpochTests(unittest.TestCase):
             errors = io.StringIO()
             with self.subTest(parent=parent_epoch), patch.object(repair_entry, "PINNED_CONTRACT", pinned), \
                     patch.object(repair_entry, "repair_emerald", side_effect=_fail("repair_emerald")), \
-                    redirect_stderr(errors):
+                    patch.object(run_policy, "TRAINING_HOLD_EPOCHS", frozenset()), redirect_stderr(errors):
                 status = repair_entry.main(["--parent", str(directory), "--parent-sha", sha, "--rollouts",
                                             str(chunk), "--config", str(config), "--output", str(output)])
             self.assertEqual(status, 1)

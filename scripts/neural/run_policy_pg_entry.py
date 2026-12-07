@@ -19,19 +19,20 @@ if __package__ in (None, ""):
 from scripts.neural.run_policy_train_entry import _check_output, _learner_state
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, _load_run_policy, run_policy_epoch, save_run_policy_v4, sha256_file,
+    ARCHITECTURE_V4, SUMMARY, TRAINING_HOLD_EPOCHS, TrainingHoldError, _load_run_policy, run_policy_epoch,
+    save_run_policy_v4, sha256_file,
 )
 from spire_learn.neural.run_policy_pg import (
     STALE_VALUE_HEADS, load_pg_config, load_rollout_rows, pg_update, rollout_epoch,
 )
 
-# Rules epochs in which PG updates are held (controller decision, 2026-12-04). gym-1.2.9 has no current-epoch round-0
-# reference: the round-0 reference s2-round0 is a gym-1.2.4 policy and not a Ruling-1 import. The next training plan
-# defines one and lifts the hold.
-PG_HOLD_EPOCHS = frozenset({"gym-1.2.9"})
+# Rules epochs in which PG updates are held (controller decision, 2026-12-04): the shared run-policy training hold.
+# gym-1.2.9 has no current-epoch round-0 reference: the round-0 reference s2-round0 is a gym-1.2.4 policy and not a
+# Ruling-1 import. The next training plan defines one and lifts the hold.
+PG_HOLD_EPOCHS = TRAINING_HOLD_EPOCHS
 
 
-class PgHoldError(RuntimeError):
+class PgHoldError(TrainingHoldError):
     """PG updates are held in the pinned rules epoch."""
 
 
@@ -103,7 +104,7 @@ def main(argv=None) -> int:
             "seed": report.seed, "lr": config.lr, "weight_decay": config.weight_decay, "batch": config.minibatch,
             "max_epochs": config.epochs, "value_weight": config.value_coef, "device": config.device,
             "threads": config.threads,
-        }, args.output, parents={
+        }, args.output, rules_epoch=epoch, parents={
             "parent_summary_sha256": parent_sha, "reference_summary_sha256": ref_sha,
         }, provenance={
             "round": args.round, "dataset_sha256": rows.dataset_sha256, "rollout_chunks": rows.chunks,

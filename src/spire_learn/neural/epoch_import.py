@@ -41,7 +41,8 @@ from spire_learn.neural import checkpoint as _checkpoint
 from spire_learn.neural.checkpoint_digest import checkpoint_sha256, file_sha256
 from spire_learn.neural.contracts import NeuralIdentity
 from spire_learn.neural.gym_contracts import (
-    LEGACY_RUN_POLICY_EPOCH, STANDARD_COMPACT_PRESET, EpochMismatchError, GymContract,
+    LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE, STANDARD_COMPACT_PRESET, EpochMismatchError,
+    GymContract,
 )
 
 
@@ -56,10 +57,12 @@ SUMMARY = "summary.json"
 STUDENT_CHECKPOINT = "checkpoint-best"
 RUN_POLICY_CONFIG, RUN_POLICY_VOCAB, RUN_POLICY_CHECKPOINT = "config.toml", "vocab.json", "checkpoint-best.pt"
 STUDENT_MODE = "standard-standalone"
-# The student-eval template whose identity a student of each epoch declares (repository-relative).
+# The student-eval template whose identity a student of each epoch declares (repository-relative). The pinned epoch's
+# entry is the pin registry's ``PINNED_STUDENT_TEMPLATE`` (the one place that names it); a later re-pin keeps this
+# epoch's entry as a historical literal.
 STUDENT_TEMPLATES: Mapping[str, Path] = MappingProxyType({
     "gym-1.2.4": Path("configs/neural/distill-gym-1.2.8/student-eval-template.toml"),
-    "gym-1.2.9": Path("configs/neural/gym-1.2.9/student-eval-template.toml"),
+    PINNED_CONTRACT.rules_epoch: PINNED_STUDENT_TEMPLATE,
 })
 _ROOT = Path(__file__).resolve().parents[3]
 _ARTIFACT_KINDS = ("student", "run-policy")

@@ -229,7 +229,10 @@ def cluster_bootstrap_ci(diffs: list[float], labels: list[str], *, resamples: in
     return sum(diffs) / len(diffs), stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
 
 
-# Both reason sets: the harness caps, and (user Ruling 2, gym-1.2.9) a committed live step's fault censors.
+# Both reason sets: the harness caps, and (user Ruling 2, gym-1.2.9) a committed live step's fault censors. Stdlib
+# copies of ``full_run_entry.CAP_CENSOR_REASONS`` and ``censor.FAULT_CENSOR_REASONS``: r2 runs with only the repo root
+# on PYTHONPATH (no ``src``), so the paths it reads import nothing from ``spire_learn``; test_run_gates checks the
+# copies stay equal.
 CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
 FAULT_CENSOR_REASONS = ("capacity", "issued_combat_cards")
 OBSERVED_FLOORS = "observed floors"
@@ -239,10 +242,10 @@ _DETAIL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 
 
 def _detail_key(reason: str, detail: object) -> str:
-    """``censor.detail_key`` (stdlib copy with the same rejections; this script imports nothing from ``spire_learn``):
-    ``capacity:<group>`` or ``issued_combat_cards`` for a well-formed fault-censor detail. A group must be an ASCII
-    identifier of at most 64 characters, ``required`` must exceed ``capacity`` and ``attempted`` must exceed
-    ``limit`` (exact non-negative ints)."""
+    """``censor.detail_key`` (a stdlib copy with the same rejections; r2 reads it without ``src`` on the path, and
+    only the pair gates import ``spire_learn``, lazily): ``capacity:<group>`` or ``issued_combat_cards`` for a
+    well-formed fault-censor detail. A group must be an ASCII identifier of at most 64 characters, ``required`` must
+    exceed ``capacity`` and ``attempted`` must exceed ``limit`` (exact non-negative ints)."""
     def count(value):
         return type(value) is int and value >= 0
     if isinstance(detail, dict):

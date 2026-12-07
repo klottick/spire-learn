@@ -13,6 +13,13 @@ from tests.unit.test_run_policy_clone import clone_row, write_rows
 EPOCH = PINNED_CONTRACT.rules_epoch  # the rollouts' recorded epoch and the loads' expected one
 
 
+def write_runs(chunk: Path, runs, **censors) -> None:
+    """The chunk's ``runs.jsonl``: one completed row per run, censored with ``censors[run]`` as its reason."""
+    write_rows(chunk / "runs.jsonl", [{"run_id": run, "episode_return": 1, "censored": run in censors,
+                                       **({"censor_reason": censors[run]} if run in censors else {})}
+                                      for run in runs])
+
+
 class EmeraldRowsTests(unittest.TestCase):
     def test_load_emerald_rows_relabels_and_splits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -29,6 +36,7 @@ class EmeraldRowsTests(unittest.TestCase):
                 row["options"].reverse()
                 row["chosen"] = 0
             write_rows(data, recorded + [{"type": "card_reward"}])
+            write_runs(chunk, [f"run{i}" for i in range(100)])
             rows = load_emerald_rows([chunk], expected_epoch=EPOCH)
             self.assertTrue(rows.train)
             self.assertTrue(rows.holdout)
@@ -70,6 +78,7 @@ class EmeraldRowsTests(unittest.TestCase):
                     "rules_epoch": EPOCH,
                 }}))
                 write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{i}") for i in range(100)])
+                write_runs(chunk, [f"run{i}" for i in range(100)])
 
             first, second = (load_emerald_rows([chunk], expected_epoch=EPOCH) for chunk in chunks)
             self.assertNotEqual({row.run for row in first.holdout}, {row.run for row in second.holdout})

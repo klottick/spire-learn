@@ -1210,6 +1210,7 @@ class ProbeRun:
         return {"combat_cards_occupied": [1] * rows + [0] * 3, "action_mask": [1, 0]}
 
     def reset(self, seed=None):
+        self.plan.setdefault("reset_seeds", []).append((self.fresh, seed))
         self.boundary = self.steps = 0
         return self._observation(), {}
 
@@ -1258,8 +1259,11 @@ class ProbeRun:
             raise RuntimeError("close failed")
 
 
-def _dense_probe(testcase, *, counts=None, visits=None, start_class=None, **plan):
-    """``probe_dense_run`` over ``ProbeRun`` (default: ``test_find_shapes``'s run, a fight entered from a room)."""
+def _dense_probe(testcase, *, counts=None, visits=None, start_class=None, qualifying_from=0, plays=None, **plan):
+    """``probe_dense_run`` over ``ProbeRun`` (default: ``test_find_shapes``'s run, a fight entered from a room).
+
+    Runs before ``qualifying_from`` (or every run, when None) play a log with no rising fight; ``plays`` collects
+    each ``_play_logged`` call's ``(index, output name)``."""
     from scripts.neural import capacity_probe_entry as probe
     from spire_learn.neural import run_recipes
 
@@ -1281,13 +1285,62 @@ def _dense_probe(testcase, *, counts=None, visits=None, start_class=None, **plan
     policy = Path(directory.name)
     (policy / "summary.json").write_text("{}")
     sha = __import__("hashlib").sha256(b"{}").hexdigest()
-    with patch.object(probe, "_play_logged", return_value=(log, {"run_seed": 1, "aggregates": {}})), \
+    flat = probe.PlayLog()
+    flat.actions, flat.counts, flat.key = [0, 0], [0, 10, 10], "combat_cards_occupied"
+    flat.visits = {0: None, 1: 0, 2: 0}
+    plays = [] if plays is None else plays
+    seeds = {}
+
+    def play_logged(student, policy_dir, policy_sha, output, index):
+        plays.append((index, output.name))
+        seeds[index] = 1000 + index
+        qualifies = qualifying_from is not None and index >= qualifying_from
+        return (log if qualifies else flat), {"run_seed": seeds[index], "aggregates": {}}
+
+    testcase.plan = plan
+    with patch.object(probe, "_play_logged", side_effect=play_logged), \
             patch.object(probe, "_run_env", side_effect=lambda **options: ProbeRun(plan, **options)), \
             patch.object(run_recipes, "classify_start", side_effect=classify):
         return probe.probe_dense_run(Path("/s"), policy, sha, policy)
 
 
 class ProbeAndSelectorTests(unittest.TestCase):
+    def test_dense_probe_scans_runs_in_order(self):
+        """Ruling T4-P1: runs are played in index order and the FIRST with a qualifying fight is probed; its index
+        and seed are recorded in the result and the fixture, and the fresh env resets the run after it."""
+        from scripts.neural import capacity_probe_entry as probe
+        from scripts.neural import full_run_entry as full
+
+        plays = []
+        result = _dense_probe(self, qualifying_from=2, plays=plays)
+        self.assertEqual(plays, [(0, "play-000"), (1, "play-001"), (2, "play-002")])
+        self.assertEqual((result["run_index"], result["run_seed"]), (2, 1002))
+        self.assertEqual((result["fixture"]["run_index"], result["fixture"]["run_seed"]), (2, 1002))
+        self.assertEqual([(row["run_index"], row["run_seed"], row["qualifying"]) for row in result["scan"]],
+                         [(0, 1000, False), (1, 1001, False), (2, 1002, True)])
+        self.assertIn("no fight raised", result["scan"][0]["reason"])
+        fresh = [seed for is_fresh, seed in self.plan["reset_seeds"] if is_fresh]
+        self.assertEqual(fresh, [full.run_seed(3, panel=probe.DENSE_RUN_PANEL, character=full.CHARACTER)])
+        # The first run qualifying stops the scan at once.
+        plays = []
+        self.assertEqual(_dense_probe(self, plays=plays)["run_index"], 0)
+        self.assertEqual(plays, [(0, "play-000")])
+
+    def test_dense_probe_scan_bound(self):
+        """No qualifying run among the first 32: the probe fails with that count and plays no further run."""
+        from scripts.neural import capacity_probe_entry as probe
+
+        plays = []
+        self.assertEqual(probe.DENSE_RUN_SCAN, 32)
+        with self.assertRaisesRegex(probe.ProbeError, r"none of the first 32 selection-256 runs .*\(32 runs scanned\)"):
+            _dense_probe(self, qualifying_from=None, plays=plays)
+        self.assertEqual([index for index, _ in plays], list(range(32)))
+        # A run past the bound would qualify, but is never played.
+        plays = []
+        with self.assertRaises(probe.ProbeError):
+            _dense_probe(self, qualifying_from=32, plays=plays)
+        self.assertEqual(len(plays), 32)
+
     def test_standalone_fixture_is_the_probe_entry(self):
         import hashlib
         from scripts.neural import capacity_probe_entry as probe

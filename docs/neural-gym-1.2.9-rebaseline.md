@@ -1,6 +1,8 @@
 # Gym v1.2.9 re-baseline (rules epoch `gym-1.2.9`)
 
-These are the results of Task 6 of `docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`. Task 7 (the stage-2 rollout and `final-512`) is reported separately. All results come from the simulator; none is an original-game transfer claim. RNG-001 and TIME-001 qualifications apply as in earlier baselines.
+These are the results of Task 6 of `docs/superpowers/plans/2026-12-04-gym-1.2.9-repin.md`. Task 7 (the stage-2 rollout and `final-512`) is reported separately. All results come from the simulator; none is an original-game transfer claim. Two qualifications apply as in earlier baselines:
+- **RNG-001.** Gym seeds map to outcomes differently from original-game seeds.
+- **TIME-001.** The simulator assumes the Secret Portal time requirement is met.
 
 ## Identity
 
@@ -25,15 +27,23 @@ There are two arms of 32 chunks × 8 runs, run serially at 8 CPUs and 24 GB, wit
 | Mean floors (median) | **19.21** (16) | **21.32** (20) |
 | Runs reaching Act 2 / Act 3 | 97 / 0 | 135 / 5 |
 | Wins | 0 | 0 |
-| Act 1 elites won | 110 / 132 | 122 / 131 |
-| Act 2 elites won | 17 / 36 | 31 / 54 |
-| Act 1 bosses won | 97 / 221 (44%) | 135 / 233 (58%) |
-| Act 2 bosses won | 0 / 29 | 5 / 46 (11%) |
+| Fights won / entered, Act 1 hallway | 1502 / 1516 | 1522 / 1537 |
+| Act 1 event | 1 / 1 | 1 / 1 |
+| Act 1 elite | 110 / 132 | 122 / 131 |
+| Act 1 boss | 97 / 221 (44%) | 135 / 233 (58%) |
+| Act 2 hallway | 335 / 381 | 480 / 546 |
+| Act 2 event | 2 / 5 | 4 / 7 |
+| Act 2 elite | 17 / 36 | 31 / 54 |
+| Act 2 boss | 0 / 29 | 5 / 46 (11%) |
+| Act 3 hallway | none entered | 12 / 16 |
+| Act 3 elite | none entered | 1 / 2 |
 | Deaths by act (1 / 2 / 3) | 159 / 97 / 0 | 121 / 130 / 5 |
 | Censored runs | 0 | 0 |
 | Entry CPU per run | 2.9 s | 68.7 s |
-| Counted container CPU | 0.35 core-h | 5.07 core-h |
+| Counted container CPU (saved poller charge) | 0.35 core-h | 5.07 core-h |
 | Summed chunk wall time | 0.05 h | 1.34 h |
+
+Fight rows count victories per fight entered. An escaped fight counts as entered and not won.
 
 **Deaths by act and kind.**
 - `s1`: Act 1: 124 boss, 22 elite, 12 hallway. Act 2: 45 hallway, 29 boss, 19 elite, 3 event.
@@ -43,7 +53,8 @@ There are two arms of 32 chunks × 8 runs, run serially at 8 CPUs and 24 GB, wit
 **Censors and refusals.**
 - **Censors:** none. No fight in either arm hit a Capacity or `issued_combat_cards` censor.
 - **`s1-search` root refusals:** 26, all played by the v1.2.8 public fallback (`public_root_refusal`). The Gym refusal classes are "draw knowledge exceeds the exact model" (25) and "a nested card play holds an enemy target" (1).
-- **Branch Capacity/bound refusals** (`s1_branch_refusal`): 0, so no root fell back to S1.
+- **Ordinary branch refusals** (`branch_refusals`, refused search branches inside an otherwise searched root): 0 in `s1` and 20 in `s1-search`.
+- **Branch Capacity/bound refusals** (`s1_branch_refusal`, a branch fault that refuses the whole root): 0, so no root fell back to S1.
 - **Searched fights:** 466.
 
 **v1.2.8 orientation only (not paired, different epoch):**
@@ -62,13 +73,21 @@ The verdict is **PASS**:
 - No new censors.
 - The join is complete: 256 scheduled, 256 pairs on each side, nothing missing or extra.
 
-Under the imported weights, Act 1 play is identical across the pin. The schedule, seeds, fight sequences and policy decision streams all match, and Act 1 boss assignment matches too.
+What matched, for the `s1` arm only:
+- the seed join;
+- the shared-field projections of every Act 1 fight row (encounter, kind, floor, outcome and resource fields);
+- the Act 1 policy decision prefixes;
+- the projected run rows for runs that died in Act 1 on v1.2.8.
+
+The fight projection carries no combat action trace, so this shows matching Act 1 outcomes and non-combat decisions, not action-by-action equivalence in combat. `s1-search` was not compared.
+
+The Act 1 boss assignment was checked separately. The old public Act 1 policy `record.boss` matches the new `act_bosses["1"]` on 256 / 256 runs.
 
 ## Act bosses
 
 `act_boss_report.py`, `--act2-mode presence --min-n 30`, over the explicit chunk lists of both arms. Both arms record one Gym revision (`7130cd19…`) and one rules epoch (`gym-1.2.9`).
 
-**ACT2-MIX.** Both arms are **PRESENCE-PASS**: all three Act 2 bosses appear, so the always-Automaton bug (Gym `spire-dww`) is gone.
+**ACT2-MIX.** Both arms are **PRESENCE-PASS**: all three Act 2 bosses appear among each arm's Act 2 survivors. This rules out Automaton-only assignment in these samples, which is the `spire-dww` symptom. It does not measure the assignment distribution.
 
 | Act 2 boss | `s1` assigned (share) | `s1-search` assigned (share) |
 | --- | --- | --- |
@@ -77,7 +96,7 @@ Under the imported weights, Act 1 play is identical across the pin. The schedule
 | The Collector | 22 (23%) | 31 (23%) |
 | Runs reaching Act 2 | 97 | 135 |
 
-These shares are survivor-conditioned: a run only reaches Act 2 by surviving Act 1. They are not evidence of a Gym skew, and nothing was filed. The distribution test belongs to the 4,096-run rollout (Task 7).
+These shares are survivor-conditioned: a run only reaches Act 2 by surviving Act 1. On their own they can establish neither an assignment skew nor the underlying distribution, and nothing was filed. The distribution test belongs to the 4,096-run rollout (Task 7).
 
 **Per-boss results.** Each cell is fights / losses / settled win share (95% CI); "assigned" counts runs whose act boss was that boss.
 
@@ -92,7 +111,7 @@ These shares are survivor-conditioned: a run only reaches Act 2 by surviving Act
 | 3 | Time Eater | — / 5 | — | assigned 5, no fights reached |
 
 **Cross-arm comparison (descriptive).**
-- Boss assignment agrees on every shared seed: 256 / 256 in Act 1, 83 / 83 in Act 2.
+- Boss assignment agrees on every shared seed: 256 / 256 in Act 1, and 83 / 83 on the Act 2 seeds both arms reached. That shows consistent assignment on those subsets only.
 - On the paired Act 1 first-boss fight (219 pairs), only `s1-search` won 47 and only `s1` won 13; McNemar p = 1.2e-5.
 
 This comparison is descriptive. The paired BOSS-SEARCH gate stays deferred.
@@ -102,10 +121,15 @@ This comparison is descriptive. The paired BOSS-SEARCH gate stays deferred.
 Under `artifacts/development/neural-combat/full-run/gym-1.2.9/`:
 - `s1/chunk-{0..31}/run` and `s1-search/chunk-{0..31}/run`;
 - `determinism.json`;
-- `act-boss-report.json`.
+- `act-boss-report.json`. The per-boss seed lists are under `arms.<arm>.acts.<act>.seeds`.
 
 The controller logs, CPU ledger and the descriptive stats script are in `~/scratch/spire-learn/repin-129/`.
 
 **Budget notes.**
-- **Accounting rule.** CPU was counted by the plan's host poller at 5 s intervals. Controller ruling T6-C1: a finished container is charged its last poll plus the unobserved tail × quota.
+- **Accounting rule.** CPU was counted by the plan's host poller at 5 s intervals. The "counted container CPU" figures are the poller's saved charges (`spend.json`). Controller ruling T6-C1 sets the charges:
+  - a finished, polled container: its last poll plus the unobserved tail × quota;
+  - an unpolled container: elapsed × quota;
+  - a running container: its last poll plus 60 s × quota.
+- **Earlier lanes.** Ruling T6-C2 charges the earlier lanes (Task 1 and Task 4, including the `G_RUN` reruns) at their combined 2 core-h reservation.
+- **The `s1` charge.** The saved `s1` charge is 1,251 CPU-s. The arm log's last line printed a snapshot of 1,707 CPU-s (0.47 core-h), taken while the last chunk was still charged at the running rule. Both are below the 2 core-h reservation.
 - **Paused arm.** The `s1` arm was paused once by the controller after chunk 5, because chunks finished in about 4 s. That speed was verified as genuine, and the arm resumed at chunk 6 on the same revision; no chunk was killed.

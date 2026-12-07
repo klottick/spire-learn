@@ -54,6 +54,20 @@ decisions in one run. A cap censors the run (its floors and the reason are kept)
 bridge overflows and heuristic errors are errors, never losses: a failed call leaves no
 ``summary.json``; rerun the chunk into a fresh directory.
 
+One scoped exception (user Ruling 2, 2026-12-03, rules epoch ``gym-1.2.9``): a ``RunFaultError`` from ``env.step``
+whose ``fault_cause()`` is a typed ``capacity`` cause, or whose public ``bound`` is ``issued_combat_cards`` with the
+run record's ``fault.committed`` true (recording on; without a record the bound is an error, Gym issue
+``spire-mda``), censors the run (``censor.fault_censor``; the scalar commit rule and its v1.2.9 source lines are in
+``spire_learn.neural.censor``). The faulting action is accepted: ``decisions`` counts it and ``episode_return`` and
+``reward_events`` are unchanged. An open fight is finished ``censored`` with its end resources from the last
+published observation; its row and the run row carry ``censor_reason`` (``capacity`` or ``issued_combat_cards``) and
+``censor_detail`` (``group``/``required``/``capacity``, or ``counter``/``limit``/``attempted``). The run row adds
+``censor_fight``: the censored fight's case id, or null when no fight was open (a step entering combat that failed
+to publish). The frozen env is closed and never reset or stepped again; the next job opens a new env. A
+``combat_view()`` fault after a delivered step is a read fault and stays an error. The summary aggregates add
+``censored_by_reason`` (every censor reason) and ``censored_by_detail`` (``capacity:<group>`` or
+``issued_combat_cards``).
+
 Decision ``d`` of run ``i`` searches with research seed ``H(seed, i, d)`` and the run's teacher
 Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex digits of
 ``content_sha256(list(parts))``: results do not depend on chunking or scheduling.
@@ -68,7 +82,10 @@ Stage 1 also writes ``clone_decisions.jsonl`` for rule-played decisions.
 ``RunEnv(..., record_replay=True)``. Each worker checks that the finished run's record holds exactly its accepted actions
 and loads each fight start as a one-entry Gym reachable recipe (``run_recipes.classify_start``): ``supported``,
 ``unsupported_boundary`` or ``incompatible_replay``; any other error is a fault. A fight capped before it settled is
-``censored`` and never loaded. A successful chunk publishes, before ``report.json`` and ``summary.json``,
+``censored`` and never loaded. A run censored by a fault (Ruling 2) keeps its record intact: a Capacity fault's
+record holds ``decisions`` steps (``fault.committed`` and ``gameplay_recorded`` true); an ``issued_combat_cards``
+bound's holds ``decisions - 1`` (``committed`` true, ``gameplay_recorded`` false); only those two flags and the step
+count are read, never ``fault.action``. A successful chunk publishes, before ``report.json`` and ``summary.json``,
 ``records/<run_id>.record`` (the raw record: privileged, holding the seed and action trace; a Gym input only) and
 ``fight_starts.jsonl``: ``case_id``, ``entry_id``, ``run_id``, ``record_sha256``, ``steps`` (accepted actions before
 the fight's first combat decision), ``act``, ``floor``, ``boss``, ``kind`` (``hallway``, ``elite``, ``boss``, ``event``
@@ -113,6 +130,7 @@ from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F401
 from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural import run_recipes
+from spire_learn.neural import censor as fault_censors
 from spire_learn.neural.scenario_support import content_sha256
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE
 
@@ -137,6 +155,9 @@ FIGHT_KINDS = {"monster": "hallway", "elite": "elite", "boss": "boss", "question
 # --search-kinds: the fight kinds a --search-player may be given, in their recorded order.
 SEARCH_KINDS = ("hallway", "elite", "boss", "event")
 _TEST_DECISION_CAP: int | None = None  # test-only (Ruling T3): a lower decision cap, censored as run_cap; never set by the CLI
+# Test-only (Task 4 probe (e), precedent ``_TEST_DECISION_CAP``): RunEnv ``capacities`` for the gated dense-Run censor
+# tests; never set by the CLI.
+_TEST_RUN_CAPACITIES: dict | None = None
 
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
@@ -153,7 +174,9 @@ PROBE_RESEARCH_SEED = 2026113010
 # The pre-registered priority list for gate R1; any other file is refused unless --smoke.
 PRIORITY_SHA256 = "9dd28b208c16e6fb05daced54ca264d287c9437c95d8aad4500e861448f36548"
 VICTORY_TERMINALS = ("act3_no_keys", "heart_victory")
-CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
+CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
+# User Ruling 2 (gym-1.2.9): a committed live step's Capacity or issued_combat_cards bound fault also censors.
+CENSOR_REASONS = (*CAP_CENSOR_REASONS, *fault_censors.FAULT_CENSOR_REASONS)
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 LEGACY_PANEL = "r1-64"
 # r1-64 records keys "skipped" and counts act3_no_keys as a victory; a stage-1 player takes keys (Minor 6).
@@ -683,6 +706,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     floor_max = act_max = 0
     fight = None
     censor = None
+    fault = None  # Ruling 2: the step's FaultCensor, when a committed step's fault censored the run
+    censor_fight = None
     terminal_reason = None
 
     def start_fight(lifecycle, compact):
@@ -698,8 +723,10 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                  # Accepted actions before the fight's first combat decision: the recipe prefix length.
                  "start_steps": decisions, "kind": _fight_kind(heuristic, observation)}
 
-    def finish_fight(lifecycle, end_view, censor_reason=None):
-        """Close the fight; ``end_view`` None when no boundary shows its settled state (a combat follows directly)."""
+    def finish_fight(lifecycle, end_view, censor_reason=None, censor_detail=None):
+        """Close the fight; ``end_view`` None when no boundary shows its settled state (a combat follows directly).
+
+        ``censor_detail`` (a fault censor's allow-listed detail) is added to the row only for a fault censor."""
         nonlocal fight
         last_exit = lifecycle.last_exit
         if censor_reason is None:
@@ -719,7 +746,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             "act": fight["act"], "floor": fight["floor"], "boss": fight["boss"], "kind": fight["kind"],
             **({"player": "search" if fight["kind"] in context.search_kinds else "combat"} if searched_run else {}),
             "encounter": None if censor_reason else last_exit.get("encounter"),
-            "outcome": outcome, "censor_reason": censor_reason, "steps": fight["steps"],
+            "outcome": outcome, "censor_reason": censor_reason,
+            **({"censor_detail": censor_detail} if censor_detail is not None else {}), "steps": fight["steps"],
             "hp_after_cleanup": None if hp is None else int(hp),
             **fight_resource_fields(view, fight["start"], end),
             "roots": dict(fight["roots"]),
@@ -808,7 +836,19 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                 policy_rows.append({**metadata, **row})
             if stage1 is not None and (clone := getattr(stage1, "last_clone", None)) is not None:
                 clone_rows.append({**metadata, **clone})
-        observation, reward, terminated, truncated, info = env.step(action)
+        try:
+            observation, reward, terminated, truncated, info = env.step(action)
+        except Exception as error:
+            fault = _step_fault_censor(env, error, job, context)
+            if fault is None:
+                raise
+            # The faulting action committed (positive evidence): it is accepted, and no reward was delivered.
+            decisions += 1
+            censor = fault.reason
+            if fight is not None:
+                censor_fight = f"{job.run_id}/fight-{len(fights):03d}"
+                finish_fight(lifecycle, combat["obs"], fault.reason, fault.detail_dict())
+            break
         episode_return += float(reward)
         events = info.get("reward_events")
         if events is None:
@@ -850,6 +890,7 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         "death": {"act": _context_value(heuristic, observation, "act"),
                   "floor": _context_value(heuristic, observation, "floor")} if died else None,
         "censored": censor is not None, "censor_reason": censor,
+        **({"censor_detail": fault.detail_dict(), "censor_fight": censor_fight} if fault is not None else {}),
         "censor_at": {"act": _context_value(heuristic, observation, "act"),
                       "floor": _context_value(heuristic, observation, "floor")} if censor else None,
         "boss_entries": boss_entries, "potions_used": potions_used, "potions_discarded": potions_discarded,
@@ -884,15 +925,13 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
 def _open_run_env(context: PlayContext):
     from spire_lab.gymnasium import RunEnv
 
+    capacities = {} if _TEST_RUN_CAPACITIES is None else {"capacities": dict(_TEST_RUN_CAPACITIES)}
     return RunEnv(context.character, ASCENSION, profile="standard", partition=panel_partition(context.panel),
-                  record_replay=context.record_replay)
+                  record_replay=context.record_replay, **capacities)
 
 
-def _record_of(env, job: RunJob, decisions: int) -> bytes:
-    """The finished run's record (privileged bytes): present, and holding exactly the run's accepted actions.
-
-    Error messages name the run and counts only, never record content.
-    """
+def _read_record(env, job: RunJob) -> tuple[bytes, dict]:
+    """The run's record bytes and parsed document; errors name the run only, never record content."""
     try:
         record = env.record()
     except Exception as error:
@@ -900,11 +939,57 @@ def _record_of(env, job: RunJob, decisions: int) -> bytes:
     if not isinstance(record, bytes) or not record:
         raise RunFault(f"{job.run_id}: recording was on but the Gym returned no run record")
     try:
-        recorded = len(json.loads(record)["steps"])
+        document = json.loads(record)
+        if not isinstance(document, dict) or not isinstance(document["steps"], list):
+            raise TypeError
     except (ValueError, KeyError, TypeError):
         raise RunFault(f"{job.run_id}: the run record is not a JSON record with steps") from None
-    if recorded != decisions:
-        raise RunFault(f"{job.run_id}: the run record holds {recorded} steps, the run accepted {decisions}")
+    return record, document
+
+
+def _fault_flags(document: dict) -> tuple[bool | None, bool | None]:
+    """The record's ``fault.committed`` and ``fault.gameplay_recorded`` (exact bools, else None); never ``action``."""
+    fault = document.get("fault")
+    if not isinstance(fault, dict):
+        return None, None
+    committed, recorded = fault.get("committed"), fault.get("gameplay_recorded")
+    return (committed if type(committed) is bool else None, recorded if type(recorded) is bool else None)
+
+
+def _step_fault_censor(env, error: Exception, job: RunJob, context: PlayContext):
+    """Ruling 2: the censor for the exception ``env.step`` just raised, or None (the error stands).
+
+    The cause is ``fault_cause()``, read now; with recording on, the record's ``fault.committed`` and
+    ``gameplay_recorded`` are the commit evidence (an ``issued_combat_cards`` bound needs ``committed`` true; without a
+    record it fails closed). The scalar Capacity rule is ``censor.fault_censor``'s (T1-P1).
+    """
+    committed = recorded = None
+    if context.record_replay and fault_censors.is_native_run_fault(error):
+        committed, recorded = _fault_flags(_read_record(env, job)[1])
+    return fault_censors.scalar_step_censor(env, error, committed=committed, gameplay_recorded=recorded)
+
+
+def _record_of(env, job: RunJob, decisions: int, fault_reason: str | None = None) -> bytes:
+    """The finished run's record (privileged bytes): present, and holding exactly the run's accepted actions.
+
+    A run censored by a fault (``fault_reason`` in ``FAULT_CENSOR_REASONS``) reads the record's ``fault.committed``
+    and ``fault.gameplay_recorded`` too: a Capacity fault needs both true and ``decisions`` steps; an
+    ``issued_combat_cards`` bound needs ``committed`` true, ``gameplay_recorded`` false and ``decisions - 1`` steps.
+    Anything else raises ``RunFault``. Healthy and capped runs keep ``len(steps) == decisions`` and never read the
+    flags. Error messages name the run and counts only, never record content.
+    """
+    record, document = _read_record(env, job)
+    recorded = len(document["steps"])
+    if fault_reason is None or fault_reason in CAP_CENSOR_REASONS:
+        if recorded != decisions:
+            raise RunFault(f"{job.run_id}: the run record holds {recorded} steps, the run accepted {decisions}")
+        return record
+    committed, gameplay = _fault_flags(document)
+    expected = {fault_censors.CAPACITY: (True, True, decisions),
+                fault_censors.ISSUED_CARDS: (True, False, decisions - 1)}.get(fault_reason)
+    if expected is None or (committed, gameplay, recorded) != expected:
+        raise RunFault(f"{job.run_id}: the {fault_reason} censor's record shows committed={committed}, "
+                       f"gameplay_recorded={gameplay} and {recorded} steps for {decisions} accepted actions")
     return record
 
 
@@ -937,8 +1022,11 @@ def _play_job(item):
     env = _open_run_env(context)
     try:
         result = play_run(env, job, context)
-        record = _record_of(env, job, result["run"]["decisions"]) if context.record_replay else None
+        run = result["run"]
+        fault_reason = run["censor_reason"] if run["censor_reason"] in fault_censors.FAULT_CENSOR_REASONS else None
+        record = _record_of(env, job, run["decisions"], fault_reason) if context.record_replay else None
     finally:
+        # The only call after a censoring fault: the frozen session is closed, never reset or stepped again.
         env.close()
     if record is not None:
         cpu, wall = process_time(), perf_counter()
@@ -1015,6 +1103,7 @@ def _aggregate(runs: list[dict]) -> dict:
         "runs": count, "victories": sum(run["victory"] for run in runs),
         "deaths": sum(run["terminal_reason"] == "death" for run in runs),
         "censored": dict(Counter(run["censor_reason"] for run in runs if run["censored"])),
+        **fault_censors.tallies(run for run in runs if run["censored"]),
         "terminal_reasons": dict(Counter(str(run["terminal_reason"]) for run in runs)),
         "floors_mean": sum(floors) / count if count else None,
         "floors_median": (None if not count else floors[middle] if count % 2 else (floors[middle - 1] + floors[middle]) / 2),
@@ -1100,6 +1189,8 @@ def run_chunk(args, output: Path) -> dict:
     wall_start = perf_counter()
     if _TEST_DECISION_CAP is not None and args.parallel > 1:
         raise ValueError("the test-only decision cap needs --parallel 1 (spawned workers would ignore it)")
+    if _TEST_RUN_CAPACITIES is not None and args.parallel > 1:
+        raise ValueError("the test-only run capacities need --parallel 1 (spawned workers would ignore them)")
     kind, value = args.combat_player
     panel, character, noncombat = args.panel, args.character, args.noncombat_player
     record_replay = bool(getattr(args, "record_replay", False))

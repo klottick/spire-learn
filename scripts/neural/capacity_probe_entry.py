@@ -17,6 +17,33 @@ and nothing else is played.
 
     runtime_container.py --profile configs/neural/gym-1.2.9/runtime.json --entry capacity_probe_entry.py \\
         --output <abs dir> --cpus 2 --memory 4g --timeout 600 --authority ...
+
+``--case dense-run --student DIR --policy DIR --policy-sha SHA`` (Task 4 Step 1 (d), after the Task 3 pins merge) is
+the dense Run case. ``--policy-sha`` must equal the SHA-256 of ``DIR/summary.json`` (the pinned stage-2 policy's,
+``PSHA``); ``--student`` is the receipted S1. It plays ``selection-256`` run 0 with the ``s1`` arm's players
+(``full_run_entry.run_chunk``: ``student:`` S1, ``stage2:`` policy, research seed 2026120101, no recording), logging
+every accepted action index, each published Run observation's occupied ``combat_cards`` rows and each boundary's
+public combat visit. The first fight whose occupied count rises above its start count ``c0`` (with every earlier
+boundary within ``c0``) gives two shapes:
+
+  - ``fight``: ``capacities={"combat_cards": c0}``; the step at prefix ``k`` (the action whose boundary first exceeds
+    ``c0``) must raise, an open fight's step;
+  - ``entering``: ``capacities={"combat_cards": c0 - 1}``; the step that enters that fight (prefix ``k_enter``) must
+    fail at publication: the no-open-fight shape (every earlier boundary within ``c0 - 1``; a fight entered straight
+    from another fight is not this shape and is reported as such).
+
+Each shape is verified on a fresh ``RunEnv("ironclad", 20, profile="standard", partition="selection",
+capacities=..., record_replay=True)`` replaying the logged indices: every action before ``k`` succeeds, the first
+failure is the step at ``k``, and at default capacities the same step publishes the new rows. It records the
+exception class and text, ``fault_cause()``, ``censor.scalar_step_censor``, the record's ``fault.committed`` and
+``fault.gameplay_recorded`` and its step count (never the record, its seed or ``fault.action``), each earlier fight
+start's ``run_recipes.classify_start`` class, that nothing was redispatched, ``close()``, and that a fresh env resets
+run 1 and takes one step. ``probe.json`` gains ``dense_run`` with a ``fixture`` block (panel, run index, run seed,
+``N`` and ``k`` per shape, the S1 and policy target digests) for ``tests/fixtures/repin-129/dense-run.json``; the
+fixture PR adds the SHA-256 of ``probe.json``. A smaller ``N`` that fails earlier is never accepted.
+
+    runtime_container.py ... --entry capacity_probe_entry.py --output <abs dir> --cpus 2 --memory 8g \\
+        --timeout 7200 -- --case dense-run --student $S1 --policy $P --policy-sha $PSHA
 """
 from __future__ import annotations
 
@@ -25,6 +52,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -189,9 +217,279 @@ def run_probe() -> dict:
     return document
 
 
+# --- (d) the dense Run case ------------------------------------------------------------------------------------------
+
+DENSE_RUN_PANEL = "selection-256"
+DENSE_RUN_INDEX = 0
+DENSE_RUN_SEED = 2026120101  # the s1 arm's research seed (Task 6)
+COMBAT_CARDS = "combat_cards"
+
+
+class ProbeError(RuntimeError):
+    """The dense Run probe could not establish a fixture (reported, never retried)."""
+
+
+def _occupied_key(spec: dict) -> str:
+    """The Run observation key holding ``combat_cards`` occupancy, from the live descriptor."""
+    for tensor in spec.get("tensors", ()):
+        if tensor.get("key") == COMBAT_CARDS and tensor.get("occupied_key"):
+            return tensor["occupied_key"]
+    return f"{COMBAT_CARDS}_occupied"
+
+
+def _count(observation: dict, key: str) -> int:
+    if key not in observation:
+        raise ProbeError(f"the Run observation has no {key!r}")
+    return _rows(_jsonable(observation[key]))
+
+
+class PlayLog:
+    """The logged run: accepted action indices, each boundary's occupied combat_cards rows and public combat visit."""
+
+    def __init__(self):
+        self.actions: list[int] = []
+        self.counts: list[int] = []
+        self.visits: dict[int, int | None] = {}
+        self.key = None
+
+
+class LoggedRun:
+    """A ``RunEnv`` that logs what ``play_run`` does with it; everything else is the wrapped env's."""
+
+    def __init__(self, env, log: PlayLog):
+        self._env, self._log = env, log
+
+    def reset(self, *args, **kwargs):
+        observation, info = self._env.reset(*args, **kwargs)
+        self._log.key = _occupied_key(self._env.observation_spec())
+        self._log.actions, self._log.counts, self._log.visits = [], [_count(observation, self._log.key)], {}
+        return observation, info
+
+    def step(self, action):
+        result = self._env.step(action)
+        self._log.actions.append(int(action))
+        self._log.counts.append(_count(result[0], self._log.key))
+        return result
+
+    def combat_view(self):
+        view = self._env.combat_view()
+        info = view["info"]
+        self._log.visits[len(self._log.actions)] = int(info["active_visit"]) if info.get("active") else None
+        return view
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+
+def _play_logged(student: Path, policy: Path, policy_sha: str, output: Path) -> tuple[PlayLog, dict]:
+    """Play the s1 arm's run ``DENSE_RUN_INDEX`` once (no recording), logging the actions, counts and visits."""
+    from scripts.neural import full_run_entry as full
+
+    log = PlayLog()
+    opened = full._open_run_env
+    args = argparse.Namespace(
+        panel=DENSE_RUN_PANEL, character=full.CHARACTER, round=None, smoke=False, runs=(DENSE_RUN_INDEX, 1),
+        seed=DENSE_RUN_SEED, parallel=1, combat_player=("student", str(student)),
+        noncombat_player=full.parse_noncombat_player(f"stage2:{policy},sha={policy_sha}"),
+        priority=(full._ROOT / full.PRIORITY_PATH).resolve(), teachers=None, record_replay=False,
+        search_player=None, search_kinds=None)
+    full._open_run_env = lambda context: LoggedRun(opened(context), log)
+    try:
+        summary = full.run_chunk(args, output)
+    finally:
+        full._open_run_env = opened
+    run_seed = full.run_seed(DENSE_RUN_INDEX, panel=DENSE_RUN_PANEL, character=full.CHARACTER)
+    return log, {"run_seed": run_seed, "aggregates": summary["aggregates"]}
+
+
+def find_shapes(log: PlayLog) -> dict:
+    """The first fight whose occupied combat_cards rise above its start count ``c0``, with both shapes' N and k.
+
+    Boundary ``b`` is published by accepted action ``b - 1`` (boundary 0 is the reset). Candidates whose earlier
+    boundaries exceed the shape's ``N`` are skipped (a smaller ``N`` that fails earlier is never used).
+    """
+    counts, visits = log.counts, log.visits
+    by_visit: dict[int, list[int]] = {}
+    for boundary in sorted(visits):
+        if visits[boundary] is not None:
+            by_visit.setdefault(visits[boundary], []).append(boundary)
+    skipped = []
+    for visit, boundaries in by_visit.items():
+        start = boundaries[0]
+        c0 = counts[start]
+        rise = next((b for b in boundaries[1:] if counts[b] > c0), None)
+        if rise is None:
+            continue
+        if max(counts[:rise]) > c0 or start == 0:
+            skipped.append({"visit": visit, "c0": c0, "reason": "an earlier boundary exceeds c0"})
+            continue
+        entering = {"combat_cards": c0 - 1, "k": start - 1,
+                    "from_noncombat": visits.get(start - 1) is None,
+                    "fits_before": max(counts[:start]) <= c0 - 1}
+        return {"visit": visit, "c0": c0, "start_boundary": start, "rise_boundary": rise,
+                "rows_after": counts[rise], "skipped": skipped,
+                "fight": {"combat_cards": c0, "k": rise - 1}, "entering": entering,
+                "earlier_starts": [b[0] for v, b in by_visit.items() if b[0] < start]}
+    raise ProbeError(f"no fight raised its combat_cards rows above its start count ({len(skipped)} skipped)")
+
+
+def _record_flags(env) -> dict:
+    """The record's step count and ``fault.committed`` / ``fault.gameplay_recorded``; never the record itself."""
+    record = env.record()
+    document = json.loads(record)
+    fault = document.get("fault") if isinstance(document.get("fault"), dict) else {}
+    return {"steps": len(document["steps"]), "fault_present": bool(fault),
+            "committed": fault.get("committed"), "gameplay_recorded": fault.get("gameplay_recorded")}, record
+
+
+def verify_shape(actions: list[int], run_seed: int, capacity: int, k: int, earlier_starts: list[int]) -> dict:
+    """Replay ``actions[:k]`` at ``capacity``, reading ``combat_view()`` at every boundary as ``play_run`` does; the
+    step at ``k`` must be the first failure (``valid``). An earlier step or read failure is recorded as
+    ``first_failure`` (a read failure is probe case (f)); nothing is retried."""
+    from spire_lab.gymnasium import RunEnv
+    from spire_learn.neural import censor, run_recipes
+
+    document = {"combat_cards": capacity, "k": k, "valid": False}
+    env = RunEnv("ironclad", 20, profile="standard", partition="selection",
+                 capacities={COMBAT_CARDS: capacity}, record_replay=True)
+    try:
+        env.reset(seed=run_seed)
+        for index in range(k + 1):
+            try:
+                view = env.combat_view()
+            except Exception as error:
+                document["first_failure"] = {"prefix": index, "phase": "read", **_error(error)}
+                _call(document, "fault_cause", env.fault_cause, keep=True)
+                return document
+            try:
+                env.step(actions[index])
+            except Exception as error:
+                failure = {"prefix": index, "phase": "step", "active": bool(view["info"].get("active")),
+                           **_error(error)}
+                if index != k:
+                    document["first_failure"] = failure
+                    return document
+                document["step"] = failure
+                fault = censor.scalar_step_censor(env, error)
+                break
+        else:
+            document["first_failure"] = {"prefix": k, "phase": "none", "raised": False}
+            return document
+        _call(document, "fault_cause", env.fault_cause, keep=True)
+        flags, record = _record_flags(env)
+        document["record"] = flags
+        document["censor"] = None if fault is None else fault.to_json()
+        starts = {}
+        for steps in earlier_starts:
+            try:
+                starts[str(steps)] = run_recipes.classify_start(record, steps, f"probe-start-{steps}",
+                                                                partition="selection")
+            except Exception as error:  # recorded, never retried
+                starts[str(steps)] = f"error: {type(error).__name__}"
+        document["earlier_starts"] = starts
+        document["redispatched"] = False  # after the fault only fault_cause, record and close reach the env
+        document["valid"] = fault is not None
+    finally:
+        _call(document, "close", env.close)
+    return document
+
+
+def default_publishes(actions: list[int], run_seed: int, k: int, key: str, c0: int) -> dict:
+    """At default capacities the step at ``k`` publishes rows above ``c0`` (the replay is the logged play's)."""
+    from spire_lab.gymnasium import RunEnv
+
+    env = RunEnv("ironclad", 20, profile="standard", partition="selection", record_replay=False)
+    try:
+        env.reset(seed=run_seed)
+        for index in range(k):
+            env.step(actions[index])
+        observation = env.step(actions[k])[0]
+        rows = _count(observation, key)
+    finally:
+        env.close()
+    return {"k": k, "rows": rows, "above_c0": rows > c0}
+
+
+def fresh_next_run() -> dict:
+    """A fresh env resets run 1 of the panel and takes one legal step."""
+    from spire_lab.gymnasium import RunEnv
+    from scripts.neural import full_run_entry as full
+
+    record = {}
+    env = RunEnv("ironclad", 20, profile="standard", partition="selection")
+    try:
+        observation, _ = env.reset(seed=full.run_seed(DENSE_RUN_INDEX + 1, panel=DENSE_RUN_PANEL,
+                                                       character=full.CHARACTER))
+        legal = [index for index, flag in enumerate(_flat(_jsonable(observation["action_mask"]))) if flag]
+        _call(record, "step", lambda: env.step(legal[0]))
+    finally:
+        _call(record, "close", env.close)
+    return record
+
+
+def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) -> dict:
+    """(d): the dense Run fight and entering shapes, verified; plus the fixture block."""
+    from spire_learn.neural.epoch_import import PINNED_IMPORTS
+
+    actual = hashlib.sha256((policy / "summary.json").read_bytes()).hexdigest()
+    if actual != policy_sha:
+        raise ProbeError(f"--policy-sha {policy_sha} is not the policy summary's SHA-256 {actual}")
+    log, play = _play_logged(student, policy, policy_sha, output / "play")
+    shapes = find_shapes(log)
+    fight, entering = shapes["fight"], shapes["entering"]
+    result = {"panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "research_seed": DENSE_RUN_SEED,
+              "run_seed": play["run_seed"], "accepted_actions": len(log.actions), "occupied_key": log.key,
+              "search": {key: shapes[key] for key in ("visit", "c0", "start_boundary", "rise_boundary",
+                                                      "rows_after", "skipped")},
+              "default_publishes": default_publishes(log.actions, play["run_seed"], fight["k"], log.key,
+                                                     shapes["c0"])}
+    result["fight"] = verify_shape(log.actions, play["run_seed"], fight["combat_cards"], fight["k"],
+                                   shapes["earlier_starts"])
+    if entering["from_noncombat"] and entering["fits_before"]:
+        result["entering"] = verify_shape(log.actions, play["run_seed"], entering["combat_cards"], entering["k"],
+                                          shapes["earlier_starts"])
+    else:
+        result["entering"] = {"skipped": "the fight is not entered from a noncombat boundary within c0 - 1",
+                              **entering}
+    result["fresh_next_run"] = fresh_next_run()
+    reads = [shape.get("first_failure") for shape in (result["fight"], result["entering"])
+             if isinstance(shape.get("first_failure"), dict) and shape["first_failure"].get("phase") == "read"]
+    result["read_fault"] = {"found": bool(reads), "failures": reads}  # (f)
+    valid = {name: result[name].get("valid") is True for name in ("fight", "entering")}
+    result["valid"] = valid
+    if not valid["fight"]:
+        result["fixture"] = None
+        return result
+    result["fixture"] = {
+        "panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "run_seed": play["run_seed"],
+        "research_seed": DENSE_RUN_SEED,
+        "shapes": {"fight": {"combat_cards": fight["combat_cards"], "k": fight["k"]},
+                   **({"entering": {"combat_cards": entering["combat_cards"], "k": entering["k"]}}
+                      if valid["entering"] else {})},
+        "s1_target_checkpoint_sha256": PINNED_IMPORTS["s1"]["target_checkpoint_sha256"],
+        "s1_target_summary_sha256": PINNED_IMPORTS["s1"]["target_summary_sha256"],
+        "policy_target_summary_sha256": PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"],
+    }
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.parse_args(sys.argv[1:] if argv is None else argv)
+    parser.add_argument("--case", choices=("standalone", "dense-run"), default="standalone",
+                        help="standalone: probe cases (a)-(c) (default); dense-run: probe case (d)")
+    parser.add_argument("--student", type=Path, help="dense-run: the receipted S1 directory")
+    parser.add_argument("--policy", type=Path, help="dense-run: the receipted stage-2 policy directory")
+    parser.add_argument("--policy-sha", help="dense-run: the policy summary's SHA-256 (required)")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    dense = args.case == "dense-run"
+    given = [name for name in ("student", "policy", "policy_sha") if getattr(args, name) is not None]
+    if dense and len(given) != 3:
+        parser.error("--case dense-run needs --student, --policy and --policy-sha")
+    if not dense and given:
+        parser.error("--student, --policy and --policy-sha are only for --case dense-run")
+    if dense and (not args.student.is_absolute() or not args.policy.is_absolute()
+                  or re.fullmatch(r"[0-9a-f]{64}", args.policy_sha) is None):
+        parser.error("--student and --policy must be absolute; --policy-sha 64 lowercase hex digits")
     output = Path(os.environ["SPIRE_LEARN_RUNNER_OUTPUT"])
     if not output.is_dir():
         print(f"runner output {output} is not a directory", file=sys.stderr)
@@ -199,6 +497,15 @@ def main(argv: list[str] | None = None) -> int:
     if (output / "probe.json").exists():  # refused before any env opens; the exclusive write below still guards
         print(f"{output / 'probe.json'} already exists", file=sys.stderr)
         return 2
+    if dense:
+        from spire_lab import _native
+
+        document = {"schema": SCHEMA, "gym_build": _jsonable(dict(_native.build_info())),
+                    "cases": {"dense-run": probe_dense_run(args.student, args.policy, args.policy_sha, output)}}
+        with (output / "probe.json").open("x") as stream:
+            stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+        print(json.dumps({"dense-run": document["cases"]["dense-run"]["fixture"]}, sort_keys=True))
+        return 0
     document = run_probe()
     with (output / "probe.json").open("x") as stream:
         stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")

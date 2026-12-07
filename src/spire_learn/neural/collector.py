@@ -885,10 +885,13 @@ class Collector:
         known = 0
         uncertain = 0
         bound = ()
+        delivery = close_error = eligible = None
         phase = self._phase
         if isinstance(error, DriverFault) and evidence is not None:
             phase = evidence.phase
             bound = getattr(evidence, "bound", ())
+            delivery, close_error = evidence.delivery, evidence.close_error
+            eligible = self._eligible_censor(evidence)
             operation_slots = min(self._batch_size, max(0, evidence.operation_slots))
             known = min(operation_slots, max(0, evidence.known_current_delivery_slots))
             uncertain = min(operation_slots, max(0, evidence.uncertain_current_slots))
@@ -908,7 +911,27 @@ class Collector:
             known_accepted_slots=known,
             uncertain_slots=uncertain,
             bound=bound,
+            delivery=delivery,
+            close_error=close_error,
+            censor=eligible,
         )
+
+    def _eligible_censor(self, evidence):
+        """Ruling 2: the one committed slot's fault censor, or None.
+
+        A train operation never takes one: training stays fail-closed until a training plan implements the
+        ruling's truncation. Otherwise the step must have one operation slot, ``committed_unpublished`` delivery,
+        exactly one slot status with a censor, and a clean close.
+        """
+        if self.config.operation == "train":
+            return None
+        statuses = tuple(getattr(evidence, "slot_statuses", ()))
+        censors = [status.censor for status in statuses if status.censor is not None]
+        if (evidence.phase != "step" or evidence.delivery != "committed_unpublished"
+                or evidence.close_error is not None or evidence.operation_slots != 1
+                or len(statuses) != 1 or len(censors) != 1):
+            return None
+        return censors[0]
 
     def _diagnostics(self, *, stop_reason: str | None = None) -> CollectionDiagnostics:
         elapsed = self._last_elapsed_seconds

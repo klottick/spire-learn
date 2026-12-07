@@ -1,0 +1,1115 @@
+"""The fault censor for committed live steps (Gym v1.2.9 re-pin, Task 4; user Ruling 2, 2026-12-03).
+
+Host tests over fakes shaped from the Task 1 probe (``probe.json`` SHA-256 cf9092f4…, the gated
+``artifacts/development/neural-combat/gym-1.2.9/capacity-probe``):
+
+- scalar ``StandardCombatEnv.step``: ``RunFaultError`` "Run capacity combat_cards: 1025 > 1024" (dense) or
+  "post-step combat encoding failed" (compact Bounds);
+- ``fault_cause()``: ``{"kind": "capacity", "message": "Run capacity exceeded", "capacity": {"group":
+  "combat_cards", "required": 1025, "capacity": 1024}}`` (lowercase ``kind``);
+- ``StandardCombatVectorEnv(fault_policy="freeze")``: ``BatchFaultError`` with one slot record ``{status: faulted,
+  stage: encode, committed: true, recoverable: false, message: ...}`` and the same ``fault_cause(0)``; ``close()``
+  after the freeze succeeds.
+
+The Run (``RunEnv``) fakes are shaped from the v1.2.9 source and the documented record shapes before probe (d) runs
+(controller ruling F6(v)): a Capacity publication fault raises ``RunFaultError("post-step Run encoding failed")`` and
+freezes ``committed=true, gameplay_recorded=true`` (``run_session.rs`` 1382-1387); an engine bound raises
+``RunFaultError(bound.to_string())`` with a ``bound`` attribute and a redacted ``core`` cause (``run_env.rs`` 45-50,
+``stacking.rs`` 405-412), its record ``fault.committed`` showing whether it committed (1366-1371).
+
+The scalar commit rule is T1-P1: a ``capacity`` cause read after a ``step()`` call; the text is never read.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import time
+import types
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from scripts.neural import full_run_entry as full
+from scripts.neural import recipe_eval_entry as recipe_eval
+from scripts.neural import run_gates
+from scripts.neural import search_teacher_entry as teacher_entry
+from scripts.neural import value_probe_confirm
+from spire_learn.neural import censor, envs, panel_eval, runner, stream_runner
+from spire_learn.neural.cases import environment_seed_for
+from spire_learn.neural.collector import Collector
+from spire_learn.neural.config import load_neural_config
+from spire_learn.neural.contracts import CollectionDiagnostics, CollectionFault
+from spire_learn.neural.gym_contracts import GYM_V1_2_0_CONTRACT
+from spire_learn.neural.noncombat_heuristic import CardPriority, NoncombatHeuristic
+from spire_learn.neural.run_policy import RunPolicyError
+from spire_learn.neural.scenario_support import content_sha256, json_value
+from spire_learn.neural.schema import parse_combat_descriptor
+from tests.unit import test_neural_envs_standard as standard_env_tests
+from tests.unit.test_full_run_entry import FakeBridge, FakePlayer, FakeView, _combat_frame, _lifecycle
+from tests.unit.test_full_run_recording import RecordingRun, _exit, _proceed, scenario as _capped_scenario
+from tests.unit.test_neural_standard_compact import COMPACT_TEMPLATE, FakeCompactVector
+from tests.unit.test_noncombat_heuristic import DESCRIPTOR
+
+ROOT = Path(__file__).resolve().parents[2]
+ARTIFACTS = ROOT / "artifacts/development/neural-combat"
+
+# --- the probe's recorded shapes (Task 1, probe.json) ---------------------------------------------------------------
+PROBE_CAUSE = {"kind": "capacity", "message": "Run capacity exceeded",
+               "capacity": {"group": "combat_cards", "required": 1025, "capacity": 1024}}
+DENSE_TEXT = "Run capacity combat_cards: 1025 > 1024"
+COMPACT_TEXT = "post-step combat encoding failed"
+RUN_TEXT = "post-step Run encoding failed"
+BATCH_TEXT = "native combat fault: batch step failed"
+PROBE_SLOT = {"status": "faulted", "stage": "encode", "committed": True, "recoverable": False,
+              "message": COMPACT_TEXT}
+CAPACITY_DETAIL = {"group": "combat_cards", "required": 1025, "capacity": 1024}
+ISSUED_BOUND = {"counter": "issued_combat_cards", "limit": 32_767, "attempted": 32_768}
+ISSUED_DETAIL = {"counter": "issued_combat_cards", "limit": 32_767, "attempted": 32_768}
+CORE_CAUSE = {"kind": "core", "message": "native Run fault; inspect privileged reproduction"}
+NATIVE_TEXTS = (DENSE_TEXT, COMPACT_TEXT, RUN_TEXT, BATCH_TEXT, "Run capacity exceeded", "SECRET")
+SECRET_ACTION = {"SECRET": "the faulting action content"}
+
+
+class RunFaultError(RuntimeError):
+    """The Gym's ``RunFaultError`` (matched by class name, as ``censor.is_native_run_fault`` does)."""
+
+    def __init__(self, message, *, bound=None):
+        super().__init__(message)
+        if bound is not None:
+            self.bound = bound
+
+
+class BatchFaultError(RunFaultError):
+    def __init__(self, slots, message=BATCH_TEXT):
+        super().__init__(message)
+        self.slots = slots
+
+
+class RunStateError(RuntimeError):
+    pass
+
+
+def _capacity_error(text=RUN_TEXT):
+    return RunFaultError(text)
+
+
+def _bound_error(counter="issued_combat_cards"):
+    bound = dict(ISSUED_BOUND, counter=counter)
+    return RunFaultError(f"engine bound {counter}: {bound['attempted']} > {bound['limit']}", bound=bound)
+
+
+class ScalarEnv:
+    """A scalar env whose ``fault_cause()`` returns ``cause``."""
+
+    def __init__(self, cause):
+        self.cause = cause
+
+    def fault_cause(self):
+        return self.cause
+
+
+# --- censor.fault_censor ------------------------------------------------------------------------------------------
+
+class FaultCensorTests(unittest.TestCase):
+    def test_fault_censor_shapes(self):
+        expected = censor.FaultCensor("capacity", (("group", "combat_cards"), ("required", 1025),
+                                                   ("capacity", 1024)))
+        # (a) the standalone dense and compact shapes, and the Run delivery fault: a step and a capacity cause.
+        for text in (DENSE_TEXT, COMPACT_TEXT, RUN_TEXT):
+            with self.subTest(text=text):
+                self.assertEqual(censor.fault_censor(RunFaultError(text), PROBE_CAUSE, phase="step"), expected)
+                self.assertEqual(censor.scalar_step_censor(ScalarEnv(PROBE_CAUSE), RunFaultError(text)), expected)
+        # (b) the vector slot shape: committed evidence from the slot record, the cause from fault_cause(0).
+        vector = SimpleNamespace(fault_cause=lambda slot: PROBE_CAUSE if slot == 0 else None)
+        self.assertEqual(censor.single_slot_censor(BatchFaultError([PROBE_SLOT]), vector), expected)
+        self.assertEqual(censor.fault_censor(None, PROBE_CAUSE, phase="step", committed=True), expected)
+        self.assertEqual(expected.key, "capacity:combat_cards")
+        self.assertEqual(expected.to_json(), {"reason": "capacity", "detail": CAPACITY_DETAIL,
+                                              "gameplay_recorded": None})
+        self.assertEqual(censor.censor_from_json(expected.to_json()), expected)
+        # The censor never copies native text.
+        self.assertFalse(any(text in repr(expected) for text in NATIVE_TEXTS))
+
+    def test_fault_censor_bound_issued_cards(self):
+        expected = censor.FaultCensor("issued_combat_cards", tuple(ISSUED_DETAIL.items()), False)
+        error = _bound_error()
+        self.assertEqual(censor.fault_censor(error, CORE_CAUSE, phase="step", committed=True,
+                                             gameplay_recorded=False), expected)
+        # The cause's own public bound is read too (a batch slot whose cause carries it).
+        cause = {**CORE_CAUSE, "bound": ISSUED_BOUND}
+        self.assertEqual(censor.fault_censor(None, cause, phase="step", committed=True).detail, expected.detail)
+        self.assertEqual(expected.key, "issued_combat_cards")
+        # Without positive commit evidence the bound is an error, whatever the text or cause.
+        for committed in (None, False):
+            with self.subTest(committed=committed):
+                self.assertIsNone(censor.fault_censor(error, CORE_CAUSE, phase="step", committed=committed))
+                self.assertIsNone(censor.fault_censor(error, cause, phase="step", committed=committed))
+
+    def test_not_censored(self):
+        cases = {
+            "maximum_hp bound": (_bound_error("maximum_hp"), CORE_CAUSE, {"committed": True}),
+            "self_forming_clay_block bound": (_bound_error("self_forming_clay_block"), CORE_CAUSE,
+                                              {"committed": True}),
+            "redacted core fault": (RunFaultError("native Run fault; inspect privileged reproduction"), CORE_CAUSE,
+                                    {}),
+            "cause None": (RunFaultError(RUN_TEXT), None, {}),
+            "non-identifier group": (RunFaultError(RUN_TEXT),
+                                     {**PROBE_CAUSE, "capacity": {**CAPACITY_DETAIL, "group": "combat cards!"}}, {}),
+            "required within capacity": (RunFaultError(RUN_TEXT),
+                                         {**PROBE_CAUSE, "capacity": {**CAPACITY_DETAIL, "required": 1024}}, {}),
+            "unknown cause kind": (RunFaultError(RUN_TEXT), {**PROBE_CAUSE, "kind": "budget"}, {}),
+            "uppercase kind": (RunFaultError(RUN_TEXT), {**PROBE_CAUSE, "kind": "Capacity"}, {}),
+            "delivery fault": (RunFaultError(RUN_TEXT), {"kind": "delivery_fault", "message": "x"}, {}),
+            "capacity with committed False": (RunFaultError(RUN_TEXT), PROBE_CAUSE, {"committed": False}),
+            "not a native fault": (ValueError(RUN_TEXT), PROBE_CAUSE, {}),
+            "a BridgeError": (type("BridgeError", (RuntimeError,), {})("overflow"), PROBE_CAUSE, {}),
+            "a state error": (RunStateError("stale"), PROBE_CAUSE, {}),
+            "no error and no commit": (None, PROBE_CAUSE, {}),
+        }
+        for name, (error, cause, options) in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(censor.fault_censor(error, cause, phase="step", **options))
+        for phase in ("reset", "autoreset", "read"):
+            with self.subTest(phase=phase):
+                self.assertIsNone(censor.fault_censor(RunFaultError(RUN_TEXT), PROBE_CAUSE, phase=phase))
+                self.assertIsNone(censor.fault_censor(_bound_error(), CORE_CAUSE, phase=phase, committed=True))
+                self.assertIsNone(censor.fault_censor(None, PROBE_CAUSE, phase=phase, committed=True))
+        # Slot statuses that do not show a committed step at a commit stage.
+        vector = SimpleNamespace(fault_cause=lambda slot: PROBE_CAUSE)
+        for record in ({**PROBE_SLOT, "committed": None}, {**PROBE_SLOT, "committed": False},
+                       {**PROBE_SLOT, "stage": "reset"}, {**PROBE_SLOT, "stage": "autoreset"},
+                       {**PROBE_SLOT, "status": "delivered"}, {k: v for k, v in PROBE_SLOT.items() if k != "stage"}):
+            with self.subTest(record=record):
+                self.assertIsNone(censor.single_slot_censor(BatchFaultError([record]), vector))
+        self.assertIsNone(censor.single_slot_censor(BatchFaultError([PROBE_SLOT, PROBE_SLOT]), vector))
+        self.assertIsNone(censor.single_slot_censor(BatchFaultError([]), vector))
+        # read_fault_cause never raises, and drops everything outside the allow-list.
+        failing = SimpleNamespace(fault_cause=lambda: (_ for _ in ()).throw(RuntimeError("SECRET")))
+        self.assertIsNone(censor.read_fault_cause(failing))
+        self.assertIsNone(censor.read_fault_cause(object()))
+        self.assertEqual(censor.read_fault_cause(ScalarEnv(PROBE_CAUSE)),
+                         {"kind": "capacity", "capacity": CAPACITY_DETAIL})
+
+    def test_tallies_and_detail_keys(self):
+        rows = [{"censor_reason": None}, {"censor_reason": "turn_cap"},
+                {"censor_reason": "capacity", "censor_detail": CAPACITY_DETAIL},
+                {"censor_reason": "issued_combat_cards", "censor_detail": ISSUED_DETAIL},
+                {"censor_reason": "capacity", "censor_detail": CAPACITY_DETAIL}]
+        self.assertEqual(censor.tallies(rows), {
+            "censored_by_reason": {"capacity": 2, "issued_combat_cards": 1, "turn_cap": 1},
+            "censored_by_detail": {"capacity:combat_cards": 2, "issued_combat_cards": 1}})
+        with self.assertRaises(ValueError):
+            censor.tallies([{"censor_reason": "capacity", "censor_detail": None}])
+        # envs keeps the same bound allow-list.
+        sample = {"counter": "slow", "limit": 2, "attempted": 3, "power_id": "x y", "secret": "SECRET"}
+        self.assertEqual(censor.bound_fields(sample), envs._bound_from_mapping(sample))
+
+
+# --- the full-run harness (play_run, _play_job, _record_of) -------------------------------------------------------
+
+class CensorRun(RecordingRun):
+    """``RecordingRun`` whose ``fault_at``-th step raises ``error``, freezing with ``cause`` and record ``flags``.
+
+    ``flags`` is ``(committed, gameplay_recorded)``, None for a record without ``fault``, or ``"partial"`` for a
+    fault missing ``gameplay_recorded``. A ``gameplay_recorded`` fault keeps the step in the record.
+    """
+
+    def __init__(self, boundaries, *, fault_at, error, cause, flags=None, record=True):
+        super().__init__(boundaries, record=record)
+        self.censor_at, self.error, self.cause, self.flags = fault_at, error, cause, flags
+        self.frozen, self.after_fault, self.resets = False, [], 0
+
+    def reset(self, seed):
+        self.resets += 1
+        if self.frozen:
+            self.after_fault.append("reset")
+        return super().reset(seed)
+
+    def step(self, action):
+        if self.frozen:
+            self.after_fault.append("step")
+            raise RunStateError("frozen")
+        if len(self.actions) == self.censor_at:
+            self.frozen = True
+            if isinstance(self.flags, tuple) and self.flags[1]:
+                self.actions.append(action)
+            raise self.error
+        return super().step(action)
+
+    def combat_view(self):
+        if self.frozen:
+            self.after_fault.append("combat_view")
+        return super().combat_view()
+
+    def fault_cause(self):
+        return self.cause if self.frozen else None
+
+    def record(self):
+        raw = super().record()
+        if raw is None or not self.frozen or self.flags is None:
+            return raw
+        document = json.loads(raw)
+        if self.flags == "partial":
+            document["fault"] = {"action": SECRET_ACTION, "committed": True}
+        else:
+            document["fault"] = {"action": SECRET_ACTION, "committed": self.flags[0],
+                                 "gameplay_recorded": self.flags[1]}
+        return json.dumps(document).encode()
+
+
+def scenario():
+    """``test_full_run_recording``'s boundaries plus a settled room after the elite, so a healthy run ends in death."""
+    return [*_capped_scenario(), (_proceed(5), {"obs": _combat_frame(40, 80), "info": _lifecycle(
+        active=False, entered=3, settled=3, last_exit=_exit(2, "gremlin_nob"))})]
+
+
+# scenario(): boundary 0 a room, 1-2 two adjacent combats (visits 0 and 1), 3 a room, 4-5 an elite (visit 2).
+# Accepted actions: 0 (room), 1 and 2 (combat), 3 (room; enters the elite), 4 and 5 (elite). Combat steps are
+# actions 1, 2, 4 and 5; the third combat step is action 4. Fight starts: fight-000 at 1, fight-001 at 2,
+# fight-002 at 4.
+THIRD_COMBAT_STEP = 4
+ENTERING_STEP = 3
+
+
+class FullRunHarness:
+    """Plays ``_play_job`` and ``_guarded_play_job`` over ``CensorRun`` fakes, with ``classify_start`` faked."""
+
+    def __init__(self, *, record_replay, env_factory):
+        self.record_replay, self.env_factory = record_replay, env_factory
+        self.envs, self.classified = [], []
+
+    def open_env(self, context):
+        env = self.env_factory(len(self.envs))
+        self.envs.append(env)
+        return env
+
+    def classify(self, record, steps, entry_id, *, partition):
+        self.classified.append((steps, entry_id))
+        return "supported"
+
+    def context(self):
+        return full.PlayContext(player_kind="checkpoint", teacher=None, checkpoint="fake", mapping=None,
+                                priority_path=str(ROOT / full.PRIORITY_PATH), gym_revision="fake",
+                                panel="selection-256", record_replay=self.record_replay)
+
+    @contextlib.contextmanager
+    def patched(self):
+        heuristic = NoncombatHeuristic(DESCRIPTOR, CardPriority.load(ROOT / full.PRIORITY_PATH))
+        with patch.object(full, "_resources", return_value=(FakeBridge(), FakeView(), heuristic, FakePlayer(), 6)), \
+                patch.object(full, "_open_run_env", side_effect=self.open_env), \
+                patch.object(full.run_recipes, "classify_start", side_effect=self.classify):
+            yield
+
+    def play(self, index=0, *, guarded=False):
+        job = full.RunJob(index=index, seed=100 + index, run_id=f"run-{index:03d}", research_seed=7)
+        with self.patched():
+            return (full._guarded_play_job if guarded else full._play_job)((job, self.context()))
+
+
+def _censor_env(at, error, cause, flags=None, *, record=True):
+    def factory(ordinal):
+        if ordinal == 0:
+            return CensorRun(scenario(), fault_at=at, error=error, cause=cause, flags=flags, record=record)
+        return RecordingRun(scenario())
+    return factory
+
+
+class FullRunCensorTests(unittest.TestCase):
+    def _healthy(self, record_replay=True):
+        harness = FullRunHarness(record_replay=record_replay, env_factory=lambda ordinal: RecordingRun(scenario()))
+        return harness.play()
+
+    def _assert_capacity_shape(self, harness, result, *, recorded):
+        run, fights, env = result["run"], result["fights"], harness.envs[0]
+        healthy = self._healthy(recorded)
+        # The fight is censored with its detail; earlier fights settle normally.
+        self.assertEqual([row["outcome"] for row in fights], ["victory", "victory", "censored"])
+        self.assertEqual((fights[2]["censor_reason"], fights[2]["censor_detail"]), ("capacity", CAPACITY_DETAIL))
+        self.assertEqual(fights[2]["steps"], 1)
+        self.assertNotIn("censor_detail", fights[0])
+        # The run is censored; decisions count the faulting action; no reward was delivered.
+        self.assertEqual((run["censored"], run["censor_reason"], run["censor_detail"]),
+                         (True, "capacity", CAPACITY_DETAIL))
+        self.assertEqual(run["censor_fight"], "run-000/fight-002")
+        self.assertEqual(run["censor_at"], {"act": 1, "floor": 4})
+        self.assertEqual((run["decisions"], run["combat_decisions"]), (THIRD_COMBAT_STEP + 1, 3))
+        self.assertEqual((run["episode_return"], run["reward_events"]), (0.0, {}))
+        self.assertIsNone(run["terminal_reason"])
+        self.assertFalse(run["victory"] or run["heart_victory"])
+        self.assertEqual(set(run) - set(healthy["run"]), {"censor_detail", "censor_fight"})
+        # The env is closed once, never reset or stepped (or read) after the fault.
+        self.assertTrue(env.closed)
+        self.assertEqual((env.after_fault, env.resets), ([], 1))
+        self.assertNotIn(SECRET_ACTION["SECRET"], json.dumps({k: v for k, v in result.items() if k != "record"},
+                                                              default=str))
+
+    def test_play_job_capacity_shape(self):
+        harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, _capacity_error(), PROBE_CAUSE, (True, True)))
+        result = harness.play()
+        self._assert_capacity_shape(harness, result, recorded=True)
+        # The record holds every accepted action, the faulting one included; earlier starts classify.
+        self.assertEqual(len(json.loads(result["record"])["steps"]), THIRD_COMBAT_STEP + 1)
+        self.assertEqual(harness.classified, [(1, "run-000_fight-000"), (2, "run-000_fight-001")])
+        self.assertEqual([row["start_class"] for row in result["fight_starts"]],
+                         ["supported", "supported", "censored"])
+        # The next job opens a new env and plays normally.
+        following = harness.play(1)
+        self.assertEqual(len(harness.envs), 2)
+        self.assertFalse(following["run"]["censored"])
+
+    def test_play_job_capacity_shape_unrecorded(self):
+        harness = FullRunHarness(record_replay=False, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, _capacity_error(), PROBE_CAUSE, record=False))
+        result = harness.play()
+        self._assert_capacity_shape(harness, result, recorded=False)
+        self.assertNotIn("record", result)
+
+    def test_play_job_bound_shape(self):
+        harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, _bound_error(), CORE_CAUSE, (True, False)))
+        result = harness.play()
+        run, fights, env = result["run"], result["fights"], harness.envs[0]
+        self.assertEqual((run["censor_reason"], run["censor_detail"]), ("issued_combat_cards", ISSUED_DETAIL))
+        self.assertEqual((fights[2]["outcome"], fights[2]["censor_detail"]), ("censored", ISSUED_DETAIL))
+        self.assertEqual(run["decisions"], THIRD_COMBAT_STEP + 1)
+        self.assertEqual((run["episode_return"], run["reward_events"]), (0.0, {}))
+        # The record holds the accepted prefix only (the action is in fault.action) and is kept intact.
+        self.assertEqual(len(json.loads(result["record"])["steps"]), run["decisions"] - 1)
+        self.assertEqual(result["record"], env.record())
+        self.assertEqual(harness.classified, [(1, "run-000_fight-000"), (2, "run-000_fight-001")])
+        self.assertTrue(env.closed)
+        self.assertEqual(env.after_fault, [])
+
+    def test_unrecorded_bound_fails_closed(self):
+        harness = FullRunHarness(record_replay=False, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, _bound_error(), CORE_CAUSE, record=False))
+        with self.assertRaises(full.WorkerFault) as raised:
+            harness.play(guarded=True)
+        self.assertIn("run-000", str(raised.exception))
+        env = harness.envs[0]
+        self.assertTrue(env.closed)
+        self.assertEqual(env.after_fault, [])
+        self.assertEqual(len(harness.envs), 1)
+
+    def test_recorded_bound_committed_flag(self):
+        cases = {"committed": ((True, False), True), "uncommitted (a bare RunError::Bound)": ((False, False), False),
+                 "no fault in the record": (None, False)}
+        for name, (flags, censors) in cases.items():
+            with self.subTest(name):
+                harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+                    THIRD_COMBAT_STEP, _bound_error(), CORE_CAUSE, flags))
+                if censors:
+                    self.assertEqual(harness.play()["run"]["censor_reason"], "issued_combat_cards")
+                else:
+                    with self.assertRaises(full.WorkerFault):
+                        harness.play(guarded=True)
+                self.assertEqual(harness.envs[0].after_fault, [])
+                self.assertTrue(harness.envs[0].closed)
+
+    def test_unrecorded_capacity_commit_rule(self):
+        """T1-P1: a capacity cause read after a step censors, whatever the text; nothing else does."""
+        for text in (RUN_TEXT, DENSE_TEXT, "any other text"):
+            with self.subTest(text=text):
+                harness = FullRunHarness(record_replay=False, env_factory=_censor_env(
+                    THIRD_COMBAT_STEP, RunFaultError(text), PROBE_CAUSE, record=False))
+                self.assertEqual(harness.play()["run"]["censor_reason"], "capacity")
+        for cause in (CORE_CAUSE, {"kind": "delivery_fault", "message": RUN_TEXT}, None):
+            with self.subTest(cause=cause):
+                harness = FullRunHarness(record_replay=False, env_factory=_censor_env(
+                    THIRD_COMBAT_STEP, RunFaultError(RUN_TEXT), cause, record=False))
+                with self.assertRaises(full.WorkerFault):
+                    harness.play(guarded=True)
+        # A capacity at reset is an error: play_run never classifies a reset fault.
+        class ResetFault(RecordingRun):
+            def reset(self, seed):
+                raise RunFaultError(DENSE_TEXT)
+
+            def fault_cause(self):
+                return PROBE_CAUSE
+        harness = FullRunHarness(record_replay=False, env_factory=lambda ordinal: ResetFault(scenario()))
+        with self.assertRaises(full.WorkerFault):
+            harness.play(guarded=True)
+
+    def test_record_invariant_violations(self):
+        cases = {"capacity with decisions - 1 steps": (_capacity_error(), PROBE_CAUSE, (True, False)),
+                 "bound with decisions steps": (_bound_error(), CORE_CAUSE, (True, True)),
+                 "a missing flag": (_capacity_error(), PROBE_CAUSE, "partial")}
+        for name, (error, cause, flags) in cases.items():
+            with self.subTest(name):
+                harness = FullRunHarness(record_replay=True,
+                                         env_factory=_censor_env(THIRD_COMBAT_STEP, error, cause, flags))
+                with patch.object(full, "_play_job", wraps=full._play_job), \
+                        self.assertRaises((full.RunFault, full.WorkerFault)) as raised:
+                    harness.play()
+                self.assertIsInstance(raised.exception, full.RunFault)
+                self.assertNotIn(SECRET_ACTION["SECRET"], str(raised.exception))
+
+    def test_record_invariant_unchanged_without_censor(self):
+        class Unread(RecordingRun):
+            """A record whose fault flags would be inconsistent if anyone read them."""
+
+            def record(self):
+                document = json.loads(super().record())
+                document["fault"] = {"action": SECRET_ACTION, "committed": "not read", "gameplay_recorded": None}
+                return json.dumps(document).encode()
+
+        env = Unread(scenario())
+        env.actions = [0, 0, 0]
+        job = full.RunJob(index=0, seed=1, run_id="run-000", research_seed=1)
+        self.assertEqual(full._record_of(env, job, 3), env.record())
+        for reason in (None, "turn_cap", "fight_cap", "run_cap"):
+            with self.subTest(reason=reason):
+                self.assertEqual(full._record_of(env, job, 3, reason), env.record())
+                with self.assertRaises(full.RunFault):
+                    full._record_of(env, job, 2, reason)
+        # A healthy recorded job still classifies every start.
+        harness = FullRunHarness(record_replay=True, env_factory=lambda ordinal: RecordingRun(scenario()))
+        result = harness.play()
+        self.assertEqual(len(json.loads(result["record"])["steps"]), result["run"]["decisions"])
+        self.assertEqual(len(harness.classified), 3)
+
+    def test_bound_prefix_start_kept(self):
+        # A start whose prefix ends just before the faulting action (at len(steps)) classifies normally.
+        record = json.dumps({"steps": [{"action": 0}] * 4, "fault": {"committed": True,
+                                                                     "gameplay_recorded": False}}).encode()
+        starts = [{"case_id": "run-000/fight-000", "run_id": "run-000", "steps": 4, "act": 1, "floor": 2,
+                   "boss": False, "kind": "hallway", "encounter": "cultist", "censored": False},
+                  {"case_id": "run-000/fight-001", "run_id": "run-000", "steps": 4, "act": 1, "floor": 2,
+                   "boss": False, "kind": "hallway", "encounter": None, "censored": True}]
+        harness = FullRunHarness(record_replay=True, env_factory=None)
+        with harness.patched():
+            rows = full.classify_fight_starts(starts, record, "selection")
+        self.assertEqual(harness.classified, [(4, "run-000_fight-000")])
+        self.assertEqual([row["start_class"] for row in rows], ["supported", "censored"])
+        # The no-open-fight shape: every earlier start stays eligible.
+        harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+            ENTERING_STEP, _bound_error(), CORE_CAUSE, (True, False)))
+        result = harness.play()
+        self.assertIsNone(result["run"]["censor_fight"])
+        self.assertEqual(harness.classified, [(1, "run-000_fight-000"), (2, "run-000_fight-001")])
+        self.assertEqual(len(json.loads(result["record"])["steps"]), ENTERING_STEP)
+
+    def test_censor_on_noncombat_step_entering_combat(self):
+        harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+            ENTERING_STEP, _capacity_error(), PROBE_CAUSE, (True, True)))
+        result = harness.play()
+        run = result["run"]
+        self.assertEqual(len(result["fights"]), 2)  # the entered fight has no start and no row
+        self.assertEqual((run["censored"], run["censor_reason"], run["censor_fight"]), (True, "capacity", None))
+        self.assertEqual((run["decisions"], run["combat_decisions"]), (ENTERING_STEP + 1, 2))
+        self.assertEqual([row["start_class"] for row in result["fight_starts"]], ["supported", "supported"])
+
+    def test_read_fault_not_counted(self):
+        class ReadFault(RecordingRun):
+            def combat_view(self):
+                if len(self.actions) == 2:
+                    raise RunFaultError(DENSE_TEXT)
+                return super().combat_view()
+
+            def fault_cause(self):
+                return PROBE_CAUSE
+
+        harness = FullRunHarness(record_replay=False, env_factory=lambda ordinal: ReadFault(scenario()))
+        with self.assertRaises(full.WorkerFault):
+            harness.play(guarded=True)
+        self.assertEqual(harness.envs[0].actions, [0, 0])  # no further accepted action
+        self.assertTrue(harness.envs[0].closed)
+
+    def test_non_censor_fault_raises(self):
+        harness = FullRunHarness(record_replay=True, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, RunFaultError("native Run fault; inspect privileged reproduction"), CORE_CAUSE,
+            (True, False)))
+        with self.assertRaises(full.WorkerFault):
+            harness.play(guarded=True)
+        self.assertEqual(harness.envs[0].after_fault, [])
+        self.assertEqual(len(harness.envs), 1)
+
+    def test_aggregates_and_harness_hook(self):
+        harness = FullRunHarness(record_replay=False, env_factory=_censor_env(
+            THIRD_COMBAT_STEP, _capacity_error(), PROBE_CAUSE, record=False))
+        censored = harness.play()["run"]
+        healthy = harness.play(1)["run"]
+        capped = {**healthy, "index": 2, "censored": True, "censor_reason": "run_cap"}
+        aggregates = full._aggregate([censored, healthy, capped])
+        self.assertEqual(aggregates["censored"], {"capacity": 1, "run_cap": 1})
+        self.assertEqual(aggregates["censored_by_reason"], {"capacity": 1, "run_cap": 1})
+        self.assertEqual(aggregates["censored_by_detail"], {"capacity:combat_cards": 1})
+        self.assertEqual(full.CENSOR_REASONS, ("turn_cap", "fight_cap", "run_cap", "capacity",
+                                               "issued_combat_cards"))
+        # The test-only capacity hook: unset by default, refused with spawned workers, passed to the RunEnv.
+        self.assertIsNone(full._TEST_RUN_CAPACITIES)
+        with patch.object(full, "_TEST_RUN_CAPACITIES", {"combat_cards": 12}):
+            with self.assertRaisesRegex(ValueError, "--parallel 1"):
+                full.run_chunk(SimpleNamespace(parallel=2), Path("unused"))
+            made = []
+            fake_gym = SimpleNamespace(RunEnv=lambda *args, **kwargs: made.append(kwargs) or object())
+            with patch.dict("sys.modules", {"spire_lab": SimpleNamespace(gymnasium=fake_gym),
+                                            "spire_lab.gymnasium": fake_gym}):
+                full._open_run_env(harness.context())
+            self.assertEqual(made[0]["capacities"], {"combat_cards": 12})
+
+
+
+# --- play_fight and recipe_eval -------------------------------------------------------------------------------------
+
+def _one_legal_frame(turn=1):
+    frame = _combat_frame(50, 80, [], turn=turn)
+    frame["action_mask"] = [1, 0, 0]
+    return frame
+
+
+class FightEnv:
+    """A scalar fight env whose first step raises ``error`` (``fault_cause`` returns ``cause`` afterwards)."""
+
+    def __init__(self, error, cause):
+        self.error, self.cause, self.faulted, self.steps = error, cause, False, 0
+
+    def reset(self, *args, **kwargs):
+        return _one_legal_frame(), {"phase": "decision"}
+
+    def step(self, action):
+        self.steps += 1
+        self.faulted = True
+        raise self.error
+
+    def fault_cause(self):
+        return self.cause if self.faulted else None
+
+
+class FakeVector:
+    def __init__(self, error=None):
+        self.error, self.faulted, self.closed = error, False, False
+
+    def step(self, actions):
+        self.faulted = True
+        raise self.error
+
+    def fault_cause(self, slot):
+        return PROBE_CAUSE if self.faulted and slot == 0 else None
+
+
+class FakeStandalone:
+    def __init__(self):
+        self.steps = 0
+
+    def step(self, action):
+        self.steps += 1
+        raise AssertionError("the standalone is stepped only after the vector delivered")
+
+
+class FightVocabularyTests(unittest.TestCase):
+    CASE = {"case_id": "rs256/run-000/fight-000", "entry": {"id": "x"}, "environment_seed": 1}
+
+    def _play(self, env):
+        # _SearchFight.step builds its action array with numpy (container-only); a host stand-in suffices.
+        numpy = SimpleNamespace(asarray=lambda values, dtype=None: list(values))
+        with patch.dict("sys.modules", {"numpy": numpy}):
+            return teacher_entry.play_fight(env, self.CASE, FakeView(), 6, {"samples": 1}, research_seed=1)
+
+    def test_play_fight_and_recipe_eval_vocab(self):
+        # play_fight on a scalar env: censored, with the detail; the faulting action counts.
+        fight, decisions = self._play(FightEnv(RunFaultError(COMPACT_TEXT), PROBE_CAUSE))
+        self.assertEqual((fight["outcome"], fight["censor_reason"], fight["censor_detail"], fight["steps"]),
+                         ("censored", "capacity", CAPACITY_DETAIL, 1))
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(fight["hp_after_cleanup"])
+        # play_fight on the labeller's vector-plus-standalone fight: the vector's slot status is the evidence.
+        vector, standalone = FakeVector(BatchFaultError([PROBE_SLOT])), FakeStandalone()
+        fight, _ = self._play(_VectorFight(vector, standalone))
+        self.assertEqual((fight["outcome"], fight["censor_detail"]), ("censored", CAPACITY_DETAIL))
+        self.assertEqual(standalone.steps, 0)
+        for record in ({**PROBE_SLOT, "committed": False}, {**PROBE_SLOT, "stage": "reset"}):
+            with self.subTest(record=record), self.assertRaises(BatchFaultError):
+                self._play(_VectorFight(FakeVector(BatchFaultError([record])), FakeStandalone()))
+        # Errors stay errors: an unrecorded bound, a core fault.
+        for error, cause in ((_bound_error(), CORE_CAUSE), (RunFaultError("native"), CORE_CAUSE)):
+            with self.subTest(error=str(error)), self.assertRaises(RunFaultError):
+                self._play(FightEnv(error, cause))
+
+        # recipe_eval student mode: incomplete, with the reason and detail.
+        job = {"panel_index": 0, "shard": "s", "local": 0, "environment_seed": 1, "entry": {"id": "x"}}
+        env = FightEnv(RunFaultError(COMPACT_TEXT), PROBE_CAUSE)
+        row, _ = recipe_eval.play_case(env, job, FakeView(), None, 6, FakePlayer(), snapshot=lambda o, s: o)
+        self.assertEqual((row["outcome"], row["censor_reason"], row["censor_detail"], row["steps"]),
+                         ("incomplete", "capacity", CAPACITY_DETAIL, 1))
+        with self.assertRaises(RunFaultError):
+            recipe_eval.play_case(FightEnv(_bound_error(), CORE_CAUSE), job, FakeView(), None, 6, FakePlayer(),
+                                  snapshot=lambda o, s: o)
+        # recipe_eval teacher mode (the RS teacher row conversion): incomplete, the detail carried.
+        self.assertEqual(recipe_eval._CENSORS["capacity"], "capacity")
+        self.assertEqual(recipe_eval._CENSORS["issued_combat_cards"], "issued_combat_cards")
+        teacher_job = recipe_eval.TeacherJob(case=self.CASE, shard="s", local=0, panel_index=0, research_seed=1,
+                                             record=b"")
+        row, _ = recipe_eval.play_teacher_case(FightEnv(RunFaultError(COMPACT_TEXT), PROBE_CAUSE), teacher_job,
+                                               FakeView(), 6, {"samples": 1}, lambda observation: {"strike": 5})
+        self.assertEqual((row["outcome"], row["censor_reason"], row["censor_detail"]),
+                         ("incomplete", "capacity", CAPACITY_DETAIL))
+        rows = {"a": row, "b": {**row, "outcome": "win", "censor_reason": None}}
+        self.assertEqual(recipe_eval._censor_tallies(rows), {
+            "censored_by_reason": {"capacity": 1}, "censored_by_detail": {"capacity:combat_cards": 1}})
+
+    def test_labelling_refuses_fault_censored_fights(self):
+        from scripts.neural import distill_label_entry as label
+
+        self.assertTrue(hasattr(label, "refuse_fault_censor"))
+        with self.assertRaisesRegex(RuntimeError, "truncation rule"):
+            label.refuse_fault_censor({"censor_reason": "capacity"})
+        label.refuse_fault_censor({"censor_reason": "turn_cap"})
+        label.refuse_fault_censor({"censor_reason": None})
+
+    def test_value_probe_confirm_accepts_fault_reasons(self):
+        expect = {"max_steps": 1024, "max_turn_actions": 500}
+        row = {"case_id": "c", "steps": 3, "outcome": "censored", "censor_reason": "capacity",
+               "censor_detail": CAPACITY_DETAIL}
+        value_probe_confirm._check_fight_end(row, "arm", expect)
+        with self.assertRaises(value_probe_confirm.ConfirmationInvalid):
+            value_probe_confirm._check_fight_end({**row, "censor_detail": None}, "arm", expect)
+        with self.assertRaises(value_probe_confirm.ConfirmationInvalid):
+            value_probe_confirm._check_fight_end({**row, "censor_reason": "budget"}, "arm", expect)
+
+
+class _VectorFight(teacher_entry._SearchFight):
+    """The labeller's fight over fake envs (its step is the real ``_SearchFight.step``)."""
+
+    def __init__(self, vector, standalone):
+        super().__init__(vector, standalone)
+
+    def reset(self, case):
+        return _one_legal_frame(), {"phase": "decision"}
+
+
+# --- the driver -> collector -> runner -> panel_eval chain ----------------------------------------------------------
+
+class ProbeVector(FakeCompactVector):
+    """The compact fake vector raising the probe's freeze status; ``fault_cause(slot)`` as the probe recorded."""
+
+    plan: dict = {}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.faulted, self.cause_reads, self.closed_before_cause = False, [], False
+
+    def environment_spec(self):
+        return super().environment_spec() | {"partition": self.plan.get("partition", "selection")}
+
+    def reset(self, *, seed=None, options=None):
+        if self.plan.get("reset_error") is not None:
+            self.calls.append("reset")
+            self.faulted = True
+            raise self.plan["reset_error"]
+        return super().reset(seed=seed, options=options)
+
+    def step(self, actions):
+        if self.plan.get("step_error") is not None:
+            self.calls.append("step")
+            self.faulted = True
+            if self.plan.get("close_error") is not None:
+                self.next_close_error = self.plan["close_error"]
+            raise self.plan["step_error"]
+        return super().step(actions)
+
+    def fault_cause(self, slot):
+        self.cause_reads.append(slot)
+        self.closed_before_cause |= self.closed
+        causes = self.plan.get("causes", {0: PROBE_CAUSE})
+        return causes.get(slot) if self.faulted else None
+
+
+def _native(config):
+    return SimpleNamespace(
+        build_info=lambda: {"extension": "spire-python", "revision": config.environment_revision, "dirty": False,
+                            "profile": "release", "source_digest": GYM_V1_2_0_CONTRACT.build.source_digest,
+                            "file_digest": GYM_V1_2_0_CONTRACT.build.file_digest,
+                            "features": ["spire-python/extension"]},
+        CombatInputError=standard_env_tests.FakeCombatInputError, CombatStateError=standard_env_tests.FakeStateError,
+        RunInputError=standard_env_tests.FakeInputError, RunStateError=standard_env_tests.FakeStateError,
+        RunFaultError=RunFaultError, BatchFaultError=BatchFaultError)
+
+
+def _panel():
+    train = json.loads((ROOT / "configs/cases/neural/standard-standalone-train.json").read_text())
+    case = {**train["cases"][0], "case_id": "capacity-case-0", "lineage_id": "lineage:capacity:0",
+            "environment_seed": environment_seed_for("selection", replica=0, ordinal=0)}
+    manifest = {"schema": train["schema"], "split": "selection", "partition": "selection", "cases": [case]}
+    return {"schema": "spire-learn-standard-panel-v2", "manifest": manifest, "split": "selection",
+            "manifest_sha256": content_sha256(json_value(manifest)), "panel_sha256": "0" * 64,
+            "annotations": {"capacity-case-0": {"level": 0, "act": 1, "room_kind": "monster", "tags": []}}}
+
+
+class Chain:
+    """``panel_eval.evaluate_panel`` -> runner -> collector -> real ``envs`` driver -> ``ProbeVector``."""
+
+    def __init__(self, testcase, **plan):
+        directory = tempfile.TemporaryDirectory(dir=ARTIFACTS)
+        testcase.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.plan, self.vectors = plan, []
+
+    def run(self):
+        made, plan = self.vectors, self.plan
+
+        class Vector(ProbeVector):
+            def __init__(inner, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                inner.plan = plan
+                inner._parsed_schema = parse_combat_descriptor(inner.observation_spec(),
+                                                               revision=config_holder[0].environment_revision)
+                made.append(inner)
+
+        config_holder = []
+
+        def load_config(path):
+            config = load_neural_config(path)
+            config_holder[:] = [config]
+            return config
+
+        def create_runtime(config, **kwargs):
+            native = envs._NativeRuntime(standard_env_tests._NumpyStub(), _native(config), object, object, Vector)
+            with patch.object(envs, "_load_native_runtime", return_value=native):
+                return runner.create_runtime(config, purpose="evaluate", policy_kind="end-turn-last-v1",
+                                             action_selection="deterministic")
+
+        reports = {}
+
+        def evaluate(config, **kwargs):
+            report = runner.evaluate_policy(config, **kwargs)
+            reports[config.cases.for_mode(config.mode)[0].case_id] = report
+            return report
+
+        deps = {"load_recipe": lambda path: SimpleNamespace(gym_revision=None), "build_panel": lambda recipe: _panel(),
+                "load_config": load_config, "preflight": lambda *args, **kwargs: None,
+                "create_runtime": create_runtime, "evaluate": evaluate,
+                "summarize": stream_runner.summarize_standard_reports}
+        settings = {"action_selection": "deterministic", "case_actions": 8, "case_seconds": 60}
+        summary = {"checkpoints": [{"label": "final", "path": str(self.root / "unused")}]}
+        started = time.monotonic()
+        budget = panel_eval.Budget(training=started + 3600, total=started + 3600)
+        journal = panel_eval.Journal(self.root / "journal.jsonl", time.monotonic, started)
+        gate = panel_eval.GpuGate({}, {}, time.monotonic, journal, budget)
+        panel_eval.evaluate_panel(summary, deps, {"gym_revision": "fake", "evaluation": settings}, COMPACT_TEMPLATE,
+                                  self.root / "recipe", self.root / "out", budget, gate, time.monotonic, journal,
+                                  lambda: None, labels=["final"])
+        self.reports = reports
+        return summary["evaluations"]["final"]
+
+    def texts(self):
+        return "".join(path.read_text(errors="replace") for path in self.root.rglob("*") if path.is_file())
+
+
+class ChainTests(unittest.TestCase):
+    def _assert_no_native_text(self, chain, evaluation):
+        payload = json.dumps(evaluation, default=str) + chain.texts() + json.dumps(
+            {case: report.summary for case, report in chain.reports.items()}, default=str)
+        for text in NATIVE_TEXTS:
+            self.assertNotIn(text, payload)
+
+    def test_driver_collector_runner_panel_chain(self):
+        chain = Chain(self, step_error=BatchFaultError([PROBE_SLOT]))
+        evaluation = chain.run()
+        case = evaluation["cases"]["capacity-case-0"]
+        self.assertEqual((case["outcome"], case["censor_reason"], case["censor_detail"]),
+                         ("incomplete", "capacity", CAPACITY_DETAIL))
+        self.assertEqual(evaluation["status"], "complete")
+        summary = evaluation["summary"]
+        self.assertEqual((summary["failures"], summary["censored_cases"]), ([], ["capacity-case-0"]))
+        self.assertEqual((summary["censored_by_reason"], summary["censored_by_detail"]),
+                         ({"capacity": 1}, {"capacity:combat_cards": 1}))
+        # The cause was read once, for slot 0, before the env closed; nothing was retried.
+        vector = chain.vectors[0]
+        self.assertEqual((vector.cause_reads, vector.closed_before_cause, vector.closed), ([0], False, True))
+        self.assertEqual(vector.calls.count("step"), 1)
+        report = chain.reports["capacity-case-0"]
+        fault = report.summary["collection"]["fault"]
+        self.assertEqual((fault["phase"], fault["delivery"], fault["operation_slots"]),
+                         ("step", "committed_unpublished", 1))
+        self.assertEqual(fault["censor"], {"reason": "capacity", "detail": CAPACITY_DETAIL,
+                                           "gameplay_recorded": None})
+        self.assertEqual(stream_runner.fault_censor_reason(report), "capacity")
+        self._assert_no_native_text(chain, evaluation)
+
+    def test_chain_failures(self):
+        cases = {
+            "missing slot status": {"step_error": BatchFaultError([])},
+            "committed None": {"step_error": BatchFaultError([{**PROBE_SLOT, "committed": None}])},
+            "committed False": {"step_error": BatchFaultError([{**PROBE_SLOT, "committed": False}])},
+            "wrong stage": {"step_error": BatchFaultError([{**PROBE_SLOT, "stage": "autoreset"}])},
+            "failed cleanup": {"step_error": BatchFaultError([PROBE_SLOT]),
+                               "close_error": RuntimeError("SECRET close failure")},
+            "no cause": {"step_error": BatchFaultError([PROBE_SLOT]), "causes": {}},
+            "core cause": {"step_error": BatchFaultError([PROBE_SLOT]), "causes": {0: CORE_CAUSE}},
+            "reset fault": {"reset_error": BatchFaultError([{**PROBE_SLOT, "stage": "reset", "committed": False}])},
+            "plain RunFaultError": {"step_error": RunFaultError(COMPACT_TEXT)},
+        }
+        for name, plan in cases.items():
+            with self.subTest(name):
+                chain = Chain(self, **plan)
+                evaluation = chain.run()
+                case = evaluation["cases"]["capacity-case-0"]
+                self.assertEqual(case["outcome"], "failed")
+                self.assertNotIn("censor_reason", case)
+                self.assertEqual(evaluation["status"], "operational_failure")
+                self.assertIsNone(stream_runner.fault_censor_reason(chain.reports["capacity-case-0"]))
+                self._assert_no_native_text(chain, evaluation)
+
+    def test_two_slot_batch_is_never_censored(self):
+        config = load_neural_config(COMPACT_TEMPLATE)
+        self.assertGreater(config.rollout_rows, 1)
+        cases = {"second slot's fault": [{**PROBE_SLOT, "status": "unaffected", "committed": False}, PROBE_SLOT],
+                 "both committed": [PROBE_SLOT] + [PROBE_SLOT] * (config.rollout_rows - 1)}
+        for name, slots in cases.items():
+            with self.subTest(name):
+                plan = {"partition": "train", "step_error": BatchFaultError(slots),
+                        "causes": {slot: PROBE_CAUSE for slot in range(config.rollout_rows)}}
+                made = []
+
+                class Vector(ProbeVector):
+                    def __init__(inner, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        inner.plan = plan
+                        inner._parsed_schema = parse_combat_descriptor(inner.observation_spec(),
+                                                                       revision=config.environment_revision)
+                        made.append(inner)
+
+                native = envs._NativeRuntime(standard_env_tests._NumpyStub(), _native(config), object, object, Vector)
+                with patch.object(envs, "_load_native_runtime", return_value=native):
+                    driver = envs.make_driver(config, config.cases)
+                driver.reset(seeds=[1] * driver.batch_size, entry_ids=[None] * driver.batch_size)
+                with self.assertRaises(envs.DriverFault) as caught:
+                    driver.step([0] * driver.batch_size)
+                evidence = caught.exception.evidence
+                fault = runner._diagnostic_projection(CollectionDiagnostics(fault=_evaluate_fault(evidence)))["fault"]
+                report = SimpleNamespace(summary=_report_summary(fault), exit_code=1)
+                self.assertIsNone(stream_runner.fault_censor_reason(report))
+                self.assertGreater(evidence.operation_slots, 1)
+
+    def test_each_layer_refuses_on_its_own(self):
+        """The predicate and the driver's delivery rule each refuse, whatever the other layers recorded."""
+        censored = {"phase": "step", "operation_slots": 1, "delivery": "committed_unpublished",
+                    "censor": {"reason": "capacity", "detail": CAPACITY_DETAIL, "gameplay_recorded": None}}
+        report = SimpleNamespace(summary=_report_summary(censored), exit_code=1)
+        self.assertEqual(stream_runner.fault_censor_reason(report), "capacity")
+        for change in ({"close_error": "RuntimeError: close"}, {"delivery": "unknown"}, {"operation_slots": 2},
+                       {"phase": "reset"}, {"censor": {"reason": "capacity", "detail": {}, "gameplay_recorded": None}}):
+            with self.subTest(change=change):
+                summary = _report_summary({**censored, **change})
+                self.assertIsNone(stream_runner.fault_censor_reason(SimpleNamespace(summary=summary, exit_code=1)))
+        for change in ({"lifecycle": {"close_errors": [{"exception_type": "OSError"}]}},
+                       {"stop_reason": "artifact_or_runner_failure"}, {"operation": "train"}):
+            with self.subTest(change=change):
+                summary = {**_report_summary(censored), **change}
+                self.assertIsNone(stream_runner.fault_censor_reason(SimpleNamespace(summary=summary, exit_code=1)))
+        statuses = (envs.NativeSlotStatus(0, "encode", None),)
+        self.assertFalse(envs.CombatDriver._committed_unpublished(statuses, (0,), 1))
+        for status in (envs.NativeSlotStatus(0, "encode", False), envs.NativeSlotStatus(0, "reset", True)):
+            self.assertFalse(envs.CombatDriver._committed_unpublished((status,), (0,), 1))
+        self.assertTrue(envs.CombatDriver._committed_unpublished((envs.NativeSlotStatus(0, "encode", True),),
+                                                                (0,), 1))
+        self.assertFalse(envs.CombatDriver._committed_unpublished((), (0,), 1))
+
+    def test_collector_train_still_fails_closed(self):
+        evidence = envs.DriverFaultEvidence(
+            phase="step", accepted_prefix=0, failed_operation=1, delivery="committed_unpublished",
+            exception_type="BatchFaultError", message="redacted", operation_slots=1, operation_slot_indices=(0,),
+            known_current_delivery_slots=1,
+            slot_statuses=(envs.NativeSlotStatus(0, "encode", True, censor.fault_censor(
+                None, PROBE_CAUSE, phase="step", committed=True)),))
+        error = envs.DriverFault(evidence)
+        faults = {operation: _collection_fault(evidence, operation) for operation in ("train", "evaluate")}
+        self.assertIsNone(faults["train"].censor)
+        self.assertEqual(faults["evaluate"].censor.reason, "capacity")
+        self.assertEqual((faults["train"].delivery, faults["evaluate"].close_error), ("committed_unpublished", None))
+        self.assertIn("committed_unpublished", str(error))
+        # A train report keeps the collection fault fatal: no censor is projected.
+        projection = runner._diagnostic_projection(CollectionDiagnostics(fault=faults["train"]))
+        self.assertNotIn("censor", projection["fault"])
+        report = SimpleNamespace(summary=_report_summary(projection["fault"], operation="train"), exit_code=1)
+        self.assertIsNone(stream_runner.fault_censor_reason(report))
+        with self.assertRaises(Exception):
+            CollectionFault(phase="step", exception_type="DriverFault", message="m", censor="capacity")
+
+    def test_stream_runner_aggregates_detail(self):
+        chain = Chain(self, step_error=BatchFaultError([PROBE_SLOT]))
+        chain.run()
+        report = chain.reports["capacity-case-0"]
+        summary = stream_runner.summarize_standard_reports(_panel(), {"capacity-case-0": report})
+        self.assertEqual((summary["status"], summary["failures"]), ("incomplete", []))
+        self.assertEqual(summary["total"]["censored"], 1)
+        self.assertEqual(summary["censored_by_reason"], {"capacity": 1})
+        self.assertEqual(summary["censored_by_detail"], {"capacity:combat_cards": 1})
+        self.assertEqual(stream_runner.case_censor_fields(report),
+                         {"censor_reason": "capacity", "censor_detail": CAPACITY_DETAIL})
+        # A budget censor keeps its reason and has no detail.
+        budget = SimpleNamespace(summary={"stop_reason": "turn_action_budget",
+                                          "collection": {"stop_reason": "turn_action_budget"}})
+        with patch.object(stream_runner, "is_censored_case_report", return_value=True):
+            self.assertEqual(stream_runner.case_censor_fields(budget), {"censor_reason": "turn_action_budget"})
+
+
+def _collection_fault(evidence, operation):
+    fake = SimpleNamespace(config=SimpleNamespace(operation=operation), _phase="step", _batch_size=1,
+                           _current_operation_slots=1, _current_operation_kind="step")
+    fake._eligible_censor = types.MethodType(Collector._eligible_censor, fake)
+    return Collector._fault_from_exception(fake, envs.DriverFault(evidence))
+
+
+def _evaluate_fault(evidence):
+    return _collection_fault(evidence, "evaluate")
+
+
+def _report_summary(fault, operation="evaluate"):
+    return {"status": "operational_failure", "stop_reason": "collection_fault", "operation": operation,
+            "collection": {"fault": fault, "uncertain_environment_slots": 0},
+            "lifecycle": {"close_errors": [], "status": "operational_failure"}}
+
+
+# --- pairing, run gates and training refusals --------------------------------------------------------------------
+
+def _run_row(index, floors, *, reason=None, detail=None):
+    row = {"index": index, "seed": 1000 + index, "floors_reached": floors, "heart_victory": False,
+           "censored": reason is not None, "censor_reason": reason}
+    if detail is not None:
+        row["censor_detail"] = detail
+    return row
+
+
+class PairingTests(unittest.TestCase):
+    def test_pairing_excludes_censored(self):
+        # Fight level: a pair where either side is censored ('incomplete') leaves the McNemar denominators.
+        fresh = {"a": "win", "b": "loss", "c": "incomplete", "d": "win", "e": "loss"}
+        final = {"a": "loss", "b": "win", "c": "win", "d": "incomplete", "e": "loss"}
+        result = panel_eval.paired(fresh, final, total=5, standard=True)
+        self.assertEqual((result["paired_cases"], result["excluded_censored"]), (3, 2))
+        self.assertEqual((result["fresh_only_win"], result["final_only_win"]), (1, 1))
+        # Run level: observed floors keep the censored runs; the settled sensitivity drops a run censored in either.
+        a = [_run_row(0, 10), _run_row(1, 20, reason="capacity", detail=CAPACITY_DETAIL), _run_row(2, 30),
+             _run_row(3, 15, reason="run_cap")]
+        b = [_run_row(0, 5), _run_row(1, 25), _run_row(2, 31), _run_row(3, 12)]
+        observed = run_gates.compare(a, b)
+        settled = run_gates.settled_sensitivity(a, b)
+        self.assertEqual(observed["n"], 4)
+        self.assertEqual((settled["n"], settled["higher"], settled["lower"]), (2, 1, 1))
+        self.assertEqual(settled["excluded_censored"], 2)
+        self.assertEqual(run_gates.OBSERVED_FLOORS, "observed floors")
+        counts = run_gates.censored_count(a)
+        self.assertEqual(counts["by_reason"], {"capacity": 1, "run_cap": 1})
+        self.assertEqual((counts["cap_total"], counts["fault_total"], counts["by_detail"]),
+                         (1, 1, {"capacity:combat_cards": 1}))
+        for reason, detail in (("capacity", CAPACITY_DETAIL), ("issued_combat_cards", ISSUED_DETAIL)):
+            self.assertEqual(run_gates._detail_key(reason, detail), censor.detail_key(reason, detail))
+        self.assertEqual(run_gates.FAULT_CENSOR_REASONS, censor.FAULT_CENSOR_REASONS)
+        with self.assertRaises(run_gates.GateInputError):
+            run_gates.censored_count([_run_row(0, 1, reason="mystery")])
+        with self.assertRaises(run_gates.GateInputError):
+            run_gates.censored_count([_run_row(0, 1, reason="capacity")])
+
+    def test_pg_refuses_fault_censored_runs(self):
+        from spire_learn.neural.run_policy_pg import load_rollout_rows
+        from tests.unit import test_run_policy_pg_rows as rows_tests
+
+        for reason, refused in (("capacity", True), ("issued_combat_cards", True), ("run_cap", False)):
+            with self.subTest(reason=reason):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                chunk = rows_tests.write_chunk(Path(directory.name), [rows_tests.decision("r1")], runs=100,
+                                               censored=1)
+                runs = [json.loads(line) for line in (chunk / "runs.jsonl").read_text().splitlines()]
+                runs[0]["censor_reason"] = reason
+                (chunk / "runs.jsonl").write_text("".join(json.dumps(run) + "\n" for run in runs))
+
+                def load():
+                    return load_rollout_rows([chunk], round=1, parent_sha256=rows_tests.PARENT,
+                                             combat_checkpoint_sha256=rows_tests.COMBAT,
+                                             expected_epoch=rows_tests.EPOCH)
+                if refused:
+                    with self.assertRaisesRegex(RunPolicyError, "truncation rule"):
+                        load()
+                else:
+                    self.assertEqual(load().censored_runs, 1)
+
+# --- the probe's dense-run mode, the fixtures and the gated selectors -----------------------------------------------
+
+class ProbeAndSelectorTests(unittest.TestCase):
+    def test_standalone_fixture_is_the_probe_entry(self):
+        import hashlib
+        from scripts.neural import capacity_probe_entry as probe
+
+        document = json.loads((ROOT / "tests/fixtures/repin-129/capacity-standalone.json").read_text())
+        entry = probe.standalone_entry()
+        self.assertEqual(hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest(),
+                         document["entry_sha256"])
+        self.assertEqual(document["entry_sha256"],
+                         "887d20c7ee1da655d39da335d54ac0669c4b9c023aa8d40a66fbffe42f400e46")
+        self.assertEqual((document["entry_id"], document["expected"]), (entry["id"], CAPACITY_DETAIL))
+        self.assertEqual(document["case"]["environment_seed"],
+                         environment_seed_for("selection", replica=0, ordinal=0))
+
+    def test_dense_run_arguments(self):
+        from scripts.neural import capacity_probe_entry as probe
+
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"SPIRE_LEARN_RUNNER_OUTPUT": directory}
+            for argv in (["--case", "dense-run", "--student", "/s", "--policy", "/p"],
+                         ["--case", "dense-run", "--student", "/s", "--policy", "/p", "--policy-sha", "AB"],
+                         ["--student", "/s"], ["--case", "dense-run", "--student", "s", "--policy", "/p",
+                                               "--policy-sha", "a" * 64]):
+                with self.subTest(argv=argv), patch.dict("os.environ", env), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    probe.main(argv)
+            policy = Path(directory) / "policy"
+            policy.mkdir()
+            (policy / "summary.json").write_text("{}")
+            with patch.object(probe, "_play_logged", side_effect=AssertionError("played")), \
+                    self.assertRaisesRegex(probe.ProbeError, "policy-sha"):
+                probe.probe_dense_run(Path("/s"), policy, "a" * 64, Path(directory))
+
+    def test_find_shapes(self):
+        from scripts.neural import capacity_probe_entry as probe
+
+        log = probe.PlayLog()
+        # boundaries: 0 room, 1-3 fight 0 (10 rows, no rise), 4 room, 5-7 fight 1 (11 rows, rising to 12 at 7).
+        log.counts = [0, 10, 10, 10, 0, 11, 11, 12, 0]
+        log.visits = {0: None, 1: 0, 2: 0, 3: 0, 4: None, 5: 1, 6: 1, 7: 1, 8: None}
+        shapes = probe.find_shapes(log)
+        self.assertEqual((shapes["c0"], shapes["fight"], shapes["entering"]["k"]),
+                         (11, {"combat_cards": 11, "k": 6}, 4))
+        self.assertEqual(shapes["entering"]["combat_cards"], 10)
+        self.assertTrue(shapes["entering"]["from_noncombat"] and shapes["entering"]["fits_before"])
+        self.assertEqual(shapes["earlier_starts"], [1])
+        # An earlier boundary above c0 skips the candidate; no rising fight is a ProbeError.
+        log.counts = [0, 12, 12, 12, 0, 11, 11, 12, 0]
+        with self.assertRaises(probe.ProbeError):
+            probe.find_shapes(log)
+
+    def test_gated_selectors_registered(self):
+        from scripts.neural import gated_tests_entry
+
+        names = {}
+
+        def capture(selected):
+            names["selected"] = selected
+            return unittest.TestSuite()
+
+        for selector, first in (("--repin-129-censor", "ScalarCensorTests"),
+                                ("--repin-129-dense-run", "test_harness_accepts_capacities")):
+            with self.subTest(selector=selector), patch.dict("os.environ",
+                                                             {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
+                    patch.object(unittest.defaultTestLoader, "loadTestsFromNames", side_effect=capture), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                gated_tests_entry.main([selector])
+                self.assertTrue(names["selected"][0].endswith(first))
+                suite = unittest.TestLoader().loadTestsFromNames(names["selected"])
+                self.assertGreater(suite.countTestCases(), 0)
+        loaded = unittest.TestLoader().loadTestsFromName(
+            "tests.integration.test_capacity_censor_native.FightCensorTests")
+        self.assertEqual(sorted(test.id().rsplit(".", 1)[1] for test in loaded),
+                         ["test_compact_bounds_fight_censored", "test_dense_fight_censored"])
+
+
+if __name__ == "__main__":
+    unittest.main()

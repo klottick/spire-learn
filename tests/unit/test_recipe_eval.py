@@ -749,7 +749,9 @@ TEACHERS_VALUE = recipe_eval._ROOT / "configs/neural/search-teacher-gym-1.2.4/te
 # The teacher-mode summary's fields before the value-blend probe (Task 2 adds fields, never changes these).
 TEACHER_SUMMARY_KEYS = {"schema", "result", "panel", "player", "manifest_sha256", "teacher", "teacher_config_sha256",
                         "teachers_sha256", "seed", "learner_revision", "dirty", "gym_revision", "counts", "kinds",
-                        "panel_cases", "counts_by_kind", "cases", "timings", "timing", "provenance"}
+                        "panel_cases", "counts_by_kind", "cases", "timings", "timing", "provenance",
+                        # Gym v1.2.9 re-pin, Task 4 (Ruling 2): every summary tallies its censors.
+                        "censored_by_reason", "censored_by_detail"}
 TELEMETRY = ValueTelemetry(created=64, scored_by_net=58, terminal=5, approximated=7, value_refused=1,
                            playout_simulations=0, value_rows=64, gap_sums=(0.25, 0.0, 0.0, 0.0),
                            gap_counts=(2, 0, 0, 0))

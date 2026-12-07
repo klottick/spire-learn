@@ -4,6 +4,12 @@ Paired by run index over the fixed panel. Runs are ranked by
 (floors reached, Heart victory); the exact two-sided McNemar test is applied to
 the counts of runs the stage-1 arm ranks higher and lower (ties dropped). A
 capped (censored) run keeps its floors and is flagged and counted per arm.
+Censor reasons are the caps (turn_cap, fight_cap, run_cap) and, from rules epoch
+gym-1.2.9 (user Ruling 2), a committed step's fault censors (capacity,
+issued_combat_cards, with their detail); any other reason is refused. Every gate
+labels its comparison "observed floors" (censored runs keep the floors reached
+at the censor) and adds a settled-pair sensitivity that excludes runs censored
+in either arm.
 Each arm must record one clean learner revision and a clean Gym build. All arms
 share the Gym revision. R2 also requires one learner revision across arms.
 Every pair gate (``pair`` and ``stage2-round``) refuses arms not played on the
@@ -222,13 +228,60 @@ def cluster_bootstrap_ci(diffs: list[float], labels: list[str], *, resamples: in
     return sum(diffs) / len(diffs), stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
 
 
+# Both reason sets: the harness caps, and (user Ruling 2, gym-1.2.9) a committed live step's fault censors.
+CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
+FAULT_CENSOR_REASONS = ("capacity", "issued_combat_cards")
+OBSERVED_FLOORS = "observed floors"
+
+
+def _detail_key(reason: str, detail: object) -> str:
+    """``censor.detail_key`` (stdlib copy; this script imports no package): ``capacity:<group>`` or
+    ``issued_combat_cards`` for a well-formed fault-censor detail."""
+    def count(value):
+        return type(value) is int and value >= 0
+    if isinstance(detail, dict):
+        group = detail.get("group")
+        if (reason == "capacity" and isinstance(group, str) and group.isidentifier() and group.isascii()
+                and count(detail.get("required")) and count(detail.get("capacity"))):
+            return f"capacity:{group}"
+        if (reason == "issued_combat_cards" and detail.get("counter") == reason and count(detail.get("limit"))
+                and count(detail.get("attempted"))):
+            return reason
+    raise ValueError(f"{reason} censor detail is malformed")
+
+
 def censored_count(rows: list[dict]) -> dict:
+    """Censored runs per reason; ``by_detail`` counts the fault censors by ``capacity:<group>`` or
+    ``issued_combat_cards``. A reason outside both sets, or a fault censor without its detail, is refused."""
     reasons: dict[str, int] = {}
+    details: dict[str, int] = {}
     for row in rows:
         if row["censored"]:
             key = str(row["censor_reason"])
+            if key not in CAP_CENSOR_REASONS + FAULT_CENSOR_REASONS:
+                raise GateInputError(f"run {row.get('index')}: unknown censor reason {key!r}")
             reasons[key] = reasons.get(key, 0) + 1
-    return {"total": sum(reasons.values()), "by_reason": dict(sorted(reasons.items()))}
+            if key in FAULT_CENSOR_REASONS:
+                try:
+                    detail = _detail_key(key, row.get("censor_detail"))
+                except ValueError:
+                    raise GateInputError(f"run {row.get('index')}: {key} censor without its detail") from None
+                details[detail] = details.get(detail, 0) + 1
+    return {"total": sum(reasons.values()), "by_reason": dict(sorted(reasons.items())),
+            "cap_total": sum(reasons.get(key, 0) for key in CAP_CENSOR_REASONS),
+            "fault_total": sum(reasons.get(key, 0) for key in FAULT_CENSOR_REASONS),
+            "by_detail": dict(sorted(details.items()))}
+
+
+def settled_sensitivity(a_rows: list[dict], b_rows: list[dict]) -> dict:
+    """``compare`` over the settled pairs only: runs censored in either arm are excluded (counted in
+    ``excluded_censored``). The main comparison keeps every run's observed floors."""
+    a, b = _by_index(a_rows, "a"), _by_index(b_rows, "b")
+    censored = {index for index in set(a) | set(b)
+                if a.get(index, {}).get("censored") or b.get(index, {}).get("censored")}
+    result = compare([row for index, row in a.items() if index not in censored],
+                     [row for index, row in b.items() if index not in censored])
+    return {**result, "excluded_censored": len(censored)}
 
 
 PAIR_IDENTITY_FIELDS = ("turn_cap", "fight_cap", "run_cap", "rules_epoch", "config_sha256")
@@ -411,7 +464,8 @@ def evaluate(stage1: dict, heuristic: dict, extra: dict[str, dict] | None = None
         "gate": "R2", "verdict": _verdict(margin, passes), "alpha": R2_ALPHA,
         "rank_key": ["floors_reached", "heart_victory"],
         "stage1_minus_heuristic_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
-        **cmp_main,
+        **cmp_main, "floors": OBSERVED_FLOORS,
+        "settled_sensitivity": settled_sensitivity(stage1["rows"], heuristic["rows"]),
         "report_only": {n: compare(a["rows"], heuristic["rows"]) for n, a in extra.items()},
         "censoring": censoring,
         "provenance": {**shared,
@@ -506,7 +560,8 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
         **({"report_only": True} if final else {}),
         "rank_key": ["floors_reached", "heart_victory"],
         "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
-        **paired,
+        **paired, "floors": OBSERVED_FLOORS,
+        "settled_sensitivity": settled_sensitivity(candidate["rows"], baseline["rows"]),
         "censoring": censoring,
         "provenance": {
             **shared,
@@ -701,7 +756,8 @@ def _evaluate_s3(candidate: dict, baseline: dict, gate: str, pins: dict[str, str
         "pins": dict(sorted(pins.items())),
         "rank_key": ["floors_reached", "heart_victory"],
         "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
-        **paired,
+        **paired, "floors": OBSERVED_FLOORS,
+        "settled_sensitivity": settled_sensitivity(candidate["rows"], baseline["rows"]),
         "censoring": censoring,
         "provenance": {
             **shared,
@@ -760,7 +816,8 @@ def _evaluate_boss_search(candidate: dict, baseline: dict, pins: dict[str, str])
         "pins": dict(sorted(pins.items())),
         "rank_key": ["floors_reached", "heart_victory"],
         "a_minus_b_censored": margin, "censor_stop_margin": CENSOR_STOP_MARGIN,
-        **paired,
+        **paired, "floors": OBSERVED_FLOORS,
+        "settled_sensitivity": settled_sensitivity(candidate["rows"], baseline["rows"]),
         "mean_floors": {name: sum(row["floors_reached"] for row in arm["rows"]) / len(arm["rows"])
                         for name, arm in arms.items()},
         "heart_victory": {name: sum(row["heart_victory"] for row in arm["rows"]) for name, arm in arms.items()},

@@ -10,6 +10,7 @@ import struct
 from types import MappingProxyType
 
 from spire_learn.contracts import ContractError
+from spire_learn.neural.censor import FaultCensor
 from spire_learn.neural.views import COMMON_V1, VIEWS, view_for_fingerprint
 from spire_learn.neural.modes import NEURAL_MODES
 
@@ -535,6 +536,9 @@ class IncompleteTask:
             raise ContractError("IncompleteTask decisions must be positive")
 
 
+_DELIVERY = re.compile(r"[a-z][a-z_-]{0,31}\Z", re.ASCII)
+
+
 @dataclass(frozen=True)
 class CollectionFault:
     """Bounded primitive fault evidence retained without exception/native objects."""
@@ -547,10 +551,22 @@ class CollectionFault:
     uncertain_slots: int = 0
     # The Gym's public engine-bound values (counter, limit, attempted, optional power_id).
     bound: tuple[tuple[str, int | str], ...] = ()
+    # Ruling 2: the driver's delivery (``committed_unpublished`` with positive commit evidence), its close failure,
+    # and the eligible fault censor (``censor.FaultCensor``; never set for a train operation).
+    delivery: str | None = None
+    close_error: str | None = None
+    censor: FaultCensor | None = None
 
     def __post_init__(self) -> None:
         for name in ("phase", "exception_type"):
             _identifier(getattr(self, name), f"CollectionFault {name}")
+        if self.delivery is not None and (type(self.delivery) is not str
+                                          or _DELIVERY.fullmatch(self.delivery) is None):
+            raise ContractError("CollectionFault delivery must be a short delivery label")
+        if self.close_error is not None and (type(self.close_error) is not str or len(self.close_error) > 1024):
+            raise ContractError("CollectionFault close_error must be at most 1024 characters")
+        if self.censor is not None and type(self.censor) is not FaultCensor:
+            raise ContractError("CollectionFault censor must be a FaultCensor")
         if type(self.bound) is not tuple or len(self.bound) > 4 or any(
                 type(item) is not tuple or len(item) != 2 or type(item[0]) is not str
                 or type(item[1]) not in (int, str) for item in self.bound):

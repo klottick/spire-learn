@@ -537,6 +537,11 @@ def _diagnostic_projection(diagnostics: CollectionDiagnostics | None) -> dict[st
             "known_accepted_slots": diagnostics.fault.known_accepted_slots,
             "uncertain_slots": diagnostics.fault.uncertain_slots,
             **({"bound": dict(diagnostics.fault.bound)} if diagnostics.fault.bound else {}),
+            # Ruling 2: the delivery, close failure and eligible censor (stream_runner.fault_censor_reason).
+            **({"delivery": diagnostics.fault.delivery} if diagnostics.fault.delivery is not None else {}),
+            **({"close_error": diagnostics.fault.close_error}
+               if diagnostics.fault.close_error is not None else {}),
+            **({"censor": diagnostics.fault.censor.to_json()} if diagnostics.fault.censor is not None else {}),
         },
         "incomplete_tasks": [
             {"stream_id": item.stream_id, "task_id": item.task_id, "decisions": item.decisions}

@@ -403,7 +403,8 @@ def verify_shape(actions: list[int], run_seed: int, capacity: int, k: int, earli
             try:
                 env.step(actions[index])
             except Exception as error:
-                failure = {"prefix": index, "phase": "step", "active": bool(view["info"].get("active")),
+                # The raw activity flag (absent stays None): shape_checks needs an explicit boolean.
+                failure = {"prefix": index, "phase": "step", "active": _jsonable(view["info"].get("active")),
                            **_error(error)}
                 if index != k:
                     document["first_failure"] = failure
@@ -478,9 +479,11 @@ def shape_checks(shape: dict, control: dict, *, capacity: int, k: int, active: b
     """Every check a shape must pass before it is pinned (all must be true):
 
     - ``first_failure_at_k``: every earlier read and step succeeded and the step at ``k`` raised;
-    - ``active``: ``combat_view()`` before step ``k`` showed an open fight (``fight``) or none (``entering``);
+    - ``active``: ``combat_view()`` before step ``k`` showed an open fight (``fight``) or none (``entering``), as an
+      explicit boolean (an absent or null flag proves neither);
     - ``censor``: the scalar censor is ``capacity`` on group ``combat_cards`` at ``capacity`` (from the step);
-    - ``record``: the record holds ``k + 1`` steps and ``fault.committed`` and ``gameplay_recorded`` are both true;
+    - ``record``: the record holds ``k + 1`` steps and ``fault.committed`` and ``gameplay_recorded`` are both
+      ``true`` (identity, as ``full_run_entry._fault_flags`` reads them: a JSON ``1`` is not ``true``);
     - ``earlier_starts``: each earlier start classifies (``supported`` or ``unsupported_boundary``) as it does on the
       default-capacity control's record;
     - ``close``: ``close()`` succeeded;
@@ -491,6 +494,7 @@ def shape_checks(shape: dict, control: dict, *, capacity: int, k: int, active: b
     found = shape.get("censor") or {}
     detail = found.get("detail") or {}
     starts, control_starts = shape.get("earlier_starts"), control.get("earlier_starts")
+    record = shape.get("record")
     return {
         "first_failure_at_k": ("first_failure" not in shape and step.get("prefix") == k
                                and step.get("phase") == "step" and step.get("raised") is True),
@@ -498,8 +502,9 @@ def shape_checks(shape: dict, control: dict, *, capacity: int, k: int, active: b
         "censor": (found.get("reason") == "capacity" and detail.get("group") == COMBAT_CARDS
                    and detail.get("capacity") == capacity and type(detail.get("required")) is int
                    and detail["required"] > capacity),
-        "record": shape.get("record") == {"steps": k + 1, "fault_present": True, "committed": True,
-                                          "gameplay_recorded": True},
+        "record": (isinstance(record, dict) and type(record.get("steps")) is int and record["steps"] == k + 1
+                   and record.get("fault_present") is True and record.get("committed") is True
+                   and record.get("gameplay_recorded") is True),
         "earlier_starts": (isinstance(starts, dict) and starts == control_starts
                            and all(value in START_CLASSES for value in starts.values())),
         "close": shape.get("close") == {"raised": False},

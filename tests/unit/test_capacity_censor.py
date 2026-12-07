@@ -1221,6 +1221,10 @@ class ProbeRun:
             raise RunFaultError("combat view failed")
         visit = self.plan["visits"][self.boundary]
         active = visit is not None and self.boundary not in self.plan.get("inactive", ())
+        if "active_value" in self.plan and not active:  # a malformed flag where the entering shape reads False
+            if self.plan["active_value"] == "missing":
+                return {"info": {"active_visit": visit}}
+            active = self.plan["active_value"]
         return {"info": {"active": active, "active_visit": visit}}
 
     def step(self, action):
@@ -1357,6 +1361,12 @@ class ProbeAndSelectorTests(unittest.TestCase):
                                                           "earlier_starts"),
             "the control does not publish more rows": ({"control_rows": 5}, "control"),
             "the fight shape's step is not in a fight": ({"inactive": {6}}, "active"),
+            "numeric record flags": ({"flags": (1, 1)}, "record"),
+            "numeric committed flag": ({"flags": (1, True)}, "record"),
+            "numeric gameplay flag": ({"flags": (True, 1)}, "record"),
+            "a missing activity flag": ({"active_value": "missing"}, "active"),
+            "a null activity flag": ({"active_value": None}, "active"),
+            "a numeric activity flag": ({"active_value": 0}, "active"),
         }
         for name, (options, check) in cases.items():
             with self.subTest(name):

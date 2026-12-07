@@ -952,7 +952,8 @@ class NoSearchPlayerTests(unittest.TestCase):
          "roots": {"policy": steps}, "run": 0, "run_id": "run-000", "steps": steps}
         for index, (boss, steps) in enumerate(((False, 2), (False, 1), (False, 2), (True, 2)))]
     BASE_AGGREGATES = {
-        "censored": {}, "death_acts": {"1": 1}, "deaths": 1, "fallback_rules": {}, "floors_max": 9,
+        "censored": {}, "censored_by_detail": {}, "censored_by_reason": {},  # Task 4 (Ruling 2) tallies
+        "death_acts": {"1": 1}, "deaths": 1, "fallback_rules": {}, "floors_max": 9,
         "floors_mean": 9.0, "floors_median": 9, "floors_min": 9, "refusal_classes": {}, "runs": 1,
         "terminal_reasons": {"death": 1}, "victories": 0,
         "totals": {"branch_refusals": 0, "combat_decisions": 7, "decisions": 12, "fallbacks": 0, "fights": 4,

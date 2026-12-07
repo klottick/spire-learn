@@ -441,7 +441,15 @@ class PairGateTest(GateTestCase):
         self.assertEqual(doc, {
             "a_minus_b_censored": 0, "alpha": 0.05,
             "bootstrap": {"resamples": 10000, "seed": 20261129}, "censor_stop_margin": 3,
-            "censoring": {key: {"by_reason": {}, "total": 0} for key in ("a", "b")},
+            # Gym v1.2.9 re-pin, Task 4 (Ruling 2): both censor reason sets, the "observed floors" label and the
+            # settled-pair sensitivity (no run is censored here, so it equals the main comparison).
+            "censoring": {key: {"by_detail": {}, "by_reason": {}, "cap_total": 0, "fault_total": 0, "total": 0}
+                          for key in ("a", "b")},
+            "floors": "observed floors",
+            "settled_sensitivity": {"bootstrap": {"resamples": 10000, "seed": 20261129}, "excluded_censored": 0,
+                                    "higher": 0, "lower": 256, "mean_floor_diff": -1.0,
+                                    "mean_floor_diff_ci95": [-1.0, -1.0], "n": 256, "p": 1.727233711018889e-77,
+                                    "ties": 0},
             "gate": "R3", "higher": 0, "lower": 256, "mean_floor_diff": -1.0,
             "mean_floor_diff_ci95": [-1.0, -1.0], "n": 256, "p": 1.727233711018889e-77,
             # Since the Gym v1.2.9 re-pin, R3 arms share one learner revision, which the shared provenance records.

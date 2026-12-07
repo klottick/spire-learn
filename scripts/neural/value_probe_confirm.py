@@ -45,6 +45,7 @@ if __package__ in (None, ""):
 
 from scripts.neural.run_gates import cluster_bootstrap_ci
 from scripts.neural.standard_results import mcnemar_exact
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS, detail_key
 from spire_learn.neural.scenario_support import content_sha256
 from spire_learn.neural.search_view import ROOT_REFUSAL_CLASSES
 
@@ -57,7 +58,9 @@ BOOTSTRAP_RESAMPLES = 10_000
 # Non-inferiority margin: -5 points (8 of 160 boss cases), as a win-rate difference.
 MARGIN = -0.05
 OUTCOMES = ("victory", "death", "escaped", "censored")
-CENSOR_REASONS = ("step_cap", "turn_cap")
+# play_fight's cap censors, and (user Ruling 2, gym-1.2.9) a committed live step's fault censors, which carry
+# ``censor_detail``. Rule P (pre-registered) still scores any censored case as not a win.
+CENSOR_REASONS = ("step_cap", "turn_cap", *FAULT_CENSOR_REASONS)
 # The decision roots ``search_teacher_entry._decision`` writes for valid evidence: a searched decision, a single legal
 # action, or a documented root refusal (``search_view.ROOT_REFUSAL_CLASSES``; a ``state: `` class or any other text
 # is a fault, as in ``full_run_entry`` and ``distill_label_entry``). Only ``searched`` rows carry a cost.
@@ -329,6 +332,11 @@ def _check_fight_end(row: dict, role: str, expect: dict) -> None:
     if reason is not None and reason not in CENSOR_REASONS:
         raise ConfirmationInvalid(f"{role}: case {case_id} has censor reason {reason!r}, not one of "
                                   f"{', '.join(CENSOR_REASONS)}")
+    if reason in FAULT_CENSOR_REASONS:
+        try:
+            detail_key(reason, row.get("censor_detail"))
+        except ValueError:
+            raise ConfirmationInvalid(f"{role}: case {case_id} is a {reason} censor without its detail") from None
     if reason == "step_cap" and steps != expect["max_steps"]:
         raise ConfirmationInvalid(f"{role}: case {case_id} is a step_cap censor at {steps} steps, not the max_steps "
                                   f"cap {expect['max_steps']}")

@@ -35,6 +35,7 @@ if __package__ in (None, ""):
     sys.path[:0] = [str(_ROOT / "src"), str(_ROOT)]
 
 from scripts.neural.boss_winnability import _catalog, _is_train
+from spire_learn.neural import censor as fault_censors
 from spire_learn.neural import search_view
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_recorded_revision, contract_for_revision
@@ -153,6 +154,7 @@ class _SearchFight:
         self.vector = vector
         self.standalone = standalone
         self.reset_timing = None
+        self._stepping = None  # which env the step in progress is in, for ``step_fault_censor``
 
     @staticmethod
     def _match(batch, single):
@@ -185,8 +187,11 @@ class _SearchFight:
     def step(self, action):
         import numpy as np
 
+        self._stepping = "vector"
         batch, rewards, terminated, truncated, info = self.vector.step(np.asarray([action], dtype="=i8"))
+        self._stepping = "standalone"
         single, reward, done, cut, single_info = self.standalone.step(action)
+        self._stepping = None
         if (float(rewards[0]), bool(terminated[0]), bool(truncated[0])) != (reward, done, cut):
             raise RuntimeError("Vector and search session transition outcomes diverged")
         public = _vector_info(info)
@@ -195,6 +200,13 @@ class _SearchFight:
 
     def public_search(self, research_seed, **options):
         return self.standalone.public_search(research_seed, **options)
+
+    def step_fault_censor(self, error):
+        """Ruling 2: the vector step's fault censor (its one slot committed at a commit stage, ``fault_cause(0)``),
+        or None. A standalone fault after the vector delivered is a divergence and stays an error."""
+        if self._stepping != "vector":
+            return None
+        return fault_censors.single_slot_censor(error, self.vector)
 
 
 @contextmanager
@@ -474,6 +486,19 @@ def _resource_fields(view, start, end):
             "potion_hp_spent": float(spent)}
 
 
+def step_fault_censor(env, error):
+    """Ruling 2: the censor for the exception ``env.step`` raised in ``play_fight``, or None (the error stands).
+
+    The labeller's fight (``_SearchFight``) reads its vector's slot status; a scalar ``StandardCombatEnv`` uses the
+    scalar rule (``censor.scalar_step_censor``: a ``capacity`` cause read now; an ``issued_combat_cards`` bound has no
+    public commit evidence there and stays an error).
+    """
+    hook = getattr(env, "step_fault_censor", None)
+    if callable(hook):
+        return hook(error)
+    return fault_censors.scalar_step_censor(env, error)
+
+
 def play_fight(env, case, view, turn_column, teacher, *, research_seed,
                max_steps=1024, max_turn_actions=500, chooser=None, observer=None, finisher=None, search_log=None):
     """Play one fight with the teacher; the caps, censors and resource fields live only here.
@@ -490,6 +515,10 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
     - ``finisher(final_observation, info, outcome, censor_reason)`` sees the fight's end state
       (the observation potion kinds, max HP and cleanup HP are read from), once, before return.
     - ``search_log``, a list, receives each searched decision's ``SearchRecord`` (``_decision``), in order.
+
+    A committed live step's Capacity or ``issued_combat_cards`` fault with positive commit evidence (user Ruling 2,
+    ``step_fault_censor``) ends the fight ``censored`` with ``censor_reason`` ``capacity`` or
+    ``issued_combat_cards`` and ``censor_detail``; the faulting decision is kept. Every other fault raises.
     """
     wall_start, cpu_start = perf_counter(), process_time()
     observation, info = env.reset(case)
@@ -498,7 +527,7 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
     rng = random.Random(research_seed)
     decisions = []
     turn_actions = 0
-    censor_reason = None
+    censor_reason = censor_detail = None
     reward = None
     while info.get("phase") != "terminal":
         step = len(decisions)
@@ -524,7 +553,16 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
         }
         if observer is not None:
             observer(observation, decision, turn)
-        observation, reward, done, truncated, info = env.step(action)
+        try:
+            observation, reward, done, truncated, info = env.step(action)
+        except Exception as error:
+            fault = step_fault_censor(env, error)
+            if fault is None:
+                raise
+            # Ruling 2: the committed action is accepted and the fight is censored; the env is never stepped again.
+            decisions.append(decision)
+            censor_reason, censor_detail = fault.reason, fault.detail_dict()
+            break
         decisions.append(decision)
         if truncated:
             raise RuntimeError("Unexpected native Standalone combat truncation")
@@ -545,6 +583,7 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
     hp = info.get("hp_after_cleanup") if censor_reason is None else None
     return {
         "case_id": case["case_id"], "outcome": outcome, "censor_reason": censor_reason,
+        **({"censor_detail": censor_detail} if censor_detail is not None else {}),
         "steps": len(decisions), "hp_after_cleanup": None if hp is None else int(hp),
         **_resource_fields(view, start, _resources(view, observation)),
         "cpu_seconds": process_time() - cpu_start, "wall_seconds": perf_counter() - wall_start,
@@ -743,13 +782,15 @@ def _run(args, output, *, memory=None):
              args.max_steps, args.max_turn_actions) for index, case in enumerate(cases)]
     outcomes, roots = Counter(), Counter()
     search_cpu = fight_cpu = refusals = 0
-    records, loads = [], []
+    records, loads, censored = [], [], []
     wall_start = perf_counter()
     with destinations[0].open("x", encoding="utf-8") as fights, destinations[1].open("x", encoding="utf-8") as decisions:
         for fight, rows, case_records, model_load in _results(jobs, args.parallel, teacher=teacher):
             records.extend(case_records)
             loads.append(model_load)
             outcomes[fight["outcome"]] += 1
+            if fight.get("censor_reason") is not None:
+                censored.append(fight)
             fight_cpu += fight["cpu_seconds"]
             fights.write(json.dumps(fight, sort_keys=True, allow_nan=False) + "\n")
             for row in rows:
@@ -762,7 +803,8 @@ def _run(args, output, *, memory=None):
     searched = roots["searched"]
     summary = {
         "schema": "spire-learn-search-teacher-entry-v1", "cases": len(cases), "wins": outcomes["victory"],
-        "outcomes": dict(outcomes), "roots": dict(roots), "branch_refusals": refusals,
+        "outcomes": dict(outcomes), **fault_censors.tallies(censored), "roots": dict(roots),
+        "branch_refusals": refusals,
         "searched_decisions": searched, "cpu_seconds_per_searched_decision": search_cpu / searched if searched else None,
         "fight_cpu_seconds": fight_cpu, "fight_run_wall_seconds": perf_counter() - wall_start,
         "provenance": {

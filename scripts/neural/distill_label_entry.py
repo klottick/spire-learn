@@ -82,6 +82,7 @@ if __package__ in (None, ""):
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.checkpoint_digest import checkpoint_sha256  # noqa: F401  (moved; re-exported)
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS
 from spire_learn.neural.contracts import ModelConfig
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import terminal_score
@@ -410,6 +411,14 @@ def _end_values(rule, view, records, final_observation, info, outcome):
                      for record in records]
 
 
+def refuse_fault_censor(fight: dict) -> None:
+    """Labels are training data: a fight censored by a committed step's fault (user Ruling 2) is refused until a
+    training plan implements the ruling's truncation (controller ruling R5); turn and step caps keep their rules."""
+    if fight.get("censor_reason") in FAULT_CENSOR_REASONS:
+        raise RuntimeError(f"{fight.get('case_id')}: fault-censored fights ({fight['censor_reason']}) need the "
+                           "training plan's truncation rule")
+
+
 def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, player=None) -> dict:
     """Play and label one fight; returns its stored rows ``(encoded arrays, labels, Gym frame digest)``."""
     from spire_learn.neural.distill_data import CHOICE_NONE, DecisionLabels, encode_decision
@@ -464,6 +473,7 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
     fight, _ = entry.play_fight(env, job.case, view, turn_column, teacher, research_seed=job.research_seed,
                                 max_steps=FIGHT_CAP, max_turn_actions=TURN_CAP,
                                 chooser=chooser, observer=observer, finisher=finisher)
+    refuse_fault_censor(fight)
     censor = fight["censor_reason"]
     if censor == "step_cap":
         kept = []

@@ -1236,7 +1236,9 @@ class ValueFnLoadingTests(unittest.TestCase):
 # The summary fields of the search teacher entry before the value-blend probe (Task 2 adds fields, never changes these).
 ENTRY_SUMMARY_KEYS = {"schema", "cases", "wins", "outcomes", "roots", "branch_refusals", "searched_decisions",
                       "cpu_seconds_per_searched_decision", "fight_cpu_seconds", "fight_run_wall_seconds",
-                      "provenance"}
+                      "provenance",
+                      # Gym v1.2.9 re-pin, Task 4 (Ruling 2): every summary tallies its censors.
+                      "censored_by_reason", "censored_by_detail"}
 # The decision descriptor with the public turn column (``_run_case`` reads it).
 TURN_DESCRIPTOR = {**fakes.descriptor(), "tensors": [
     {"key": "player", "columns": [{"field": field} for field in (*fakes.PLAYER, "turn")]},

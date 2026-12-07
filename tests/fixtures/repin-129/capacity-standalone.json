@@ -1,0 +1,23 @@
+{
+  "case": {
+    "case_id": "repin-129-capacity-0",
+    "cohort": "standard_combat",
+    "environment_seed": 1099511627776,
+    "lineage_id": "lineage:repin-129:capacity:0",
+    "mode": "standard-standalone"
+  },
+  "entry_id": "repin-129-capacity-transmutation-26",
+  "entry_sha256": "887d20c7ee1da655d39da335d54ac0669c4b9c023aa8d40a66fbffe42f400e46",
+  "expected": {
+    "capacity": 1024,
+    "group": "combat_cards",
+    "required": 1025
+  },
+  "note": "Task 4 Step 1: the Task 1 capacity probe's standalone fixture as a Learn standard-standalone case. The entry is capacity_probe_entry.standalone_entry() (998 strike plus transmutation, transmutation alone in hand at energy 26, jaw_worm, HP 999, ascension 20), pinned by entry_sha256 (the probe's fixture.entry_sha256). Its synthetic position is a Gym catalog field that Learn's case manifests do not accept, so the gated panel test builds the case record directly.",
+  "probe": {
+    "path": "artifacts/development/neural-combat/gym-1.2.9/capacity-probe/probe.json",
+    "reset_seed": 7,
+    "sha256": "cf9092f4618d74de2f4ae03d77bdecebbb70a96744630cb1147a9d36da9b4488"
+  },
+  "schema": "spire-learn-repin-129-capacity-standalone-v1"
+}

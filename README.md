@@ -112,9 +112,17 @@ The Gym's GitHub repo is `spire-gym`, but its Python package is `spire_lab`.
   diagnostics are never model inputs.
 - **Deaths, censored runs and faults are different outcomes.** A genuine death
   is a valid result. A run cut short on purpose, for example at a fight cap, is
-  reported as censored. A simulator fault is an error: it is never counted as
-  a loss or as a successful truncation, and accepted effects are never silently
-  retried.
+  reported as censored. Simulator faults are errors, not losses or successful
+  truncations; do not silently retry accepted effects. One scoped exception
+  (user Ruling 2, 2026-12-03, from rules epoch `gym-1.2.9`): a typed Gym
+  `Capacity` fault or an `issued_combat_cards` bound fault raised by a committed
+  live step censors that fight like the 500-action turn cap — neither a win nor
+  a loss in evaluation, always counted and reported; the frozen session is
+  closed and its run ends censored. In training the ruling makes it a
+  truncation; until a training plan implements that truncation, training code
+  refuses such trajectories. Faults at reset, on reads, inside search branches
+  (which refuse the root instead) and every other fault keep their existing
+  handling.
 - **Evaluation discipline.** Training, model selection and final evaluation use
   separate panels. Every experiment records its Gym revision and dirty state,
   content and profile, schema, reward, config, seeds and resource budget.

@@ -23,8 +23,17 @@
 - Test learner arithmetic, masks, trajectory boundaries and checkpoint/schema
   compatibility independently when those features are introduced. Keep tests
   deterministic, focused and fast; do not require GPU training to test logic.
-- Genuine gameplay death is a valid episode outcome. Simulator faults are errors,
-  not losses or successful truncations; do not silently retry accepted effects.
+- Genuine gameplay death is a valid episode outcome. Simulator faults are
+  errors, not losses or successful truncations; do not silently retry accepted
+  effects. One scoped exception (user Ruling 2, 2026-12-03, from rules epoch
+  `gym-1.2.9`): a typed Gym `Capacity` fault or an `issued_combat_cards` bound
+  fault raised by a committed live step censors that fight like the 500-action
+  turn cap — neither a win nor a loss in evaluation, always counted and
+  reported; the frozen session is closed and its run ends censored. In training
+  the ruling makes it a truncation; until a training plan implements that
+  truncation, training code refuses such trajectories. Faults at reset, on
+  reads, inside search branches (which refuse the root instead) and every other
+  fault keep their existing handling.
 - Keep train/model-selection/final-evaluation cases separate. Record environment
   revision and dirty state, content/profile, schema, reward, learner config/seeds
   and resource budgets for experiments; distinguish simulator results from

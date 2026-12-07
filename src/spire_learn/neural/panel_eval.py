@@ -130,11 +130,14 @@ def case_outcome(report) -> str:
 
     A clean fixed-case budget exhaustion (no fault, clean lifecycle) is censoring,
     not an operational failure: the evaluation continues and pairing excludes it.
+    So is a committed live step's Capacity or ``issued_combat_cards`` fault with positive
+    commit evidence (user Ruling 2; ``stream_runner.fault_censor_of``).
     """
-    from spire_learn.neural.stream_runner import is_censored_case_report
+    from spire_learn.neural.stream_runner import fault_censor_of, is_censored_case_report
     summary = getattr(report, 'summary', {}) or {}
     if getattr(report, 'exit_code', 1) != 0 or summary.get('status') != 'complete':
-        return 'incomplete' if is_censored_case_report(report) else 'failed'
+        censored = is_censored_case_report(report) or fault_censor_of(report) is not None
+        return 'incomplete' if censored else 'failed'
     fight = (summary.get('fights') or {}).get('standalone_fights')
     if not isinstance(fight, Mapping):
         return 'invalid'  # a healthy report must carry its fight metrics
@@ -271,11 +274,16 @@ def evaluate_panel(summary, deps, plan, template, recipe_path, output, budget, g
                 'outcome': outcome, 'config_sha256': getattr(config, 'config_sha256', None),
                 'run_dir': str(getattr(report, 'run_dir', None))}
             if outcome == 'incomplete':
+                from spire_learn.neural.stream_runner import fault_censor_of
+                fault = fault_censor_of(report)
                 report_summary = report.summary
                 collection_stop = (report_summary.get('collection') or {}).get('stop_reason')
-                cases[row['case_id']]['censor_reason'] = collection_stop if collection_stop in {
-                    'environment_action_budget', 'turn_action_budget',
-                } else report_summary.get('stop_reason')
+                if fault is not None:  # Ruling 2: the fault censor's reason and allow-listed detail
+                    cases[row['case_id']].update(censor_reason=fault.reason, censor_detail=fault.detail_dict())
+                else:
+                    cases[row['case_id']]['censor_reason'] = collection_stop if collection_stop in {
+                        'environment_action_budget', 'turn_action_budget',
+                    } else report_summary.get('stop_reason')
             if outcome in ('failed', 'invalid'):
                 status = 'operational_failure' if outcome == 'failed' else 'invalid_report'
                 break

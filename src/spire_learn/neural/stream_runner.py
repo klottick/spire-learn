@@ -15,6 +15,7 @@ import tomllib
 from typing import TYPE_CHECKING
 
 from .cases import _parse_case, environment_seed_for
+from .censor import FaultCensor, censor_from_json, tallies
 from .scenario_stream import (
     ScenarioRecipe, _composition_split, generate_scenario_shard,
     load_scenario_recipe, validate_coverage_cycle,
@@ -401,6 +402,8 @@ def run_stream_segment(config: NeuralConfig, *, purpose: str, checkpoint: Path |
 
 
 CENSORED_STOP_REASON = 'fixed_case_budget_incomplete'
+# runner.evaluate_policy's status for a collection fault (summary and lifecycle receipt).
+COLLECTION_FAULT_STATUS = 'operational_failure'
 
 
 def is_censored_case_report(report: object) -> bool:
@@ -431,6 +434,67 @@ def is_censored_case_report(report: object) -> bool:
             and isinstance(fight, Mapping) and fight.get('completed') == 0)
 
 
+def fault_censor_of(report: object) -> FaultCensor | None:
+    """User Ruling 2: the fault censor of an evaluation case report whose one committed step faulted, or None.
+
+    It returns a censor only for a ``collection_fault`` stop of a non-train report whose collection fault is the
+    ``step`` phase of one operation slot, with delivery ``committed_unpublished`` (every slot status committed at a
+    commit stage), exactly one faulted slot with an eligible censor (the collector copies only that one) and no
+    driver close error; no uncertain environment slot; and a lifecycle receipt with no close or clock error. A failed
+    cleanup, a reset or autoreset fault, another slot's fault, a missing status and a wrong stage stay errors.
+
+    The terminal status must be the collection fault's own: summary and receipt ``operational_failure`` with exit
+    code 1 (the report's too), no ``fatal_error``, and the receipt's ``operation_error`` equal to the summary's
+    ``fault``, the collector's ``DriverFault``. A later finalization failure (``runner.evaluate_policy`` keeps the
+    collection-fault summary when its failure summary cannot be rebuilt) stamps its own error on the receipt and is
+    refused; a collection fault's ordinary ``operation_error`` is not.
+    """
+    summary = getattr(report, 'summary', None)
+    if not isinstance(summary, Mapping) or summary.get('operation') == 'train':
+        return None
+    collection, lifecycle = summary.get('collection'), summary.get('lifecycle')
+    if (summary.get('stop_reason') != 'collection_fault' or not isinstance(collection, Mapping)
+            or not isinstance(lifecycle, Mapping) or 'lifecycle_receipt_error' in summary):
+        return None
+    operation_error = lifecycle.get('operation_error')
+    if (summary.get('status') != COLLECTION_FAULT_STATUS or lifecycle.get('status') != COLLECTION_FAULT_STATUS
+            or summary.get('exit_code') != 1 or lifecycle.get('exit_code') != 1
+            or getattr(report, 'exit_code', None) != 1 or summary.get('fatal_error') is not None
+            or not isinstance(operation_error, Mapping) or operation_error != summary.get('fault')
+            or operation_error.get('exception_type') != 'DriverFault'):
+        return None
+    fault = collection.get('fault')
+    if (not isinstance(fault, Mapping) or fault.get('phase') != 'step' or fault.get('operation_slots') != 1
+            or fault.get('delivery') != 'committed_unpublished' or fault.get('close_error') is not None
+            or collection.get('uncertain_environment_slots', 0) != 0
+            or lifecycle.get('close_errors') != [] or 'clock_error' in lifecycle):
+        return None
+    return censor_from_json(fault.get('censor'))
+
+
+def fault_censor_reason(report: object) -> str | None:
+    """``fault_censor_of(report).reason`` (``capacity`` or ``issued_combat_cards``), or None."""
+    found = fault_censor_of(report)
+    return None if found is None else found.reason
+
+
+def case_censor_fields(report: object) -> dict[str, object] | None:
+    """A censored case's ``censor_reason`` (and, for a fault censor, ``censor_detail``); None when not censored.
+
+    A budget censor's reason is the collection's ``environment_action_budget`` or ``turn_action_budget`` stop, else
+    the report's stop reason (as ``panel_eval`` records it).
+    """
+    found = fault_censor_of(report)
+    if found is not None:
+        return {'censor_reason': found.reason, 'censor_detail': found.detail_dict()}
+    if not is_censored_case_report(report):
+        return None
+    summary = report.summary
+    collection_stop = (summary.get('collection') or {}).get('stop_reason')
+    return {'censor_reason': collection_stop if collection_stop in {
+        'environment_action_budget', 'turn_action_budget'} else summary.get('stop_reason')}
+
+
 def summarize_development_reports(panel: Mapping[str, object], reports: Mapping[str, object]) -> Mapping[str, object]:
     """Aggregate one actual standalone report per case with explicit missing data."""
     from .runner import NeuralReport
@@ -439,7 +503,7 @@ def summarize_development_reports(panel: Mapping[str, object], reports: Mapping[
             or set(reports) - {c['case_id'] for c in cases}):
         raise ValueError('reports must bind cases in the 64-case development panel')
     strata = {name: {} for name in ('cohort', 'family', 'deck_stage', 'encounter', 'encounter_tier', 'card')}
-    failures, censored_cases = [], []
+    failures, censored_cases, censor_rows = [], [], []
     for case in cases:
         case_id = case['case_id']
         annotation = panel['annotations'][case_id]
@@ -450,12 +514,13 @@ def summarize_development_reports(panel: Mapping[str, object], reports: Mapping[
             if not isinstance(report, NeuralReport) or report.summary.get('mode') != 'standalone':
                 raise ValueError('development inputs must be actual standalone NeuralReports')
             summary = report.summary
-            censored_case = is_censored_case_report(report)
+            censored_case = is_censored_case_report(report) or fault_censor_of(report) is not None
             failed = int(not censored_case and (
                 report.exit_code != 0 or summary.get('status') != 'complete'
                 or summary.get('collection', {}).get('uncertain_environment_slots', 0) > 0))
             if censored_case:
                 censored_cases.append(case_id)
+                censor_rows.append(case_censor_fields(report))
             rows = summary.get('case_accounting', {}).get('cases')
             if (rows is not None and (len(rows) != 1 or rows[0]['case_id'] != case_id)
                     or rows is None and not failed):
@@ -528,7 +593,8 @@ def summarize_development_reports(panel: Mapping[str, object], reports: Mapping[
         'worst_strata': worst,
         'status': ('operational_failure' if failures else 'complete'
                    if sum(row['completed'] for row in strata['cohort'].values()) == 64 else 'incomplete'),
-        'failures': failures, 'censored_cases': censored_cases, 'potion_use_availability': 'unavailable in accepted reports',
+        'failures': failures, 'censored_cases': censored_cases, **tallies(censor_rows),
+        'potion_use_availability': 'unavailable in accepted reports',
         'denominator_scope': 'fight counts cover reports with supplied fight metrics only',
         'claim': 'standalone diagnostics; small strata; historical exposure unknown; no full-Run/transfer claim'}
 
@@ -556,7 +622,7 @@ def summarize_standard_reports(panel: Mapping[str, object], reports: Mapping[str
              'hp_retention_samples': 0}
     strata = {name: {} for name in _STANDARD_DIMENSIONS}
     total = dict(blank)
-    failures, censored_cases = [], []
+    failures, censored_cases, censor_rows = [], [], []
     for case in cases:
         case_id = case['case_id']
         annotation = panel['annotations'][case_id]
@@ -569,7 +635,7 @@ def summarize_standard_reports(panel: Mapping[str, object], reports: Mapping[str
                 raise ValueError('Standard panel inputs must be actual standard-standalone NeuralReports')
             summary = report.summary
             counts['reported'] = 1
-            censored = is_censored_case_report(report)
+            censored = is_censored_case_report(report) or fault_censor_of(report) is not None
             failed = not censored and (report.exit_code != 0 or summary.get('status') != 'complete'
                                        or summary.get('collection', {}).get('uncertain_environment_slots', 0) > 0)
             rows = summary.get('case_accounting', {}).get('cases')
@@ -599,6 +665,7 @@ def summarize_standard_reports(panel: Mapping[str, object], reports: Mapping[str
             if censored:
                 counts['censored'] = 1
                 censored_cases.append(case_id)
+                censor_rows.append(case_censor_fields(report))
             if failed:
                 counts['operational_failures'] = 1
                 failures.append({'case_id': case_id, 'status': summary.get('status'),
@@ -628,10 +695,11 @@ def summarize_standard_reports(panel: Mapping[str, object], reports: Mapping[str
         'split': panel['split'], 'total': total, 'strata': strata,
         'status': ('operational_failure' if failures else
                    'complete' if total['completed'] == len(cases) else 'incomplete'),
-        'failures': failures, 'censored_cases': censored_cases,
+        'failures': failures, 'censored_cases': censored_cases, **tallies(censor_rows),
         'scoring': 'win_rate = wins / (wins + deaths); escapes are neither wins nor losses and are counted separately',
         'claim': 'simulator panel of reconstructed public-run states; no original-game transfer claim'}
 
 
 __all__ = ['prepare_stream', 'build_development_panel', 'pilot_plan', 'is_censored_case_report',
+           'fault_censor_of', 'fault_censor_reason', 'case_censor_fields',
            'run_stream_segment', 'summarize_development_reports', 'summarize_standard_reports']

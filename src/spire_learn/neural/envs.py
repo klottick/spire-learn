@@ -28,6 +28,9 @@ from spire_learn.neural.config import (
     RUN_PROFILE_ID,
     NeuralConfig,
 )
+from spire_learn.neural.censor import (
+    COMMIT_STAGES, FaultCensor, bound_fields, fault_censor, read_fault_cause, slot_status,
+)
 from spire_learn.neural.contracts import CombatFrame, Lifecycle
 from spire_learn.neural.schema import CombatCandidate, CombatSchema, _decode_candidates
 from spire_learn.neural.schema import (
@@ -52,6 +55,21 @@ class DriverInputError(ValueError):
 
 class DriverStateError(RuntimeError):
     """A call is incompatible with the driver's current lifecycle."""
+
+
+@dataclass(frozen=True)
+class NativeSlotStatus:
+    """One operation slot's native freeze status, normalised before close (user Ruling 2).
+
+    ``stage`` and ``committed`` come from the ``BatchFaultError`` slot record (exact identifier and bool, else None);
+    ``censor`` is ``censor.fault_censor`` over ``fault_cause(slot)`` for a faulted slot committed at a commit stage.
+    The slot record's native ``message`` is never copied.
+    """
+
+    slot: int
+    stage: str | None
+    committed: bool | None
+    censor: FaultCensor | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +101,9 @@ class DriverFaultEvidence:
     close_error: str | None = None
     # The Gym's public engine bound (counter, limit, attempted, optional power_id), values only.
     bound: tuple[tuple[str, int | str], ...] = ()
+    # Ruling 2: each step slot's normalised native status (at most 64), read before close. ``delivery`` is
+    # ``committed_unpublished`` only when every operation slot has a status committed at a commit stage.
+    slot_statuses: tuple[NativeSlotStatus, ...] = ()
 
 
 class DriverFault(RuntimeError):
@@ -457,21 +478,11 @@ def _safe_exception_class_name(error_type: type) -> str:
     return "UnknownError"
 
 
-# The Gym's typed engine bound (v1.2.2+, standard-run-api.md "Engine bounds"): a values-only dict.
-_BOUND_KEYS = ("counter", "limit", "attempted", "power_id")
-_BOUND_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z", re.ASCII)
-
-
+# The Gym's typed engine bound (v1.2.2+, standard-run-api.md "Engine bounds"): a values-only dict. The allow-list
+# (counter, limit, attempted, power_id) lives in ``censor.bound_fields``, shared with the fault censor.
 def _bound_from_mapping(value: object) -> tuple[tuple[str, int | str], ...]:
     """Copy allow-listed scalar fields (exact ints, short identifier strings); never native text."""
-    if type(value) is not dict:
-        return ()
-    fields: dict[str, int | str] = {}
-    for key in _BOUND_KEYS:
-        item = dict.get(value, key)
-        if type(item) is int or (type(item) is str and _BOUND_TEXT.fullmatch(item) is not None):
-            fields[key] = item
-    return tuple(fields.items())
+    return bound_fields(value)
 
 
 def _public_bound(error: BaseException) -> tuple[tuple[str, int | str], ...]:
@@ -669,6 +680,10 @@ class _StandardCombatProvider:
             return tuple(rows)
         except BaseException as error:
             raise _PostReturnFailure(error) from error
+
+    def fault_cause(self, slot: int) -> object:
+        """The Gym's retained cause for one frozen slot (``StandardCombatVectorEnv.fault_cause``), read before close."""
+        return self._env.fault_cause(slot)  # type: ignore[attr-defined]
 
     def close(self) -> None:
         self._env.close()  # type: ignore[attr-defined]
@@ -1183,7 +1198,9 @@ class CombatDriver:
         operation_slot_indices: Sequence[int] = (),
         known_current_delivery_slots: int = 0,
         uncertain_current_slots: int = 0,
+        slot_statuses: Sequence[NativeSlotStatus] = (),
     ) -> DriverFault:
+        # Native slot statuses and their fault causes are read by the caller before this close (Ruling 2).
         self._failed = True
         close_failure = self._close_after_failure()
         if close_failure is not None:
@@ -1249,8 +1266,52 @@ class CombatDriver:
             fault_slot_statuses=fault_slot_statuses,
             close_error=close_error,
             bound=_recorded_bound(error),
+            slot_statuses=tuple(slot_statuses)[:64],
         )
         return DriverFault(evidence)
+
+    def _native_slot_statuses(
+        self, error: BaseException, operation_slot_indices: Sequence[int],
+    ) -> tuple[NativeSlotStatus, ...]:
+        """Normalise a native step fault's slot records and read each committed slot's cause, before close.
+
+        Only a provider fault error (``BatchFaultError``/``RunFaultError``) with ``slots`` records is read; each
+        operation slot with a record gives its ``stage`` and ``committed`` values, and a slot ``faulted`` and committed
+        at a commit stage gets ``censor.fault_censor`` over ``fault_cause(slot)``. Never raises; no text is copied.
+        """
+        try:
+            fault_errors = getattr(self._provider, "fault_errors", ())
+            if not fault_errors or not issubclass(type(error), fault_errors):
+                return ()
+            records = getattr(error, "slots", None)
+            if not isinstance(records, Sequence) or isinstance(records, (str, bytes, bytearray)):
+                return ()
+            slots = {slot for slot in operation_slot_indices if type(slot) is int and 0 <= slot < self.batch_size}
+            statuses: list[NativeSlotStatus] = []
+            for slot, record in enumerate(records[:64]):
+                if slot not in slots:
+                    continue
+                status, committed, stage = slot_status(record)
+                if status is None:
+                    continue
+                found = None
+                if status == "faulted" and committed is True and stage in COMMIT_STAGES:
+                    found = fault_censor(None, read_fault_cause(self._provider, slot), phase="step",
+                                         committed=True)
+                statuses.append(NativeSlotStatus(slot, stage, committed, found))
+            return tuple(statuses)
+        except Exception:
+            return ()
+
+    @staticmethod
+    def _committed_unpublished(
+        statuses: Sequence[NativeSlotStatus], operation_slot_indices: Sequence[int], operation_slots: int,
+    ) -> bool:
+        """Every operation slot has a status, committed, at the post-step encode or step stage."""
+        expected = sorted({slot for slot in operation_slot_indices if type(slot) is int})
+        return (bool(expected) and len(expected) == operation_slots
+                and sorted(status.slot for status in statuses) == expected
+                and all(status.committed is True and status.stage in COMMIT_STAGES for status in statuses))
 
     def _finish_failure(
         self,
@@ -1268,6 +1329,13 @@ class CombatDriver:
             phase = f"{phase}-export"
             delivery = "returned"
             known_current_delivery_slots = operation_slots
+        slot_statuses: tuple[NativeSlotStatus, ...] = ()
+        if not post_return and phase == "step":
+            # Ruling 2: positive commit evidence, read from the native error and env before sanitising and close.
+            slot_statuses = self._native_slot_statuses(error, operation_slot_indices)
+            if self._committed_unpublished(slot_statuses, operation_slot_indices, operation_slots):
+                delivery = "committed_unpublished"
+                known_current_delivery_slots = operation_slots
         error = self._sanitize_error_chain(error)
         if not post_return and self._is_recoverable(error):
             raise error
@@ -1311,6 +1379,7 @@ class CombatDriver:
                 else (known_current_delivery_slots or 0)
             ),
             uncertain_current_slots=(operation_slots if delivery == "unknown" else 0),
+            slot_statuses=slot_statuses,
         )
 
     def _validate_reset(
@@ -2086,5 +2155,6 @@ __all__ = [
     "DriverRow",
     "DriverStateError",
     "DriverTransition",
+    "NativeSlotStatus",
     "make_driver",
 ]

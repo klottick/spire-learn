@@ -15,8 +15,12 @@ Every case is played once, in panel order, on a one-entry ``StandardCombatEnv`` 
 ``selection``) that loads the case's run record (a Gym input only) and resets at the case's pinned seed. The student
 plays every move by reflex argmax (``CheckpointPlayer(deterministic=True)``; a single legal action is played
 directly). Caps: ``TURN_CAP`` actions in one public turn and ``FIGHT_CAP`` in one fight, as ``student_eval_entry``; a
-capped fight is ``incomplete`` with its censor reason. Outcomes use the panel evaluation's words: ``win``, ``loss``,
-``escaped``, ``incomplete``. Gym faults, contract errors and illegal moves are errors, never losses: the call stops,
+capped fight is ``incomplete`` with its censor reason. A committed live step's Capacity fault (user Ruling 2,
+``censor.scalar_step_censor``; in teacher mode ``play_fight``'s, an ``issued_combat_cards`` bound included when its
+slot status shows the commit) is ``incomplete`` too, with ``censor_reason`` ``capacity`` or ``issued_combat_cards`` and
+its ``censor_detail``; summaries add ``censored_by_reason`` and ``censored_by_detail``. Outcomes use the panel
+evaluation's words: ``win``, ``loss``, ``escaped``, ``incomplete``. Other Gym faults, contract errors and illegal
+moves are errors, never losses: the call stops,
 nothing is retried and no ``summary.json`` is written; rerun into a fresh ``--out``. Any Gym or player error of a
 record-backed env (load, reset, steps, close) keeps only its type, operation, shard, local index and case id
 (``distill_label_entry.RecordFault``); the evaluator's own refusals (``RecipeEvalError``, ``PlayFault``) keep their
@@ -91,6 +95,7 @@ if __package__ in (None, ""):
 
 from scripts.neural import distill_label_entry as label
 from scripts.neural import search_teacher_entry as entry
+from spire_learn.neural import censor as fault_censors
 from spire_learn.neural import run_cases
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.gym_contracts import require_epoch
@@ -113,9 +118,16 @@ _RS_CASE_ID = re.compile(r"rs256/run-([0-9]{3,})/fight-[0-9]{3,}")
 TIMING_FIELDS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds",
                  "fight_cpu_seconds", "fight_wall_seconds")
 TEACHER_TIMING_FIELDS = (*TIMING_FIELDS, "search_cpu_seconds")
-_CENSORS = {"step_cap": "fight_cap", "turn_cap": "turn_cap"}  # play_fight's censor reasons in this evaluator's words
+# play_fight's censor reasons in this evaluator's words; a committed step's fault censor (user Ruling 2) keeps its own.
+_CENSORS = {"step_cap": "fight_cap", "turn_cap": "turn_cap",
+            **{reason: reason for reason in fault_censors.FAULT_CENSOR_REASONS}}
 RESEARCH_SEED_RULE = ("fight: distill_label_entry.research_seed(seed, shard index, local) = H(seed, shard index, "
                       "local); decision k: (fight seed * fight_cap + k) mod 2**64")
+
+
+def _censor_tallies(cases: Mapping) -> dict:
+    """The summary's ``censored_by_reason`` and ``censored_by_detail`` (``censor.tallies``) over the case rows."""
+    return fault_censors.tallies(row for row in cases.values() if row.get("censor_reason") is not None)
 
 
 class RecipeEvalError(ValueError):
@@ -273,7 +285,7 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
     deck_cards = None if deck is None else deck(observation)
     start = entry._resources(view, observation)
     steps = turn_actions = 0
-    censor_reason = reward = None
+    censor_reason = censor_detail = reward = None
     while info.get("phase") != "terminal":
         if steps == FIGHT_CAP:
             censor_reason = "fight_cap"
@@ -285,7 +297,17 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
         action = player.act(snapshot(observation, schema), legal)
         if action not in legal:
             raise PlayFault(f"the student played an action outside the legal set at step {steps}")
-        observation, reward, done, truncated, info = env.step(action)
+        try:
+            observation, reward, done, truncated, info = env.step(action)
+        except Exception as error:
+            # Ruling 2: a committed step's Capacity fault censors (the scalar rule, censor.scalar_step_censor);
+            # the action is accepted and the env is never stepped again. Every other fault raises.
+            fault = fault_censors.scalar_step_censor(env, error)
+            if fault is None:
+                raise
+            steps += 1
+            censor_reason, censor_detail = fault.reason, fault.detail_dict()
+            break
         steps += 1
         if truncated:
             raise PlayFault("unexpected native Standalone combat truncation")
@@ -303,7 +325,8 @@ def play_case(env, job: Mapping, view, schema, turn_column: int, player, *, snap
     hp = info.get("hp_after_cleanup") if censor_reason is None else None
     row = {"panel_index": job["panel_index"], "shard": job["shard"], "local": job["local"],
            "outcome": "incomplete" if censor_reason else OUTCOMES[terminal], "terminal_reason": terminal,
-           "censor_reason": censor_reason, "steps": steps, "hp_end": int(end[0]),
+           "censor_reason": censor_reason, **({"censor_detail": censor_detail} if censor_detail is not None else {}),
+           "steps": steps, "hp_end": int(end[0]),
            "hp_after_cleanup": None if hp is None else int(hp), **entry._resource_fields(view, start, end)}
     if deck is not None:
         row["deck_cards"] = deck_cards
@@ -366,7 +389,8 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, dec
     terminal = None if censor else fight["outcome"]
     row = {"panel_index": job.panel_index, "shard": job.shard, "local": job.local,
            "outcome": "incomplete" if censor else OUTCOMES[terminal], "terminal_reason": terminal,
-           "censor_reason": censor, "steps": fight["steps"], "hp_end": int(end["hp"]),
+           "censor_reason": censor, **({"censor_detail": fight["censor_detail"]} if "censor_detail" in fight else {}),
+           "steps": fight["steps"], "hp_end": int(end["hp"]),
            "hp_after_cleanup": fight["hp_after_cleanup"],
            **{key: fight[key] for key in ("hp_start", "max_hp_start", "max_hp_end", "potions_start", "potions_end",
                                           "potion_hp_spent")},
@@ -594,6 +618,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
         "manifest_sha256": panel["sha256"], "checkpoint_sha256": checkpoint["sha256"],
         "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
         "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
+        **_censor_tallies(cases),
         "cases": cases, "timings": timings,
         "timing": {"wall_seconds": perf_counter() - wall_start, "cpu_seconds": process_time() - cpu_start,
                    **{f"total_{name}": sum(row[name] for row in timings.values()) for name in TIMING_FIELDS},
@@ -703,7 +728,7 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
         "teachers_sha256": teachers_sha, "seed": seed,
         "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
         "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
-        **_kind_fields(panel, cases),
+        **_censor_tallies(cases), **_kind_fields(panel, cases),
         "cases": cases, "timings": timings,
         "timing": {"wall_seconds": perf_counter() - wall_start,
                    **_cpu_fields(cpu_start, timings, in_driver=parallel == 1),

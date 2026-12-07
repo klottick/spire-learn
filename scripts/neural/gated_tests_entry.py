@@ -226,6 +226,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
             "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
         ),
+        # Task 4 (Ruling 2): the fault censor on the probe's capacity fixture: standalone, vector, fights and a panel.
+        "--repin-129-censor": (
+            "tests.integration.test_capacity_censor_native.ScalarCensorTests",
+            "tests.integration.test_capacity_censor_native.VectorCensorTests",
+            "tests.integration.test_capacity_censor_native.FightCensorTests",
+            "tests.integration.test_capacity_censor_native.PanelCensorTests",
+        ),
+        # Task 4, conditional on probe (d)'s fixture: probe (e) first, then the dense Run censor shapes.
+        "--repin-129-dense-run": (
+            "tests.integration.test_capacity_censor_native.DenseRunTests.test_harness_accepts_capacities",
+            "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_capacity_censored",
+            "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_entering_combat_censored",
+        ),
     }
     if len(argv) == 1 and argv[0] in native_suites:
         if os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") != "1":

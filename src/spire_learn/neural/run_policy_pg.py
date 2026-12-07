@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import tomllib
 
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
     RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _round0_batches,
@@ -214,6 +215,9 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
             returns[run] = _number(data.get("episode_return"), f"{run}: episode_return")
             if type(data.get("censored")) is not bool:
                 raise RunPolicyError(f"{run}: censored must be a boolean")
+            if data["censored"] and data.get("censor_reason") in FAULT_CENSOR_REASONS:
+                # User Ruling 2 makes these a training truncation; no update reads them until a plan implements it.
+                raise RunPolicyError(f"{run}: fault-censored runs need the training plan's truncation rule")
             if data["censored"]:
                 censored.add(run)
         if len(returns) != expected_count:

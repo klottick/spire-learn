@@ -73,7 +73,7 @@ def train_fixture(root: Path) -> tuple[Path, dict]:
             + [make_row(200 + i, "final") for i in range(8)])
     write_dataset(dataset, rows)
     output = root / "out"
-    return output, train_run_policy(config, dataset, output)
+    return output, train_run_policy(config, dataset, output, rules_epoch="gym-1.2.4")
 
 
 class RunPolicyTests(unittest.TestCase):
@@ -276,7 +276,8 @@ class RunPolicyTests(unittest.TestCase):
             nan = {"all": {"nll": float("nan"), "top1": 0.0}}
             with mock.patch.object(run_policy, "evaluate", return_value=nan), \
                     self.assertRaisesRegex(RunPolicyError, "epoch 1"):
-                run_policy.train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
+                run_policy.train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out",
+                                            rules_epoch="gym-1.2.4")
 
     def test_refuses_cuda_device(self):
         from spire_learn.neural.run_policy import RunPolicyError, load_run_policy_config
@@ -333,7 +334,9 @@ class RunPolicyTests(unittest.TestCase):
             root = Path(directory)
             (root / "config.toml").write_text(config_text)
             write_dataset(root / "rows.jsonl", rows)
-            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
+            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out",
+                                       rules_epoch="gym-1.2.4")
+            self.assertEqual(summary["rules_epoch"], "gym-1.2.4")
             self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
             player = load_run_policy(root / "out", expected_epoch=LEGACY)
         base = campfire(5000, "selection", 0.5).state
@@ -367,7 +370,8 @@ class RunPolicyTests(unittest.TestCase):
             root = Path(directory)
             (root / "config.toml").write_text(config)
             write_dataset(root / "rows.jsonl", rows)
-            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out")
+            summary = train_run_policy(root / "config.toml", root / "rows.jsonl", root / "out",
+                                       rules_epoch="gym-1.2.4")
             self.assertGreaterEqual(summary["selection"]["all"]["top1"], 0.9)
             player = load_run_policy(root / "out", expected_epoch=LEGACY)
 

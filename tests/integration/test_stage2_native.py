@@ -49,12 +49,13 @@ class Stage2NativeTests(unittest.TestCase):
         policy_dir = parent / "transferred-v4"
         parents = {"v3_summary_sha256": POLICY_SUMMARY_SHA256}
         provenance = {"purpose": "stage2-native", "round": 62}
-        saved = save_run_policy_v4(model, vocab, model.settings, policy_dir,
+        saved = save_run_policy_v4(model, vocab, model.settings, policy_dir, rules_epoch=LEGACY_RUN_POLICY_EPOCH,
                                    provenance=provenance, parents=parents)
         self.assertEqual(saved["parents"], parents)
         self.assertEqual(saved["provenance"], provenance)
         with self.assertRaises(FileExistsError):
-            save_run_policy_v4(model, vocab, model.settings, policy_dir, provenance=provenance, parents=parents)
+            save_run_policy_v4(model, vocab, model.settings, policy_dir, rules_epoch=LEGACY_RUN_POLICY_EPOCH,
+                               provenance=provenance, parents=parents)
         scorer = load_run_policy(policy_dir, expected_epoch=LEGACY_RUN_POLICY_EPOCH)
         self.assertEqual(scorer.vocab.to_json(), vocab.to_json())
         original = RunPolicyPlayerModel(model, vocab)

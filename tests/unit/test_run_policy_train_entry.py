@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts.neural import distill_label_entry as label
 from scripts.neural import run_policy_train_entry as entry
 from spire_learn.neural import run_policy
+from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
 from tests.neural.test_run_policy import CONFIG, make_row
 
 
@@ -41,7 +42,7 @@ class TrainingDatasetTests(unittest.TestCase):
                     else:
                         outcome = self.assertRaises(TrainingReached)
                     with outcome:
-                        run_policy.train_run_policy(config, data, root / "out")
+                        run_policy.train_run_policy(config, data, root / "out", rules_epoch="gym-1.2.4")
 
 
 
@@ -71,8 +72,8 @@ class LearnerStateTests(unittest.TestCase):
     def test_main_records_the_convention(self):
         recorded = {}
 
-        def train(config, dataset, output, provenance):
-            recorded.update(provenance)
+        def train(config, dataset, output, *, rules_epoch, provenance):
+            recorded.update(provenance, rules_epoch=rules_epoch)
             return {"status": "complete", "chosen": {}, "selection": {}}
 
         fake_torch = type("torch", (), {"__version__": "test"})
@@ -80,6 +81,7 @@ class LearnerStateTests(unittest.TestCase):
         with redirect_stdout(printed), \
                 patch.object(entry, "_learner_state", return_value={"revision": "e" * 40, "source": "runner"}), \
                 patch.dict("sys.modules", {"torch": fake_torch}), \
+                patch("spire_learn.neural.gym_contracts.PINNED_CONTRACT", GYM_V1_2_8_CONTRACT), \
                 patch("spire_learn.neural.run_policy.load_run_policy_config", return_value=None), \
                 patch("spire_learn.neural.run_policy.train_run_policy", side_effect=train), \
                 patch.object(entry, "_check_output", return_value=None):
@@ -87,6 +89,7 @@ class LearnerStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(printed.getvalue()), {"status": "complete", "chosen": {}, "selection_top1": {}})
         self.assertEqual(recorded["learner"], {"revision": "e" * 40, "source": "runner"})
+        self.assertEqual(recorded["rules_epoch"], "gym-1.2.4")  # the pinned epoch (patched to an unheld one)
 
 
 if __name__ == "__main__":

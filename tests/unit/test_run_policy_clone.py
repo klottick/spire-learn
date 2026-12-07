@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from tests.neural.test_run_policy import make_row
 
+EPOCH = "gym-1.2.4"  # these chunks' recorded epoch and the loads' expected one (historical round-0 work)
+
 
 def write_rows(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -23,13 +25,16 @@ def clone_row(run="run0", **changes):
     }
 
 
-def write_chunk(path, rows, policy=(), *, censored=()):
+def write_chunk(path, rows, policy=(), *, censored=(), epoch=EPOCH, reasons=None):
+    """A completed round-0 chunk recorded in rules epoch ``epoch`` (none when None); ``reasons`` maps a censored run
+    to its ``censor_reason``."""
     path.mkdir()
     write_rows(path / "clone_decisions.jsonl", rows)
     write_rows(path / "policy_decisions.jsonl", policy)
     run_ids = sorted({row["run"] for row in (*rows, *policy)})
     write_rows(path / "runs.jsonl", [
-        {"run_id": run, "episode_return": 10, "reward_events": {"progress": 10}, "censored": run in censored}
+        {"run_id": run, "episode_return": 10, "reward_events": {"progress": 10}, "censored": run in censored,
+         **({"censor_reason": (reasons or {}).get(run, "fight_cap")} if run in censored else {})}
         for run in run_ids
     ])
     provenance = {
@@ -38,6 +43,8 @@ def write_chunk(path, rows, policy=(), *, censored=()):
         "stage1": {"policy_summary_sha256": (*rows, *policy)[0]["policy_summary_sha256"]},
         "gym_build": "synthetic",
     }
+    if epoch is not None:
+        provenance["rules_epoch"] = epoch
     (path / "summary.json").write_text(json.dumps({
         "schema": "spire-learn-full-run-v1", "aggregates": {"runs": len(run_ids)}, "provenance": provenance,
     }), encoding="utf-8")
@@ -59,7 +66,7 @@ class CloneTests(unittest.TestCase):
                 chunk = write_chunk(Path(directory) / "chunk", [row] if stream == "clone_decisions" else [],
                                     [row] if stream == "policy_decisions" else [])
                 with self.assertRaisesRegex(ValueError, "train"):
-                    build_clone_rows([chunk])
+                    build_clone_rows([chunk], expected_epoch=EPOCH)
 
     def test_clone_drops_single_option_rows_counted(self):
         from spire_learn.neural.run_policy import build_clone_rows
@@ -68,7 +75,7 @@ class CloneTests(unittest.TestCase):
         single = clone_row(decision=2, options=row["options"][:1], chosen=0)
         policy = {**row, "decision": 3, "type": "card_reward", "rule": "policy:card_reward", "clone": False}
         duplicate = {**policy, "decision": 1}
-        rows = build_clone_rows([write_chunk(self.path, [row, single], [policy, duplicate])])
+        rows = build_clone_rows([write_chunk(self.path, [row, single], [policy, duplicate])], expected_epoch=EPOCH)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows.dropped_single_option, {"emerald_reward": 1})
         self.assertEqual([(item.decision, item.return_to_go) for item in rows.value_rows], [(1, 6), (2, 6), (3, 6)])
@@ -76,7 +83,7 @@ class CloneTests(unittest.TestCase):
     def test_clone_label_is_rule_choice(self):
         from spire_learn.neural.run_policy import build_clone_rows
 
-        [row] = build_clone_rows([write_chunk(self.path, [clone_row()])])
+        [row] = build_clone_rows([write_chunk(self.path, [clone_row()])], expected_epoch=EPOCH)
         self.assertEqual(row.chosen, 1)
         self.assertEqual(row.options[row.chosen].ident, "skip")
         self.assertIsNone(row.options[row.chosen].action)
@@ -103,6 +110,7 @@ class CloneTests(unittest.TestCase):
         from unittest.mock import patch
 
         from scripts.neural import run_policy_clone_entry as entry
+        from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
         from spire_learn.neural.run_policy import ADOPTED_V3_SHA
 
         chunk = write_chunk(self.path, [clone_row(policy_summary_sha256=ADOPTED_V3_SHA)])
@@ -111,7 +119,9 @@ class CloneTests(unittest.TestCase):
         config.write_text("", encoding="utf-8")
         output = chunk.parent / "output"
         report = {"status": "complete", "chosen": {}, "clone_counts": {}, "clone_census": {}}
+        # gym-1.2.9 holds clone training (test_epoch_guards); these are gym-1.2.4 chunks, so pin that epoch here.
         with patch.object(entry, "train_round0", return_value=report) as train, \
+                patch.object(entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT), \
                 patch.object(entry, "_learner_state", return_value={"dirty": False}), redirect_stdout(StringIO()):
             self.assertEqual(entry.main([
                 "--config", str(config), "--clone-runs", str(chunk), "--expert", "expert", "--adopted", "adopted",
@@ -120,7 +130,7 @@ class CloneTests(unittest.TestCase):
         self.assertEqual(train.call_args.args[1].chunks[0]["provenance"], provenance)
         self.assertEqual(train.call_args.kwargs["provenance"]["learner"], {"dirty": False})
         self.assertEqual(train.call_args.kwargs["adopted_sha"], ADOPTED_V3_SHA)
-        self.assertEqual(train.call_args.kwargs["expected_epoch"], "gym-1.2.9")  # a host tool: the pinned epoch
+        self.assertEqual(train.call_args.kwargs["expected_epoch"], EPOCH)  # a host tool: the pinned epoch
 
     def test_censored_runs_keep_clone_labels_but_exclude_returns(self):
         from spire_learn.neural.run_policy import build_clone_rows
@@ -130,7 +140,7 @@ class CloneTests(unittest.TestCase):
         policy_only = {**duplicate, "decision": 2}
         chunk = write_chunk(self.path, [censor, clone_row("complete")], [duplicate, policy_only],
                             censored={"censored"})
-        rows = build_clone_rows([chunk])
+        rows = build_clone_rows([chunk], expected_epoch=EPOCH)
         self.assertEqual([row.run for row in rows], ["censored", "complete"])
         self.assertEqual([row.run for row in rows.value_rows], ["complete"])
         self.assertEqual(rows.return_censored_runs, 1)
@@ -146,7 +156,8 @@ class CloneTests(unittest.TestCase):
             runs[round0_holdout(run, config)].append(run)
         train, holdout, policy_only = runs[False][0], *runs[True][:2]
         policy = clone_row(policy_only, type="card_reward", rule="policy:card_reward", clone=False)
-        rows = build_clone_rows([write_chunk(self.path, [clone_row(train), clone_row(holdout)], [policy])])
+        rows = build_clone_rows([write_chunk(self.path, [clone_row(train), clone_row(holdout)], [policy])],
+                                expected_epoch=EPOCH)
         self.assertEqual([row.run for row in rows.return_training_rows(config)], [train])
 
     def test_refuses_missing_chunk_summary(self):
@@ -155,7 +166,7 @@ class CloneTests(unittest.TestCase):
         chunk = write_chunk(self.path, [clone_row()])
         (chunk / "summary.json").unlink()
         with self.assertRaisesRegex(RunPolicyError, "summary.json"):
-            build_clone_rows([chunk])
+            build_clone_rows([chunk], expected_epoch=EPOCH)
 
     def test_refuses_wrong_panel_or_incomplete_chunk(self):
         from spire_learn.neural.run_policy import RunPolicyError, build_clone_rows
@@ -170,7 +181,7 @@ class CloneTests(unittest.TestCase):
                 summary[section][key] = value
                 path.write_text(json.dumps(summary), encoding="utf-8")
                 with self.assertRaisesRegex(RunPolicyError, "completed round-0|run count"):
-                    build_clone_rows([chunk])
+                    build_clone_rows([chunk], expected_epoch=EPOCH)
 
     def test_legacy_map_options_are_ignored_for_return_targets(self):
         from spire_learn.neural.run_policy import build_clone_rows
@@ -178,7 +189,7 @@ class CloneTests(unittest.TestCase):
         policy = clone_row(decision=2, type="map", rule="map:path-rules-v1", return_before=7,
                            options=[{"kind": "map_node", "ident": "monster", "extra": [2, 3, None]}],
                            chosen=0, clone=False)
-        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])])
+        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])], expected_epoch=EPOCH)
         self.assertEqual(len(rows), 1)
         self.assertEqual([(row.decision, row.return_to_go) for row in rows.value_rows], [(1, 6), (2, 3)])
 
@@ -190,14 +201,14 @@ class CloneTests(unittest.TestCase):
             {"kind": "map_node", "ident": "event", "extra": [3, 3, 0]},
         ])
         with self.assertRaisesRegex(RunPolicyError, "clone_decisions.*option"):
-            build_clone_rows([write_chunk(self.path, [row])])
+            build_clone_rows([write_chunk(self.path, [row])], expected_epoch=EPOCH)
 
     def test_value_row_requires_only_return_fields(self):
         from spire_learn.neural.run_policy import build_clone_rows
 
         fields = ("run", "decision", "record", "return_before", "partition", "round", "policy_summary_sha256")
         policy = {key: value for key, value in clone_row(decision=2).items() if key in fields}
-        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])])
+        rows = build_clone_rows([write_chunk(self.path, [clone_row()], [policy])], expected_epoch=EPOCH)
         self.assertEqual([(row.decision, row.return_to_go) for row in rows.value_rows], [(1, 6), (2, 6)])
 
     def test_trainer_entries_report_tracebacks(self):
@@ -212,9 +223,10 @@ class CloneTests(unittest.TestCase):
             (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
                                    "--round", "1", "--combat-checkpoint", "0" * 64]),
         ):
-            # The PG hold (test_epoch_guards) would refuse first; clear it to reach the missing config.
+            # The training holds (test_epoch_guards) would refuse first; clear them to reach the missing config.
             with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr, \
-                    patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()):
+                    patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), \
+                    patch("spire_learn.neural.run_policy.TRAINING_HOLD_EPOCHS", frozenset()):
                 code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])
                 self.assertEqual(code, 1)
                 self.assertIn("Traceback (most recent call last):", stderr.getvalue())
@@ -231,7 +243,7 @@ class CloneTests(unittest.TestCase):
                 policy[field] = value
                 chunk = write_chunk(Path(directory) / "chunk", [clone_row()], [policy])
                 with self.assertRaises(RunPolicyError):
-                    build_clone_rows([chunk])
+                    build_clone_rows([chunk], expected_epoch=EPOCH)
 
 
 class Round0CoverageTests(unittest.TestCase):

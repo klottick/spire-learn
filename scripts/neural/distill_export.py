@@ -12,8 +12,9 @@ Run it through ``runtime_container.py`` on the CPU, in two steps:
 not censored; mixed and censored fights carry no value target), where ``remaining = (fight_rows - 1)
 - row_in_fight`` counts the decisions to the fight's end (0 on its last decision). A fight is a
 contiguous run of rows with one ``labels.case``; both counts come from ``labels.case`` and row order.
-``gamma`` is the template's PPO discount. The record (``OUTPUT/critic-scale.json``) holds ``c`` and
-what it was computed from; the same record is used for every template.
+``gamma`` is the template's PPO discount. The dataset must be from the template's rules epoch. The
+record (``OUTPUT/critic-scale.json``) holds ``c``, that ``rules_epoch`` and what it was computed from;
+the same record is used for every template of its epoch (``export`` refuses another epoch's record).
 
 ``export`` runs once per PPO template. It refuses anything but an S1 distillation checkpoint: the
 distillation objective, the Standard FF learner ids, the template's raw-mode mapping and the
@@ -208,11 +209,30 @@ def fresh_rng_state(config, torch) -> dict:
             "controller": random.Random(seeds.noncombat).getstate()}
 
 
+def template_epoch(config) -> str:
+    """The rules epoch of the template's Gym revision (``[environment] gym_revision``): the export's epoch."""
+    from spire_learn.neural.gym_contracts import epoch_of_revision
+
+    return epoch_of_revision(config.environment_revision)
+
+
+def critic_record_epoch(record: Mapping) -> object:
+    """A critic-scale record's rules epoch: its ``rules_epoch``, or gym-1.2.4 for a record that predates the field
+    (every such record was computed before the gym-1.2.9 re-pin)."""
+    from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH
+
+    return record.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH)
+
+
 def _check_critic(c: float, record: Mapping | None, config, source_metadata: Mapping) -> None:
+    from spire_learn.neural.gym_contracts import require_epoch
+
     if type(c) is not float or not math.isfinite(c) or not 0 < c <= 1:
         raise ExportError("the critic scale c must be a finite float in (0, 1]")
     if record is None:
         return
+    # The record's dataset epoch must be the template's (EpochMismatchError names both epochs).
+    require_epoch(critic_record_epoch(record), template_epoch(config), what="the critic-scale record")
     if record.get("critic_scale") != c:
         raise ExportError("c disagrees with its critic-scale record")
     if record.get("gamma") != config.ppo.gamma:
@@ -328,15 +348,19 @@ def _check_runner_output(output: Path) -> None:
 
 
 def critic_scale_record(dataset_path: Path, template) -> dict:
-    """The critic-scale record over a dataset manifest's training shards."""
+    """The critic-scale record over a dataset manifest's training shards.
+
+    Every dataset chunk must be from the template's rules epoch (``open_dataset``'s ``expected_epoch``; a mismatch is
+    an ``EpochMismatchError`` naming both epochs), and the record carries that ``rules_epoch``."""
     from spire_learn.neural.distill_train import open_dataset
 
     config = _template(template)
     _require_ppo_template(config)
-    dataset = open_dataset(dataset_path)
+    epoch = template_epoch(config)
+    dataset = open_dataset(dataset_path, expected_epoch=epoch)
     details = critic_scale_details([ref.path for ref in dataset.train], gamma=config.ppo.gamma)
     identity = dataset.identity()
-    return {"schema": CRITIC_SCALE_SCHEMA, **details,
+    return {"schema": CRITIC_SCALE_SCHEMA, **details, "rules_epoch": epoch,
             "dataset_manifest": str(dataset_path), "dataset_manifest_sha256": dataset.manifest_sha256,
             "dataset_sha256": identity["dataset_sha256"], "train_shards": identity["train_shards"],
             "train_rows": identity["train_rows"],

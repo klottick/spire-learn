@@ -167,7 +167,7 @@ class RunPolicyV4Tests(unittest.TestCase):
         censored_run = runs[False][1]
         censored = clone_row(censored_run, policy_summary_sha256=parent_sha)
         rows = build_clone_rows([write_chunk(root / "chunk", [train_row, holdout_row, censored], [policy],
-                                             censored={censored_run})])
+                                             censored={censored_run})], expected_epoch=LEGACY)
         expert = root / "expert"
         expert.mkdir()
         dataset = expert / "ironclad.jsonl"

@@ -33,7 +33,8 @@ class EmeraldRepairTests(unittest.TestCase):
             model.score[0].weight[0, 12] = 1  # first option component
             model.score[-1].weight[0, 0] = 1
         self.actor = RunPolicyPlayerModel(model, self.vocab)
-        save_run_policy_v4(model, self.vocab, {}, self.parent, provenance={"round": 8}, parents={})
+        save_run_policy_v4(model, self.vocab, {}, self.parent, rules_epoch=LEGACY, provenance={"round": 8},
+                           parents={})
         self.sha = sha256_file(self.parent / "summary.json")
         row = EmeraldRow("train", make_row(0).state, (Option("key", "emerald"), Option("skip", "skip")), 0)
         self.rows = EmeraldRows((row,), (replace(row, run="held"),), "0" * 64, ())

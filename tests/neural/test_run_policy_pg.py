@@ -86,7 +86,8 @@ class PolicyGradientTests(unittest.TestCase):
         """Run the PG entry on one synthetic chunk; return the saved summary, parent SHA, decision bytes and output."""
         actor = self.fixture()
         parent, chunk, output = (root / name for name in ("parent", "chunk", "output"))
-        save_run_policy_v4(actor.model, actor.vocab, {}, parent, provenance={"round": 0}, parents={})
+        save_run_policy_v4(actor.model, actor.vocab, {}, parent, rules_epoch="gym-1.2.4", provenance={"round": 0},
+                           parents={})
         parent_sha = sha256_file(parent / "summary.json")
         logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
         logp = self.torch.tensor(logits).log_softmax(-1)[1].item()

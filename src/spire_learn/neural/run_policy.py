@@ -19,7 +19,10 @@ from time import perf_counter, process_time
 import tomllib
 from typing import Any
 
-from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, EpochMismatchError, require_epoch
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS
+from spire_learn.neural.gym_contracts import (
+    LEGACY_RUN_POLICY_EPOCH, EpochMismatchError, require_epoch, supported_contracts,
+)
 from spire_learn.neural.run_policy_features import (
     ALL_TYPES, EXTRA_FEATURES, SCALAR_WIDTH, UPGRADE_BUCKETS, V3_EXTRA_FEATURES,
     FeatureVocab, V3FeatureVocab,
@@ -50,6 +53,44 @@ SUMMARY, VOCAB, CONFIG, CHECKPOINT = "summary.json", "vocab.json", "config.toml"
 
 class RunPolicyError(ValueError):
     """A run-policy config, output or artifact is refused."""
+
+
+# Rules epochs in which run-policy training is held: PG updates (controller decision, 2026-12-04) and emerald repair,
+# round-0 clone and v3 imitation training (controller ruling FR-1, 2026-12-07). gym-1.2.9 has no training plan yet;
+# that plan defines the current-epoch references and Ruling 2's training truncation, and lifts the hold.
+TRAINING_HOLD_EPOCHS = frozenset({"gym-1.2.9"})
+TRAINING_PLAN = "docs/neural-gym-1.2.9-rebaseline.md, caveat 'Training holds'"
+
+
+class TrainingHoldError(RuntimeError):
+    """Run-policy training is held in the pinned rules epoch."""
+
+
+def check_training_hold(epoch: str, *, what: str) -> None:
+    """Refuse ``what`` (a run-policy trainer) in a held epoch, before any model or rollout is read."""
+    if epoch in TRAINING_HOLD_EPOCHS:
+        raise TrainingHoldError(f"{what} is held in rules epoch {epoch} until the training plan lifts the hold "
+                                f"(it defines current-epoch references and Ruling 2's truncation; {TRAINING_PLAN})")
+
+
+def refuse_fault_censored_run(run: Mapping, what: str) -> bool:
+    """Whether a ``runs.jsonl`` row is censored; a fault-censored run (user Ruling 2) is refused.
+
+    Ruling 2 makes a fault censor a truncation in training; no trainer reads one until a training plan implements it.
+    """
+    censored = run.get("censored")
+    if type(censored) is not bool:
+        raise RunPolicyError(f"{what}: censored must be a boolean")
+    if censored and run.get("censor_reason") in FAULT_CENSOR_REASONS:
+        raise RunPolicyError(f"{what}: fault-censored runs need the training plan's truncation rule")
+    return censored
+
+
+def _require_rules_epoch(rules_epoch: object) -> str:
+    """A writer's ``rules_epoch``: a registered rules epoch (the trainer's, recorded in the summary)."""
+    if not isinstance(rules_epoch, str) or rules_epoch not in {c.rules_epoch for c in supported_contracts()}:
+        raise RunPolicyError(f"rules_epoch must be a registered rules epoch, not {rules_epoch!r}")
+    return rules_epoch
 
 
 def sha256_file(path: Path) -> str:
@@ -250,11 +291,14 @@ def _write_json_new(path: Path, document: Mapping) -> None:
         handle.write("\n")
 
 
-def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, provenance: Mapping | None = None) -> dict:
+def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, rules_epoch: str,
+                     provenance: Mapping | None = None) -> dict:
     """Train on the train split, early-stop on selection NLL, write the best checkpoint and ``summary.json``.
 
-    The final split is dropped while reading. ``output`` must be absent or empty.
+    The final split is dropped while reading. ``output`` must be absent or empty. ``rules_epoch`` (the trainer's) is
+    recorded in the summary.
     """
+    rules_epoch = _require_rules_epoch(rules_epoch)
     config = load_run_policy_config(config_path)
     output = Path(output)
     if output.exists() and any(output.iterdir()):
@@ -318,15 +362,19 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, pro
         "hashes": {"dataset_sha256": sha256_file(dataset_path), "config_sha256": sha256_file(output / CONFIG),
                    "vocab_sha256": sha256_file(output / VOCAB), "checkpoint_sha256": sha256_file(output / CHECKPOINT)},
         "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
-        "torch_version": torch.__version__, "provenance": dict(provenance or {}),
+        "torch_version": torch.__version__, "rules_epoch": rules_epoch, "provenance": dict(provenance or {}),
     }
     _write_json_new(output / SUMMARY, summary)
     return summary
 
 
-def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapping, parents: Mapping,
-                       training: Mapping | None = None) -> dict:
-    """Write a new v4 policy directory, with the complete summary published last."""
+def save_run_policy_v4(model, vocab, settings, output: Path, *, rules_epoch: str, provenance: Mapping,
+                       parents: Mapping, training: Mapping | None = None) -> dict:
+    """Write a new v4 policy directory, with the complete summary published last.
+
+    ``rules_epoch`` is the trainer's rules epoch (a historical gym-1.2.4 write passes ``"gym-1.2.4"``); the summary
+    records it, so ``run_policy_epoch`` never reads a new policy as a legacy one."""
+    rules_epoch = _require_rules_epoch(rules_epoch)
     import torch
 
     if (model.value_outputs != 3 or vocab.extra_features != EXTRA_FEATURES
@@ -361,7 +409,8 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, provenance: Mapp
     summary = {"schema": SUMMARY_SCHEMA_V4, "architecture": ARCHITECTURE_V4, "status": "complete",
                "seed": config.seed, "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes,
                "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
-               "torch_version": torch.__version__, "provenance": dict(provenance), "parents": dict(parents)}
+               "torch_version": torch.__version__, "rules_epoch": rules_epoch, "provenance": dict(provenance),
+               "parents": dict(parents)}
     if training is not None:
         summary = {**training, **summary,
                    "chosen": {**training["chosen"], **summary["chosen"]},
@@ -598,8 +647,12 @@ def _jsonl(path: Path):
                 yield json.loads(line)
 
 
-def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
-    """Load train round-0 rule labels and join both decision streams to their run returns."""
+def build_clone_rows(chunk_dirs: Sequence[Path], *, expected_epoch: str) -> CloneRows:
+    """Load train round-0 rule labels and join both decision streams to their run returns.
+
+    Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
+    same bytes that admit the chunk), and no run may be fault-censored (user Ruling 2: a training truncation, which
+    no trainer implements yet)."""
     rows = CloneRows()
     run_ids: set[str] = set()
     for directory in sorted(map(Path, chunk_dirs)):
@@ -610,6 +663,8 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
             raise RunPolicyError(f"{directory}: missing summary.json for completed clone chunk") from error
         summary = json.loads(summary_bytes)
         provenance = summary.get("provenance") or {}
+        require_epoch(provenance.get("rules_epoch") if isinstance(provenance, dict) else None, expected_epoch,
+                      what=f"clone chunk {directory}")
         panel = provenance.get("panel") or {}
         player = provenance.get("noncombat_player")
         parent_sha = (provenance.get("stage1") or {}).get("policy_summary_sha256")
@@ -638,7 +693,7 @@ def build_clone_rows(chunk_dirs: Sequence[Path]) -> CloneRows:
             episode_return = float(run["episode_return"])
             if not math.isfinite(episode_return):
                 raise RunPolicyError(f"non-finite episode return for clone run {run_id!r}")
-            if run.get("censored"):
+            if refuse_fault_censored_run(run, f"clone run {run_id!r}"):
                 censored.add(run_id)
             returns[run_id] = episode_return
             if "stage1" in run:
@@ -837,7 +892,7 @@ def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir:
     model.load_state_dict(best_state)
     counts = Counter({kind: 0 for kind in CLONE_TYPES})
     counts.update(row.type for row in clone_rows)
-    return save_run_policy_v4(model, vocab, asdict(config), output, parents={
+    return save_run_policy_v4(model, vocab, asdict(config), output, rules_epoch=expected_epoch, parents={
         "v3_summary_sha256": transfer.source_summary_sha256,
     }, provenance={
         **(provenance or {}), "round": 0, "clone_chunks": clone_rows.chunks,

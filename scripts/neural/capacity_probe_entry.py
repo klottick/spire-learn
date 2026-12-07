@@ -20,11 +20,13 @@ and nothing else is played.
 
 ``--case dense-run --student DIR --policy DIR --policy-sha SHA`` (Task 4 Step 1 (d), after the Task 3 pins merge) is
 the dense Run case. ``--policy-sha`` must equal the SHA-256 of ``DIR/summary.json`` (the pinned stage-2 policy's,
-``PSHA``); ``--student`` is the receipted S1. It plays ``selection-256`` run 0 with the ``s1`` arm's players
-(``full_run_entry.run_chunk``: ``student:`` S1, ``stage2:`` policy, research seed 2026120101, no recording), logging
-every accepted action index, each published Run observation's occupied ``combat_cards`` rows and each boundary's
-public combat visit. The first fight whose occupied count rises above its start count ``c0`` (with every earlier
-boundary within ``c0``) gives two shapes:
+``PSHA``); ``--student`` is the receipted S1. It plays ``selection-256`` runs 0, 1, ... 31 in index order (controller
+ruling T4-P1) with the ``s1`` arm's players (``full_run_entry.run_chunk``: ``student:`` S1, ``stage2:`` policy,
+research seed 2026120101, no recording), logging every accepted action index, each published Run observation's
+occupied ``combat_cards`` rows and each boundary's public combat visit, and stops at the first run with a qualifying
+fight; its index and seed are recorded (``scan`` lists every run played), and if none of the 32 qualifies the probe
+fails with that count. In that run, the first fight whose occupied count rises above its start count ``c0`` (with
+every earlier boundary within ``c0``) gives two shapes:
 
   - ``fight``: ``capacities={"combat_cards": c0}``; the step at prefix ``k`` (the action whose boundary first exceeds
     ``c0``) must raise, an open fight's step;
@@ -39,10 +41,10 @@ shape, whose healthy record also classifies the earlier starts). It records the
 exception class and text, ``fault_cause()``, ``censor.scalar_step_censor``, the record's ``fault.committed`` and
 ``fault.gameplay_recorded`` and its step count (never the record, its seed or ``fault.action``), each earlier fight
 start's ``run_recipes.classify_start`` class, that nothing was redispatched, ``close()``, and that a fresh env resets
-run 1 and takes one step. A read fault (case (f)) records its cause and record flags too. ``shape_checks`` lists what
-each shape must show (group, stage, open-fight state, both record flags and ``k + 1`` steps, earlier starts as on
-the control, ``close()``, the control); the fixture is emitted only when both shapes and the fresh run pass every
-check, and is None otherwise. ``probe.json`` gains ``dense_run`` with a ``fixture`` block (panel, run index, run seed,
+the next run (index + 1) and takes one step. A read fault (case (f)) records its cause and record flags too.
+``shape_checks`` lists what each shape must show (group, stage, open-fight state, both record flags and ``k + 1``
+steps, earlier starts as on the control, ``close()``, the control); the fixture is emitted only when both shapes and
+the fresh run pass every check, and is None otherwise. ``probe.json`` gains ``dense_run`` with a ``fixture`` block (panel, run index, run seed,
 ``N`` and ``k`` per shape, the S1 and policy target digests) for ``tests/fixtures/repin-129/dense-run.json``; the
 fixture PR adds the SHA-256 of ``probe.json``. A smaller ``N`` that fails earlier is never accepted.
 
@@ -224,7 +226,7 @@ def run_probe() -> dict:
 # --- (d) the dense Run case ------------------------------------------------------------------------------------------
 
 DENSE_RUN_PANEL = "selection-256"
-DENSE_RUN_INDEX = 0
+DENSE_RUN_SCAN = 32  # controller ruling T4-P1: runs 0..31 of the panel, in index order; the first qualifying is used
 DENSE_RUN_SEED = 2026120101  # the s1 arm's research seed (Task 6)
 COMBAT_CARDS = "combat_cards"
 
@@ -285,14 +287,14 @@ class LoggedRun:
         return getattr(self._env, name)
 
 
-def _play_logged(student: Path, policy: Path, policy_sha: str, output: Path) -> tuple[PlayLog, dict]:
-    """Play the s1 arm's run ``DENSE_RUN_INDEX`` once (no recording), logging the actions, counts and visits."""
+def _play_logged(student: Path, policy: Path, policy_sha: str, output: Path, index: int) -> tuple[PlayLog, dict]:
+    """Play the s1 arm's run ``index`` once (no recording), logging the actions, counts and visits."""
     from scripts.neural import full_run_entry as full
 
     log = PlayLog()
     opened = full._open_run_env
     args = argparse.Namespace(
-        panel=DENSE_RUN_PANEL, character=full.CHARACTER, round=None, smoke=False, runs=(DENSE_RUN_INDEX, 1),
+        panel=DENSE_RUN_PANEL, character=full.CHARACTER, round=None, smoke=False, runs=(index, 1),
         seed=DENSE_RUN_SEED, parallel=1, combat_player=("student", str(student)),
         noncombat_player=full.parse_noncombat_player(f"stage2:{policy},sha={policy_sha}"),
         priority=(full._ROOT / full.PRIORITY_PATH).resolve(), teachers=None, record_replay=False,
@@ -302,7 +304,7 @@ def _play_logged(student: Path, policy: Path, policy_sha: str, output: Path) -> 
         summary = full.run_chunk(args, output)
     finally:
         full._open_run_env = opened
-    run_seed = full.run_seed(DENSE_RUN_INDEX, panel=DENSE_RUN_PANEL, character=full.CHARACTER)
+    run_seed = full.run_seed(index, panel=DENSE_RUN_PANEL, character=full.CHARACTER)
     return log, {"run_seed": run_seed, "aggregates": summary["aggregates"]}
 
 
@@ -455,15 +457,15 @@ def default_control(actions: list[int], run_seed: int, k: int, key: str, capacit
     return document
 
 
-def fresh_next_run() -> dict:
-    """A fresh env resets run 1 of the panel and takes one legal step."""
+def fresh_next_run(index: int) -> dict:
+    """A fresh env resets run ``index + 1`` of the panel (the run after the probed one) and takes one legal step."""
     from scripts.neural import full_run_entry as full
 
     record = {}
     env = _run_env()
     try:
         observation = _call(record, "reset", lambda: env.reset(seed=full.run_seed(
-            DENSE_RUN_INDEX + 1, panel=DENSE_RUN_PANEL, character=full.CHARACTER))[0])
+            index + 1, panel=DENSE_RUN_PANEL, character=full.CHARACTER))[0])
         if observation is not None:
             legal = [index for index, flag in enumerate(_flat(_jsonable(observation["action_mask"]))) if flag]
             _call(record, "step", lambda: env.step(legal[0]))
@@ -513,6 +515,26 @@ def shape_checks(shape: dict, control: dict, *, capacity: int, k: int, active: b
     }
 
 
+def scan_runs(student: Path, policy: Path, policy_sha: str, output: Path) -> tuple[int, PlayLog, dict, dict, list]:
+    """Controller ruling T4-P1: play the panel's runs ``0 .. DENSE_RUN_SCAN - 1`` in index order (each logged under
+    ``output/play-NNN``) and stop at the FIRST whose log has a qualifying fight (``find_shapes``). Returns its index,
+    log, play summary, shapes and the scan record (index, run seed and outcome of every run played). If none of the
+    runs qualifies, ``ProbeError`` names the count."""
+    scanned = []
+    for index in range(DENSE_RUN_SCAN):
+        log, play = _play_logged(student, policy, policy_sha, output / f"play-{index:03d}", index)
+        try:
+            shapes = find_shapes(log)
+        except ProbeError as error:
+            scanned.append({"run_index": index, "run_seed": play["run_seed"], "qualifying": False,
+                            "reason": str(error)})
+            continue
+        scanned.append({"run_index": index, "run_seed": play["run_seed"], "qualifying": True})
+        return index, log, play, shapes, scanned
+    raise ProbeError(f"none of the first {DENSE_RUN_SCAN} {DENSE_RUN_PANEL} runs has a fight whose combat_cards "
+                     f"rows rise above its start count ({len(scanned)} runs scanned)")
+
+
 def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) -> dict:
     """(d): the dense Run fight and entering shapes, verified against their default-capacity controls, and (f).
 
@@ -524,10 +546,10 @@ def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) 
     actual = hashlib.sha256((policy / "summary.json").read_bytes()).hexdigest()
     if actual != policy_sha:
         raise ProbeError(f"--policy-sha {policy_sha} is not the policy summary's SHA-256 {actual}")
-    log, play = _play_logged(student, policy, policy_sha, output / "play")
-    shapes = find_shapes(log)
-    result = {"panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "research_seed": DENSE_RUN_SEED,
-              "run_seed": play["run_seed"], "accepted_actions": len(log.actions), "occupied_key": log.key,
+    index, log, play, shapes, scanned = scan_runs(student, policy, policy_sha, output)
+    result = {"panel": DENSE_RUN_PANEL, "run_index": index, "research_seed": DENSE_RUN_SEED,
+              "run_seed": play["run_seed"], "scan": scanned, "accepted_actions": len(log.actions),
+              "occupied_key": log.key,
               "search": {key: shapes[key] for key in ("visit", "c0", "start_boundary", "rise_boundary",
                                                       "rows_after", "skipped")}}
     checks = {}
@@ -543,7 +565,7 @@ def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) 
         result[name]["control"] = default_control(log.actions, play["run_seed"], k, log.key, capacity,
                                                   shapes["earlier_starts"])
         checks[name] = shape_checks(result[name], result[name]["control"], capacity=capacity, k=k, active=active)
-    result["fresh_next_run"] = fresh_next_run()
+    result["fresh_next_run"] = fresh_next_run(index)
     reads = [{"shape": name, **result[name]["first_failure"], "fault_cause": result[name].get("fault_cause"),
               "record": result[name].get("record")}
              for name in ("fight", "entering")
@@ -561,7 +583,7 @@ def probe_dense_run(student: Path, policy: Path, policy_sha: str, output: Path) 
         result["fixture"] = None
         return result
     result["fixture"] = {
-        "panel": DENSE_RUN_PANEL, "run_index": DENSE_RUN_INDEX, "run_seed": play["run_seed"],
+        "panel": DENSE_RUN_PANEL, "run_index": index, "run_seed": play["run_seed"],
         "research_seed": DENSE_RUN_SEED,
         "shapes": {name: {"combat_cards": shapes[name]["combat_cards"], "k": shapes[name]["k"]}
                    for name in ("fight", "entering")},

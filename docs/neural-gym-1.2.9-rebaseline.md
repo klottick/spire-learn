@@ -160,10 +160,10 @@ Fight rows count victories per fight entered. Escapes and censored fights count 
 **ACT2-MIX, distribution mode on the rollout: PASS.**
 - Command: `act_boss_report.py --act2-mode distribution --min-n 1000` over the 16 explicit chunks.
 - 1,323 runs reached Act 2: Bronze Automaton 423 (32.0%), The Champ 442 (33.4%), The Collector 458 (34.6%). χ² = 1.39, p = 0.50 against uniform.
-- This is the first distribution-level evidence that Act 2 assignment is no longer Automaton-only.
+- Among the 1,323 rollout survivors, the three shares passed the pre-specified distribution gate. That is distribution-level evidence on survivors, not on the assignment process for every seed.
 - The counts are still conditioned on clearing Act 1.
 
-`final-512` is **PRESENCE-PASS** (n = 191: 67 / 61 / 63).
+`final-512` is **PRESENCE-PASS** (`--act2-mode presence --min-n 30`; n = 191: 67 / 61 / 63).
 
 **Per-boss results.** Each cell is fights / losses / settled win share (95% CI); "assigned" counts runs whose act boss was that boss.
 
@@ -176,7 +176,7 @@ Fight rows count victories per fight entered. Escapes and censored fights count 
 | 2 | The Champ | 442 | 94 / 85 / 0.10 (0.04–0.17) | 61 | 13 / 12 / 0.08 (0.00–0.36) |
 | 2 | The Collector | 458 | 86 / 75 / 0.13 (0.07–0.22) | 63 | 24 / 22 / 0.08 (0.01–0.27) |
 | 3 | Awakened One | 9 | no fights | 3 | no fights |
-| 3 | Donu and Deca | 12 | 1 / 1 / 0.00 | — | — |
+| 3 | Donu and Deca | 12 | 1 / 1 / 0.00 (0.00–0.98) | — | — |
 | 3 | Time Eater | 4 | no fights | 1 | no fights |
 
 **Orientation only.** The nearest historical `final-512` figure is 19.09 floors. That was round 8 (`edd65bf5…`, the *unrepaired* parent policy) at `da20c55` on v1.2.8, epoch `gym-1.2.4`. It is a different policy in a different epoch and is not paired.

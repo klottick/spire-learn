@@ -41,16 +41,21 @@ The Gym v1.2.9 re-pin is complete. The plan is `docs/superpowers/plans/2026-12-0
   - The scalar and vector censor paths were tested natively (`--repin-129-censor`, 6 of 6).
 - **No GPU** was used.
 
-**Budget.** CPU is the plan poller's counted container CPU (see "Budget notes" below). Elapsed time is the summed chunk wall time; chunks ran one at a time.
+**Budget.** The columns:
+- "Counted CPU" is the plan poller's counted container CPU (see "Budget notes" below).
+- "Run wall time per run" is the mean `wall_seconds` of the run entries in each chunk's `report.json`. It is the time one run took inside a chunk of 8 parallel workers.
+- "Summed chunk wall time" is the lane's elapsed time. Chunks ran one at a time, so it measures lane throughput, not the time of one run.
 
-| Lane | Runs | Entry CPU per run | Counted CPU | Elapsed | Plan: central; reservation; elapsed |
-| --- | --- | --- | --- | --- | --- |
-| Task 1 and Task 4 checks, `G_RUN` gated reruns | — | — | 2 core-h (charged at the reservation, Ruling T6-C2) | not tracked | < 1 core-h; 2; < 2 h |
-| `s1` | 256 | 2.9 s | 0.35 core-h | 0.05 h | ≈ 1; 2; < 0.5 h |
-| `s1-search` | 256 | 68.7 s | 5.07 core-h | 1.34 h | ≈ 5.1; 7; ≈ 1.4 h |
-| `stage2-r40` | 4,096 | 2.1 s | 2.48 core-h | 0.31 h | ≈ 4.3; 6; ≈ 0.6 h |
-| `final-512` | 512 | 2.9 s | 0.66 core-h | 0.09 h | ≈ 1; 1.5; ≈ 0.2 h |
-| **Total** | | | **10.56 core-h**, within the 19 core-h cap | **1.79 h** of gameplay | ≈ 12.4; 18.5; ≈ 3.2 h |
+| Lane | Runs | Entry CPU per run | Run wall time per run | Counted CPU | Summed chunk wall time | Plan: central; reservation; elapsed |
+| --- | --- | --- | --- | --- | --- | --- |
+| Task 1 and Task 4 checks, `G_RUN` gated reruns | — | — | — | 2 core-h (charged at the reservation, Ruling T6-C2) | not tracked | < 1 core-h; 2; < 2 h |
+| `s1` | 256 | 2.9 s | 2.89 s | 0.35 core-h | 0.05 h | ≈ 1; 2; < 0.5 h |
+| `s1-search` | 256 | 68.7 s | 68.83 s | 5.07 core-h | 1.34 h | ≈ 5.1; 7; ≈ 1.4 h |
+| `stage2-r40` | 4,096 | 2.1 s | 2.11 s | 2.48 core-h | 0.31 h | ≈ 4.3; 6; ≈ 0.6 h |
+| `final-512` | 512 | 2.9 s | 2.87 s | 0.66 core-h | 0.09 h | ≈ 1; 1.5; ≈ 0.2 h |
+| **Total** | | | | **10.55 core-h**, within the 19 core-h cap | **1.78 h** of gameplay | ≈ 12.4; 18.5; ≈ 3.2 h |
+
+The totals are computed from unrounded values, so they differ slightly from the sums of the rounded rows.
 
 **Caveats.**
 - **RNG-001 and TIME-001** apply to every figure.
@@ -65,7 +70,8 @@ The Gym v1.2.9 re-pin is complete. The plan is `docs/superpowers/plans/2026-12-0
 
   The `selection-256` run records were not re-recorded either. Until a plan rebuilds them, all of these stay archived in `gym-1.2.4` and are refused under `gym-1.2.9`.
 - **Unchanged RS-256 constants.** `run_cases.REPAIRED_POLICY_SHA256`, `S1_TRAINING_SUMMARY_SHA256` and `S1_CHECKPOINT_SHA256` still hold their gym-1.2.4 source values (Ruling F3). Re-pinning them is deferred to the RS-256 plan.
-- **gym-1.2.4 figures are orientation only.** They come from a different epoch and are never paired with these results.
+- **An unguarded consumer.** `distill_export.critic_scale_record` opens a dataset with no epoch check, so it does not refuse an archived gym-1.2.4 dataset. The ledger leaves this open for the final review.
+- **gym-1.2.4 figures are orientation only.** The historical performance figures (floors, boss wins, `final-512` round 8) come from a different epoch and are never paired with these results. The one cross-epoch join is the scoped Act 1 determinism check, which pairs the old and new `s1` arms by seed.
 - **Ruling 2 in training.** The training half (fault censors as truncations) is deferred. PPO, combat-training and PG code refuse fault-censored trajectories until a training plan implements the truncation.
 - **PG.** PG updates stay held in `gym-1.2.9` (`run_policy_pg_entry.PG_HOLD_EPOCHS`). Defining a round-0 PG reference in the current epoch is for the training plan. Native gym-1.2.9 checkpoint saves also fail closed until that plan adds native acceptance.
 - **Historical gated suites.** On the v1.2.9 runtime, `--distill-runcases`, `--recipe-eval` and `--full-run-native` refuse their gym-1.2.4 inputs. This is expected (ledger Rulings T1-C4 to T1-C6), and none of them is a re-pin selector.

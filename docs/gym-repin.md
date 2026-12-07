@@ -41,34 +41,45 @@ These values are derived from `PINNED_CONTRACT`:
 
 These files carry explicit pins, and tests check them against the contract:
 - `configs/neural/gym-<x>/`: `runtime.json` and the templates (`run.toml`, `standalone.toml`, `standard-run.toml`, `standard-standalone.toml`, `standard-stream.toml` and `student-eval-template.toml`).
-- Each template copies its predecessor and changes only the revision, `output_root` and, for a new epoch, the mapping suffix.
+- In v1.2.9 (and the drop-ins) each template copied its predecessor and changed only the revision, `output_root` and, for the new epoch, the mapping suffix. That held because no fingerprint changed. A release that changes a fingerprint or a schema also changes the contract and the mappings, under its own plan.
 - The student template's `[environment] gym_revision` must equal `PINNED_CONTRACT.source_revision` (`test_template_revision_is_the_pin`).
 
 For v1.2.9 the tests are in `tests/unit/test_neural_gym_1_2_9.py`. They cover contract identities, epochs not crossing, profile loading, the runtime pin sites, historical gates and the refusal classes.
 
 ## Runtime profile fields
 
-`configs/neural/gym-<x>/runtime.json` has the same keys as the previous profile. `scripts/neural/runtime_container.py` (`load_profile`, `verify_profile`) checks it before every container run.
+`configs/neural/gym-<x>/runtime.json` has the same keys as the previous profile.
+
+The runner checks only part of the profile. Before every container run, `scripts/neural/runtime_container.py` checks:
+- in `load_profile`: the schema and the required keys;
+- in `verify_profile`: the wheel SHA, the overlay (read-only, no symlinks, one `_native` library and its SHA) and the dependency lock SHA.
+
+The runner does **not** check `delivery_manifest_sha256`, the descriptor fingerprints or the live `build_info()` against the profile. Those are checked separately in the gated verification below: the controller compares the capture outputs with the profile and the packet.
 
 | Field | How it is computed |
 | --- | --- |
 | `gym_revision` | The release commit (the tag's `rev-parse HEAD`) |
-| `wheel_sha256` | SHA-256 of the staged wheel; must match its `MANIFEST.sha256` line. `verify_profile` rehashes it |
+| `wheel_sha256` | SHA-256 of the staged wheel; must match the packet's `MANIFEST.sha256` line. `verify_profile` rehashes it |
 | `wheel_path` | Root-relative `artifacts/development/neural-combat/gym-<x>/inputs/<wheel>` |
 | `package_overlay` | Root-relative `artifacts/development/neural-combat/gym-<x>/site` |
 | `native_sha256` | SHA-256 of the overlay's single `spire_lab/_native*.so`; must equal the packet's. `verify_profile` rehashes it |
-| `delivery_manifest_sha256` | SHA-256 of the packet's `DELIVERY.md` |
+| `delivery_manifest_sha256` | SHA-256 of the packet's `DELIVERY.md`. Not checked by the runner |
 | `dependency_venv`, `dependency_lock_sha256` | Unchanged from the previous profile. Never the Gym's own environment or lockfile. `verify_profile` hashes the sibling `resolve-work/requirements-cuda.lock` |
-| `build_identity` | The release's `build_info()` values (revision, `dirty`, profile, features, `source_digest`, `file_digest`, Rust version), as in the packet. Every live capture's `build_info()` must equal it |
-| `common_view_fingerprint`, `run_observation_fingerprint`, `card_metadata_fingerprint`, `standard_fingerprints` | The descriptor fingerprints. They must equal the contract's, and they are confirmed by the live captures |
+| `build_identity` | The release's `build_info()` values (revision, `dirty`, profile, features, `source_digest`, `file_digest`, Rust version), as in the packet. Not checked by the runner; compare the descriptor capture's `build_info()` with it |
+| `common_view_fingerprint`, `run_observation_fingerprint`, `card_metadata_fingerprint`, `standard_fingerprints` | The descriptor fingerprints, as in the contract. Not checked by the runner; compare them with the live captures |
 | `checkpoint_policy` | Text. "fresh weights required" in a new epoch, naming any ruled imports by source SHA |
 | `schema`, `historical_controls`, `qualification_*` | Carried unchanged |
 
 ## Staging, overlay and `source-ref`
 
-Inputs come only from the local delivery packet, `~/.local/share/spire-gym/evidence/builds/<build>/packet/`. Never use the network. Plan Task 1 Step 6 (v1.2.9) has the exact commands.
-- **Check the packet.** Run `sha256sum -c MANIFEST.sha256` on the whole packet in place.
-- **Copy the inputs.** Copy `DELIVERY.md`, `delivery.json`, `MANIFEST.sha256` and the wheel with `cp -p` into `$A/gym-<x>/inputs/`, then check each copy against its manifest line.
+Inputs come only from the local delivery packet, `~/.local/share/spire-gym/evidence/builds/<build>/packet/`. Never use the network.
+
+In this section and the next, `R` is the gated learner root and `A` is the base directory `$R/artifacts/development/neural-combat`. Release paths are written out as `$A/gym-<x>/…`. The migration doc's command blocks use `A` for the release directory itself (`…/neural-combat/gym-<x>`), so do not combine the two. Plan Task 1 Step 6 (v1.2.9) has the exact staging commands.
+- **Check the packet in place.** Run `(cd <packet> && sha256sum -c MANIFEST.sha256)`. Every line must be OK, the logs and the loose `.so` included.
+- **Copy the inputs.** Copy `DELIVERY.md`, `delivery.json`, `MANIFEST.sha256` and the wheel with `cp -p` (never a link) into `$A/gym-<x>/inputs/`.
+  - Check `DELIVERY.md`, `delivery.json` and the wheel individually against their lines in `MANIFEST.sha256`.
+  - `MANIFEST.sha256` has no line for itself, so compare the copy with the packet's original using `cmp`.
+  - The copied subset omits the logs and the loose extension, so a whole-manifest `sha256sum -c` in `inputs/` is not expected to pass.
 - **Build the overlay.**
   - Extract the wheel with `python3.12 -I -m zipfile -e` into `site.partial`.
   - Check every hashed `RECORD` row, and that no extracted file is missing from `RECORD`.
@@ -79,15 +90,44 @@ Inputs come only from the local delivery packet, `~/.local/share/spire-gym/evide
 
 ## Gated verification
 
-The command shapes are in the migration doc's v1.2.9 "Gated verification" block and its v1.2.7 drop-in section. Every run goes through `runtime_container.py --profile configs/neural/gym-<x>/runtime.json`. Every run must exit 0 with `learner_changed` false.
-- **Descriptors.** Run `capture_gym_descriptors.py --revision <sha> --compact`, then compare each capture with the previous release's.
-  - In a drop-in the captures are byte-identical.
-  - In a new epoch, compare the payloads with the `revision` and `rules_id` wrapper fields removed. The payloads must be byte-identical, and the rules IDs are recorded. The M9 rules ID comes from the M9 capture.
-- **Qualification.** Run `qualify_gym_v1.py --profile-dir configs/neural/gym-<x>`. Expect `qualified_one_reset_per_mode` in all four modes. `qualify_gym_release.py` and `probe_gym_release.py` are one-use 1.0.0 tools, not per-release checks.
-- **Card metadata.** Run `standard_names_probe.py`; the fingerprint must match the contract.
-- **Smokes.** Run `soak_gym_v1.py --profile-dir configs/neural/gym-<x>`.
-- **Gated tests.** Run `gated_tests_entry.py -- --<selector>` with `SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1`, one selector per call. A skip fails the run. Each release registers its selector in `scripts/neural/gated_tests_entry.py`; for v1.2.9 that is `--repin-129-gym`, the contract's stream smoke and the two compact gated tests.
-- **Rerun.** The selectors run again at the fixed gated revision (`G_RUN`) before any gameplay.
+These are the v1.2.9 invocations, copied from the migration doc's v1.2.9 "Gated verification" block. Its release-specific `A` is written out here as `$A/gym-1.2.9`. `RC` is a shell function, so the authority text survives as one argument; `AUTHORITY` holds the user's authority for the runs.
+
+Each command is one runner call. The runner's options (`--entry`, `--output`, `--cpus`, `--memory`, `--timeout`, `--env`) come before `--`, and the entry's own arguments come after it.
+
+```
+RC() { python3.12 "$R/scripts/neural/runtime_container.py" --profile "$R/configs/neural/gym-1.2.9/runtime.json" \
+         --root "$R" --authority "$AUTHORITY" "$@"; }
+RC --entry capture_gym_descriptors.py --output $A/gym-1.2.9/descriptors --cpus 2 --memory 4g --timeout 1800 -- \
+    $A/gym-1.2.9/descriptors --revision 7130cd19d52d5af6d19c87ed84bf268258029173 --compact
+RC --entry qualify_gym_v1.py --output $A/gym-1.2.9/qualification --cpus 2 --memory 4g --timeout 1800 -- \
+    --output $A/gym-1.2.9/qualification --profile-dir $R/configs/neural/gym-1.2.9
+RC --entry standard_names_probe.py --output $A/gym-1.2.9/card-metadata --cpus 2 --memory 4g --timeout 1800 -- \
+    $R/configs/neural/standard/name-aliases.json
+RC --entry soak_gym_v1.py --output $A/gym-1.2.9/soak --cpus 2 --memory 4g --timeout 3600 -- \
+    --steps 3000 --output $A/gym-1.2.9/soak --profile-dir $R/configs/neural/gym-1.2.9 --characters
+RC --entry gated_tests_entry.py --output $A/gym-1.2.9/gated-repin-129-gym --cpus 4 --memory 8g --timeout 3600 \
+    --env SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1 -- --repin-129-gym
+RC --entry capacity_probe_entry.py --output $A/gym-1.2.9/capacity-probe --cpus 2 --memory 4g --timeout 1800
+```
+
+The last command, the Capacity probe, is specific to v1.2.9's Ruling 2 work (probe cases (a) to (c)).
+
+Every run must exit 0 with `learner_changed` false. What each check shows:
+- **Descriptors.** Compare each capture with the previous release's captures.
+  - In the drop-ins v1.2.5 to v1.2.8, the captures were byte-identical.
+  - In v1.2.9 (a new epoch), the payloads were compared with the `revision` and `rules_id` wrapper fields removed, and they were byte-identical. The M9 capture was new in v1.2.9, so it had no predecessor to compare with. The M10/Gym66 rules ID came from the packet's `delivery.json` (Ruling T1-C6).
+  - Identical payloads are the v1.2.9 precedent, not a rule. A future epoch that changes a fingerprint records the payload or schema delta, and updates the contract and the mappings under its own plan.
+- **Identity.** Compare the capture's `build_info()` with the profile's `build_identity`, and its fingerprints with the contract. The runner does not check these.
+- **Qualification.** Expect `qualified_one_reset_per_mode` in all four modes. `qualify_gym_release.py` and `probe_gym_release.py` are one-use 1.0.0 tools, not per-release checks.
+- **Card metadata.** The fingerprint in `standard-names-probe.json` must match the contract, with 0 alias rejections.
+- **Soak.** Every entry must have status `ok`.
+- **Gated selectors.**
+  - Each selector is registered in `scripts/neural/gated_tests_entry.py`, and the entry accepts exactly one selector argument. A skip fails the run.
+  - v1.2.9 registered three:
+    - `--repin-129-gym`: the contract's stream smoke and the two compact gated tests;
+    - `--repin-129-censor`: the Capacity censor on scalar, vector, fight and panel paths;
+    - `--repin-129-dense-run`: the dense Run censor. This one was conditional on Task 4's probe.
+- **Rerun at `G_RUN`.** Before any gameplay, the selectors run again at the fixed gated revision `G_RUN`. For v1.2.9 the plan required `--repin-129-gym` and `--repin-129-censor` to pass, plus `--repin-129-dense-run` if it had passed in Task 4. It had not: the compact bridge refuses the narrower dense view. By the user's ruling of 2026-12-07, the dense Run path was accepted on the simulated tests plus probe (d) (`tests/fixtures/repin-129/dense-run.json`), so that selector was not rerun.
 
 ## Source checks
 
@@ -99,22 +139,27 @@ These checks run against `source-ref`. The tests pin the strings.
 ## Artifact inventory
 
 In a new epoch, each epoch-bound artifact is rebuilt, imported or archived.
-- **Archived** means the artifact stays where it is under `artifacts/`, unchanged, and its consumer guard refuses it under the new epoch. Errors name both epochs (`EpochMismatchError`).
-- **Rebuilding** is the job of the plan that first needs the artifact. The "Rebuilt by" column points to the precedent for the gym-1.2.4 build.
+- **Archived** means the artifact stays where it is under `artifacts/`, unchanged. Where a guarded consumer exists, it refuses the artifact under the new epoch.
+- **Errors.** The exception type depends on the guard:
+  - the epoch guards and receipts raise `EpochMismatchError`, or its subclass `EpochImportError`;
+  - `recipes.require_recipe_revision` raises `ValueError`;
+  - checkpoint identity and mapping checks raise `CheckpointCompatibilityError`.
+- **Rebuilding** is the job of the plan that first needs the artifact. The last column points to the gym-1.2.4 precedent. Where there is none, the artifact stays archived until a training or evaluation plan defines a replacement.
+- **Known gap.** Not every consumer is guarded. `distill_export.critic_scale_record` calls `distill_train.open_dataset` with no expected epoch, so it does not refuse an archived dataset. This was left open in the v1.2.9 ledger for the final review.
 
 This is the state after the v1.2.9 re-pin:
 
-| Artifact | Status in `gym-1.2.9` | Consumer guard | Rebuilt by (precedent) |
+| Artifact | Status in `gym-1.2.9` | Consumer guard | Rebuild precedent, or archived until replaced |
 | --- | --- | --- | --- |
 | Run-states table `run-states-gym-1.2.4.json` and the Baalorlord recipe | Archived, refused; deferred | `accepts_recorded_revision`, `require_recipe_revision` | Task 2 of the gym-1.2.3 re-pin plan |
-| Baalorlord selection, boss and final panels; the `current-v2` search reference; the S1 and 10× panel evaluations | Archived, refused; deferred | The panel seed hashes the table SHA; the recipe guard | Task 3 of the gym-1.2.3 re-pin plan; `docs/neural-standard-baseline-gym-1.2.4.md` |
+| Baalorlord selection, boss and final panels; the `current-v2` search reference; the S1 and 10× panel evaluations | Archived, refused; deferred | The panel seed hashes the table SHA; the recipe guard | Panels and search reference: Task 3 of the gym-1.2.3 re-pin plan, `docs/neural-standard-baseline-gym-1.2.4.md`. S1 panel evaluations: `docs/neural-distillation-gym-1.2.4.md`. 10× teacher evaluations: `docs/neural-boss-time-search.md` |
 | `selection-256` run records | Archived, refused. Not re-recorded: no arm used `--record-replay` | `RECIPE_GYM_REVISIONS`, the manifest epoch, the record `rules_id` | `full_run_entry.py --record-replay` |
 | RS-256 (`rs-eval` manifest and shards) and its evaluations | Archived, refused; deferred. The RS constants in `run_cases.py` still hold gym-1.2.4 source values (Ruling F3) | Manifest `rules_epoch` and `gym_revision`; the Gym's `IncompatibleReplay` | `docs/neural-run-decisions-stage3.md` |
 | BOSS-SEARCH and the other pair-gate outputs | Archived; BOSS-SEARCH deferred | `run_gates._gym_pinned()` | `docs/neural-boss-time-search.md` |
 | S1 and the repaired stage-2 policy | Imported by receipt (Ruling 1) | `epoch_import.require_loadable` | — |
-| Train and validation case shards, label chunks, `dataset-v1`, `dataset-s3-c1` | Archived, refused | Manifest or chunk revision against the pinned epoch | — |
-| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | — |
-| Value teachers in `teachers-value.json` (they load the source S1) | Archived, refused | Checkpoint mapping | — |
+| Train and validation case shards, label chunks, `dataset-v1`, `dataset-s3-c1` | Archived, refused by the guarded consumers (see the known gap above) | Manifest or chunk revision against the pinned epoch | Labels and `dataset-v1`: `docs/neural-distillation-gym-1.2.4.md`. Case shards, labels and `dataset-s3-c1`: `docs/neural-run-decisions-stage3.md` |
+| PPO checkpoints, S3-C1, `s2-round0` and other run policies | Archived, refused | Mapping suffix, or the run-policy epoch | PPO and S1 training: `docs/neural-distillation-gym-1.2.4.md`. S3-C1: `docs/neural-run-decisions-stage3.md`. Run policies and `s2-round0`: `docs/neural-run-decisions-stage2.md`. No training runs in gym-1.2.9 until a training plan adds native checkpoint acceptance and lifts the PG hold |
+| Value teachers in `teachers-value.json` (they load the source S1) | Archived, refused | Checkpoint mapping | `docs/neural-value-search-probe.md`; stays archived until a plan redefines them on the imported S1 |
 | Card metadata `card-metadata-gym-1.2.4.json` | Reused after the live fingerprint check | Fingerprint | — |
 | Teacher configs (for example `teachers-probe.json`) | Reused; pinned by config SHA | Config SHA | — |
 
@@ -139,21 +184,26 @@ Historical gates and gate outputs keep the pin sets they were run with. They are
 ## Re-baseline checks
 
 **ACT2-MIX** (`scripts/neural/act_boss_report.py`) checks Act 2 boss assignment. It was added for the v1.2.9 Act 2 boss fix (`spire-dww`).
-- It reads explicit chunk lists, never globs. It refuses an arm with:
-  - more than one Gym revision, epoch or learner revision;
+- **Arm checks.** It reads explicit chunk lists, never globs. It raises `ArmError`, with no report written, for an arm with:
+  - more than one Gym revision, epoch, learner revision or panel identity;
   - a coverage gap or overlap against `--indices`;
-  - a duplicate seed.
-- `--act2-mode presence --min-n 30` gives `PRESENCE-PASS` when all three Act 2 bosses appear. This mode is for `selection-256`-sized arms.
-- `--act2-mode distribution --min-n 1000` gives `PASS` when χ² p ≥ 0.001 against uniform thirds and every share is in [0.28, 0.39].
-- `n < min_n` is `INSUFFICIENT`, never a pass.
-- Counts are conditioned on surviving Act 1, so a skew alone is not evidence of a Gym bug.
+  - a duplicate seed, or a run row without `act_bosses`.
+- **One build per report.** All arms in one report must share one Gym revision and rules epoch before any seeds are paired across arms. Cross-epoch comparison is `repin_determinism.py`'s job.
+- **What counts.** `n` is the number of known Act 2 assignments; runs with no known assignment are reported as `unknown` and not counted. Any boss ID other than Champ, Bronze Automaton and Collector is `FAIL` in either mode.
+- **Presence mode.** `--act2-mode presence --min-n 30` gives `PRESENCE-PASS` when all three Act 2 bosses appear. It is meant for `selection-256`-sized arms.
+- **Distribution mode.** `--act2-mode distribution --min-n 1000` gives `PASS` when χ² p ≥ 0.001 against uniform thirds and every share is in [0.28, 0.39].
+- **Too small.** Otherwise `n < min_n` is `INSUFFICIENT`, never a pass.
+- **Exit status.** 0 when every arm passes, 1 when the report is written with a failing verdict, 2 for an invalid arm.
+- **Survivors.** Counts are conditioned on surviving Act 1, so a skew alone is not evidence of a Gym bug.
 
 **The determinism projection** (`scripts/neural/repin_determinism.py`) compares an old-epoch arm with a new-epoch arm of the same agent.
-- **Identities.** It first checks both arms' identities. The old arm's are hard-coded to the v1.2.8 `s1` arm; the new arm's come from `PINNED_CONTRACT` and `PINNED_IMPORTS`. A later re-pin must change these in code.
-- **The join.** It joins on (run index, seed) over the full scheduled panel. A dropped, extra or re-seeded run fails.
-- **The projection.** It compares the shared-field projection of:
-  - every Act 1 fight row;
-  - the Act 1 policy-decision prefix (a row without an act inherits the previous row's);
+- **Identities.** It first checks both arms' identities and raises `DeterminismError` (exit 2) on any failure. The old arm's identities are hard-coded to the v1.2.8 `s1` arm; the new arm's come from `PINNED_CONTRACT` and `PINNED_IMPORTS`. A later re-pin must change these in code.
+- **The schedule.** The production schedule is fixed to the full `selection-256` panel: indices 0 to 255 and their `full_run_entry.run_seed` seeds.
+- **The join.** Both arms must hold exactly the scheduled (index, seed) pairs before any exception applies. A dropped, extra or re-seeded run fails.
+- **Censored runs.** After the complete join, censored new runs are listed independently (`new_censored`). Censored old runs are listed and skipped (`excluded_old`); the v1.2.8 arm had none.
+- **The projection.** For each compared run it compares the shared-field projection of:
+  - every Act 1 fight row, in order;
+  - the Act 1 policy-decision prefix. A row's act is its `record.act`; a row without one inherits the most recent row's act, and the first such row defaults to Act 1. The prefix stops at the first row whose act is 2 or more;
   - for runs that died in Act 1 on the old side, the whole run row.
 
   Timing, `act_bosses`, `censor_*`, the branch-refusal fields and any new-only field are dropped. Policy SHAs are validated, then normalised.

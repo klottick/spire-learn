@@ -130,7 +130,7 @@ does not show the step committed; the vector slot does (`committed` true, stage
 qualifies the pin only; the selector runs again against the final code.
 
 **Re-pin closed (2026-12-07).** The pending work above has landed:
-- the epoch guards at every consumer (PR #173);
+- the epoch guards on the named consumers (PR #173). `distill_export.critic_scale_record` is still unguarded (see `docs/gym-repin.md`);
 - the receipted Ruling-1 imports and their pins (PRs #174 and #175);
 - the Capacity censor (PRs #176 to #179);
 - the branch refusals and the comparison tools (PR #180).

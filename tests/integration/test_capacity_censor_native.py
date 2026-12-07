@@ -220,13 +220,13 @@ class _ScalarFight:
 
 
 class FightCensorTests(unittest.TestCase):
-    def _play(self, env, descriptor):
+    def _play(self, env, descriptor, case):
+        """``play_fight`` over ``env`` for ``case`` (its ``environment_seed`` and ``entry`` reach the reset)."""
         from scripts.neural import distill_label_entry as label
         from scripts.neural import search_teacher_entry as entry
         from spire_learn.neural.search_view import View
 
         view = View(descriptor)
-        case = {"case_id": "repin-129-capacity-0"}
 
         def plays_transmutation(observation, legal, teacher_result, rng):
             verbs = [int(observation["actions"][index][view.verb]) for index in legal]
@@ -251,16 +251,18 @@ class FightCensorTests(unittest.TestCase):
         case = {"case_id": document["case"]["case_id"], "entry": fixture_entry,
                 "environment_seed": document["probe"]["reset_seed"]}
         with entry._fight_env(case, "train") as (env, descriptor):
-            fight, decisions = self._play(env, descriptor)
+            fight, decisions = self._play(env, descriptor, case)
         self._assert_censored(fight, decisions)
 
     def test_dense_fight_censored(self):
         _, gymnasium = _native()
         document, entry = _fixture()
+        case = {"case_id": document["case"]["case_id"], "entry": entry,
+                "environment_seed": document["probe"]["reset_seed"]}
         env = gymnasium.StandardCombatEnv(_catalog(entry), partition="train")
         try:
-            fight, decisions = self._play(_ScalarFight(env, document["probe"]["reset_seed"], entry["id"]),
-                                          env.observation_spec())
+            fight, decisions = self._play(_ScalarFight(env, case["environment_seed"], entry["id"]),
+                                          env.observation_spec(), case)
         finally:
             env.close()
         self._assert_censored(fight, decisions)
@@ -292,8 +294,8 @@ class PanelCensorTests(unittest.TestCase):
             config = load_neural_config(path)
             positioned = NeuralCase(case_id=case["case_id"], lineage_id=case["lineage_id"], mode=case["mode"],
                                     environment_seed=case["environment_seed"], cohort=case["cohort"],
-                                    entry_id=entry["id"], entry=entry, profile_id=None, character=None,
-                                    ascension=None)
+                                    entry_id=entry["id"], entry=entry, profile_id=None,
+                                    character=entry["character"], ascension=entry["ascension"])
             return replace(config, cases=NeuralCases(config.cases.path, "selection", "selection", (positioned,),
                                                      config.cases.sha256))
 

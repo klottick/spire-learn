@@ -143,7 +143,7 @@ Both lanes ran at the same `G_RUN`, with the same imported S1 and stage-2 policy
 | Act 2 elite | 182 / 436 | 28 / 60 |
 | Act 2 hallway | 4,184 / 4,987 | 665 / 770 |
 | Act 2 event | 56 / 81 | 5 / 10 |
-| Act 3 (boss / elite / hallway / event) | 0 / 1, 1 / 8, 60 / 75, 4 / 6 | — / 0 / 1, 5 / 8, — |
+| Act 3 boss; elite; hallway; event | 0 / 1; 1 / 8; 60 / 75; 4 / 6 | none; 0 / 1; 5 / 8; none |
 | Censored runs | 5 (0.12%), all `fight_cap` | 0 |
 | Capacity / `issued_combat_cards` censors | 0 | 0 |
 | Entry CPU per run | 2.1 s | 2.9 s |

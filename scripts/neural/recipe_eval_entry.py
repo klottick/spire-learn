@@ -61,7 +61,10 @@ while the evaluator's own refusals keep their text. No summary is written. The s
 ``spire-learn-recipe-eval-v2``, ``player`` ``teacher``) records the teacher name, its config SHA-256, the teachers-file
 SHA-256 (of the one byte snapshot that was parsed) and ``--seed`` in place of the checkpoint SHA, with everything else
 of v1 but ``timing.cpu_seconds``; each case adds its public kind and act, ``deck_cards``, its searched, single-legal and
-refused decision counts, simulations and branch refusals, and its timings add the searched decisions' CPU seconds. No
+refused decision counts, simulations and branch refusals, and its timings add the searched decisions' CPU seconds.
+A root a search branch's Capacity or ``issued_combat_cards`` fault refused counts as a refused decision and under
+the case's and the summary's ``branch_censor_refusals`` (by ``capacity:<group>`` or ``issued_combat_cards``), never in
+its Gym ``refusals``. No
 per-decision research seed is written. Every teacher summary adds ``search_payload_sha256`` (each searched decision's
 canonical payload, in panel then decision order, carried back in the worker results) and ``memory_evidence`` (the
 entry's cgroup, its ``memory.peak`` and the ``oom_kill`` increase since start-up). A value-blend teacher's adds
@@ -102,7 +105,7 @@ from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_evidence import MemoryEvidence
 from spire_learn.neural.scenario_support import json_value
 from spire_learn.neural.search_value_blend import ValueBlendConfig, search_payload_sha256
-from spire_learn.neural.search_view import View
+from spire_learn.neural.search_view import BRANCH_REFUSAL_ROOTS, View
 from spire_learn.neural.worker_faults import WorkerFault
 
 SCHEMA = "spire-learn-recipe-eval-v1"  # a student over the whole panel (G5's RS-256 input), unchanged
@@ -383,7 +386,10 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, dec
                                         max_turn_actions=TURN_CAP, finisher=finisher, search_log=search_log)
     roots = [label._root_kind(decision["root"]) for decision in decisions]
     kinds = Counter(roots)
-    refusals = Counter(decision["root"] for decision, root in zip(decisions, roots) if root == "refused")
+    refusals = Counter(decision["root"] for decision, root in zip(decisions, roots)
+                       if root == "refused" and decision["root"] not in BRANCH_REFUSAL_ROOTS)
+    branch_censors = Counter(entry.branch_censor_key(decision) for decision in decisions
+                             if decision["root"] in BRANCH_REFUSAL_ROOTS)
     searched = [decision for decision, root in zip(decisions, roots) if root == "searched"]
     censor = _CENSORS[fight["censor_reason"]] if fight["censor_reason"] else None
     terminal = None if censor else fight["outcome"]
@@ -396,6 +402,7 @@ def play_teacher_case(env, job: TeacherJob, view, turn_column: int, teacher, dec
                                           "potion_hp_spent")},
            "searched_decisions": kinds["searched"], "single_legal_decisions": kinds["single_legal"],
            "refused_decisions": kinds["refused"], "refusals": dict(sorted(refusals.items())),
+           "branch_censor_refusals": dict(sorted(branch_censors.items())),
            "simulations": sum(int(decision["simulations"]) for decision in searched),
            "branch_refusals": sum(int(decision["branch_refusals"]) for decision in decisions),
            "deck_cards": capture.deck}
@@ -729,6 +736,8 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
         "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
         "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
         **_censor_tallies(cases), **_kind_fields(panel, cases),
+        "branch_censor_refusals": dict(sorted(sum((Counter(row["branch_censor_refusals"]) for row in cases.values()),
+                                                  Counter()).items())),
         "cases": cases, "timings": timings,
         "timing": {"wall_seconds": perf_counter() - wall_start,
                    **_cpu_fields(cpu_start, timings, in_driver=parallel == 1),

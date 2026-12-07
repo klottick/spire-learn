@@ -29,6 +29,7 @@ from pathlib import Path
 import random
 import sys
 from time import perf_counter, process_time
+from typing import NamedTuple
 
 _ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
@@ -42,8 +43,9 @@ from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET, accepts_re
 from spire_learn.neural.recipes import build_panel, load_recipe
 from spire_learn.neural.run_evidence import LAUNCH, MemoryEvidence, create_exclusive_output, write_resource_failure
 from spire_learn.neural.scenario_support import content_sha256, json_value
+from spire_learn.neural.censor import FaultCensor
 from spire_learn.neural.search_one_move import (
-    check_value_options, one_move_values, playout_rule_id, require_tiered_playouts,
+    BranchCensorRefusal, check_value_options, one_move_values, playout_rule_id, require_tiered_playouts,
 )
 from spire_learn.neural.search_teacher import TeacherConfig, config_identity, config_sha256, search_options, teach
 from spire_learn.neural.search_value import RootContext, ValueRule
@@ -238,14 +240,48 @@ def _action_batch(samples):
     return playout_action_batch(samples)
 
 
-def _decision(env, observation, legal, view, teacher, rng, research_seed, *, search_log=None):
-    """One decision's ``(root, choice, values, cpu_seconds, refusals, simulations)``.
+class DecisionResult(NamedTuple):
+    """One decision of ``_decision``; callers read it by name.
+
+    ``root`` is ``searched``, ``single_legal``, a Gym root refusal class (``refusal_class``) or one of
+    ``search_view.BRANCH_REFUSAL_ROOTS``; ``refusal_detail`` is the branch refusal's ``FaultCensor`` (None otherwise).
+    ``refusals`` counts refused branches of a searched root (``branch_refusals`` in rows).
+    """
+
+    root: str
+    choice: int
+    values: dict | None
+    cpu_seconds: float | None
+    refusals: int
+    simulations: object
+    refusal_detail: FaultCensor | None = None
+
+
+def _public_fallback(view, observation, rng, playout_policy):
+    """A refused root's policy-specific public move: ``heuristic_choice`` for ``uniform-v1``, else ``playout_choice``."""
+    if playout_policy == "uniform-v1":
+        return view.heuristic_choice(observation, rng)
+    return view.playout_choice(observation, rng, playout_policy)
+
+
+def _branch_refused(refusal: BranchCensorRefusal, fallback: int) -> DecisionResult:
+    """A root refused by a branch Capacity or ``issued_combat_cards`` fault: no values, no other branches' scores."""
+    root = search_view.branch_refusal_root(refusal.censor.reason)
+    return DecisionResult(root, fallback, None, None, 0, None, refusal.censor)
+
+
+def _decision(env, observation, legal, view, teacher, rng, research_seed, *, search_log=None) -> DecisionResult:
+    """One decision's ``DecisionResult`` ``(root, choice, values, cpu_seconds, refusals, simulations,
+    refusal_detail)``.
 
     ``search_log``, when a list, receives one ``SearchRecord`` per searched decision: its canonical payload at the
-    stats boundary and, for a value-blend teacher, its ``ValueTelemetry``.
+    stats boundary and, for a value-blend teacher, its ``ValueTelemetry``. A root refused by the Gym, or because a
+    search branch hit a Capacity fault or an ``issued_combat_cards`` bound (``BranchCensorRefusal``, raised after every
+    branch and the arena closed), plays the policy-specific public fallback (``_public_fallback``) with no values and
+    writes no search record; the branch refusal's root is ``branch_capacity`` or ``branch_issued_combat_cards``.
     """
     if len(legal) == 1:
-        return "single_legal", legal[0], None, None, 0, None
+        return DecisionResult("single_legal", legal[0], None, None, 0, None)
     if isinstance(teacher, ValueBlendConfig):
         return _value_blend_decision(env, observation, legal, view, teacher, rng, research_seed, search_log)
     value_rule, playout_policy = _value_options(teacher)
@@ -261,35 +297,37 @@ def _decision(env, observation, legal, view, teacher, rng, research_seed, *, sea
     try:
         arena = env.public_search(research_seed, **options)
     except (unsupported, state_error) as error:
-        if playout_policy == "uniform-v1":
-            fallback = view.heuristic_choice(observation, rng)
-        else:
-            fallback = view.playout_choice(observation, rng, playout_policy)
-        return refusal_class(error), fallback, None, None, 0, None
+        return DecisionResult(refusal_class(error), _public_fallback(view, observation, rng, playout_policy),
+                              None, None, 0, None)
 
     try:
-        # resource-v2 scores branches against this decision's own public resources; v1 passes no root.
-        root = ({"root": RootContext.from_observation(view, observation, value_rule)}
-                if value_rule.name == "resource-v2" else {})
-        branch_view = View(arena.observation_spec())
-        if isinstance(teacher, TeacherConfig):
-            result = teach(arena, legal, branch_view, teacher, research_seed=research_seed, **root)
-            choice, stats, simulations = result.choice, result.stats, result.simulations
-        else:
-            simulations = teacher["samples"] * len(legal)
-            stats = {}
-            for group in batched(legal, batch):
-                stats.update(one_move_values(arena, group, branch_view, **teacher, research_seed=research_seed,
-                                             **root))
-            best = max(stat.mean for stat in stats.values())
-            choice = rng.choice([action for action, stat in stats.items() if stat.mean == best])
-    finally:
-        arena.close()
+        try:
+            # resource-v2 scores branches against this decision's own public resources; v1 passes no root.
+            root = ({"root": RootContext.from_observation(view, observation, value_rule)}
+                    if value_rule.name == "resource-v2" else {})
+            branch_view = View(arena.observation_spec())
+            if isinstance(teacher, TeacherConfig):
+                result = teach(arena, legal, branch_view, teacher, research_seed=research_seed, **root)
+                choice, stats, simulations = result.choice, result.stats, result.simulations
+            else:
+                simulations = teacher["samples"] * len(legal)
+                stats = {}
+                for group in batched(legal, batch):
+                    stats.update(one_move_values(arena, group, branch_view, **teacher, research_seed=research_seed,
+                                                 **root))
+                best = max(stat.mean for stat in stats.values())
+                choice = rng.choice([action for action, stat in stats.items() if stat.mean == best])
+        finally:
+            arena.close()
+    except BranchCensorRefusal as refusal:
+        # Every branch closed inside the search and the arena just above; earlier groups' scores are discarded.
+        return _branch_refused(refusal, _public_fallback(view, observation, rng, playout_policy))
     values = {str(action): [stat.mean, stat.visits] for action, stat in stats.items()}
     cpu_seconds = process_time() - start
     if search_log is not None:
         search_log.append(SearchRecord(canonical_payload(choice, stats, legal, simulations), None))
-    return "searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()), simulations
+    return DecisionResult("searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()),
+                          simulations)
 
 
 def _value_blend_decision(env, observation, legal, view, teacher, rng, research_seed, search_log):
@@ -310,7 +348,10 @@ def _value_blend_decision(env, observation, legal, view, teacher, rng, research_
                                               research_seed=research_seed, root=root)
     except RootRefused as refusal:
         fallback = view.playout_choice(observation, rng, teacher.playout_policy)
-        return refusal_class(refusal.error), fallback, None, None, 0, None
+        return DecisionResult(refusal_class(refusal.error), fallback, None, None, 0, None)
+    except BranchCensorRefusal as refusal:
+        # value_blend_values closed every branch and arena before this reached here.
+        return _branch_refused(refusal, view.playout_choice(observation, rng, teacher.playout_policy))
     best = max(stat.mean for stat in stats.values())
     choice = rng.choice([action for action, stat in stats.items() if stat.mean == best])
     values = {str(action): [stat.mean, stat.visits] for action, stat in stats.items()}
@@ -318,8 +359,8 @@ def _value_blend_decision(env, observation, legal, view, teacher, rng, research_
     if search_log is not None:
         simulations = (telemetry.playout_simulations, telemetry.value_rows)
         search_log.append(SearchRecord(canonical_payload(choice, stats, legal, simulations), telemetry))
-    return ("searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()),
-            telemetry.playout_simulations)
+    return DecisionResult("searched", choice, values, cpu_seconds, sum(stat.refused for stat in stats.values()),
+                          telemetry.playout_simulations)
 
 
 # Loaded students' value functions in this process, by (absolute student directory, checkpoint sha, summary sha).
@@ -486,6 +527,15 @@ def _resource_fields(view, start, end):
             "potion_hp_spent": float(spent)}
 
 
+def branch_censor_key(row) -> str:
+    """The ``FaultCensor.key`` (``capacity:<group>`` or ``issued_combat_cards``) of a decision row refused by a
+    search branch; a row whose ``refusal_detail`` is missing or does not match its root raises."""
+    censor = fault_censors.censor_from_json(row.get("refusal_detail"))
+    if censor is None or search_view.branch_refusal_root(censor.reason) != row["root"]:
+        raise RuntimeError(f"decision root {row['root']!r} has no matching branch refusal detail")
+    return censor.key
+
+
 def step_fault_censor(env, error):
     """Ruling 2: the censor for the exception ``env.step`` raised in ``play_fight``, or None (the error stands).
 
@@ -506,8 +556,8 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
     Optional hooks (the defaults play the teacher's move and change nothing):
 
     - ``chooser(observation, legal, teacher_result, rng) -> action`` picks the move to play;
-      ``teacher_result`` is ``_decision``'s tuple ``(root, choice, values, cpu_seconds,
-      refusals, simulations)`` and ``rng`` the fight's teacher Random. The move must be legal.
+      ``teacher_result`` is ``_decision``'s ``DecisionResult`` ``(root, choice, values, cpu_seconds,
+      refusals, simulations, refusal_detail)`` and ``rng`` the fight's teacher Random. The move must be legal.
       A decision row's ``choice`` is the move actually played; the distillation label entry keeps the
       teacher's choice (from ``teacher_result``) separately from the played move.
     - ``observer(observation, decision, turn)`` sees each decision row with the decision's own
@@ -519,6 +569,9 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
     A committed live step's Capacity or ``issued_combat_cards`` fault with positive commit evidence (user Ruling 2,
     ``step_fault_censor``) ends the fight ``censored`` with ``censor_reason`` ``capacity`` or
     ``issued_combat_cards`` and ``censor_detail``; the faulting decision is kept. Every other fault raises.
+    A root refused by a search branch's Capacity or ``issued_combat_cards`` fault never censors the fight: its row
+    has root ``branch_capacity`` or ``branch_issued_combat_cards`` and ``refusal_detail`` (the ``FaultCensor``'s
+    ``to_json``), and the public fallback is stepped like any refused root's.
     """
     wall_start, cpu_start = perf_counter(), process_time()
     observation, info = env.reset(case)
@@ -541,15 +594,18 @@ def play_fight(env, case, view, turn_column, teacher, *, research_seed,
         seed = decision_research_seed(research_seed, step, max_steps)
         extra = {} if search_log is None else {"search_log": search_log}
         teacher_result = _decision(env, observation, legal, view, teacher, rng, seed, **extra)
-        root, action, values, cpu_seconds, refusals, simulations = teacher_result
+        action = teacher_result.choice
         if chooser is not None:
             action = chooser(observation, legal, teacher_result, rng)
             if action not in legal:
                 raise RuntimeError(f"Chooser played an action outside the legal set at step {step}")
         decision = {
             "case_id": case["case_id"], "step": step, "action_prefix_length": step,
-            "root": root, "values": values, "choice": action, "cpu_seconds": cpu_seconds,
-            "research_seed": seed, "branch_refusals": refusals, "simulations": simulations,
+            "root": teacher_result.root, "values": teacher_result.values, "choice": action,
+            "cpu_seconds": teacher_result.cpu_seconds, "research_seed": seed,
+            "branch_refusals": teacher_result.refusals, "simulations": teacher_result.simulations,
+            **({"refusal_detail": teacher_result.refusal_detail.to_json()}
+               if teacher_result.refusal_detail is not None else {}),
         }
         if observer is not None:
             observer(observation, decision, turn)
@@ -780,7 +836,7 @@ def _run(args, output, *, memory=None):
         raise FileExistsError("Teacher output files already exist")
     jobs = [(case, split, teacher, case_research_seed(args.seed, index),
              args.max_steps, args.max_turn_actions) for index, case in enumerate(cases)]
-    outcomes, roots = Counter(), Counter()
+    outcomes, roots, branch_censors = Counter(), Counter(), Counter()
     search_cpu = fight_cpu = refusals = 0
     records, loads, censored = [], [], []
     wall_start = perf_counter()
@@ -798,13 +854,15 @@ def _run(args, output, *, memory=None):
                 if row["root"] == "searched":
                     search_cpu += row["cpu_seconds"]
                 refusals += row["branch_refusals"]
+                if row["root"] in search_view.BRANCH_REFUSAL_ROOTS:
+                    branch_censors[branch_censor_key(row)] += 1
                 decisions.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
 
     searched = roots["searched"]
     summary = {
         "schema": "spire-learn-search-teacher-entry-v1", "cases": len(cases), "wins": outcomes["victory"],
         "outcomes": dict(outcomes), **fault_censors.tallies(censored), "roots": dict(roots),
-        "branch_refusals": refusals,
+        "branch_refusals": refusals, "branch_censor_refusals": dict(sorted(branch_censors.items())),
         "searched_decisions": searched, "cpu_seconds_per_searched_decision": search_cpu / searched if searched else None,
         "fight_cpu_seconds": fight_cpu, "fight_run_wall_seconds": perf_counter() - wall_start,
         "provenance": {

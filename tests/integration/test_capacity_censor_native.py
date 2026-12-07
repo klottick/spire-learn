@@ -234,7 +234,7 @@ class FightCensorTests(unittest.TestCase):
 
         # No teacher search is needed: the chooser plays Transmutation, the one card in hand.
         with patch.object(entry, "_decision", lambda env, observation, legal, *args, **kwargs:
-                          ("single_legal", legal[0], None, None, 0, None)):
+                          entry.DecisionResult("single_legal", legal[0], None, None, 0, None)):
             return entry.play_fight(env, case, view, label._turn_column(descriptor), {"samples": 1},
                                     research_seed=1, chooser=plays_transmutation)
 

@@ -157,8 +157,9 @@ class Fight:
 
 
 def scripted_decision(env, observation, legal, view, teacher, rng, seed):
-    return ("searched", legal[-1], {str(action): [0.1 * (index + 1), 32] for index, action in enumerate(legal)},
-            0.01, 0, 64)
+    return entry.DecisionResult("searched", legal[-1],
+                                {str(action): [0.1 * (index + 1), 32] for index, action in enumerate(legal)},
+                                0.01, 0, 64)
 
 
 class FakePlayer:

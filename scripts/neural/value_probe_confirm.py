@@ -47,7 +47,7 @@ from scripts.neural.run_gates import cluster_bootstrap_ci
 from scripts.neural.standard_results import mcnemar_exact
 from spire_learn.neural.censor import FAULT_CENSOR_REASONS, detail_key
 from spire_learn.neural.scenario_support import content_sha256
-from spire_learn.neural.search_view import ROOT_REFUSAL_CLASSES
+from spire_learn.neural.search_view import BRANCH_REFUSAL_ROOTS, ROOT_REFUSAL_CLASSES
 
 SCHEMA = "spire-learn-value-probe-confirm-v1"
 SUMMARY_SCHEMA = "spire-learn-search-teacher-entry-v1"
@@ -63,9 +63,11 @@ OUTCOMES = ("victory", "death", "escaped", "censored")
 CENSOR_REASONS = ("step_cap", "turn_cap", *FAULT_CENSOR_REASONS)
 # The decision roots ``search_teacher_entry._decision`` writes for valid evidence: a searched decision, a single legal
 # action, or a documented root refusal (``search_view.ROOT_REFUSAL_CLASSES``; a ``state: `` class or any other text
-# is a fault, as in ``full_run_entry`` and ``distill_label_entry``). Only ``searched`` rows carry a cost.
+# is a fault, as in ``full_run_entry`` and ``distill_label_entry``), or a root a search branch's Capacity or
+# ``issued_combat_cards`` fault refused (``search_view.BRANCH_REFUSAL_ROOTS``, Learn's own category, never one of the
+# Gym's classes). Only ``searched`` rows carry a cost.
 SEARCHED, SINGLE_LEGAL = "searched", "single_legal"
-DECISION_ROOTS = frozenset({SEARCHED, SINGLE_LEGAL}) | ROOT_REFUSAL_CLASSES
+DECISION_ROOTS = frozenset({SEARCHED, SINGLE_LEGAL}) | ROOT_REFUSAL_CLASSES | BRANCH_REFUSAL_ROOTS
 ROOM_KINDS = ("boss", "elite")
 ROLES = ("arm", "reference")
 PIN_KEYS = ("annotations_file_sha256", "annotations_sha256", "panel_sha256", "manifest_sha256", "gym_build",
@@ -356,7 +358,7 @@ def _check_decisions(rows: list[dict], role: str, fights: dict, panel: dict, exp
             raise ConfirmationInvalid(f"{role}: a decision row of case {row['case_id']} lacks its step or root")
         if row["root"] not in DECISION_ROOTS:
             raise ConfirmationInvalid(f"{role}: case {row['case_id']} step {row['step']} has root {row['root']!r}, "
-                                      "not searched, single_legal or a documented root refusal class")
+                                      "not searched, single_legal, a documented root refusal class or a branch refusal")
         by_case[row["case_id"]].append(row)
     for case_id, fight in fights.items():
         case_rows = by_case.get(case_id, [])

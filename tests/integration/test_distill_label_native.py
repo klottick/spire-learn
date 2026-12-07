@@ -144,7 +144,8 @@ class LabelRuleTests(unittest.TestCase):
         script = iter(decide) if not callable(decide) else None
 
         def fake_decision(env, observation, legal, view, teacher, rng, seed):
-            return next(script) if script is not None else decide(legal, rng)
+            # The scripts are plain tuples; _decision returns a DecisionResult (callers read it by name).
+            return self.label.entry.DecisionResult(*(next(script) if script is not None else decide(legal, rng)))
 
         with patch.object(self.label.entry, "_decision", side_effect=fake_decision):
             return self.label.label_fight(fight, job or self.job(), self.obs.view, self.schema, self.obs.turn_column,

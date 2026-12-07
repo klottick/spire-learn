@@ -41,7 +41,13 @@ distinct, at least one) hands whole fights of a ``checkpoint:`` or ``student:`` 
 ``--teachers`` with ``allow_uncalibrated=True``. A fight whose ``kind`` (read from the public map node at its first
 combat decision, as in ``fight_starts.jsonl``) is listed is played, every decision, through the ``teacher:`` branch
 above with the search teacher: the same refusal counting, faults, research seeds and run Random. Every other fight is
-the combat player's; a fight that directly follows another is routed by its own kind. Refused: either flag without
+the combat player's; a fight that directly follows another is routed by its own kind. In such a mixed arm a root
+refused because a search branch hit a Capacity fault or an ``issued_combat_cards`` bound (root ``branch_capacity`` or
+``branch_issued_combat_cards``, ``search_teacher_entry.DecisionResult.refusal_detail``) plays the loaded combat
+player's move (``player.act``, provenance ``branch_refusal_fallback: "combat_player"``); every other refused root (the
+Gym's ``ROOT_REFUSAL_CLASSES``) keeps ``_decision``'s public fallback move, as on Gym v1.2.8. A ``teacher:`` combat
+player (teacher-only) plays the public fallback for both. A branch refusal never censors the live fight; a Capacity
+fault from the next live step still does (below). Refused: either flag without
 the other, a search player that is not ``teacher:``, no ``--teachers``, a ``teacher:`` combat player, a ``stage1``
 non-combat player and ``--record-replay``. The Gym check reads the search teacher. With a search player the summary
 provenance adds ``search_player``, ``search_kinds`` (in ``SEARCH_KINDS`` order), ``search_config_sha256``,
@@ -67,6 +73,14 @@ to publish). The frozen env is closed and never reset or stepped again; the next
 ``combat_view()`` fault after a delivered step is a read fault and stays an error. The summary aggregates add
 ``censored_by_reason`` (every censor reason) and ``censored_by_detail`` (``capacity:<group>`` or
 ``issued_combat_cards``).
+
+Every run row (and the summary's aggregates, summed) also carries ``branch_censor_refusals`` (branch-refused roots by
+``capacity:<group>`` or ``issued_combat_cards``, counted apart from ``refusal_classes``; their roots are counted under
+their own names in ``roots``, never as ``refused``) and ``fallbacks_by_kind`` (``s1_branch_refusal``: branch-refused
+roots the combat player played; ``public_root_refusal``: refused roots, of either kind, that played ``_decision``'s
+public fallback). ``act_bosses`` maps each act reached (``"1"``, ``"2"``, ...) to the public act boss
+(``RunObservationReader.public_boss``) at the first boundary of that act whose map shows it (never ``boss_hidden``);
+an A20 Act 3 second boss is not in it, only in its own fight row's ``encounter``.
 
 Decision ``d`` of run ``i`` searches with research seed ``H(seed, i, d)`` and the run's teacher
 Random is seeded ``H(seed, "run", i)``, where ``H(*parts)`` is the first 16 hex digits of
@@ -131,6 +145,7 @@ from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F4
 from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural import run_recipes
 from spire_learn.neural import censor as fault_censors
+from spire_learn.neural import search_view
 from spire_learn.neural.scenario_support import content_sha256
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE
 
@@ -177,6 +192,10 @@ VICTORY_TERMINALS = ("act3_no_keys", "heart_victory")
 CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
 # User Ruling 2 (gym-1.2.9): a committed live step's Capacity or issued_combat_cards bound fault also censors.
 CENSOR_REASONS = (*CAP_CENSOR_REASONS, *fault_censors.FAULT_CENSOR_REASONS)
+# How a refused combat root was played (controller ruling, 2026-12-04): the loaded combat player's move for a branch
+# refusal in a mixed arm, else _decision's public fallback.
+S1_BRANCH_FALLBACK, PUBLIC_ROOT_FALLBACK = "s1_branch_refusal", "public_root_refusal"
+FALLBACK_KINDS = (S1_BRANCH_FALLBACK, PUBLIC_ROOT_FALLBACK)
 CHARACTERS = ("ironclad", "silent", "defect", "watcher")
 LEGACY_PANEL = "r1-64"
 # r1-64 records keys "skipped" and counts act3_no_keys as a victory; a stage-1 player takes keys (Minor 6).
@@ -683,11 +702,12 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     stage1 = noncombat if context.noncombat.kind == "stage1" else None
     stage2 = noncombat if context.noncombat.kind == "stage2" else None
     searched_run = context.search_teacher is not None
+    from spire_learn.neural.run_record import BOSS_HIDDEN, RunObservationReader
+
+    run_reader = RunObservationReader(env.observation_spec())
     heuristic_reader = None
     if context.panel == STAGE2_TRAIN_PANEL and context.noncombat.kind == "heuristic":
-        from spire_learn.neural.run_record import RunObservationReader
-
-        heuristic_reader = RunObservationReader(env.observation_spec())
+        heuristic_reader = run_reader
     policy_rows, clone_rows = [], []
     episode_return = 0.0
     reward_events = Counter()
@@ -700,6 +720,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         raise RunFault(f"run {job.run_id} did not start with experienced creation and a full Neow")
 
     roots, refusals, rules, fallbacks = Counter(), Counter(), Counter(), Counter()
+    branch_censors = Counter()
+    fallbacks_by_kind = Counter(dict.fromkeys(FALLBACK_KINDS, 0))
+    act_bosses: dict[str, str] = {}
     fights, boss_entries, starts = [], [], []
     potions_used = potions_discarded = branch_refusals = 0
     decisions = combat_decisions = 0
@@ -760,6 +783,10 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         act = _context_value(heuristic, observation, "act") or 0
         floor = _context_value(heuristic, observation, "floor") or 0
         act_max, floor_max = max(act_max, act), max(floor_max, floor)
+        if act and str(act) not in act_bosses:
+            boss_id = run_reader.public_boss(observation)
+            if boss_id != BOSS_HIDDEN:
+                act_bosses[str(act)] = boss_id
         combat = env.combat_view()
         lifecycle = parse_lifecycle(combat["info"], view=STANDARD_COMBAT_V1)
         legal = [index for index, flag in enumerate(observation["action_mask"]) if flag]
@@ -794,11 +821,21 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             else:
                 seed = label.derive_seed(job.research_seed, job.index, decisions)
                 teacher = context.search_teacher if searched else context.teacher
-                root, action, _, _, refused, _ = entry._decision(search, compact, legal, view, teacher, rng, seed)
-                branch_refusals += refused
-                if root not in ("searched", "single_legal"):
+                result = entry._decision(search, compact, legal, view, teacher, rng, seed)
+                root, action = result.root, result.choice
+                branch_refusals += result.refusals
+                if root in search_view.BRANCH_REFUSAL_ROOTS:
+                    # A branch Capacity or issued_combat_cards fault refused the root; the live fight goes on.
+                    branch_censors[result.refusal_detail.key] += 1
+                    if player is not None:
+                        action = player.act(frame, legal)
+                        fallbacks_by_kind[S1_BRANCH_FALLBACK] += 1
+                    else:
+                        fallbacks_by_kind[PUBLIC_ROOT_FALLBACK] += 1
+                elif root not in ("searched", "single_legal"):
                     refusals[root] += 1
                     root = "refused"
+                    fallbacks_by_kind[PUBLIC_ROOT_FALLBACK] += 1
             if action not in legal:
                 raise RunFault(f"{job.run_id}: the combat player chose illegal action {action}")
             roots[root] += 1
@@ -900,6 +937,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         "roots": dict(roots), "refused_roots": roots["refused"], "refusal_classes": dict(refusals),
         "branch_refusals": branch_refusals, "fallbacks": dict(fallbacks), "fallback_total": sum(fallbacks.values()),
         "heuristic_rules": dict(rules), "episode_return": episode_return, "reward_events": dict(reward_events),
+        "branch_censor_refusals": dict(sorted(branch_censors.items())), "fallbacks_by_kind": dict(fallbacks_by_kind),
+        "act_bosses": act_bosses,
     }
     timing = {"index": job.index, "run_id": job.run_id, "cpu_seconds": process_time() - cpu_start,
               "wall_seconds": perf_counter() - wall_start, "decisions": decisions}
@@ -1132,6 +1171,10 @@ def _aggregate(runs: list[dict]) -> dict:
         "totals": dict(total),
         "refusal_classes": dict(sum((Counter(run["refusal_classes"]) for run in runs), Counter())),
         "fallback_rules": dict(sum((Counter(run["fallbacks"]) for run in runs), Counter())),
+        "branch_censor_refusals": dict(sorted(sum((Counter(run.get("branch_censor_refusals", {})) for run in runs),
+                                                  Counter()).items())),
+        "fallbacks_by_kind": {kind: sum(run.get("fallbacks_by_kind", {}).get(kind, 0) for run in runs)
+                              for kind in FALLBACK_KINDS},
     }
     stage1 = [run["stage1"] for run in runs if "stage1" in run]
     if stage1:
@@ -1251,7 +1294,8 @@ def run_chunk(args, output: Path) -> dict:
         search_provenance = {
             "search_player": f"teacher:{search_player[1]}", "search_kinds": list(search_kinds),
             "search_config_sha256": search_sha, "search_teacher_config": entry._teacher_config(search_teacher),
-            "search_teachers_sha256": label._file_sha256(args.teachers), "search_calibrated": search_calibrated}
+            "search_teachers_sha256": label._file_sha256(args.teachers), "search_calibrated": search_calibrated,
+            "branch_refusal_fallback": "combat_player"}
     # A teacher combat player and a search player are never both set (search_request_error).
     gym_build, live_revision, live, mapping = _check_gym(teacher if search_teacher is None else search_teacher)
     priority = CardPriority.load(args.priority)

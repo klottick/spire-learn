@@ -247,6 +247,12 @@ class RunObservationReader:
             return BOSS_HIDDEN
         return self._known_name("encounter", value, "context.map_boss")
 
+    def public_boss(self, observation) -> str:
+        """The act boss the public Run observation shows: ``context.map_boss`` as its Gym encounter id (for example
+        ``champ``), or ``BOSS_HIDDEN`` while no map is published. An unnamed or ``padding`` id raises
+        ``RunRecordError``. This is the record's ``boss`` field, read through the descriptor's vocabulary."""
+        return self._boss(observation)
+
     def relic_counters(self, observation) -> dict[str, int]:
         occupied = observation["relics_occupied"]
         counters = {}

@@ -172,6 +172,21 @@ ROOT_REFUSAL_CLASSES = frozenset({
     'stream identity outside the gameplay derivation', 'actor stream without a slot', 'entry stream owner missing',
 })
 
+# Learn's own root labels for a root refused because a search branch hit a Capacity fault or an
+# ``issued_combat_cards`` engine bound (controller ruling, 2026-12-04; ``censor.branch_fault_censor``). They are their
+# own category, counted apart from the Gym's ``ROOT_REFUSAL_CLASSES`` and never one of them.
+BRANCH_CAPACITY_ROOT = 'branch_capacity'
+BRANCH_ISSUED_CARDS_ROOT = 'branch_issued_combat_cards'
+BRANCH_REFUSAL_ROOTS = frozenset({BRANCH_CAPACITY_ROOT, BRANCH_ISSUED_CARDS_ROOT})
+
+
+def branch_refusal_root(reason: str) -> str:
+    """The root label of a branch refusal with censor ``reason`` (``capacity`` or ``issued_combat_cards``)."""
+    root = f'branch_{reason}'
+    if root not in BRANCH_REFUSAL_ROOTS:
+        raise ValueError(f'{reason!r} is not a branch refusal reason')
+    return root
+
 
 def refusal_class(error: BaseException) -> str:
     """The class of a root refusal: the Gym's reason text (it names a class of reason, never a value).

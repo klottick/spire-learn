@@ -271,12 +271,11 @@ def audit_case(env, case, view, teacher, rows, sampled_steps):
             if row["root"] != "searched":
                 raise AuditInputError("Only searched decisions can be audited")
             seed = (row["research_seed"] + 1) % (1 << 64)
-            root, choice, values, cpu_seconds, refusals, simulations = entry._decision(
-                env, observation, legal, view, teacher, random.Random(seed), seed)
-            if root != "searched":
-                raise ReplayMismatch(f"Replayed decision at step {step} got no search root ({root})")
-            results.append({**compare(row, choice, values), "cpu_seconds": cpu_seconds,
-                            "simulations": simulations, "branch_refusals": refusals})
+            result = entry._decision(env, observation, legal, view, teacher, random.Random(seed), seed)
+            if result.root != "searched":
+                raise ReplayMismatch(f"Replayed decision at step {step} got no search root ({result.root})")
+            results.append({**compare(row, result.choice, result.values), "cpu_seconds": result.cpu_seconds,
+                            "simulations": result.simulations, "branch_refusals": result.refusals})
         observation, _, done, truncated, info = env.step(row["choice"])
         if truncated:
             raise ReplayMismatch("Unexpected truncation during replay")

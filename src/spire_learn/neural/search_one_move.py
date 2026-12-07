@@ -8,6 +8,7 @@ from hashlib import sha256
 import random
 
 from . import search_view
+from .censor import FaultCensor, branch_fault_censor
 from .search_value import (
     REFUSED_VALUE, RootContext, ValueRule, cutoff_value, summary_cutoff_value, summary_terminal_value,
     terminal_value,
@@ -75,6 +76,43 @@ class ActionStat:
     refused: int
 
 
+class BranchCensorRefusal(Exception):
+    """A search branch hit a Capacity fault or an ``issued_combat_cards`` engine bound: the root is refused.
+
+    Raised only when every faulted row of one ``step_many``/``playout_many`` batch is eligible
+    (``censor.branch_fault_censor``); ``censor`` is the first such row's, ``index`` its row. The live fight is never
+    censored by it (controller ruling, 2026-12-04). The message carries no native text.
+    """
+
+    def __init__(self, censor: FaultCensor, index: int):
+        super().__init__(f"public search branch {index} refused the root: {censor.key}")
+        self.censor, self.index = censor, index
+
+
+def raise_branch_faults(faults, what: str) -> None:
+    """Scan a whole returned fault batch, then raise; return when no row faulted.
+
+    Any unrelated or malformed fault row wins over an eligible one, in either row order: ``fault_error`` is raised for
+    the first such row, as before. Only when every faulted row is eligible is ``BranchCensorRefusal`` raised, for the
+    first one. Closing branch and arena handles stays with the caller (its ``ExitStack``/``finally``), so either raise
+    reaches the decision after every handle is closed.
+    """
+    _, _, fault_error = search_view._native_errors()
+    refusal = None
+    for index, detail in enumerate(faults):
+        if detail is None:
+            continue
+        censor = branch_fault_censor(detail)
+        if censor is None:
+            error = fault_error(f"{what} {index}: {detail}")
+            error.detail = detail
+            raise error
+        if refusal is None:
+            refusal = BranchCensorRefusal(censor, index)
+    if refusal is not None:
+        raise refusal
+
+
 @dataclass(frozen=True)
 class StepOutcome:
     observation: Mapping | None
@@ -89,9 +127,12 @@ def step_branches(search, branches, actions, *, view: str) -> list[StepOutcome]:
     """Step public branches in request order with the arena's configured worker count.
 
     Gym v1.2.0 sets workers when opening the arena. Branch and arena
-    ownership stay with the caller.
+    ownership stay with the caller. A faulted batch raises after the whole
+    batch is scanned (``raise_branch_faults``): ``BranchCensorRefusal`` when
+    every faulted row is a Capacity or ``issued_combat_cards`` refusal, else
+    the Gym's fault error.
     """
-    unsupported, _, fault_error = search_view._native_errors()
+    unsupported, _, _ = search_view._native_errors()
     try:
         observations, rewards, terminated, truncated, info = search.step_many(branches, actions, view=view)
     except unsupported:
@@ -108,12 +149,8 @@ def step_branches(search, branches, actions, *, view: str) -> list[StepOutcome]:
                 outcomes.append(StepOutcome(None, -1.0, False, False, {}, refused=True))
         return outcomes
 
-    # Gym returns zero-filled observations on faulted rows.
-    for index, detail in enumerate(info["fault"]):
-        if detail is not None:
-            error = fault_error(f"public search branch {index}: {detail}")
-            error.detail = detail
-            raise error
+    # Gym returns zero-filled observations on faulted rows. The whole batch is scanned before anything raises.
+    raise_branch_faults(info["fault"], "public search branch")
 
     fields = [(key, values, info["_" + key]) for key, values in info.items()
               if key != "fault" and not key.startswith("_")]
@@ -153,8 +190,9 @@ def playout_branches(search, branches, *, max_steps: int, stream: int = 0, value
     ``uniform-v1`` plays out under Gym's v1 rule; ``no-potions-v2`` under its tiered rule, which the
     live Gym must declare. ``flat-v1`` scores the terminal reward, else half the HP balance;
     ``resource-v2`` scores the summary rows against ``root``. A refused playout scores -1 and is
-    flagged. A faulted branch raises after the caller's handles close. Branch and arena ownership
-    stay with the caller.
+    flagged. A faulted branch raises after the caller's handles close (``raise_branch_faults``:
+    ``BranchCensorRefusal`` refuses the root, any other fault is an error). Branch and arena
+    ownership stay with the caller.
     """
     unsupported, _, _ = search_view._native_errors()
     if playout_policy == "uniform-v1":
@@ -188,13 +226,8 @@ def playout_branches(search, branches, *, max_steps: int, stream: int = 0, value
 
 
 def _playout_call(search, branches, options, score, rule_id) -> list[PlayoutOutcome]:
-    _, _, fault_error = search_view._native_errors()
     result = search.playout_many(branches, **options)
-    for index, detail in enumerate(result["fault"]):
-        if detail is not None:
-            error = fault_error(f"public search playout branch {index}: {detail}")
-            error.detail = detail
-            raise error
+    raise_branch_faults(result["fault"], "public search playout branch")
     # v1 results keep today's unchecked path; a tiered call must come back under the tiered rule.
     if rule_id != PLAYOUT_RULE_ID and result["rule_id"] != rule_id:
         raise RuntimeError(f"playout_many returned rule {result['rule_id']!r}, expected {rule_id}")

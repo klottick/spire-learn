@@ -122,8 +122,8 @@ The Gym's GitHub repo is `spire-gym`, but its Python package is `spire_lab`.
   closed and its run ends censored. In training the ruling makes it a
   truncation; until a training plan implements that truncation, training code
   refuses such trajectories. Faults at reset, on reads, inside search branches
-  (which refuse the root instead; tree-teacher scalar branch faults stay errors)
-  and every other fault keep their existing handling.
+  (which refuse the root instead) and every other fault keep their existing
+  handling.
 - **Evaluation discipline.** Training, model selection and final evaluation use
   separate panels. Every experiment records its Gym revision and dirty state,
   content and profile, schema, reward, config, seeds and resource budget.

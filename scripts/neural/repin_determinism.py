@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Determinism across the Gym v1.2.9 re-pin: the ``s1`` arm on v1.2.8 against the same arm on v1.2.9 (stdlib only).
 
-``repin_determinism.py --old DIR [DIR ...] --new DIR [DIR ...] --out FILE [--expect-runs N]``
+``repin_determinism.py --old DIR [DIR ...] --new DIR [DIR ...] --out FILE``
 
 Each ``DIR`` is one chunk's explicit ``full_run_entry`` output directory (``summary.json``, ``runs.jsonl``,
 ``fights.jsonl``, ``policy_decisions.jsonl``); a missing one is an error. Identities are checked first, and any
@@ -15,10 +15,22 @@ failure raises ``DeterminismError`` with no report written:
 - Every old policy-decision row's ``policy_summary_sha256`` is ``a0710439`` and every new row's the imported target;
   only then is the field normalised to ``"<policy>"``. Checkpoint SHAs in provenance are validated the same way.
 
-The comparison joins on ``(run index, seed)``. Both arms must hold exactly the same ``--expect-runs`` (default 256)
-pairs before any exception applies; a dropped, extra or duplicated pair fails it. Old runs that are censored (none
-in the v1.2.8 arm) are then excluded and listed; new censored runs are compared like any other and listed. For each
-compared run:
+Each arm's evidence is then validated, and a defect raises ``DeterminismError`` (an empty or missing group never
+becomes an empty comparison):
+
+- **Ownership.** Each chunk's run rows are exactly its recorded ``runs`` range with its recorded ``run_seeds``; its
+  fight rows belong to its own runs (``run`` and ``run_id``) and its policy rows to its own run ids.
+- **Uniqueness.** A run index (whatever its seed) or run id appears once per arm.
+- **Completeness.** A run's fight rows are exactly ``fights`` rows ``<run_id>/fight-000`` onwards, in order; its
+  non-virtual policy rows number ``noncombat_decisions - mechanical`` (one per scored stage-2 decision; mechanical
+  routes write none), with non-decreasing ``decision`` below ``decisions``.
+
+The comparison joins on ``(run index, seed)`` against the scheduled panel: the production command fixes it to the
+full ``selection-256`` panel (indices 0-255 and ``full_run_entry.run_seed``); only tests pass a smaller schedule to
+``compare``. Both arms must hold exactly the scheduled pairs before any exception applies; a dropped, extra or
+re-seeded run fails it. New-arm censored runs are listed (``new_censored``) whatever the old pair; old runs that are
+censored (none in the v1.2.8 arm) are then excluded and listed; new censored runs with an eligible old pair are
+compared like any other. For each compared run:
 
 - its Act 1 fight rows (``act == 1``), projected on ``FIGHT_FIELDS``, must be equal, in order;
 - its Act 1 ``policy_decisions`` rows, projected on ``DECISION_FIELDS``, must be equal, in order. A row's act is its
@@ -36,7 +48,7 @@ the differing field names), the excluded and censored runs and the checked ident
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
@@ -62,7 +74,8 @@ NEW_POLICY = PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
 NEW_CHECKPOINT = PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
 NEW_S1_SUMMARY = PINNED_IMPORTS["s1"]["target_summary_sha256"]
 POLICY_PLACEHOLDER = "<policy>"
-EXPECT_RUNS = 256
+PANEL = "selection-256"
+PANEL_RUNS = 256
 
 # The fields both schemas share (the v1.2.8 arm's, less censor_*; the v1.2.9 rows add act_bosses,
 # branch_censor_refusals, fallbacks_by_kind and, on a fault censor, censor_detail and censor_fight).
@@ -98,21 +111,83 @@ def _jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def panel_schedule() -> dict[int, int]:
+    """The production schedule: every ``selection-256`` index and its environment seed (``full_run_entry.run_seed``)."""
+    from scripts.neural import full_run_entry as full
+
+    if full.panel_size(PANEL) != PANEL_RUNS:
+        raise DeterminismError(f"{PANEL} is not a {PANEL_RUNS}-run panel")
+    return {index: full.run_seed(index, panel=PANEL) for index in range(PANEL_RUNS)}
+
+
+def _int(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _check_run(label: str, run: Mapping, fights: Sequence[Mapping], decisions: Sequence[Mapping]) -> None:
+    """A run's fight and policy rows are complete against the counts its run row records."""
+    where = f"{label} run {run['index']} ({run['run_id']})"
+    for field in ("fights", "decisions", "noncombat_decisions", "mechanical"):
+        if not _int(run.get(field)):
+            raise DeterminismError(f"{where} does not record {field}")
+    expected = [f"{run['run_id']}/fight-{k:03d}" for k in range(run["fights"])]
+    if [row.get("case_id") for row in fights] != expected:
+        raise DeterminismError(f"{where} has {len(fights)} fight rows, not its {run['fights']} fights in order")
+    scored = [row for row in decisions if not row.get("virtual")]
+    if len(scored) != run["noncombat_decisions"] - run["mechanical"]:
+        raise DeterminismError(f"{where} has {len(scored)} policy rows, not its "
+                               f"{run['noncombat_decisions'] - run['mechanical']} scored non-combat decisions")
+    numbers = [row.get("decision") for row in decisions]
+    if not all(_int(number) and number < run["decisions"] for number in numbers) or numbers != sorted(numbers):
+        raise DeterminismError(f"{where}'s policy rows are not in decision order within its decisions")
+
+
 def load_arm(label: str, directories: Sequence[Path]) -> dict:
-    """Every chunk's summary, run rows, fight rows (by run index) and policy rows (by run id), in file order."""
+    """Every chunk's summary, run rows, fight rows (by run index) and policy rows (by run id), in file order, after
+    the ownership, uniqueness and completeness checks (``DeterminismError`` on any defect)."""
     if not directories:
         raise DeterminismError(f"the {label} arm names no chunk directory")
+    if len(set(map(str, directories))) != len(directories):
+        raise DeterminismError(f"the {label} arm names a chunk directory twice")
     summaries, runs = [], []
     fights, decisions = defaultdict(list), defaultdict(list)
+    indices, run_ids = set(), set()
     for directory in map(Path, directories):
         if not directory.is_dir() or not (directory / "summary.json").is_file():
             raise DeterminismError(f"{label} chunk {directory} is missing or has no summary.json")
-        summaries.append((str(directory), json.loads((directory / "summary.json").read_text(encoding="utf-8"))))
-        runs.extend(_jsonl(directory / "runs.jsonl"))
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        summaries.append((str(directory), summary))
+        provenance = summary.get("provenance") or {}
+        recorded, seeds = provenance.get("runs"), provenance.get("run_seeds")
+        if not (isinstance(recorded, list) and len(recorded) == 2 and all(map(_int, recorded))
+                and isinstance(seeds, list) and len(seeds) == recorded[1]):
+            raise DeterminismError(f"{label} chunk {directory} does not record its runs and run seeds")
+        rows = _jsonl(directory / "runs.jsonl")
+        if ([row.get("index") for row in rows] != list(range(recorded[0], recorded[0] + recorded[1]))
+                or [row.get("seed") for row in rows] != seeds):
+            raise DeterminismError(f"{label} chunk {directory}: its run rows are not exactly its recorded runs "
+                                   f"{recorded} and seeds")
+        owned = {}
+        for row in rows:
+            if row["index"] in indices or row.get("run_id") in run_ids or not isinstance(row.get("run_id"), str):
+                raise DeterminismError(f"{label} arm: run index {row['index']} or id {row.get('run_id')!r} appears "
+                                       "twice (or has no id)")
+            indices.add(row["index"])
+            run_ids.add(row["run_id"])
+            owned[row["index"]] = row["run_id"]
         for row in _jsonl(directory / "fights.jsonl"):
+            if owned.get(row.get("run")) is None or owned[row["run"]] != row.get("run_id"):
+                raise DeterminismError(f"{label} chunk {directory} holds a fight row of another chunk's run "
+                                       f"({row.get('run')!r}, {row.get('run_id')!r})")
             fights[row["run"]].append(row)
         for row in _jsonl(directory / "policy_decisions.jsonl"):
+            if row.get("run") not in owned.values():
+                raise DeterminismError(f"{label} chunk {directory} holds a policy row of another chunk's run "
+                                       f"{row.get('run')!r}")
             decisions[row["run"]].append(row)
+        runs.extend(rows)
+    for run in runs:
+        _check_run(label, run, fights.get(run["index"], []), decisions.get(run["run_id"], []))
     return {"label": label, "summaries": summaries, "runs": runs, "fights": dict(fights),
             "decisions": dict(decisions)}
 
@@ -207,41 +282,37 @@ def _differing(one: Mapping, other: Mapping) -> list[str]:
     return sorted(key for key in set(one) | set(other) if one.get(key) != other.get(key))
 
 
-def compare(old: dict, new: dict, *, expect_runs: int = EXPECT_RUNS) -> dict:
-    """The report (a dict). ``check_identities`` must have passed for both arms first."""
+def compare(old: dict, new: dict, *, schedule: Mapping[int, int]) -> dict:
+    """The report (a dict) over ``schedule`` (run index -> seed). ``load_arm`` and ``check_identities`` must have
+    passed for both arms first; production passes ``panel_schedule()``."""
+    if not schedule:
+        raise DeterminismError("the schedule is empty")
     mismatches = []
-
-    def keyed(arm):
-        pairs = Counter((row["index"], row["seed"]) for row in arm["runs"])
-        duplicated = sorted(pair for pair, n in pairs.items() if n > 1)
-        return {(row["index"], row["seed"]): row for row in arm["runs"]}, duplicated
-
-    old_runs, old_dupes = keyed(old)
-    new_runs, new_dupes = keyed(new)
-    join = {"old_pairs": len(old_runs), "new_pairs": len(new_runs), "expected": expect_runs,
-            "only_old": sorted(old_runs.keys() - new_runs.keys()), "only_new": sorted(new_runs.keys() - old_runs.keys()),
-            "duplicated_old": old_dupes, "duplicated_new": new_dupes}
-    joined = (not join["only_old"] and not join["only_new"] and not old_dupes and not new_dupes
-              and len(old_runs) == expect_runs)
+    expected = set(schedule.items())
+    old_runs = {(row["index"], row["seed"]): row for row in old["runs"]}
+    new_runs = {(row["index"], row["seed"]): row for row in new["runs"]}
+    join = {"scheduled": len(expected), "old_pairs": len(old_runs), "new_pairs": len(new_runs),
+            "missing_old": sorted(expected - old_runs.keys()), "extra_old": sorted(old_runs.keys() - expected),
+            "missing_new": sorted(expected - new_runs.keys()), "extra_new": sorted(new_runs.keys() - expected)}
     report = {"schema": SCHEMA, "join": join, "excluded_old": [], "new_censored": [], "compared": 0,
               "mismatches": mismatches}
-    if not joined:
-        mismatches.append({"what": "join", "detail": "the arms do not hold exactly the same (index, seed) pairs"})
+    if any(join[key] for key in ("missing_old", "extra_old", "missing_new", "extra_new")):
+        mismatches.append({"what": "join", "detail": "the arms do not hold exactly the scheduled (index, seed) pairs"})
         report["verdict"] = "FAIL"
         return report
-    for key in sorted(old_runs):
+    for key in sorted(expected):
         index, seed = key
         old_row, new_row = old_runs[key], new_runs[key]
+        if new_row.get("censored") or new_row.get("censor_reason") is not None:
+            report["new_censored"].append({"index": index, "seed": seed, "censor_reason": new_row.get("censor_reason")})
         if old_row.get("censored") or old_row.get("censor_reason") is not None:
             report["excluded_old"].append({"index": index, "seed": seed, "censor_reason": old_row.get("censor_reason")})
             continue
-        if new_row.get("censored"):
-            report["new_censored"].append({"index": index, "seed": seed, "censor_reason": new_row.get("censor_reason")})
         report["compared"] += 1
         where = f"run {index} (seed {seed})"
-        old_fights = [_project(row, FIGHT_FIELDS, f"old {where} fight") for row in old["fights"].get(index, ())
+        old_fights = [_project(row, FIGHT_FIELDS, f"old {where} fight") for row in old["fights"].get(index, [])
                       if row.get("act") == 1]
-        new_fights = [_project(row, FIGHT_FIELDS, f"new {where} fight") for row in new["fights"].get(index, ())
+        new_fights = [_project(row, FIGHT_FIELDS, f"new {where} fight") for row in new["fights"].get(index, [])
                       if row.get("act") == 1]
         if old_fights != new_fights:
             first = next((i for i, (a, b) in enumerate(zip(old_fights, new_fights)) if a != b), None)
@@ -273,10 +344,13 @@ def compare(old: dict, new: dict, *, expect_runs: int = EXPECT_RUNS) -> dict:
     return report
 
 
-def run(old_dirs: Sequence[Path], new_dirs: Sequence[Path], *, expect_runs: int = EXPECT_RUNS) -> dict:
+def run(old_dirs: Sequence[Path], new_dirs: Sequence[Path], *, schedule: Mapping[int, int] | None = None) -> dict:
+    """Load, validate and compare; ``schedule`` defaults to the full ``selection-256`` panel (tests pass a smaller
+    one; the command line never does)."""
     old, new = load_arm("old", old_dirs), load_arm("new", new_dirs)
     identities = check_identities(old, new)
-    return {**compare(old, new, expect_runs=expect_runs), "identities": identities,
+    schedule = panel_schedule() if schedule is None else schedule
+    return {**compare(old, new, schedule=schedule), "identities": identities,
             "old_dirs": [str(path) for path in old_dirs], "new_dirs": [str(path) for path in new_dirs]}
 
 
@@ -285,10 +359,9 @@ def main(argv=None) -> int:
     parser.add_argument("--old", type=Path, nargs="+", required=True)
     parser.add_argument("--new", type=Path, nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--expect-runs", type=int, default=EXPECT_RUNS)
     args = parser.parse_args(argv)
     try:
-        report = run(args.old, args.new, expect_runs=args.expect_runs)
+        report = run(args.old, args.new)
     except DeterminismError as error:
         print(f"repin_determinism: {error}", file=sys.stderr)
         return 2

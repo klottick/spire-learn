@@ -136,6 +136,20 @@ class ReportTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(report.ArmError):
                 self.build({"a": directories})
 
+    def test_arms_from_different_epochs_are_refused(self):
+        # Two internally consistent arms, one per build: never paired by seed.
+        v128 = [write_chunk(self.root / "old0", 0, 2, gym="6062571f", epoch="gym-1.2.4", learner="85ef1e8"),
+                write_chunk(self.root / "old1", 2, 2, gym="6062571f", epoch="gym-1.2.4", learner="85ef1e8")]
+        v129 = [write_chunk(self.root / "new0", 0, 2), write_chunk(self.root / "new1", 2, 2)]
+        self.build({"old": v128})
+        self.build({"new": v129})
+        with self.assertRaisesRegex(report.ArmError, "different Gym revisions or rules epochs"):
+            self.build({"old": v128, "new": v129})
+        # A different epoch on the same revision string is refused too.
+        other = [write_chunk(self.root / "e0", 0, 4, epoch="gym-1.2.4")]
+        with self.assertRaises(report.ArmError):
+            self.build({"new": v129, "other": other})
+
     def test_encounter_must_match_the_assignment(self):
         chunk = write_chunk(self.root / "c", 0, 1, runs=[run_row(0)], fights=[boss_fight(0, 1, "slime_boss")])
         with self.assertRaisesRegex(report.ArmError, "act_bosses names 'hexaghost'"):

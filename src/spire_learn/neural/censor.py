@@ -249,22 +249,34 @@ def fault_censor(error: object, cause: object, *, phase: str, committed: bool | 
 # bound; ``fault_class`` for a redacted search core fault; ``capacity`` (compact searches only) for a Capacity error.
 # ``kind`` is not emitted there; a row that carries one must name its own cause.
 _BRANCH_FAULT_KEYS = frozenset({"stage", "message", "committed", "bound", "fault_class", "capacity", "kind"})
+_BRANCH_ENVELOPE = ("stage", "message", "committed")
+
+
+def _branch_envelope(detail: dict) -> bool:
+    """The tagged envelope every Gym branch fault row carries: ``stage`` (an identifier), ``message`` (a string) and
+    ``committed`` (either bool). A row missing one, or with another type, is malformed."""
+    if any(key not in detail for key in _BRANCH_ENVELOPE):
+        return False
+    stage, message, committed = (detail[key] for key in _BRANCH_ENVELOPE)
+    return (type(stage) is str and _IDENTIFIER.fullmatch(stage) is not None and type(message) is str
+            and type(committed) is bool)
 
 
 def branch_fault_censor(detail: object) -> FaultCensor | None:
     """The search-branch refusal one ``step_many``/``playout_many`` fault row names, or None (the fault is an error).
 
     Controller ruling (2026-12-04): a Capacity fault, or an ``issued_combat_cards`` engine bound, inside a search branch
-    refuses that root; it never censors the live fight. An eligible row carries exactly one of ``capacity`` (a compact
+    refuses that root; it never censors the live fight. An eligible row carries the tagged envelope (``stage`` an
+    identifier, ``message`` a string, ``committed`` a bool, all present) and exactly one of ``capacity`` (a compact
     search's ``{group, required, capacity}``, validated by ``_capacity_detail``) or ``bound`` with counter
     ``issued_combat_cards`` (``bound_fields`` then ``_issued_detail``). A core fault (``fault_class``), any other bound
     counter, both causes or neither, an unknown key, a ``kind`` that does not name the row's cause, or malformed values
-    give None. The branch is discarded, so its ``committed`` flag is no evidence either way. Never raises; never copies
-    ``message``.
+    give None, as does a missing or mistyped envelope field. The branch is discarded, so the value of ``committed`` is no
+    evidence either way (both bools are accepted). Never raises; never copies ``message``.
     """
     if type(detail) is not dict:
         return None
-    if not set(detail) <= _BRANCH_FAULT_KEYS or "fault_class" in detail:
+    if not set(detail) <= _BRANCH_FAULT_KEYS or "fault_class" in detail or not _branch_envelope(detail):
         return None
     has_capacity, has_bound = "capacity" in detail, "bound" in detail
     if has_capacity == has_bound:

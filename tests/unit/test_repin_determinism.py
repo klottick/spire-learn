@@ -1,4 +1,4 @@
-"""``repin_determinism``: identity checks, the complete join, and the Act 1 projections (stdlib only)."""
+"""``repin_determinism``: identity checks, evidence validation, the complete join and the Act 1 projections."""
 
 from __future__ import annotations
 
@@ -12,23 +12,27 @@ import unittest
 from scripts.neural import repin_determinism as det
 
 RUNS = 4
+# The fixtures' schedule (index -> seed); the command line always uses the full selection-256 panel.
+SCHEDULE = {index: 1_000 + index for index in range(RUNS)}
 
 
-def provenance(arm, first, count):
+def provenance(arm, first, count, seeds):
     old = arm == "old"
     return {"gym_revision": det.OLD_GYM if old else det.NEW_GYM, "rules_epoch": det.OLD_EPOCH if old else det.NEW_EPOCH,
             "stage2": {"policy_summary_sha256": det.OLD_POLICY if old else det.NEW_POLICY},
             "checkpoint": {"sha256": det.OLD_CHECKPOINT if old else det.NEW_CHECKPOINT},
             "student": {"training_summary_sha256": "2140e04d" if old else det.NEW_S1_SUMMARY},
             "seed": det.SEED, "learner": {"revision": "85ef1e8ba541" if old else "a" * 40, "dirty": False},
-            "runs": [first, count]}
+            "runs": [first, count], "run_seeds": list(seeds)}
 
 
 def run_row(index, *, died_act1=False):
     row = {field: 0 for field in det.RUN_FIELDS}
     row.update(index=index, seed=1_000 + index, run_id=f"run-{index:03d}", censored=False, censor_reason=None,
                terminal_reason="death", death={"act": 1 if died_act1 else 2, "floor": 9},
-               act_reached=1 if died_act1 else 2, episode_return=0.5)
+               act_reached=1 if died_act1 else 2, episode_return=0.5,
+               # Completeness evidence: three fights, four scored non-combat decisions (one more is virtual).
+               fights=3, decisions=10, noncombat_decisions=4, mechanical=0)
     return row
 
 
@@ -75,7 +79,8 @@ def write_arm(root: Path, arm, rows, *, chunks=2, summary_edit=None):
         directory = root / arm / f"chunk-{chunk}"
         directory.mkdir(parents=True)
         indices = range(chunk * per, (chunk + 1) * per)
-        summary = {"provenance": provenance(arm, chunk * per, per)}
+        seeds = [row["seed"] for row in runs if row["index"] in indices]
+        summary = {"provenance": provenance(arm, chunk * per, per, seeds)}
         if summary_edit is not None:
             summary_edit(summary["provenance"])
         (directory / "summary.json").write_text(json.dumps(summary))
@@ -100,7 +105,7 @@ class DeterminismTests(unittest.TestCase):
         root = self.root / str(self.count)
         old_dirs = write_arm(root, "old", old or arm_rows("old"), summary_edit=old_edit)
         new_dirs = write_arm(root, "new", new or arm_rows("new"), summary_edit=new_edit)
-        return det.run(old_dirs, new_dirs, expect_runs=RUNS)
+        return det.run(old_dirs, new_dirs, schedule=SCHEDULE)
 
     def test_determinism_projection(self):
         # Identical projections pass; a new-only field, timing and act_bosses are ignored.
@@ -128,13 +133,14 @@ class DeterminismTests(unittest.TestCase):
         self.assertEqual([row["decision"] for row in det.act1_decisions(arm_rows("old")[2][:5])], [0, 1, 2])
         self.assertEqual(len(det.act1_decisions([decision_row(0, 0, None, "old", record=False)])), 1)
 
-        # A dropped seed fails the join before anything else.
+        # A dropped (re-seeded) run fails the join before anything else.
         new = arm_rows("new")
         new[0][3]["seed"] += 1
         report = self.compare(new=new)
         self.assertEqual(report["verdict"], "FAIL")
         self.assertEqual(report["mismatches"][0]["what"], "join")
-        self.assertEqual((report["join"]["only_old"], report["join"]["only_new"]), ([(3, 1003)], [(3, 1004)]))
+        self.assertEqual((report["join"]["missing_new"], report["join"]["extra_new"], report["join"]["missing_old"]),
+                         ([(3, 1003)], [(3, 1004)], []))
 
         # A changed Act 1 fight row fails; a changed Act 2 fight row does not.
         new = arm_rows("new")
@@ -152,13 +158,30 @@ class DeterminismTests(unittest.TestCase):
             new[0][index]["floors_reached"] = 99
             self.assertEqual(self.compare(new=new)["verdict"], verdict, index)
 
-        # An old censored run is excluded and listed; it is never compared.
+        # An old censored run is excluded and listed; it is never compared. A new censor on the same run is still
+        # listed (review minor: independent of the old-pair exclusion).
         old, new = arm_rows("old"), arm_rows("new")
         old[0][2].update(censored=True, censor_reason="turn_cap")
+        new[0][2].update(censored=True, censor_reason="capacity")
         new[1][6]["outcome"] = "death"  # run 2's first fight differs, but run 2 is excluded
         report = self.compare(old=old, new=new)
         self.assertEqual((report["verdict"], report["compared"]), ("PASS", RUNS - 1))
         self.assertEqual(report["excluded_old"], [{"index": 2, "seed": 1002, "censor_reason": "turn_cap"}])
+        self.assertEqual(report["new_censored"], [{"index": 2, "seed": 1002, "censor_reason": "capacity"}])
+
+        # A new-arm censor in Act 1 is compared and fails; one in Act 2 is listed and still passes.
+        new = arm_rows("new")
+        new[0][1].update(censored=True, censor_reason="capacity")
+        new[1][4]["outcome"] = "censored"  # run 1's second Act 1 fight
+        report = self.compare(new=new)
+        self.assertEqual([(m["index"], m["what"]) for m in report["mismatches"]], [(1, "act1_fights")])
+        self.assertEqual(report["new_censored"], [{"index": 1, "seed": 1001, "censor_reason": "capacity"}])
+        new = arm_rows("new")
+        new[0][3].update(censored=True, censor_reason="capacity")
+        new[1][11]["outcome"] = "censored"  # run 3's Act 2 fight
+        report = self.compare(new=new)
+        self.assertEqual((report["verdict"], report["compared"]), ("PASS", RUNS))
+        self.assertEqual(report["new_censored"], [{"index": 3, "seed": 1003, "censor_reason": "capacity"}])
 
     def test_identities(self):
         edits = {
@@ -187,22 +210,101 @@ class DeterminismTests(unittest.TestCase):
         with self.assertRaisesRegex(det.DeterminismError, "lacks shared field"):
             self.compare(new=new)
         with self.assertRaises(det.DeterminismError):
-            det.run([self.root / "absent"], [self.root / "absent-too"], expect_runs=RUNS)
+            det.run([self.root / "absent"], [self.root / "absent-too"], schedule=SCHEDULE)
+
+    def test_evidence_is_validated_before_projection(self):
+        """Review fix 2: missing groups, foreign rows, repeated runs and incomplete streams fail; never empty."""
+        def drop(rows, which):
+            runs, fights, decisions = rows
+            return runs, [] if "fights" in which else fights, [] if "decisions" in which else decisions
+
+        # Empty fight and policy streams on both sides (matching run rows, authorised provenance) are refused.
+        for which in (("fights",), ("decisions",), ("fights", "decisions")):
+            with self.subTest(empty=which), self.assertRaises(det.DeterminismError):
+                self.compare(old=drop(arm_rows("old"), which), new=drop(arm_rows("new"), which))
+        # One run's group missing, or one scored policy row missing.
+        new = arm_rows("new")
+        new = new[0], [row for row in new[1] if row["run"] != 2], new[2]
+        with self.assertRaisesRegex(det.DeterminismError, "fight rows"):
+            self.compare(new=new)
+        new = arm_rows("new")
+        del new[2][7]  # run 1's decision 2
+        with self.assertRaisesRegex(det.DeterminismError, "policy rows"):
+            self.compare(new=new)
+        # Run rows must be the chunk's recorded runs and seeds.
+        with self.assertRaisesRegex(det.DeterminismError, "recorded runs"):
+            self.compare(new_edit=lambda p: p["run_seeds"].reverse())
+        with self.assertRaisesRegex(det.DeterminismError, "run seeds"):
+            self.compare(new_edit=lambda p: p.pop("run_seeds"))
+
+        rows = arm_rows("new")
+
+        def chunk(name, first, count, runs, fights=None, decisions=None):
+            directory = self.root / "raw" / name
+            directory.mkdir(parents=True)
+            ids = {run["run_id"] for run in runs}
+            summary = {"provenance": provenance("new", first, count, [run["seed"] for run in runs])}
+            (directory / "summary.json").write_text(json.dumps(summary))
+            (directory / "runs.jsonl").write_text("".join(json.dumps(run) + "\n" for run in runs))
+            fights = [row for row in rows[1] if row["run_id"] in ids] if fights is None else fights
+            decisions = [row for row in rows[2] if row["run"] in ids] if decisions is None else decisions
+            (directory / "fights.jsonl").write_text("".join(json.dumps(row) + "\n" for row in fights))
+            (directory / "policy_decisions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in decisions))
+            return directory
+
+        first = chunk("a0", 0, 2, rows[0][:2])
+        # A repeated index with a different seed (each chunk self-consistent).
+        twin = dict(rows[0][1], seed=9_999, run_id="run-xyz")
+        repeated = chunk("a1", 1, 2, [twin, rows[0][2]],
+                         fights=[dict(row, run_id="run-xyz", case_id=row["case_id"].replace("run-001", "run-xyz"))
+                                 for row in rows[1] if row["run"] == 1] + [r for r in rows[1] if r["run"] == 2],
+                         decisions=[dict(row, run="run-xyz") for row in rows[2] if row["run"] == "run-001"]
+                         + [r for r in rows[2] if r["run"] == "run-002"])
+        with self.assertRaisesRegex(det.DeterminismError, "appears twice"):
+            det.load_arm("new", [first, repeated])
+        # A repeated run id under another index.
+        renamed = chunk("a2", 2, 2, [dict(rows[0][2], run_id="run-001"), rows[0][3]],
+                        fights=[], decisions=[])
+        with self.assertRaisesRegex(det.DeterminismError, "appears twice"):
+            det.load_arm("new", [first, renamed])
+        # A fight row or policy row held by another chunk.
+        foreign_fight = chunk("a3", 2, 2, rows[0][2:], fights=[r for r in rows[1] if r["run"] in (1, 2, 3)])
+        with self.assertRaisesRegex(det.DeterminismError, "another chunk's run"):
+            det.load_arm("new", [chunk("a4", 0, 2, rows[0][:2], fights=[r for r in rows[1] if r["run"] == 0]),
+                                 foreign_fight])
+        foreign_policy = chunk("a5", 2, 2, rows[0][2:],
+                               decisions=[r for r in rows[2] if r["run"] in ("run-001", "run-002", "run-003")])
+        with self.assertRaisesRegex(det.DeterminismError, "another chunk's run"):
+            det.load_arm("new", [foreign_policy])
+        # The same chunk named twice.
+        with self.assertRaisesRegex(det.DeterminismError, "twice"):
+            det.load_arm("new", [first, first])
+
+    def test_production_schedule_is_the_full_panel(self):
+        from scripts.neural import full_run_entry as full
+
+        schedule = det.panel_schedule()
+        self.assertEqual(list(schedule), list(range(256)))
+        self.assertEqual(list(schedule.values()), full.panel_seeds("selection-256"))
+        self.assertEqual(schedule[0], 2 ** 40 + 2 ** 34)
 
     def test_command_line(self):
         old_dirs = write_arm(self.root / "cli", "old", arm_rows("old"))
         new_dirs = write_arm(self.root / "cli", "new", arm_rows("new"))
         out = self.root / "determinism.json"
-        argv = ["--old", *map(str, old_dirs), "--new", *map(str, new_dirs), "--out", str(out),
-                "--expect-runs", str(RUNS)]
+        argv = ["--old", *map(str, old_dirs), "--new", *map(str, new_dirs), "--out", str(out)]
+        # The command line is fixed to the full 256-run panel: a four-run fixture fails the join.
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
-            self.assertEqual(det.main(argv), 0)
-        self.assertIn("determinism PASS", stdout.getvalue())
-        self.assertEqual(json.loads(out.read_text())["verdict"], "PASS")
-        # The default expects the 256-run selection panel: four runs fail the join.
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(det.main(["--old", *map(str, old_dirs), "--new", *map(str, new_dirs),
-                                       "--out", str(self.root / "short.json")]), 1)
+            self.assertEqual(det.main(argv), 1)
+        self.assertIn("determinism FAIL", stdout.getvalue())
+        written = json.loads(out.read_text())
+        self.assertEqual((written["verdict"], written["join"]["scheduled"], len(written["join"]["missing_old"])),
+                         ("FAIL", 256, 256))
+        # There is no way to shrink the production schedule.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            det.main([*argv[:-1], str(self.root / "other.json"), "--expect-runs", str(RUNS)])
+        # With the fixture's schedule the comparison passes (the function, never the command line).
+        self.assertEqual(det.run(old_dirs, new_dirs, schedule=SCHEDULE)["verdict"], "PASS")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(det.main(["--old", str(self.root / "absent"), "--new", *map(str, new_dirs),
                                        "--out", str(self.root / "bad.json")]), 2)

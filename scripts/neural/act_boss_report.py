@@ -12,7 +12,9 @@ its whole panel. Every arm is validated first, and any failure raises ``ArmError
 - one ``gym_revision``, ``rules_epoch``, learner revision and panel identity across the arm's chunks;
 - each chunk's run rows are exactly its recorded ``runs`` range; chunks never overlap; together they cover the
   index range exactly (a gap or an index outside it is an error);
-- no seed twice within the arm; every run row carries ``act_bosses`` (Task 5 of the Gym v1.2.9 re-pin).
+- no seed twice within the arm; every run row carries ``act_bosses`` (Task 5 of the Gym v1.2.9 re-pin);
+- every arm shares one Gym revision and rules epoch, so ``cross_arm`` never pairs seeds across epochs (a two-epoch
+  comparison is ``repin_determinism``'s job).
 
 Then, per arm, act (1-3) and boss, a unit holds:
 
@@ -393,6 +395,11 @@ def build_report(arms: Mapping[str, Sequence[Path]], indices: Mapping[str, tuple
     if mode not in MODES:
         raise ValueError(f"--act2-mode must be one of {MODES}")
     loaded = [load_arm(name, directories, indices[name]) for name, directories in arms.items()]
+    # Seeds are paired only within one Gym revision and rules epoch; two-epoch comparisons are repin_determinism's.
+    builds = {(arm["gym_revision"], arm["rules_epoch"]) for arm in loaded}
+    if len(builds) > 1:
+        raise ArmError(f"the arms come from different Gym revisions or rules epochs ({sorted(builds)}); one report "
+                       "covers one build (cross-epoch comparisons are repin_determinism's)")
     reports = {arm["name"]: arm_report(arm, mode=mode, min_n=min_n) for arm in loaded}
     return {"schema": SCHEMA, "act2_mode": mode, "min_n": min_n, "arms": reports, "cross_arm": cross_arm(loaded),
             "verdicts": {name: report["act2_mix"]["verdict"] for name, report in reports.items()}}

@@ -30,9 +30,9 @@ Row r of every written shard with ``r % ROUNDTRIP_EVERY == 0`` (so row 0 of ever
 shard) is re-read from disk and must expand to the Gym's compact observation byte for byte (by
 sha256 of the snapshot bytes taken in the worker); a mismatch is an error, as is any Gym fault and
 any root refusal outside ``search_view.ROOT_REFUSAL_CLASSES`` and ``search_view.BRANCH_REFUSAL_ROOTS`` (a root a
-search branch's Capacity or ``issued_combat_cards`` fault refused: a refused root with no policy label, counted
-under ``branch_censor_refusals`` by ``capacity:<group>`` or ``issued_combat_cards``, never in
-``refusal_classes``). ``chunk-manifest.json``
+search branch's Capacity or ``issued_combat_cards`` fault refused: the decision is played and sequenced but emits no
+label row at all, and is counted under ``branch_censor_refusals`` by ``capacity:<group>`` or
+``issued_combat_cards``, over all of the fight's decisions, never in ``refusal_classes``). ``chunk-manifest.json``
 (deterministic: hashes, counts, provenance) is written last; ``report.json`` holds run-time
 measurements. A failed call leaves no chunk manifest; rerun the chunk into a fresh --output under
 ``artifacts/development/neural-combat/distill/``. ``verify_chunk`` (stdlib only) checks a finished
@@ -493,13 +493,15 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         kept = prefix if len(prefix) <= KEPT_PREFIX_MAX else []
     else:
         kept = records
+    # A root a search branch refused is kept for fight sequencing and counted, but never emitted: no label row at all.
+    emitted = [record for record in kept if not record["branch_refusal"]]
     value_ok = censor is None and not job.mixed
     outcome = _OUTCOME_LABELS.get(fight["outcome"], "none")
     hp_kept = end["cleanup"] / fight["max_hp_start"] if value_ok and records else math.nan
     realised = end.get("realised_v2", [math.nan] * len(records))
     position = {id(record): index for index, record in enumerate(records)}
     rows = []
-    for record in kept:
+    for record in emitted:
         labels = DecisionLabels(
             legal=record["legal"], values=record["values"], samples=record["samples"], choice=record["choice"],
             played=record["played"], root=record["root"], outcome=outcome, hp_kept=hp_kept,
@@ -511,11 +513,12 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         "shard": job.shard, "local": job.local, "series": job.series,
         "fight_type": "mixed" if job.mixed else "teacher", "outcome": fight["outcome"], "censor_reason": censor,
         "decisions": len(records), "dropped": len(records) - len(kept), "rows": rows,
-        "roots": dict(Counter(record["root"] for record in kept)),
-        "refusals": dict(Counter(record["refusal"] for record in kept if record["refusal"])),
-        "branch_censor_refusals": dict(Counter(record["branch_refusal"] for record in kept
+        "roots": dict(Counter(record["root"] for record in emitted)),
+        "refusals": dict(Counter(record["refusal"] for record in emitted if record["refusal"])),
+        # Every branch refusal of the fight, emitted or not (a capped fight's dropped decisions included).
+        "branch_censor_refusals": dict(Counter(record["branch_refusal"] for record in records
                                                if record["branch_refusal"])),
-        "all_tie": sum(record["all_tie"] for record in kept),
+        "all_tie": sum(record["all_tie"] for record in emitted),
         "player_moves": sum(record["by_player"] for record in records),
         "cpu_seconds": fight["cpu_seconds"], "wall_seconds": fight["wall_seconds"],
     }

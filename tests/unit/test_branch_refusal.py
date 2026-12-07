@@ -26,7 +26,9 @@ from scripts.neural import value_probe_confirm as vpc
 from spire_learn.neural import censor, search_view
 from spire_learn.neural.noncombat_heuristic import CardPriority, NoncombatHeuristic
 from spire_learn.neural.run_record import BOSS_HIDDEN, RunObservationReader, RunRecordError
-from spire_learn.neural.search_one_move import BranchCensorRefusal, raise_branch_faults
+from spire_learn.neural.search_one_move import (
+    BranchCensorRefusal, playout_branches, raise_branch_faults, step_branches,
+)
 from spire_learn.neural.search_teacher import TeacherConfig
 from spire_learn.neural.search_view import View
 from tests.unit import _search_fakes as fakes
@@ -49,6 +51,16 @@ CORE_ROW = {"stage": "step", "message": "native Run fault", "committed": True,
             "fault_class": {"kind": "invariant", "checkpoint": None}}
 OTHER_BOUND_ROW = {"stage": "step", "message": "engine bound", "committed": True,
                    "bound": {"counter": "power_stacks", "limit": 999, "attempted": 1000}}
+# Valid causes in a malformed envelope (review fix 1): each must stay a fatal fault, even beside an eligible row.
+MALFORMED_ROWS = {
+    "stage a list": {**CAPACITY_ROW, "stage": []}, "message an int": {**CAPACITY_ROW, "message": 42},
+    "committed a string": {**CAPACITY_ROW, "committed": "true"}, "committed an int": {**BOUND_ROW, "committed": 1},
+    "stage not an identifier": {**BOUND_ROW, "stage": "en code"},
+    "no stage": {key: value for key, value in CAPACITY_ROW.items() if key != "stage"},
+    "no message": {key: value for key, value in BOUND_ROW.items() if key != "message"},
+    "no committed": {key: value for key, value in CAPACITY_ROW.items() if key != "committed"},
+    "cause only (capacity)": {"capacity": dict(CAPACITY)}, "cause only (bound)": {"bound": dict(ISSUED)},
+}
 CAPACITY_CENSOR = censor.FaultCensor("capacity", tuple(CAPACITY.items()))
 ISSUED_CENSOR = censor.FaultCensor("issued_combat_cards", tuple(ISSUED.items()))
 ONE_MOVE = {"samples": 2, "playout_steps": 3}
@@ -156,6 +168,9 @@ class BranchFaultCensorTests(unittest.TestCase):
         self.assertEqual(censor.branch_fault_censor(CAPACITY_ROW), CAPACITY_CENSOR)
         self.assertEqual(censor.branch_fault_censor({**CAPACITY_ROW, "kind": "capacity"}), CAPACITY_CENSOR)
         self.assertEqual(censor.branch_fault_censor(BOUND_ROW), ISSUED_CENSOR)
+        # Either commit flag: the discarded branch's flag is no evidence either way.
+        self.assertEqual(censor.branch_fault_censor({**CAPACITY_ROW, "committed": False}), CAPACITY_CENSOR)
+        self.assertEqual(censor.branch_fault_censor({**BOUND_ROW, "committed": False}), ISSUED_CENSOR)
         self.assertEqual(CAPACITY_CENSOR.key, "capacity:combat_cards")
         self.assertEqual(search_view.branch_refusal_root("capacity"), "branch_capacity")
         self.assertEqual(search_view.branch_refusal_root("issued_combat_cards"), "branch_issued_combat_cards")
@@ -174,7 +189,7 @@ class BranchFaultCensorTests(unittest.TestCase):
             "capacity bad group": {**CAPACITY_ROW, "capacity": {**CAPACITY, "group": "combat cards"}},
             "bound not exceeded": {**BOUND_ROW, "bound": {**ISSUED, "attempted": 32_767}},
             "bound with power": {**BOUND_ROW, "bound": {**ISSUED, "power_id": "x"}},
-            "not a dict": "capacity", "none": None,
+            "not a dict": "capacity", "none": None, **MALFORMED_ROWS,
         }.items():
             with self.subTest(name):
                 self.assertIsNone(censor.branch_fault_censor(row))
@@ -204,6 +219,26 @@ class BatchScanTests(unittest.TestCase):
                     with self.subTest(rows=rows), self.assertRaises(Fault) as raised:
                         raise_branch_faults(rows, "public search branch")
                     self.assertIs(raised.exception.detail, unrelated)
+
+    def test_malformed_envelope_beside_a_valid_row_raises(self):
+        """Both batch entry points, the malformed row before and after a valid eligible row."""
+        for name, malformed in MALFORMED_ROWS.items():
+            for valid in (CAPACITY_ROW, BOUND_ROW):
+                for rows in ([valid, None, malformed], [malformed, None, valid]):
+                    for entry_point in ("step_many", "playout_many"):
+                        with self.subTest(name, valid=valid is BOUND_ROW, first=rows[0] is malformed,
+                                          entry_point=entry_point):
+                            if entry_point == "step_many":
+                                arena = Arena([rows])
+                                call = lambda: step_branches(arena, [arena.branch(i) for i in range(3)], [0, 1, 0],
+                                                             view="full")
+                            else:
+                                arena = Arena([], [rows])
+                                call = lambda: playout_branches(arena, [arena.branch(i) for i in range(3)],
+                                                                max_steps=3)
+                            with self.assertRaises(Fault) as raised:
+                                call()
+                            self.assertIs(raised.exception.detail, malformed)
 
     def test_all_eligible_batch_refuses_with_the_first(self):
         with self.assertRaises(BranchCensorRefusal) as raised:
@@ -509,6 +544,14 @@ class BranchRootsEndToEndTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         summary = {"cases": 1, "roots": {"searched": 2, "branch_capacity": 1}}
         audit.check_decisions("run", summary, {"c1": 3}, rows, {"c1": rows})
+        # An undocumented label (a typo or an unknown fault) is refused by both checks.
+        unknown = [*rows[:1], {**rows[1], "root": "branch_unrelated"}, *rows[2:]]
+        with self.assertRaisesRegex(audit.AuditInputError, "branch_unrelated"):
+            audit.check_decisions("run", {"cases": 1, "roots": {"searched": 2, "branch_unrelated": 1}}, {"c1": 3},
+                                  unknown, {"c1": unknown})
+        with self.assertRaisesRegex(audit.AuditInputError, "branch_unrelated"):
+            audit.audit_case(FakeFight({0: [0, 1], 1: [0, 1], 2: [0, 1], 3: []}, finish=3), CASE,
+                             AuditView(fight), "teacher", unknown, (2,))
         # A replayed search refused by a branch is no search root: a mismatch, never a silent skip.
         refused = Mock(return_value=entry.DecisionResult("branch_capacity", 0, None, None, 0, None,
                                                          CAPACITY_CENSOR))
@@ -536,14 +579,24 @@ class BranchRootsEndToEndTests(unittest.TestCase):
                 patch("spire_learn.neural.snapshot.snapshot_common", side_effect=frame_of), \
                 patch.object(entry, "_decision", side_effect=lambda *args, **kwargs: next(script)):
             result = label.label_fight(LabelFight(3, "victory"), job, VIEW, SCHEMA, LABEL_TURN, TEACHER)
-        self.assertEqual(result["roots"], {"searched": 1, "refused": 2})
+        # The branch-refused decision is played and sequenced, but emits no label row at all (review fix 4).
+        self.assertEqual((result["decisions"], result["dropped"], len(result["rows"])), (3, 0, 2))
+        self.assertEqual(result["roots"], {"searched": 1, "refused": 1})
         self.assertEqual(result["refusals"], {DRAW: 1})
         self.assertEqual(result["branch_censor_refusals"], {"capacity:combat_cards": 1})
-        self.assertEqual([labels.choice for _, labels, _ in result["rows"]], [1, -1, -1])
+        labels = [labels for _, labels, _ in result["rows"]]
+        self.assertEqual([(row.choice, row.root) for row in labels], [(1, "searched"), (-1, "refused")])
+        # The emitted rows are decisions 0 and 2; decision 1 (the branch refusal) is skipped.
+        self.assertEqual([row.research_seed for row in labels],
+                         [entry.decision_research_seed(11, step, label.FIGHT_CAP) for step in (0, 2)])
+        self.assertTrue(all(row.value_ok for row in labels))  # a settled teacher fight: values on emitted rows only
         counts = label._empty_counts()
         label._count(counts, result)
         self.assertEqual((counts["refusal_classes"], counts["branch_censor_refusals"]),
                          ({DRAW: 1}, {"capacity:combat_cards": 1}))
+        # The chunk invariants still hold: roots and fight types sum to the emitted rows.
+        self.assertEqual(sum(counts["roots"].values()), sum(counts["rows"].values()))
+        self.assertEqual(sum(counts["rows_by_fight_type"].values()), 2)
 
     def test_labeller_refuses_a_branch_root_without_its_detail(self):
         from tests.unit.test_distill_label_runcases import (

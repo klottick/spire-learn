@@ -647,9 +647,15 @@ class Ledger:
         status: str,
         *,
         verified_peak_cpu_s: float | None = None,
+        halt_reason: str | None = None,
     ) -> None:
         """Reconcile a live job at ``charge_cpu_s`` once its absence is proven. Allowed under HALT and
         cap_reached. A charge above the job's bound is kept as is and sets ``cap_reached``.
+
+        ``halt_reason`` (a C11 trip found for this reconciliation) is made durable before the slot is
+        released: the ``HALT`` file is written and fsynced first, and the halt is logged in the same commit
+        that reconciles the job. A crash in between leaves the job live under HALT, never the slot free
+        without HALT.
 
         ``charge_cpu_s=None`` is the no-start-time case (``measured_charge`` returned ``None``): the job
         is charged ``max(bound, verified_peak_cpu_s)`` (ruling T1-C5), where ``verified_peak_cpu_s`` is
@@ -667,6 +673,8 @@ class Ledger:
                 if not _is_number(verified_peak_cpu_s) or not math.isfinite(verified_peak_cpu_s) or verified_peak_cpu_s < 0:
                     raise ValueError(f"verified_peak_cpu_s must be a finite number >= 0, got {verified_peak_cpu_s!r}")
             _text("status", status)
+            if halt_reason is not None:
+                _text("halt_reason", halt_reason)
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         job = self._live_job(lane, job_id)
@@ -675,8 +683,12 @@ class Ledger:
         else:
             charge = float(charge_cpu_s)
         overrun = charge > job["bound_cpu_s"]
+        if halt_reason is not None:
+            self._write_halt_file(halt_reason)
 
         def mutate(new, at):
+            if halt_reason is not None:
+                new["log"].append({"at": at, "event": "halt", "reason": halt_reason})
             record = new["jobs"][job_id]
             record["status"] = RECONCILED
             record["charge_cpu_s"] = charge
@@ -704,6 +716,11 @@ class Ledger:
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         self._require_state()
+        self._write_halt_file(reason)
+        self._apply(lambda new, _at: {"event": "halt", "reason": reason})
+
+    def _write_halt_file(self, reason: str) -> None:
+        """Write and fsync ``HALT`` if it is absent (the first reason stays in the file)."""
         halt_path = self._dir / HALT_NAME
         at = self._now()
         if not halt_path.exists():
@@ -721,7 +738,6 @@ class Ledger:
                     pass
                 raise
             self._fsync_dir()
-        self._apply(lambda new, _at: {"event": "halt", "reason": reason})
 
     def clear_halt(self, reason: str) -> None:
         """Remove ``HALT``; the reason and the HALT text are logged with a timestamp. The log is committed
@@ -1838,6 +1854,13 @@ class Supervisor:
                 with self._ledger() as ledger:
                     problem = self._verify_container(job.rec, info, ledger, check_name=False)
                     if problem is None:
+                        # HALT is durable before the owned transition (fix round 3): a crash in between leaves
+                        # the job named under HALT, and recovery adopts it again.
+                        reason = (f"job {jid}: manifest named {name}, but Docker shows container {info['Id']} "
+                                  "bound to its directory; adopted and held to its deadline")
+                        self._supervision_halts.add(reason)
+                        self._halt_reasons.add(reason)
+                        ledger.halt(reason)
                         created = parse_time(info["Created"])
                         self._set(job, ledger, container={"id": info["Id"], "resolved_t": now, "created_t": created,
                                                           "adopted_by_bind": (info.get("Name") or "").lstrip("/")},
@@ -1845,9 +1868,6 @@ class Supervisor:
             if problem is not None:
                 self._hold(job, "ownership", f"job {jid}: manifest name {name} is absent and a container bound to "
                                              f"its directory cannot be adopted: {problem}")
-            else:
-                self._halt_supervision(f"job {jid}: manifest named {name}, but Docker shows container "
-                                       f"{found[0]['Id']} bound to its directory; adopted and held to its deadline")
             return
         if runner == "alive":
             if now > job.rec["deadline_t"]:
@@ -1978,6 +1998,10 @@ class Supervisor:
         final = final if isinstance(final, dict) else None
         post = (job_dir / "manifest-post.json").exists()
         removal_proven = final is not None and final.get("container_removed") is True
+        if (rec.get("container") or {}).get("adopted_by_bind") is not None:
+            # The runner named a container that was not its own (fix round 3): its removal claim and
+            # ended_at are uncorroborated, so the charge runs to the supervisor's confirmed absence.
+            removal_proven = False
         end_t = absence_t
         if removal_proven:
             try:
@@ -2025,9 +2049,7 @@ class Supervisor:
         }
         with self._ledger() as ledger:
             self._set(job, ledger, phase="ended", end=end)
-            ledger.end_job(rec["lane"], job.job_id, charge, status,
-                           verified_peak_cpu_s=peak if charge is None else None)
-            self._publish_trip(rec["lane"], ledger)
+            self._reconcile(ledger, rec["lane"], job.job_id, charge, status, peak)
         job.done = True
 
     def _close_not_launched(self, job: _Job, code: int | None, why: str, ledger: Ledger | None = None) -> None:
@@ -2038,8 +2060,7 @@ class Supervisor:
         end = {"t": self.io.clock(), "status": "not_launched", "runner_success": False, "process_exit": code,
                "why": why, "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
         self._set(job, ledger, phase="ended", end=end)
-        ledger.end_job(job.rec["lane"], job.job_id, 0.0, "not_launched")
-        self._publish_trip(job.rec["lane"], ledger)
+        self._reconcile(ledger, job.rec["lane"], job.job_id, 0.0, "not_launched", None)
         job.done = True
 
     # -- unowned containers ------------------------------------------------------------------------
@@ -2108,9 +2129,23 @@ class Supervisor:
             record = ledger.snapshot()["lanes"].get(lane) or {}
         return record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")
 
+    def _reconcile(self, ledger: Ledger, lane: str, job_id: str, charge: float | None, status: str,
+                   peak: float | None) -> None:
+        """Release a job's slot with its C11 trip, if any, in the same ledger commit (fix round 3 I1). The
+        job's end block is already written, so its summary counts; its prospective charge (what ``end_job``
+        will reconcile) counts toward the abandon rule."""
+        booking = ledger.snapshot()["jobs"][job_id]
+        prospective = charge if charge is not None else max(booking["bound_cpu_s"], float(peak or 0.0))
+        record = ledger.snapshot()["lanes"].get(lane) or {}
+        trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
+                                ledger=ledger, pending_cpu_s=prospective)
+        ledger.end_job(lane, job_id, charge, status, verified_peak_cpu_s=peak if charge is None else None,
+                       halt_reason=trip)
+        if trip:
+            self._halt_reasons.add(trip)
+
     def _publish_trip(self, lane: str, ledger: Ledger) -> str | None:
-        """Under the lock that reconciled a job: evaluate the lane's stored C11 thresholds and write HALT before
-        the freed slot can be used by anyone (fix round 2 I1)."""
+        """A trip already standing on a reconciled lane (one left by older code or a lost write): HALT."""
         record = ledger.snapshot()["lanes"].get(lane) or {}
         trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
                                 ledger=ledger)
@@ -2119,7 +2154,7 @@ class Supervisor:
             ledger.halt(trip)
         return trip
 
-    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None) -> str | None:
+    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None, pending_cpu_s: float = 0.0) -> str | None:
         """C11, on every reconciliation and before a lane launches: the lane's censored runs (summed over its
         successful gameplay chunks' ``summary.json`` aggregates, read from bytes that match the record's
         digest) reaching ``stop_censored_at``, or its reconciled CPU-s per completed run exceeding
@@ -2152,10 +2187,10 @@ class Supervisor:
             return f"lane {lane}: {censored} censored runs reach the STOP at {stop} (C11)"
         if abandon is not None and runs > 0:
             if ledger is not None:
-                spent = ledger.reconciled_cpu_s(lane)
+                spent = ledger.reconciled_cpu_s(lane) + pending_cpu_s
             else:
                 with self._ledger() as held:
-                    spent = held.reconciled_cpu_s(lane)
+                    spent = held.reconciled_cpu_s(lane) + pending_cpu_s
             if spent / runs > abandon:
                 return (f"lane {lane}: abandon, {spent / runs:.1f} CPU-s per completed run exceeds "
                         f"{abandon:g} (C11)")
@@ -2439,10 +2474,8 @@ class Supervisor:
                 if rec["end"] is not None:
                     if booking is not None and booking["status"] in LIVE_STATES:  # died between the two writes
                         end = rec["end"]
-                        ledger.end_job(rec["lane"], jid, end.get("charge_cpu_s"), end["status"],
-                                       verified_peak_cpu_s=end.get("verified_peak_cpu_s")
-                                       if end.get("charge_cpu_s") is None else None)
-                        self._publish_trip(rec["lane"], ledger)
+                        self._reconcile(ledger, rec["lane"], jid, end.get("charge_cpu_s"), end["status"],
+                                        end.get("verified_peak_cpu_s"))
                         reconciled_lanes.add(rec["lane"])
                         action = "reconciled from its end block"
                 elif not self._claim(jid, ledger):

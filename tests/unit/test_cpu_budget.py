@@ -515,6 +515,31 @@ class LedgerTests(LedgerCase):
         self.assertEqual(cleared[0]["at"], iso(self.clock.now))
         self.assertIn("failed cgroup read", cleared[0]["halt_text"])
 
+    def test_end_job_halt_reason_is_durable_before_the_release(self):
+        """Fix round 3 I1: a C11 trip's HALT is written before, and logged in, the commit that frees the slot."""
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)
+            self.assertRefused("invalid", ledger.end_job, "lane", "lane.c-000.a1", 10.0, "success", halt_reason="")
+
+        class Crash(BaseException):
+            pass
+
+        with self.open() as ledger, patch.object(Ledger, "_commit", side_effect=Crash()), self.assertRaises(Crash):
+            ledger.end_job("lane", "lane.c-000.a1", 10.0, "success", halt_reason="lane lane: trip")
+        self.assertTrue((self.dir / "HALT").exists())
+        with self.open() as ledger:
+            self.assertEqual(ledger.snapshot()["jobs"]["lane.c-000.a1"]["status"], "running")  # slot still booked
+            self.assertRefused("halt", ledger.check_start, "lane", "lane.c-001.a1", 8, 120)
+            ledger.clear_halt("seen")
+            ledger.end_job("lane", "lane.c-000.a1", 10.0, "success", halt_reason="lane lane: trip")
+            self.assertTrue(ledger.halted)
+            log = ledger.snapshot()["log"]
+        self.assertEqual([e["event"] for e in log[-2:]], ["halt", "end_job"])
+        self.assertEqual(log[-2]["at"], log[-1]["at"])
+        self.assertEqual(log[-2]["reason"], "lane lane: trip")
+
     def test_halt_file_written_externally_refuses(self):
         self.init()
         (self.dir / "HALT").write_text("manual\n")

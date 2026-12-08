@@ -2,12 +2,15 @@
 
 from datetime import datetime, timezone
 import fcntl
+import inspect
 import json
 import math
 import multiprocessing
 import os
 from pathlib import Path
+import stat
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -119,6 +122,41 @@ class BoundAndChargeTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     measured_charge(**bad)
+
+
+class ChargeEvidenceTests(LedgerCase):
+    """Fix round 1, item 4: regressing counters and failed reads cannot erase a measured overrun."""
+
+    def reconcile(self, charge):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)  # bound 8 x 420 = 3,360 CPU-s
+            ledger.end_job("lane", "lane.c-000.a1", charge, "failed")
+            return ledger.cap_reached
+
+    def test_counter_reset_cannot_erase_confirmed_overrun(self):
+        bound = job_bound(8, 120)
+        self.assertEqual(bound, 3360.0)
+        polls = [(490.0, 3500.0), (499.0, 10.0)]
+        # The review's example: start 0, end 500. The regression downgrades to elapsed (4,000), not 18.
+        self.assertEqual(measured_charge(8, 0.0, 500.0, polls, True, False), 4000.0)
+        # Where elapsed is below the verified sample, the sample is kept as a floor.
+        charge = measured_charge(8, 100.0, 500.0, polls, True, False)
+        self.assertEqual(charge, 3500.0)
+        self.assertGreater(charge, bound)
+        self.assertTrue(self.reconcile(charge))
+
+    def test_later_failed_read_cannot_erase_confirmed_overrun(self):
+        polls = [(490.0, 3500.0)]
+        charge = measured_charge(8, 100.0, 500.0, polls, True, True)
+        self.assertEqual(charge, 3500.0)  # elapsed would be 3,200, below the verified 3,500
+        self.assertTrue(self.reconcile(charge))
+
+    def test_unresolved_ownership_keeps_elapsed_fallback(self):
+        polls = [(490.0, 3500.0)]
+        self.assertEqual(measured_charge(8, 100.0, 500.0, polls, False, False), 3200.0)
+        self.assertEqual(measured_charge(8, 100.0, 500.0, [(490.0, 3500.0), (499.0, 10.0)], False, True), 3200.0)
 
 
 class ReplayTests(LedgerCase):
@@ -570,6 +608,162 @@ class LedgerTests(LedgerCase):
         self.assertEqual([outcome for _, outcome in outcomes].count("global_cap"), 1)
         with self.open(cap=10.0) as ledger:
             self.assertEqual(len(ledger.snapshot()["lanes"]), 1)
+
+
+class HandleSafetyTests(LedgerCase):
+    """Fix round 1, items 1-3: persistence is private, a published-then-failed commit invalidates the
+    handle, and a handle is single-owner."""
+
+    def test_public_commit_cannot_bypass_transitions(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)
+            ledger.start_job("lane", "lane.c-001.a1", 8, 120)
+            ledger.end_job("lane", "lane.c-001.a1", 4000.0, "failed")  # overrun: cap_reached
+            self.assertEqual(list(inspect.signature(ledger.commit).parameters), [])
+            forged = ledger.snapshot()
+            forged["cap_raise"] = {"at": "x", "from_core_h": 700.0, "to_core_h": 750.0, "reason": "forged"}
+            forged["cap_reached"] = None
+            del forged["jobs"]["lane.c-000.a1"]
+            forged["header"]["cap_core_h"] = 700.0
+            with self.assertRaises(TypeError):
+                ledger.commit(forged)
+            ledger.commit()  # re-persists the ledger's own state; the forged snapshot is not adopted
+            self.assertEqual(ledger.cap_core_h, 700.0)
+            self.assertTrue(ledger.cap_reached)
+            self.assertIn("lane.c-000.a1", ledger.snapshot()["jobs"])
+            self.assertRefused("stage_b_not_routed", ledger.set_cap, 750.0, "forged")
+        with self.open() as ledger:
+            state = ledger.snapshot()
+            self.assertEqual(ledger.cap_core_h, 700.0)
+            self.assertIsNone(state["cap_raise"])
+            self.assertTrue(ledger.cap_reached)
+            self.assertEqual(state["jobs"]["lane.c-000.a1"]["status"], "running")
+            self.assertRefused("cap_reached", ledger.start_job, "lane", "lane.c-002.a1", 8, 120)
+
+    def test_post_replace_fsync_failure_invalidates_handle(self):
+        self.init()
+        real_fsync = os.fsync
+
+        def fail_on_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("injected directory fsync failure")
+            return real_fsync(fd)
+
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)
+            with patch.object(cpu_budget.os, "fsync", side_effect=fail_on_directory):
+                with self.assertRaises(OSError):
+                    ledger.end_job("lane", "lane.c-000.a1", 4000.0, "failed")
+            # The overrun was published by os.replace before the directory fsync failed.
+            on_disk = json.loads(self.path.read_text())
+            self.assertEqual(on_disk["jobs"]["lane.c-000.a1"]["charge_cpu_s"], 4000.0)
+            self.assertIsNotNone(on_disk["cap_reached"])
+            # The stale handle can neither start a job nor overwrite the overrun.
+            self.assertRefused("invalidated", ledger.start_job, "lane", "lane.c-001.a1", 8, 120)
+            self.assertRefused("invalidated", ledger.end_job, "lane", "lane.c-000.a1", 1.0, "succeeded")
+            self.assertRefused("invalidated", ledger.admit_lane, "other", 1.0)
+            self.assertRefused("invalidated", ledger.commit)
+            self.assertRefused("invalidated", ledger.snapshot)
+        self.assertEqual(json.loads(self.path.read_text()), on_disk)
+        with self.open() as ledger:
+            self.assertTrue(ledger.cap_reached)
+            self.assertEqual(ledger.snapshot()["jobs"]["lane.c-000.a1"]["charge_cpu_s"], 4000.0)
+            self.assertRefused("cap_reached", ledger.start_job, "lane", "lane.c-001.a1", 8, 120)
+
+    def test_same_handle_three_concurrent_callers_under_two_slot_limit(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            barrier = threading.Barrier(3)
+            outcomes = []
+
+            def caller(i):
+                barrier.wait(timeout=30)
+                try:
+                    ledger.start_job("lane", f"lane.c-00{i}.a1", 8, 120)
+                    outcomes.append("started")
+                except BudgetRefused as refused:
+                    outcomes.append(refused.codes[0])
+
+            threads = [threading.Thread(target=caller, args=(i,)) for i in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertEqual(outcomes, ["wrong_owner"] * 3)
+            self.assertEqual(ledger.snapshot()["jobs"], {})
+            closer = threading.Thread(target=lambda: outcomes.append(_refusal_code(ledger.close)))
+            closer.start()
+            closer.join(timeout=30)
+            self.assertEqual(outcomes[-1], "wrong_owner")
+            # The owner still holds the lock and its handle works.
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)
+            ledger.start_job("lane", "lane.c-001.a1", 8, 120)
+            self.assertRefused("slots", ledger.start_job, "lane", "lane.c-002.a1", 8, 120)
+
+    def test_three_threads_with_own_handles_respect_two_slots(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+        barrier = threading.Barrier(3)
+        outcomes = []
+
+        def caller(i):
+            barrier.wait(timeout=30)
+            try:
+                with self.open() as own:
+                    time.sleep(0.05)
+                    own.start_job("lane", f"lane.c-00{i}.a1", 8, 120)
+                outcomes.append("started")
+            except BudgetRefused as refused:
+                outcomes.append(refused.codes[0])
+
+        threads = [threading.Thread(target=caller, args=(i,)) for i in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(sorted(outcomes), ["slots", "started", "started"])
+
+    def test_handle_inherited_across_fork_is_refused_and_keeps_lock(self):
+        self.init()
+        ctx = multiprocessing.get_context("fork")
+        results = ctx.Queue()
+        lock = self.dir / "budget.lock"
+        with self.open() as ledger:
+            child = ctx.Process(target=_inherited_handle_worker, args=(ledger, results))
+            child.start()
+            outcome = results.get(timeout=30)
+            child.join(timeout=30)
+            self.assertEqual(child.exitcode, 0)
+            self.assertEqual(outcome, ["wrong_owner", "wrong_owner"])
+            # The child's close did not release the owner's lock.
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            ledger.admit_lane("lane", 1.0)
+        with self.open() as ledger:
+            self.assertEqual(list(ledger.snapshot()["lanes"]), ["lane"])
+
+
+def _refusal_code(fn, *args):
+    try:
+        fn(*args)
+    except BudgetRefused as refused:
+        return refused.codes[0]
+    return "ok"
+
+
+def _inherited_handle_worker(ledger, results):
+    codes = [_refusal_code(ledger.admit_lane, "child", 1.0), _refusal_code(ledger.snapshot)]
+    ledger.close()
+    results.put(codes)
 
 
 def _admit_worker(path, name, barrier, results):

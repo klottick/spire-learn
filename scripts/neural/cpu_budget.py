@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Callable, Sequence
 
@@ -101,10 +102,18 @@ def measured_charge(
 
     ``polls`` are the persisted ``(time, cumulative cgroup CPU-s)`` samples in order. ``end`` is the
     runner's ``ended_at`` only when it proved removal (``container_removed: true``), otherwise the
-    supervisor's confirmed-absence time. With reliable evidence (``id_confirmed``, at least one poll, no
-    failed poll) the charge is the last poll's CPU plus ``(end - last poll) x cpus``; otherwise it is
-    ``(end - started) x cpus``. With no start time it is ``None`` and the caller charges the bound. The
-    result is never clamped to the bound.
+    supervisor's confirmed-absence time.
+
+    - Reliable evidence (``id_confirmed``, at least one poll, no failed poll, and a cumulative counter
+      that never goes backwards): the last poll's CPU plus ``(end - last poll) x cpus``.
+    - Unresolved ownership (``id_confirmed`` false): ``(end - started) x cpus``, as specified; samples of
+      an unconfirmed container prove nothing about this job.
+    - Otherwise (never polled, a failed poll, or a regressing counter, which is downgraded to unreliable):
+      ``(end - started) x cpus``, but never less than the largest CPU already verified on the confirmed
+      container, so a counter reset or a later failed read cannot erase a measured overrun.
+    - No start time: ``None``, and the caller charges the bound.
+
+    The result is never clamped to the bound.
     """
     cpus = _positive_finite("cpus", cpus)
     if not isinstance(id_confirmed, bool) or not isinstance(poll_failed, bool):
@@ -125,10 +134,15 @@ def measured_charge(
         return None
     if not _is_number(started) or not math.isfinite(started) or end < started:
         raise ValueError(f"started must be a finite time no later than end, got {started!r}")
-    if id_confirmed and checked and not poll_failed:
+    elapsed_charge = (end - started) * cpus
+    if not id_confirmed:
+        return elapsed_charge
+    regressed = any(later[1] < earlier[1] for earlier, later in zip(checked, checked[1:]))
+    if checked and not poll_failed and not regressed:
         t_last, cpu_last = checked[-1]
         return cpu_last + max(0.0, end - t_last) * cpus
-    return (end - started) * cpus
+    verified_floor = max((cpu for _, cpu in checked), default=0.0)
+    return max(elapsed_charge, verified_floor)
 
 
 def job_id(lane: str, label: str, attempt: int = 1) -> str:
@@ -161,6 +175,12 @@ class Ledger:
 
     The lock is held from ``open`` until the context exits. Each mutating method validates, applies the
     change to a copy, commits it atomically and only then adopts it; a refusal changes nothing.
+
+    A handle is single-owner: only the thread (and process) that opened it may use or close it, so a
+    check and its commit can never interleave with another caller's. A handle inherited across ``fork``
+    refuses every use; closing it there drops only the child's descriptor and never unlocks the owner.
+    If a persistence step fails after ``os.replace`` has published a new state, the handle is invalidated
+    and only ``close`` remains; reopen to continue from what is on disk.
     """
 
     def __init__(self, path: Path, lock_fd: int, cap_core_h: float, clock: Callable[[], float]):
@@ -170,6 +190,9 @@ class Ledger:
         self._base_cap = cap_core_h
         self._clock = clock
         self._state: dict | None = None
+        self._owner_pid = os.getpid()
+        self._owner_thread = threading.get_ident()
+        self._invalidated: str | None = None
 
     # -- opening, locking, committing -------------------------------------------------------------
 
@@ -217,12 +240,22 @@ class Ledger:
         self._state = state
 
     def close(self) -> None:
-        if self._lock_fd is not None:
-            try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._lock_fd)
-                self._lock_fd = None
+        if self._lock_fd is None:
+            return
+        if os.getpid() != self._owner_pid:
+            # Inherited across fork: the lock belongs to the shared open file description, so only drop
+            # this process's descriptor; an explicit LOCK_UN here would release the owner's lock.
+            fd, self._lock_fd, self._state = self._lock_fd, None, None
+            os.close(fd)
+            return
+        if threading.get_ident() != self._owner_thread:
+            raise _refuse("wrong_owner", "only the thread that opened the ledger may close it")
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+            self._state = None
 
     def __enter__(self) -> "Ledger":
         return self
@@ -230,13 +263,16 @@ class Ledger:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def commit(self, state: dict | None = None) -> None:
-        """Write ``state`` (default: the current state) to a temporary file, fsync it, ``os.replace`` it
-        over ``budget.json`` and fsync the directory. Adopts ``state`` only once the replace succeeded."""
+    def commit(self) -> None:
+        """Persist the current state again (atomically). It takes no state: every change goes through
+        the validated methods below."""
+        self._commit(copy.deepcopy(self._require_state()))
+
+    def _commit(self, state: dict) -> None:
+        """Write ``state`` to a temporary file, fsync it, ``os.replace`` it over ``budget.json`` and fsync
+        the directory. ``state`` is adopted only once all of that succeeded; a failure after the replace
+        published it invalidates the handle."""
         self._require_open()
-        state = self._state if state is None else state
-        if state is None:
-            raise _refuse("uninitialised", "nothing to commit")
         data = json.dumps(state, indent=1, sort_keys=True) + "\n"
         fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{LEDGER_NAME}.", suffix=".tmp")
         try:
@@ -251,8 +287,16 @@ class Ledger:
             except FileNotFoundError:
                 pass
             raise
-        self._fsync_dir()
+        try:
+            self._fsync_dir()
+        except BaseException as exc:
+            self._invalidate(f"directory fsync failed after publishing a new state: {exc!r}")
+            raise
         self._state = state
+
+    def _invalidate(self, why: str) -> None:
+        self._invalidated = why
+        self._state = None
 
     def _fsync_dir(self) -> None:
         dir_fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY)
@@ -262,8 +306,14 @@ class Ledger:
             os.close(dir_fd)
 
     def _require_open(self) -> None:
+        if os.getpid() != self._owner_pid:
+            raise _refuse("wrong_owner", "this ledger handle was inherited across fork; open a new one")
+        if threading.get_ident() != self._owner_thread:
+            raise _refuse("wrong_owner", "a ledger handle is used only by the thread that opened it")
         if self._lock_fd is None:
             raise _refuse("closed", "the ledger is closed; reopen it")
+        if self._invalidated is not None:
+            raise _refuse("invalidated", f"{self._invalidated}; close this handle and reopen the ledger")
 
     def _require_state(self) -> dict:
         self._require_open()
@@ -280,7 +330,7 @@ class Ledger:
         at = self._now()
         entry = mutate(state, at)
         state["log"].append({"at": at, **entry})
-        self.commit(state)
+        self._commit(state)
 
     # -- header ------------------------------------------------------------------------------------
 
@@ -315,7 +365,7 @@ class Ledger:
             "jobs": {},
             "log": [{"at": at, "event": "init", "cap_core_h": self._base_cap}],
         }
-        self.commit(state)
+        self._commit(state)
 
     # -- read-only views ---------------------------------------------------------------------------
 
@@ -602,8 +652,12 @@ class Ledger:
             raise _refuse("not_halted", "there is no HALT to clear")
         halt_text = halt_path.read_text()
         self._apply(lambda new, _at: {"event": "clear_halt", "reason": reason, "halt_text": halt_text})
-        halt_path.unlink()
-        self._fsync_dir()
+        try:
+            halt_path.unlink()
+            self._fsync_dir()
+        except BaseException as exc:
+            self._invalidate(f"removing HALT failed after the clear was logged: {exc!r}")
+            raise
 
     # -- the 750 rule (preflight C1) ---------------------------------------------------------------
 

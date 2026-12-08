@@ -8,7 +8,9 @@ import unittest
 
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import RunPolicyError
-from spire_learn.neural.run_policy_pg import load_pg_config, load_rollout_rows
+from spire_learn.neural.run_policy_pg import (
+    RolloutChunk, load_pg_config, load_rollout_rows, parse_rollout_chunks,
+)
 from spire_learn.neural.run_record import Option, RunStateRecord
 from tests.support import lift_training_holds
 
@@ -16,6 +18,9 @@ from tests.support import lift_training_holds
 PARENT = "a" * 64
 EPOCH = PINNED_CONTRACT.rules_epoch  # the chunks' recorded rules epoch, and the loads' expected one
 COMBAT = "c0" * 32
+DECISIONS = 600  # a run row's committed decision count (every fixture decision row is below it)
+CAPACITY_DETAIL = {"group": "combat_cards", "required": 1025, "capacity": 1024}
+ISSUED_DETAIL = {"counter": "issued_combat_cards", "limit": 32_767, "attempted": 32_768}
 RECORD = RunStateRecord("ironclad", 20, 1, 5, 50, 80, 100, (), (), (), (False,) * 3, boss="slime_boss")
 OPTIONS = (Option("key", "emerald_key"), Option("skip", "skip"))
 
@@ -32,9 +37,28 @@ def row_bytes(row):
     return ("  " + json.dumps(row) + "\r\n").encode()
 
 
+def run_row(run_id, *, censored=False, reason=None, detail=None, decisions=DECISIONS, **changes):
+    """A ``runs.jsonl`` row as the producer writes it; a censored row defaults to the turn cap (a fault censor adds
+    its ``censor_detail``)."""
+    if censored and reason is None:
+        reason = "turn_cap"
+    row = {"run_id": run_id, "censored": censored, "censor_reason": reason, "decisions": decisions,
+           "episode_return": 10.0}
+    if detail is not None:
+        row.update(censor_detail=detail, censor_fight=f"{run_id}/fight-000")
+    return {**row, **changes}
+
+
+def chunk_bytes(runs, rows) -> tuple[bytes, bytes]:
+    """``runs.jsonl`` and ``policy_decisions.jsonl`` bytes for run rows ``runs`` and decision rows ``rows``."""
+    return ("".join(json.dumps(run) + "\n" for run in runs).encode(), b"".join(row_bytes(row) for row in rows))
+
+
 def write_chunk(directory: Path, rows, *, runs=1, censored=0, drop_return=False, panel_changes=None,
-                parent=PARENT, checkpoint=COMBAT, run_prefix="r", rules_epoch=EPOCH) -> Path:
-    """A completed stage2-train chunk played by combat checkpoint ``checkpoint`` (None records no checkpoint)."""
+                parent=PARENT, checkpoint=COMBAT, run_prefix="r", rules_epoch=EPOCH, run_changes=None) -> Path:
+    """A completed stage2-train chunk played by combat checkpoint ``checkpoint`` (None records no checkpoint).
+
+    The first ``censored`` runs are turn-capped; ``run_changes`` maps a run index to ``run_row`` keyword changes."""
     panel = {"name": "stage2-train", "partition": "train", "round": 1, "replica": 200}
     panel.update(panel_changes or {})
     summary = {"schema": "spire-learn-full-run-v1", "aggregates": {"runs": runs},
@@ -44,10 +68,11 @@ def write_chunk(directory: Path, rows, *, runs=1, censored=0, drop_return=False,
                        "sha256": checkpoint, "files": {"model.pt": "d" * 64}}}}
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "summary.json").write_text(json.dumps(summary))
-    (directory / "runs.jsonl").write_text("".join(json.dumps({
-        "run_id": f"{run_prefix}{i}", "censored": i < censored,
-        **({} if drop_return else {"episode_return": 10.0}),
-    }) + "\n" for i in range(runs)))
+    run_rows = [run_row(f"{run_prefix}{i}", **{"censored": i < censored, **(run_changes or {}).get(i, {})})
+                for i in range(runs)]
+    for row in run_rows if drop_return else ():
+        del row["episode_return"]
+    (directory / "runs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in run_rows))
     (directory / "policy_decisions.jsonl").write_bytes(b"".join(row_bytes(row) for row in rows))
     return directory
 
@@ -139,3 +164,162 @@ class RolloutRowsTests(unittest.TestCase):
         path.write_text("mystery = 1\n")
         with self.assertRaisesRegex(RunPolicyError, "unknown"):
             load_pg_config(path)
+
+
+def population(count, censors=None, *, prefix="r"):
+    """``count`` run rows ``r0``..; ``censors`` maps a run index to its ``run_row`` keyword changes."""
+    return [run_row(f"{prefix}{i}", **(censors or {}).get(i, {})) for i in range(count)]
+
+
+def fault(reason="capacity", decisions=7, **changes):
+    detail = CAPACITY_DETAIL if reason == "capacity" else ISSUED_DETAIL
+    return {"censored": True, "reason": reason, "detail": detail, "decisions": decisions, **changes}
+
+
+def truncation(run, reason, committed, masked):
+    key = {"capacity": "capacity:combat_cards", "issued_combat_cards": "issued_combat_cards"}.get(reason)
+    return {"run": run, "reason": reason, "detail_key": key, "committed_decisions": committed, "rows_masked": masked}
+
+
+class TruncationContractTests(unittest.TestCase):
+    """User Ruling 2 in PG training: a fault-censored run is a truncation (spec 5hx), checked at the shared parser."""
+
+    def parse(self, runs, rows, *, scheduled=None, label="chunk"):
+        runs_raw, rows_raw = chunk_bytes(runs, rows)
+        return parse_rollout_chunks([RolloutChunk(label, runs_raw, rows_raw, len(runs))],
+                                    scheduled=len(runs) if scheduled is None else scheduled,
+                                    round=1, parent_sha256=PARENT)
+
+    def test_two_run_boundary(self):
+        complete = [decision("r1", decision=2, return_before=1.0), decision("r1", decision=5, return_before=4.0)]
+        censored = [decision("r0", decision=index) for index in (0, 3, 6)]
+        mixed = [complete[0], censored[0], censored[1], complete[1], censored[2]]
+        parsed = self.parse(population(100, {0: fault(decisions=7)}), mixed)
+        without = self.parse(population(100)[1:], complete)
+        self.assertEqual(parsed.rows, without.rows)
+        self.assertEqual([(row.run, row.decision, row.return_to_go) for row in parsed.rows],
+                         [("r1", 2, 9.0), ("r1", 5, 6.0)])
+        self.assertEqual(parsed.dataset_sha256, without.dataset_sha256)
+        self.assertEqual(parsed.dataset_sha256,
+                         hashlib.sha256(b"".join(map(row_bytes, complete))).hexdigest())
+        self.assertEqual(parsed.truncations, (truncation("r0", "capacity", 7, 3),))
+        self.assertEqual((parsed.total_runs, parsed.censored_runs, parsed.censored_rows), (100, 1, 3))
+        self.assertEqual(without.truncations, ())
+
+    def test_fault_on_first_decision(self):
+        eligible = decision("r1")
+        parsed = self.parse(population(100, {0: fault("issued_combat_cards", decisions=1)}),
+                            [decision("r0", decision=0), eligible])
+        self.assertEqual(parsed.truncations, (truncation("r0", "issued_combat_cards", 1, 1),))
+        self.assertEqual([row.run for row in parsed.rows], ["r1"])
+        for label, decisions in (("zero", 0), ("negative", -1), ("bool", True), ("float", 1.0), ("missing", None)):
+            changes = fault("issued_combat_cards", decisions=decisions)
+            if decisions is None:
+                changes["decisions"] = 1
+            runs = population(100, {0: changes})
+            if decisions is None:
+                del runs[0]["decisions"]
+            with self.subTest(label), self.assertRaisesRegex(RunPolicyError, "decisions must be an integer >= 1"):
+                self.parse(runs, [eligible])
+        with self.assertRaisesRegex(RunPolicyError, "past"):
+            self.parse(population(100, {0: fault("issued_combat_cards", decisions=1)}),
+                       [decision("r0", decision=1), eligible])
+
+    def test_fault_on_last_decision(self):
+        virtual = decision("r0", decision=6)
+        physical = decision("r0", decision=6, type="potion_reward", rule="policy:potion_reward", virtual=False,
+                            chosen=0)
+        parsed = self.parse(population(100, {0: fault(decisions=7), 1: fault("issued_combat_cards", decisions=3)}),
+                            [virtual, physical, decision("r2")], scheduled=100)
+        # r1 faulted before any policy decision: masked, with no rows to mask.
+        self.assertEqual(parsed.truncations, (truncation("r0", "capacity", 7, 2),
+                                              truncation("r1", "issued_combat_cards", 3, 0)))
+        self.assertEqual(parsed.censored_rows, 2)
+        self.assertEqual([row.run for row in parsed.rows], ["r2"])
+
+    def test_row_past_boundary_refused(self):
+        for reason in ("capacity", "issued_combat_cards", "turn_cap", "fight_cap", "run_cap"):
+            changes = fault(reason) if reason in ("capacity", "issued_combat_cards") else {
+                "censored": True, "reason": reason, "decisions": 7}
+            for index in (7, 8):
+                with self.subTest(reason=reason, decision=index), \
+                        self.assertRaisesRegex(RunPolicyError, "r0: policy decision 7|r0: policy decision 8"):
+                    self.parse(population(100, {0: changes}), [decision("r0", decision=index), decision("r1")])
+
+    def test_malformed_detail_refused(self):
+        malformed = {
+            "no detail": ("capacity", None),
+            "required equals capacity": ("capacity", {**CAPACITY_DETAIL, "required": 1024}),
+            "issued detail under capacity": ("capacity", ISSUED_DETAIL),
+            "capacity detail under issued": ("issued_combat_cards", CAPACITY_DETAIL),
+            "attempted below limit": ("issued_combat_cards", {**ISSUED_DETAIL, "attempted": 1}),
+            "a list": ("capacity", [["group", "combat_cards"]]),
+        }
+        for label, (reason, detail) in malformed.items():
+            runs = population(100, {0: fault(reason)})
+            if detail is None:
+                del runs[0]["censor_detail"]
+            else:
+                runs[0]["censor_detail"] = detail
+            with self.subTest(label), self.assertRaisesRegex(RunPolicyError, "malformed detail"):
+                self.parse(runs, [decision("r1")])
+
+    def test_unknown_censor_reason_refused(self):
+        for reason in ("mystery", None, "step_cap", "death", "Capacity", 3):
+            runs = population(100, {0: {"censored": True}})
+            runs[0]["censor_reason"] = reason
+            with self.subTest(reason=reason), self.assertRaisesRegex(RunPolicyError, "censor reason"):
+                self.parse(runs, [decision("r1")])
+        for reason in ("capacity", "turn_cap", "mystery"):
+            with self.subTest(uncensored=reason), self.assertRaisesRegex(RunPolicyError, "censor reason"):
+                self.parse(population(100, {0: {"reason": reason}}), [decision("r1")])
+
+    def test_all_censored_refused(self):
+        runs = population(100, {0: fault(), 1: {"censored": True}})
+        with self.assertRaisesRegex(RunPolicyError, "no eligible"):
+            self.parse(runs, [decision("r0"), decision("r1")])
+        with self.assertRaisesRegex(RunPolicyError, "no eligible"):
+            self.parse(population(100), [])
+
+    def test_cap_denominator(self):
+        kinds = (fault(), {"censored": True}, fault("issued_combat_cards"), {"censored": True, "reason": "run_cap"})
+        for scheduled, limit in ((100, 2), (16_384, 327), (8_192, 163)):
+            for censored, admitted in ((limit, True), (limit + 1, False)):
+                runs = population(scheduled, {i: kinds[i % len(kinds)] for i in range(censored)})
+                with self.subTest(scheduled=scheduled, censored=censored):
+                    if admitted:
+                        parsed = self.parse(runs, [decision(f"r{scheduled - 1}")])
+                        self.assertEqual((parsed.censor_rates["censored"], parsed.censor_rates["scheduled"]),
+                                         (censored, scheduled))
+                    else:
+                        with self.assertRaisesRegex(RunPolicyError, f"{censored}/{scheduled} runs censored"):
+                            self.parse(runs, [decision(f"r{scheduled - 1}")])
+        # The denominator is the scheduled count, which must equal the runs the chunks hold.
+        for scheduled in (99, 101, 0, True):
+            with self.subTest(scheduled=scheduled), self.assertRaisesRegex(RunPolicyError, "scheduled"):
+                self.parse(population(100), [decision("r1")], scheduled=scheduled)
+
+    def test_rates_reported_by_reason(self):
+        censors = {0: fault(decisions=9), 1: fault("issued_combat_cards", decisions=4),
+                   2: {"censored": True, "reason": "run_cap", "decisions": 3000}}
+        rows = [decision("r0", decision=0), decision("r0", decision=8), decision("r2", decision=2999),
+                decision("r3")]
+        expected_truncations = (truncation("r0", "capacity", 9, 2), truncation("r1", "issued_combat_cards", 4, 0),
+                                truncation("r2", "run_cap", 3000, 1))
+        expected_rates = {"scheduled": 200, "censored": 3, "fault": 2, "cap": 1, "rows_masked_share": 0.75}
+        parsed = self.parse(population(200, censors), rows)
+        self.assertEqual(parsed.truncations, expected_truncations)
+        self.assertEqual(parsed.censor_rates, expected_rates)
+        self.assertEqual(parsed.chunk_censored, (3,))
+        # load_rollout_rows goes through the same parser, its own summary counts as the scheduled denominator.
+        with tempfile.TemporaryDirectory() as directory, lift_training_holds("pg"):
+            chunk = write_chunk(Path(directory), rows, runs=200, run_changes={
+                index: {"censored": changes.pop("censored"), **changes} for index, changes in
+                ((index, dict(changes)) for index, changes in censors.items())})
+            loaded = load_rollout_rows([chunk], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                                       expected_epoch=EPOCH)
+        self.assertEqual(loaded.truncations, expected_truncations)
+        self.assertEqual(loaded.censor_rates, expected_rates)
+        self.assertEqual((loaded.total_runs, loaded.censored_runs, loaded.censored_rows), (200, 3, 3))
+        self.assertEqual(loaded.chunks[0]["censored_runs"], 3)
+        self.assertEqual(loaded.rows, parsed.rows)

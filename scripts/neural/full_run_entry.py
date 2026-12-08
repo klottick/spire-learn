@@ -189,7 +189,7 @@ PROBE_RESEARCH_SEED = 2026113010
 # The pre-registered priority list for gate R1; any other file is refused unless --smoke.
 PRIORITY_SHA256 = "9dd28b208c16e6fb05daced54ca264d287c9437c95d8aad4500e861448f36548"
 VICTORY_TERMINALS = ("act3_no_keys", "heart_victory")
-CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
+CAP_CENSOR_REASONS = fault_censors.CAP_CENSOR_REASONS  # turn, fight and run caps (defined beside the fault censors)
 # User Ruling 2 (gym-1.2.9): a committed live step's Capacity or issued_combat_cards bound fault also censors.
 CENSOR_REASONS = (*CAP_CENSOR_REASONS, *fault_censors.FAULT_CENSOR_REASONS)
 # How a refused combat root was played (controller ruling, 2026-12-04): the loaded combat player's move for a branch

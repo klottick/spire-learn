@@ -110,6 +110,8 @@ def main(argv=None) -> int:
         }, provenance={
             "round": args.round, "dataset_sha256": rows.dataset_sha256, "rollout_chunks": rows.chunks,
             "rollout_runs": rows.total_runs, "censored_runs": rows.censored_runs, "censored_rows": rows.censored_rows,
+            # User Ruling 2's truncations and the cap censors, each a boundary record, and the batch's censor rates.
+            "truncations": list(rows.truncations), "censor_rates": rows.censor_rates,
             "combat_checkpoint_sha256": rows.combat_checkpoint_sha256, "stale_value_heads": list(STALE_VALUE_HEADS),
             "pg_report": asdict(report), "pg_config": asdict(config), "input_config_sha256": sha256_file(args.config),
             "learner": _learner_state(), "training_cpu_seconds": process_time() - cpu_start,

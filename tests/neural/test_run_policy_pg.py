@@ -20,12 +20,14 @@ from spire_learn.neural.run_policy import (
 )
 from spire_learn.neural.run_policy_features import V3FeatureVocab, extend_vocab
 from spire_learn.neural.run_policy_pg import (
-    PgConfig, RolloutRow, RolloutRows, clipped_policy_loss, exact_kl, mc_advantages, pg_update,
+    PgConfig, RolloutRow, RolloutRows, clipped_policy_loss, exact_kl, load_rollout_rows, mc_advantages, pg_update,
 )
 from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES
 from tests.neural.test_run_policy import _torch
 from tests.support import lift_training_holds
-from tests.unit.test_run_policy_pg_rows import COMBAT, OPTIONS, RECORD, decision, write_chunk
+from tests.unit.test_run_policy_pg_rows import (
+    COMBAT, EPOCH, OPTIONS, PARENT, RECORD, decision, fault, write_chunk,
+)
 
 
 class PolicyGradientTests(unittest.TestCase):
@@ -72,7 +74,7 @@ class PolicyGradientTests(unittest.TestCase):
         before = torch.tensor(logits).log_softmax(-1)
         positive = RolloutRow("r0", 5, "emerald_reward", RECORD, OPTIONS, 0, before[0].item(), 10.)
         negative = replace(positive, run="r1", chosen=1, logp=before[1].item(), return_to_go=0.)
-        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, (), COMBAT, LEGACY)
+        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, (), COMBAT, LEGACY, (), {})
         weight = model.value[-1].weight[:2].detach().clone()
         bias = model.value[-1].bias[:2].detach().clone()
         report = pg_update(actor, reference, rows, PgConfig(threads=1, value_coef=0))
@@ -82,6 +84,45 @@ class PolicyGradientTests(unittest.TestCase):
         torch.testing.assert_close(model.value[-1].bias[:2], bias, rtol=0, atol=0)
         self.assertEqual(len(report.epochs), 3)
         self.assertEqual(reference.scores_and_value(RECORD, OPTIONS, "emerald_reward")[0], logits)
+
+    def test_truncated_update_equals_update_without_run(self):
+        """A fault-censored run (Ruling 2) is masked whole: the update equals the one on the batch without it."""
+        torch = self.torch
+        actor = self.fixture()
+        logits, _ = actor.scores_and_value(RECORD, OPTIONS, "emerald_reward")
+        logp = torch.tensor(logits).log_softmax(-1)
+        def row(run, index, chosen, before):
+            return decision(run, decision=index, chosen=chosen, virtual=False, logp=logp[chosen].item(),
+                            return_before=before)
+
+        complete = [row("r1", 2, 0, 1.0), row("r2", 5, 1, 8.0), row("r3", 4, 0, 0.0)]
+        censored = [row("r0", index, index % 2, float(index)) for index in (0, 3, 6)]
+        with tempfile.TemporaryDirectory() as directory, lift_training_holds("pg"):
+            root = Path(directory)
+            # 100 runs with r0 fault-censored, beside the same batch without r0 (runs r1..r99).
+            truncated = write_chunk(root / "truncated", [censored[0], *complete[:2], *censored[1:], complete[2]],
+                                    runs=100, run_changes={0: fault(decisions=7)})
+            without = write_chunk(root / "without", complete, runs=100)
+            lines = (without / "runs.jsonl").read_text().splitlines(keepends=True)
+            (without / "runs.jsonl").write_text("".join(lines[1:]))
+            summary = json.loads((without / "summary.json").read_text())
+            summary["aggregates"]["runs"] = 99
+            (without / "summary.json").write_text(json.dumps(summary))
+            loaded = [load_rollout_rows([chunk], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                                        expected_epoch=EPOCH) for chunk in (truncated, without)]
+            self.assertEqual(loaded[0].rows, loaded[1].rows)
+            self.assertEqual((loaded[0].censored_runs, loaded[0].censored_rows, len(loaded[0].truncations)),
+                             (1, 3, 1))
+            states = []
+            for rows in loaded:
+                model, reference = copy.deepcopy(actor), copy.deepcopy(actor)
+                pg_update(model, reference, rows, PgConfig(threads=1, minibatch=2))
+                states.append(model.model.state_dict())
+        self.assertEqual(states[0].keys(), states[1].keys())
+        for name, tensor in states[0].items():
+            self.assertTrue(torch.equal(tensor, states[1][name]), name)
+        original = actor.model.state_dict()  # the update moved the weights: the comparison is not vacuous
+        self.assertTrue(any(not torch.equal(tensor, original[name]) for name, tensor in states[0].items()))
 
     def run_entry(self, root: Path):
         """Run the PG entry on one synthetic chunk; return the saved summary, parent SHA, decision bytes and output."""
@@ -124,4 +165,7 @@ class PolicyGradientTests(unittest.TestCase):
             self.assertEqual(saved["provenance"]["round"], 1)
             self.assertEqual(saved["provenance"]["pg_report"]["seed"], 20261203)
             self.assertEqual(saved["provenance"]["censored_runs"], 0)
+            self.assertEqual(saved["provenance"]["truncations"], [])
+            self.assertEqual(saved["provenance"]["censor_rates"], {"scheduled": 1, "censored": 0, "fault": 0,
+                                                                   "cap": 0, "rows_masked_share": 0.0})
             self.assertEqual(load_run_policy(output, expected_epoch=LEGACY).model.value_outputs, 3)

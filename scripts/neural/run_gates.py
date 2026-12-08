@@ -230,7 +230,7 @@ def cluster_bootstrap_ci(diffs: list[float], labels: list[str], *, resamples: in
 
 
 # Both reason sets: the harness caps, and (user Ruling 2, gym-1.2.9) a committed live step's fault censors. Stdlib
-# copies of ``full_run_entry.CAP_CENSOR_REASONS`` and ``censor.FAULT_CENSOR_REASONS``: r2 runs with only the repo root
+# copies of ``censor.CAP_CENSOR_REASONS`` and ``censor.FAULT_CENSOR_REASONS``: r2 runs with only the repo root
 # on PYTHONPATH (no ``src``), so the paths it reads import nothing from ``spire_learn``; test_run_gates checks the
 # copies stay equal.
 CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")

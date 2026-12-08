@@ -22,6 +22,10 @@ job records (``state/jobs/<job_id>.json``, schema ``spire-learn-run-search-job-v
   schema is an allow-list of what the supervisor's writers write, by phase; the writers are held to it too
   (``_update_record`` refuses to persist anything else). A zero charge needs the no-launch evidence its
   producer persisted (``NO_LAUNCH_KINDS``); a defective record in a lane is a named C11 stop.
+- Recovery runs each lane's C11 sweep, each job's scan, hold and tick, and each ownership scan under a guard:
+  an exception there becomes a durable HALT naming the lane or job, nothing is released, and recovery goes on.
+  An exception in the C11 calculation is a named C11 stop. The ledger's own failures (``_ledger_broken``:
+  opening, locking, loading, persisting, handle checks) always propagate.
 
 Stdlib only; importing this module has no side effects.
 """
@@ -1522,9 +1526,11 @@ def _exit_code(value) -> bool:
     return value is None or (isinstance(value, int) and not isinstance(value, bool))
 
 
-def validate_job_record(record, job_id: str, booking: dict | None) -> ValidRecord | RecordDefect:
+def validate_job_record(record, job_id: str, booking: dict | None, *, logs_dir) -> ValidRecord | RecordDefect:
     """The one check of a host job record (Task 2-H). ``record`` is the parsed JSON of
-    ``state/jobs/<job_id>.json`` and ``booking`` the ledger's entry for ``job_id`` (``None`` if it has none).
+    ``state/jobs/<job_id>.json``, ``booking`` the ledger's entry for ``job_id`` (``None`` if it has none) and
+    ``logs_dir`` the supervisor's ``state/logs`` directory, under which the runner's log and exit receipt
+    must have their canonical paths.
 
     Returns a ``ValidRecord`` only if the record is exactly what the supervisor's writers write for some
     phase: the identity fields (and the booking's lane, CPUs, timeout and bound), the evidence blocks of
@@ -1532,7 +1538,7 @@ def validate_job_record(record, job_id: str, booking: dict | None) -> ValidRecor
     its absence or no-launch proof. Every number must be a finite, nonnegative JSON number. Everything else
     is a ``RecordDefect``; this function never raises on record content."""
     try:
-        _check_record(record, job_id, booking)
+        _check_record(record, job_id, booking, logs_dir)
     except _Bad as bad:
         return RecordDefect(job_id, bad.why, bad.part)
     except (TypeError, KeyError, AttributeError, ValueError, IndexError, OverflowError) as exc:
@@ -1540,7 +1546,7 @@ def validate_job_record(record, job_id: str, booking: dict | None) -> ValidRecor
     return ValidRecord(record)
 
 
-def _check_record(rec, jid, booking) -> None:
+def _check_record(rec, jid, booking, logs_dir) -> None:
     # Identity.
     _need(isinstance(rec, dict), "the record is not a JSON object")
     _need(rec.get("schema") == JOB_SCHEMA and rec.get("job_id") == jid,
@@ -1585,8 +1591,20 @@ def _check_record(rec, jid, booking) -> None:
     _need(isinstance(rec["polls"], list) and all(
         isinstance(poll, list) and len(poll) == 2 and _amount(poll[0]) and _amount(poll[1]) for poll in rec["polls"]),
           "polls is not a list of [time, CPU-s] pairs of finite nonnegative numbers")
-    _need(isinstance(rec["events"], list) and all(isinstance(event, dict) for event in rec["events"]),
-          "events is not a list of objects")
+    # The deadline enforcement's kill/rm events: a time and a subprocess return code (signed: -9 is a signal).
+    _need(isinstance(rec["events"], list) and all(
+        isinstance(event, dict) and set(event) == {"t", "event", "returncode"} and _amount(event["t"])
+        and event["event"] in ("kill", "rm") and type(event["returncode"]) is int for event in rec["events"]),
+          "events is not a list of {t, event: kill|rm, returncode}")
+    # ``normalize_expect``'s output: every key present, counts as nonnegative ints, digests as SHA-256 text.
+    expect = rec["expect"]
+    _need(isinstance(expect, dict) and set(expect) == {*EXPECT_KEYS, "scope"} and expect["scope"] == rec["scope"],
+          "expect is not the normalized expectation of this job's scope")
+    _need(all(expect[key] is None or (type(expect[key]) is int and expect[key] >= 0) for key in ("batch_seq", "round")),
+          "expect.batch_seq and expect.round must be null or nonnegative integers")
+    _need(all(expect[key] is None or (isinstance(expect[key], str) and _SHA256.fullmatch(expect[key]) is not None)
+              for key in ("parent_sha256", "config_sha256")),
+          "expect.parent_sha256 and expect.config_sha256 must be null or SHA-256 values")
 
     # The phase, and the evidence blocks that go with it.
     phase, end = rec["phase"], rec["end"]
@@ -1628,7 +1646,9 @@ def _check_record(rec, jid, booking) -> None:
         _need(runner["start_time"] is None or isinstance(runner["start_time"], str),
               "runner.start_time is not null or text")
         _need(_amount(runner["spawned_t"]), "runner.spawned_t is not a finite nonnegative number")
-        _need(_words(runner["log"]) and _words(runner["exit_file"]), "runner.log and runner.exit_file must be paths")
+        _need(runner["log"] == str(Path(logs_dir) / f"{jid}.log")
+              and runner["exit_file"] == str(Path(logs_dir) / f"{jid}.exit"),
+              "runner.log and runner.exit_file are not this job's paths under the supervisor's logs directory")
         _need(runner["nonce"] == intent["nonce"], "runner.nonce is not the spawn_intent's nonce")
     if rec["deadline_t"] is not None:
         _need(_amount(rec["deadline_t"]), "deadline_t is not a finite nonnegative number")
@@ -1713,6 +1733,39 @@ def _check_end(rec, end, booking) -> tuple[str, ...]:
     return ("named", "absent")
 
 
+# The ledger's own integrity: opening and locking it, loading and parsing ``budget.json``, persisting a state
+# or HALT, and the handle checks (owner, closed, invalidated, uninitialised). An exception raised from inside one
+# of these means the ledger itself cannot be trusted or written, so it always propagates; recovery's per-job
+# guards and the lane-level C11 guard contain everything else.
+_LEDGER_INTEGRITY = frozenset(f"Ledger.{name}" for name in (
+    "open", "__init__", "_load", "close", "commit", "_commit", "_apply", "_invalidate", "_fsync_dir",
+    "_require_open", "_require_state", "_write_halt_file"))
+
+
+def _ledger_broken(exc: BaseException) -> bool:
+    """Whether ``exc``, or an exception it was raised from or while handling, came out of the ledger's integrity
+    code (``_LEDGER_INTEGRITY``). Decided by the frames of its traceback, so the type does not matter: an
+    ``OSError`` from a failed fsync and a ``BudgetRefused`` for an invalidated handle both count."""
+    filename = Ledger._load.__code__.co_filename
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        tb = exc.__traceback__
+        while tb is not None:
+            code = tb.tb_frame.f_code
+            if code.co_filename == filename and code.co_qualname in _LEDGER_INTEGRITY:
+                return True
+            tb = tb.tb_next
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _describe(exc: BaseException) -> str:
+    """An exception's type and (bounded) message for a HALT reason."""
+    text = str(exc)
+    return f"{type(exc).__name__}: {text[:300]}" if text.strip() else type(exc).__name__
+
+
 class _Job:
     """A job the monitor loop is watching."""
 
@@ -1748,7 +1801,7 @@ class Supervisor:
 
     def __init__(self, state_dir, *, cap_core_h: float = 700.0, io: HostIO | None = None, poll_s: float = POLL_S,
                  manifest_window_s: float = MANIFEST_WINDOW_S, max_wait_s: float | None = DEFAULT_MAX_WAIT_S):
-        self.state_dir = Path(state_dir)
+        self.state_dir = Path(state_dir).absolute()  # the runner paths in job records are checked against it
         self.cap = cap_core_h
         self.io = io if io is not None else HostIO()
         self.poll_s = poll_s
@@ -1841,7 +1894,11 @@ class Supervisor:
             raw = self.read_record(jid)
         except (OSError, ValueError, RecursionError) as exc:
             return RecordDefect(jid, f"the record cannot be read ({exc})")
-        return validate_job_record(raw, jid, jobs.get(jid))
+        return self._validate(raw, jid, jobs)
+
+    def _validate(self, record, jid: str, jobs: dict) -> ValidRecord | RecordDefect:
+        """``validate_job_record`` against ``jid``'s booking in ``jobs`` and this supervisor's logs directory."""
+        return validate_job_record(record, jid, jobs.get(jid), logs_dir=self.logs_dir)
 
     @staticmethod
     def _valid(checked: ValidRecord | RecordDefect) -> ValidRecord:
@@ -1866,7 +1923,7 @@ class Supervisor:
             raise OwnershipLost(f"job {jid} is monitored by {record['monitor']}, not by this supervisor")
         mutate(record)
         # No writer may persist a record the readers would refuse: the schema is what the writers write.
-        self._valid(validate_job_record(record, jid, jobs.get(jid)))
+        self._valid(self._validate(record, jid, jobs))
         _replace_atomic(self._record_path(jid), json.dumps(record, indent=1, sort_keys=True) + "\n")
         return record
 
@@ -2411,8 +2468,7 @@ class Supervisor:
         with self._ledger() as ledger:
             end["c11"] = self._c11_decision(ledger, {**rec, "phase": "ended", "end": end})
             self._set(job, ledger, phase="ended", end=end)
-            self._reconcile(ledger, self._valid(validate_job_record(job.rec, job.job_id,
-                                                                    ledger.snapshot()["jobs"].get(job.job_id))))
+            self._reconcile(ledger, self._valid(self._validate(job.rec, job.job_id, ledger.snapshot()["jobs"])))
         job.done = True
 
     def _close_not_launched(self, job: _Job, code: int | None, why: str, proof: dict,
@@ -2428,8 +2484,7 @@ class Supervisor:
                "digest_errors": []}
         end["c11"] = self._c11_decision(ledger, {**job.rec, "phase": "ended", "end": end})
         self._set(job, ledger, phase="ended", end=end)
-        self._reconcile(ledger, self._valid(validate_job_record(job.rec, job.job_id,
-                                                                ledger.snapshot()["jobs"].get(job.job_id))))
+        self._reconcile(ledger, self._valid(self._validate(job.rec, job.job_id, ledger.snapshot()["jobs"])))
         job.done = True
 
     # -- unowned containers ------------------------------------------------------------------------
@@ -2580,13 +2635,23 @@ class Supervisor:
             with self._ledger() as held:
                 return self._limit_trip(lane, limits, held, pending)
         jobs = ledger.snapshot()["jobs"]
+        try:  # the lane-level guard (Task 2-H fix round 2): C11 either decides or stops the lane, never escapes
+            return self._lane_c11(lane, stop, abandon, ledger, jobs, pending)
+        except Exception as exc:
+            if _ledger_broken(exc):
+                raise
+            return f"lane {lane}: the C11 calculation failed ({_describe(exc)}), so the lane stops (C11)"
+
+    def _lane_c11(self, lane: str, stop, abandon, ledger: Ledger, jobs: dict, pending: dict | None) -> str | None:
         records = {}
+        # Every record file of the lane and every booking of the lane: a booked job whose record is missing is
+        # a named stop like any other defective record (its runs and charge would otherwise go uncounted).
         paths = sorted(self.jobs_dir.glob(f"{lane}.*.json")) if self.jobs_dir.is_dir() else []
-        for path in paths:  # one at a time: a defective record is a named stop, not a crash or a silent pass
-            jid = path.name[:-len(".json")]
+        jids = {path.name[:-len(".json")] for path in paths} | {jid for jid, job in jobs.items() if job["lane"] == lane}
+        for jid in sorted(jids):  # one at a time: a defective record is a named stop, not a crash or a silent pass
             records[jid] = self._checked(jid, jobs)
         if pending is not None:
-            records[pending["job_id"]] = validate_job_record(pending, pending["job_id"], jobs.get(pending["job_id"]))
+            records[pending["job_id"]] = self._validate(pending, pending["job_id"], jobs)
         censored = runs = 0
         ended = []
         for jid, checked in records.items():
@@ -2617,7 +2682,8 @@ class Supervisor:
         if stop is not None and censored >= stop:
             return f"lane {lane}: {censored} censored runs reach the STOP at {stop} (C11)"
         if abandon is not None and runs > 0:
-            # Validated end blocks: each charge is a finite, nonnegative JSON number, used as it is.
+            # Validated end blocks: each charge is a finite, nonnegative JSON number, used as it is. A sum out of
+            # range (``fsum`` raises OverflowError) is a named stop through the lane-level guard.
             unreconciled = [rec["end"]["charged_cpu_s"] for rec in ended
                             if rec["job_id"] in jobs and jobs[rec["job_id"]]["status"] in LIVE_STATES]
             spent = math.fsum([ledger.reconciled_cpu_s(lane), *unreconciled])
@@ -2886,10 +2952,18 @@ class Supervisor:
         adopted: list[_Job] = []
         holds: list[tuple[_Job, str, str]] = []
         halts: list[str] = []
-        with self._ledger() as ledger:  # a trip left unpublished by a crash after reconciliation (fix round 2 I1)
-            for lane, record in sorted(ledger.snapshot()["lanes"].items()):
-                if record.get("stop_censored_at") is not None or record.get("abandon_cpu_s_per_run") is not None:
+        # Every unit of work below (each lane's C11 sweep, each job's scan, hold and tick, each ownership scan)
+        # runs under a guard: an exception that is not the ledger's own (``_ledger_broken``) becomes a durable
+        # HALT naming the lane or job, its booking is kept, and recovery goes on with the rest (fix round 2).
+        with self._ledger() as ledger:
+            limited = [lane for lane, record in sorted(ledger.snapshot()["lanes"].items())
+                       if record.get("stop_censored_at") is not None or record.get("abandon_cpu_s_per_run") is not None]
+        for lane in limited:  # a trip left unpublished by a crash after reconciliation (fix round 2 I1)
+            try:
+                with self._ledger() as ledger:
                     self._publish_trip(lane, ledger)
+            except Exception as exc:
+                self._contain(f"lane {lane}: the C11 sweep", exc, "the lane is not released")
         jids = sorted(p.name[:-len(".json")] for p in self.jobs_dir.glob("*.json")) if self.jobs_dir.is_dir() else []
         seen: dict = {}  # job ID -> what this scan validated (and now holds) for it; reused by _check_unowned
         for jid in jids:
@@ -2958,6 +3032,10 @@ class Supervisor:
             except RecordDamaged as exc:  # a write this scan attempted was refused: report it and go on
                 halts.append(f"{exc}; its host job record is damaged and its booking is unchanged")
                 action = "damaged record: left as it is"
+            except Exception as exc:
+                self._contain(f"job {jid}", exc, "its slot and bound stay booked")
+                action = f"recovery failed ({type(exc).__name__}): booking kept"
+                adopted = [job for job in adopted if job.job_id != jid]
             if action:
                 result["jobs"].append({"job_id": jid, "action": action})
         for reason in halts:
@@ -2970,13 +3048,15 @@ class Supervisor:
                     self._hold(job, kind, reason)  # HALTs before it writes
                 except RecordDamaged as exc:  # damaged since the scan: report it and go on to the valid jobs
                     self._halt_supervision(f"{exc}; its host job record is damaged and its booking is unchanged")
+                except Exception as exc:
+                    self._contain(f"job {job.job_id}", exc, "its slot and bound stay booked")
         with self._ledger() as ledger:
             booked = ledger.snapshot()["jobs"]
         records = set(jids)
         for jid, booking in booked.items():
             if booking["status"] in LIVE_STATES and jid not in records:
                 self._halt_supervision(f"job {jid}: booked in the ledger without a host job record")
-        self._check_unowned(seen)  # the records this scan validated, not a second read of them
+        self._guarded_unowned(seen)  # the records this scan validated, not a second read of them
         defects = {jid: checked for jid, checked in seen.items() if isinstance(checked, RecordDefect)}
         active = {job.job_id: job for job in adopted}
         outcomes = {}
@@ -2984,10 +3064,15 @@ class Supervisor:
         while active:
             if not first:
                 self.io.sleep(self.poll_s)
-                self._check_unowned({**defects, **active})
+                self._guarded_unowned({**defects, **active})
             first = False
             for job in list(active.values()):
-                self._tick(job)
+                try:
+                    self._tick(job)
+                except Exception as exc:
+                    self._contain(f"job {job.job_id}", exc,
+                                  "it is no longer supervised and its slot and bound stay booked")
+                    job.done = job.lost = True
                 if job.done:
                     outcomes[job.job_id] = ("lost" if job.lost else "held" if job.held
                                             else job.rec["end"]["status"])
@@ -3005,6 +3090,21 @@ class Supervisor:
         result["stop"] = "; ".join(new_halts) or None
         result["halted"] = (self.state_dir / HALT_NAME).exists()
         return result
+
+    def _contain(self, subject: str, exc: Exception, kept: str) -> None:
+        """Recovery's guard: re-raise ``exc`` if it is the ledger's own (``_ledger_broken``); otherwise write a
+        durable supervision HALT naming ``subject`` and the exception. It never releases or charges anything:
+        what ``subject`` holds stays as it is."""
+        if _ledger_broken(exc):
+            raise exc
+        self._halt_supervision(f"{subject}: recovery stopped on {_describe(exc)}; {kept}")
+
+    def _guarded_unowned(self, known: dict) -> None:
+        try:
+            self._check_unowned(known)
+        except Exception as exc:
+            self._contain("the ownership scan of runtime containers", exc,
+                          "their owners cannot be verified, so nothing is released")
 
     # -- status ------------------------------------------------------------------------------------
 

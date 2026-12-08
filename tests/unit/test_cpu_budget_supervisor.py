@@ -2600,6 +2600,9 @@ class RecordCase(SupervisorCase):
     def _write_record(self, jid, rec):
         (self.state / "state/jobs" / f"{jid}.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
 
+    def _validate(self, rec, jid, booking):
+        return cpu_budget.validate_job_record(rec, jid, booking, logs_dir=self.sup.logs_dir)
+
     def _write_raw(self, jid, text):
         (self.state / "state/jobs" / f"{jid}.json").write_text(text)
 
@@ -2762,9 +2765,9 @@ class SettlementProofTests(RecordCase):
 class RecoveryDamageTests(RecordCase):
     """Requirement 3: recovery HALTs on a defective record, keeps its booking and still handles the valid jobs."""
 
-    def _two_running(self):
+    def _two_running(self, run_s=300.0):
         damaged, valid = "lane-a.c-000.a1", "lane-a.c-001.a1"
-        self.io.scenarios["c-000"] = {"run_s": 300.0}
+        self.io.scenarios["c-000"] = {"run_s": run_s}
         self.io.scenarios["c-001"] = {"run_s": 5_000.0, "ignore_timeout": True}  # outlives its deadline
 
         def die():
@@ -2777,6 +2780,20 @@ class RecoveryDamageTests(RecordCase):
         self.assertEqual((self.record(damaged)["phase"], self.record(valid)["phase"]), ("owned", "owned"))
         return damaged, valid
 
+    def _nul_exit_file(self, jid):
+        rec = self.record(jid)
+        rec["runner"]["exit_file"] += "\x00"  # still valid JSON text; the filesystem refuses it (ValueError)
+        return json.dumps(rec, indent=1, sort_keys=True) + "\n"
+
+    def _assert_recovered_around(self, out, damaged, valid, container, outcome="failed"):
+        """The valid sibling was re-adopted, killed at its deadline and reconciled; the damaged booking stays."""
+        self.assertIn({"job_id": valid, "action": "re-adopted (owned)"}, out["jobs"])
+        self.assertEqual(out["outcomes"].get(valid), outcome, out)
+        self.assertIn("kill", [c[1] for c in self.io.fake.calls_on(container)])
+        snap = self.snapshot()
+        self.assertEqual((snap["jobs"][damaged]["status"], snap["jobs"][damaged]["charge_cpu_s"]), ("running", None))
+        self.assertEqual(snap["jobs"][valid]["status"], "reconciled")
+
     def _held_without_kind(self, jid):
         rec = self.record(jid)
         rec.update(phase="held", held_phase="owned", held_reason="a hold whose kind was lost")
@@ -2788,6 +2805,7 @@ class RecoveryDamageTests(RecordCase):
             "the JSON value []": (lambda jid: "[]", "not a JSON object"),
             "a held record without held_kind": (self._held_without_kind, "lacks held_kind"),
             "malformed JSON": (lambda jid: "{", "cannot be read"),
+            "a runner.exit_file with an embedded NUL": (self._nul_exit_file, "are not this job's paths"),
         }
         for name, (damage, why) in damages.items():
             with self.subTest(name):
@@ -2875,6 +2893,122 @@ class RecoveryDamageTests(RecordCase):
         self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")
         self.assertTrue(any(r.startswith(f"job {jid}: the record is not a JSON object") and "booking is unchanged" in r
                             for r in self.halt_reasons()), self.halt_reasons())
+
+    def test_an_exception_from_one_jobs_host_evidence_does_not_stop_recovery(self):
+        # The guard, without the validator's help: reading the damaged job's receipt raises what the filesystem
+        # raises for a path with an embedded NUL, before the valid sibling's deadline.
+        damaged, valid = self._two_running(run_s=70.0)
+        container = self.record(valid)["container"]["id"]
+        receipt = self.record(damaged)["runner"]["exit_file"]
+        read_exit = self.io.read_exit
+
+        def nul(path, nonce):
+            if str(path) == receipt:
+                raise ValueError("embedded null byte")
+            return read_exit(path, nonce)
+
+        with patch.object(self.io, "read_exit", nul):
+            out = self.supervisor().recover()  # must not raise
+        self.assertEqual(out["exit"], cpu_budget.EXIT_HALTED, out)
+        self.assertEqual(out["outcomes"][damaged], "lost")
+        self._assert_recovered_around(out, damaged, valid, container)
+        self.assertIn(f"job {damaged}: recovery stopped on ValueError: embedded null byte; it is no longer supervised "
+                      "and its slot and bound stay booked", self.halt_reasons())
+
+    def test_each_recovery_unit_contains_its_exception(self):
+        def failing(name, target, when=lambda *a, **k: True):
+            original = getattr(Supervisor, target)
+
+            def wrapper(sup, *args, **kwargs):
+                if when(*args, **kwargs):
+                    raise RuntimeError(f"injected into {name}")
+                return original(sup, *args, **kwargs)
+            return patch.object(Supervisor, target, wrapper)
+
+        units = {  # unit -> (its patch, given the damaged job ID; the HALT it must write)
+            "a job's scan": (lambda d: failing("the scan", "_claim", lambda jid, *a, **k: jid == d),
+                             lambda d: f"job {d}: recovery stopped on RuntimeError: injected into the scan; its slot "
+                                       "and bound stay booked"),
+            "the ownership scan": (lambda d: failing("the ownership scan", "_check_unowned"),
+                                   lambda d: "the ownership scan of runtime containers: recovery stopped on "
+                                             "RuntimeError: injected into the ownership scan; their owners cannot be "
+                                             "verified, so nothing is released"),
+            "a job's tick": (lambda d: failing("a tick", "_tick", lambda job: job.job_id == d),
+                             lambda d: f"job {d}: recovery stopped on RuntimeError: injected into a tick; it is no "
+                                       "longer supervised and its slot and bound stay booked"),
+        }
+        for name, (patcher, reason) in units.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                damaged, valid = self._two_running()
+                container = self.record(valid)["container"]["id"]
+                with patcher(damaged):
+                    out = self.supervisor().recover()  # must not raise
+                self.assertEqual(out["exit"], cpu_budget.EXIT_HALTED, out)
+                self.assertIn(reason(damaged), self.halt_reasons())
+                self.assertEqual(out["outcomes"][valid], "failed", out)
+                self.assertIn("kill", [c[1] for c in self.io.fake.calls_on(container)])
+                self.assertEqual(self.snapshot()["jobs"][valid]["status"], "reconciled")
+                if name != "the ownership scan":
+                    self.assertEqual(self.snapshot()["jobs"][damaged]["status"], "running")
+
+    def test_a_failing_hold_does_not_stop_recovery(self):
+        jid = "lane-a.c-000.a1"
+
+        def die(argv):
+            raise Crash()
+
+        self.io.spawn_hook = die  # a durable spawn_intent with no PID: recovery holds it (no_pid)
+        with self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000"))
+        self.io.spawn_hook = None
+        with patch.object(Supervisor, "_hold", side_effect=RuntimeError("injected into the hold")):
+            out = self.supervisor().recover()  # must not raise
+        self.assertEqual(out["exit"], cpu_budget.EXIT_HALTED, out)
+        self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")
+        self.assertIn(f"job {jid}: recovery stopped on RuntimeError: injected into the hold; its slot and bound stay "
+                      "booked", self.halt_reasons())
+
+    def test_the_ledgers_own_failures_and_interrupts_still_propagate(self):
+        # A failed ledger commit inside a guarded tick (the valid job's release) is the ledger's own failure.
+        damaged, valid = self._two_running()
+        commit = Ledger._commit
+
+        def broken(ledger, state):
+            if any(event["event"] == "end_job" for event in state["log"][-1:]):
+                raise OSError(28, "No space left on device")
+            return commit(ledger, state)
+
+        with patch.object(Ledger, "_commit", broken), self.assertRaises(OSError):
+            self.supervisor().recover()
+        self.assertEqual(self.snapshot()["jobs"][valid]["status"], "running")
+        self.assertFalse(any("recovery stopped on" in r for r in self.halt_reasons()), self.halt_reasons())
+        # A handle check refusing (BudgetRefused, raised by _require_open) inside a guarded unit: also the
+        # ledger's own, whatever its type.
+        ticked = []
+        tick, require = Supervisor._tick, Ledger._require_open
+
+        def ticking(sup, job):
+            ticked.append(job.job_id)
+            return tick(sup, job)
+
+        def invalidated(ledger):
+            if ticked:
+                raise cpu_budget._refuse("invalidated", "injected")
+            return require(ledger)
+
+        with patch.object(Supervisor, "_tick", ticking), patch.object(Ledger, "_require_open", invalidated), \
+                self.assertRaises(BudgetRefused) as caught:
+            self.supervisor().recover()
+        self.assertEqual(caught.exception.codes, ["invalidated"])
+        self.assertEqual(len(ticked), 1)
+        # KeyboardInterrupt and SystemExit are not Exceptions: never contained.
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt.__name__):
+                with patch.object(Supervisor, "_tick", side_effect=interrupt()), self.assertRaises(interrupt):
+                    self.supervisor().recover()
+        self.assertFalse(any("recovery stopped on" in r for r in self.halt_reasons()), self.halt_reasons())
 
     def test_launch_refuses_a_damaged_record_of_its_own_job(self):
         jid = "lane-a.c-000.a1"
@@ -2990,6 +3124,85 @@ class LaneRecordDefectTests(RecordCase):
         snap = self.snapshot()
         self.assertEqual((snap["jobs"][first]["status"], snap["jobs"][sibling]["status"]), ("running", "reconciled"))
 
+    def _both_ended(self, charge=1e308):
+        """Both chunks of the lane end with their bookings still live (each supervisor dies before its release),
+        then each record's charge is set to ``charge``: a finite JSON number the validator accepts."""
+        first, sibling = self._ended_and_running()
+        other = self.supervisor()
+        with patch.object(Supervisor, "_reconcile", side_effect=Crash()), self.assertRaises(Crash):
+            with other.lease():
+                with other._ledger() as ledger:
+                    self.assertTrue(other._claim(sibling, ledger))
+                job = cpu_budget._Job(self.record(sibling))
+                for _ in range(200):
+                    self.io._sleep(5.0)
+                    other._tick(job)
+        for jid in (first, sibling):
+            rec = self.record(jid)
+            self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")
+            rec["end"]["charge_cpu_s"] = rec["end"]["charged_cpu_s"] = charge
+            self._write_record(jid, rec)
+            self.assertIsInstance(self.supervisor()._checked(jid, self.snapshot()["jobs"]), cpu_budget.ValidRecord)
+        return first, sibling
+
+    def test_a_booked_job_without_a_record_is_a_named_stop(self):
+        first, sibling = self._ended_and_running()
+        self.assertIsNone(self._trip(None))  # the valid lane: about 2.5 CPU-s per run
+        (self.state / "state/jobs" / f"{sibling}.json").unlink()
+        trip = self._trip(None)
+        self.assertIsNotNone(trip)
+        self.assertIn(f"the job record of {sibling} cannot be used for the C11 rules (the record cannot be read", trip)
+
+    def test_an_overflowing_lane_total_is_a_named_stop(self):
+        self._both_ended()
+        trip = self._trip(None)  # fsum([0.0, 1e308, 1e308]) raises OverflowError
+        self.assertIsNotNone(trip)
+        self.assertIn(f"lane {self.lane}: the C11 calculation failed (OverflowError", trip)
+
+    def test_recovery_continues_past_an_overflowing_lane_total(self):
+        first, sibling = self._both_ended()
+        out = self.supervisor().recover()  # must not raise, at the first sweep or the last C11 check
+        for jid in (first, sibling):  # the jobs after the sweep are still processed
+            self.assertIn({"job_id": jid, "action": "reconciled from its end block"}, out["jobs"])
+            self.assertEqual(self.snapshot()["jobs"][jid]["status"], "reconciled")
+        self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
+        self.assertIn(f"lane {self.lane}: the C11 calculation failed (OverflowError", out["stop"])
+        self.assertTrue(self.halted())
+
+    def test_an_unforeseen_c11_exception_is_a_named_stop(self):
+        first, sibling = self._ended_and_running()
+        with patch.object(cpu_budget, "_kind", side_effect=RuntimeError("injected")):
+            trip = self._trip(None)
+        self.assertEqual(trip, f"lane {self.lane}: the C11 calculation failed (RuntimeError: injected), so the lane "
+                               "stops (C11)")
+        # The ledger's own failure is not a C11 result: it propagates.
+        def invalidated(ledger, lane=None):
+            ledger._invalidate("injected")
+            return ledger._require_state()
+
+        with patch.object(Ledger, "reconciled_cpu_s", invalidated), self.assertRaises(BudgetRefused) as caught:
+            self._trip(None)
+        self.assertEqual(caught.exception.codes, ["invalidated"])
+
+    def test_a_c11_sweep_failure_does_not_stop_recovery(self):
+        first, sibling = self._ended_and_running()
+        trip = Supervisor._limit_trip
+        calls = []
+
+        def first_fails(sup, *args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:
+                raise RuntimeError("injected into the sweep")
+            return trip(sup, *args, **kwargs)
+
+        with patch.object(Supervisor, "_limit_trip", first_fails):
+            out = self.supervisor().recover()  # must not raise
+        self.assertIn(f"lane {self.lane}: the C11 sweep: recovery stopped on RuntimeError: injected into the sweep; "
+                      "the lane is not released", self.halt_reasons())
+        self.assertIn({"job_id": first, "action": "reconciled from its end block"}, out["jobs"])
+        self.assertIn({"job_id": sibling, "action": "re-adopted (owned)"}, out["jobs"])
+        self.assertEqual(out["outcomes"], {sibling: "success"})
+
     def test_a_defective_record_stops_the_lane_before_it_launches(self):
         self.admit(self.lane, 24, stop_censored_at=328)
         self.sup.run_job(self.spec("c-000", lane=self.lane, args=gameplay_args("0:8")))
@@ -3078,7 +3291,7 @@ class ValidatorSchemaTests(RecordCase):
                     "spawn_failed", "runner_gone_no_manifest", "no_spawn_intent", "never_booked"}
         self.assertEqual(expected - set(seen), set())
         for key, rec in seen.items():
-            checked = cpu_budget.validate_job_record(rec, rec["job_id"], bookings[key])
+            checked = self._validate(rec, rec["job_id"], bookings[key])
             self.assertIsInstance(checked, cpu_budget.ValidRecord, (key, getattr(checked, "why", None)))
             self.assertIs(checked.rec, rec)
 
@@ -3141,7 +3354,23 @@ class ValidatorSchemaTests(RecordCase):
             ("owned", put("polls", [["nan", 1.0]]), "polls is not a list of [time, CPU-s] pairs", r),
             ("owned", put("polls", [[1.0, NAN]]), "polls is not a list of [time, CPU-s] pairs", r),
             ("owned", put("polls", [[1.0]]), "polls is not a list of [time, CPU-s] pairs", r),
-            ("owned", put("events", [1]), "events is not a list of objects", r),
+            ("owned", put("events", [1]), "events is not a list of {t, event: kill|rm, returncode}", r),
+            ("owned", put("events", [{"t": "nan", "event": "kill", "returncode": 0}]), "events is not a list", r),
+            ("owned", put("events", [{"t": NAN, "event": "kill", "returncode": 0}]), "events is not a list", r),
+            ("owned", put("events", [{"t": 1.0, "event": "kill", "returncode": "0"}]), "events is not a list", r),
+            ("owned", put("events", [{"t": 1.0, "event": "kill", "returncode": True}]), "events is not a list", r),
+            ("owned", put("events", [{"t": 1.0, "event": "stop", "returncode": 0}]), "events is not a list", r),
+            ("owned", put("events", [{"t": 1.0, "event": "rm", "returncode": 0, "x": 1}]), "events is not a list", r),
+            ("owned", put("expect", "batch_seq", float("inf")), "expect.batch_seq and expect.round", r),
+            ("owned", put("expect", "batch_seq", "3"), "expect.batch_seq and expect.round", r),
+            ("owned", put("expect", "round", -1), "expect.batch_seq and expect.round", r),
+            ("owned", put("expect", "round", 2.0), "expect.batch_seq and expect.round", r),
+            ("owned", put("expect", "parent_sha256", "abc"), "expect.parent_sha256 and expect.config_sha256", r),
+            ("owned", put("expect", "config_sha256", 5), "expect.parent_sha256 and expect.config_sha256", r),
+            ("owned", drop("expect", "round"), "expect is not the normalized expectation", r),
+            ("owned", put("expect", "extra", 1), "expect is not the normalized expectation", r),
+            ("owned", put("expect", "scope", "bogus"), "expect is not the normalized expectation", r),
+            ("owned", put("expect", []), "expect is not the normalized expectation", r),
             ("owned", put("phase", "bogus"), "unknown phase 'bogus'", r),
             ("owned", put("phase", ["owned"]), "unknown phase", r),
             ("owned", put("phase", "ended"), "phase 'ended' without an end block", e),
@@ -3168,7 +3397,12 @@ class ValidatorSchemaTests(RecordCase):
             ("spawned", put("runner", "pid", True), "runner.pid is not a positive integer", r),
             ("spawned", put("runner", "start_time", 5), "runner.start_time is not null or text", r),
             ("spawned", put("runner", "spawned_t", float("inf")), "runner.spawned_t is not a finite", r),
-            ("spawned", put("runner", "log", ""), "runner.log and runner.exit_file must be paths", r),
+            ("spawned", put("runner", "log", ""), "runner.log and runner.exit_file are not this job's paths", r),
+            ("spawned", put("runner", "exit_file", "/tmp/elsewhere.exit"), "are not this job's paths", r),
+            ("spawned", lambda rec: rec["runner"].update(exit_file=rec["runner"]["exit_file"] + "\x00"),
+             "are not this job's paths", r),
+            ("spawned", lambda rec: rec["runner"].update(log=rec["runner"]["log"].replace(".log", ".exit")),
+             "are not this job's paths", r),
             ("spawned", put("runner", "nonce", "f" * 32), "runner.nonce is not the spawn_intent's nonce", r),
             ("spawned", put("deadline_t", "nan"), "deadline_t is not a finite nonnegative number", r),
             ("named", put("manifest", "extra", 1), "manifest is not {container_name", r),
@@ -3241,7 +3475,7 @@ class ValidatorSchemaTests(RecordCase):
                 rec = json.loads(json.dumps(seen[base]))
                 damage(rec)
                 rec = json.loads(json.dumps(rec))  # as it would be read back from disk
-                checked = cpu_budget.validate_job_record(rec, seen[base]["job_id"], bookings[base])
+                checked = self._validate(rec, seen[base]["job_id"], bookings[base])
                 self.assertIsInstance(checked, cpu_budget.RecordDefect)
                 self.assertIn(message, checked.why)
                 self.assertEqual(checked.part, part)
@@ -3251,28 +3485,41 @@ class ValidatorSchemaTests(RecordCase):
         rec, booking = seen["owned"], bookings["owned"]
         jid = rec["job_id"]
         for value in ([], "text", 5, None, True):
-            checked = cpu_budget.validate_job_record(value, jid, booking)
+            checked = self._validate(value, jid, booking)
             self.assertIn("the record is not a JSON object", checked.why)
-        checked = cpu_budget.validate_job_record({**rec, "job_id": "garbage"}, "garbage", None)
+        checked = self._validate({**rec, "job_id": "garbage"}, "garbage", None)
         self.assertIn("its name is not a job ID", checked.why)
         for key, value in (("cpus", 4.0), ("timeout_s", 1.0), ("bound_cpu_s", 1.0), ("lane", "lane-b")):
-            checked = cpu_budget.validate_job_record(rec, jid, {**booking, key: value})
+            checked = self._validate(rec, jid, {**booking, key: value})
             self.assertIn("its record does not match its booking", checked.why, key)
         # Without a booking the record's own identity is still checked, and an in-progress record is valid.
-        self.assertIsInstance(cpu_budget.validate_job_record(rec, jid, None), cpu_budget.ValidRecord)
+        self.assertIsInstance(self._validate(rec, jid, None), cpu_budget.ValidRecord)
+        # What the writers can emit in the nested fields is valid: a signal's negative return code, and a full
+        # normalized expectation.
+        sha = "a" * 64
+        full = {**rec, "events": [{"t": 1.0, "event": "kill", "returncode": -9},
+                                  {"t": 1.0, "event": "rm", "returncode": 1}],
+                "expect": {**rec["expect"], "parent_sha256": sha, "config_sha256": sha, "batch_seq": 3, "round": 0}}
+        self.assertIsInstance(self._validate(full, jid, booking),
+                              cpu_budget.ValidRecord)
+        # The runner paths are checked against the logs directory of the supervisor that reads the record.
+        elsewhere = self.state / "elsewhere/state/logs"
+        self.assertIn("are not this job's paths",
+                      cpu_budget.validate_job_record(seen["spawned"], seen["spawned"]["job_id"], bookings["spawned"],
+                                                     logs_dir=elsewhere).why)
         # A header without a root makes the job directory underivable: a defect, never an exception.
-        checked = cpu_budget.validate_job_record({**rec, "header": {}}, jid, booking)
+        checked = self._validate({**rec, "header": {}}, jid, booking)
         self.assertIsInstance(checked, cpu_budget.RecordDefect)
         # The explicit null charge (no start time) is complete only with the bound, or a larger verified peak.
         done, bound = json.loads(json.dumps(seen["success/absent"])), seen["success/absent"]["bound_cpu_s"]
         done["end"].update(charge_cpu_s=None, verified_peak_cpu_s=None, charged_cpu_s=bound)
-        self.assertIsInstance(cpu_budget.validate_job_record(done, done["job_id"], bookings["success/absent"]),
+        self.assertIsInstance(self._validate(done, done["job_id"], bookings["success/absent"]),
                               cpu_budget.ValidRecord)
         done["end"].update(verified_peak_cpu_s=bound + 5.0)
         self.assertIn("charge fields disagree",
-                      cpu_budget.validate_job_record(done, done["job_id"], bookings["success/absent"]).why)
+                      self._validate(done, done["job_id"], bookings["success/absent"]).why)
         done["end"].update(charged_cpu_s=bound + 5.0)
-        self.assertIsInstance(cpu_budget.validate_job_record(done, done["job_id"], bookings["success/absent"]),
+        self.assertIsInstance(self._validate(done, done["job_id"], bookings["success/absent"]),
                               cpu_budget.ValidRecord)
 
 

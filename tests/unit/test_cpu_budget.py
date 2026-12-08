@@ -1,0 +1,587 @@
+"""Task 1 of RUN-SEARCH M1: the budget ledger and its admission invariants (spec §8, RS-C2, RS-C3)."""
+
+from datetime import datetime, timezone
+import fcntl
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from scripts.neural import cpu_budget
+from scripts.neural.cpu_budget import BudgetRefused, Ledger, job_bound, job_id, measured_charge
+
+
+ROOT = Path(__file__).resolve().parents[2]
+REPLAY = ROOT / "tests/fixtures/run-search/charge-replay/s1-search-chunks.json"
+
+PROFILE = "/repo/configs/neural/gym-1.2.9/runtime.json"
+REPO = "/repo"
+AUTHORITY = "RUN-SEARCH M1 test authority"
+CORE_H = 3600.0
+
+
+class FakeClock:
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+def load_replay():
+    data = json.loads(REPLAY.read_text())
+    chunks = data["chunks"]
+    for chunk in chunks:
+        chunk["polls_cpu_s"] = [(t, usec / 1e6) for t, usec in chunk["polls"]]
+    return data, chunks
+
+
+def replay_charge(chunk, *, polled=True):
+    return measured_charge(
+        chunk["cpus"],
+        chunk["started_at"],
+        chunk["ended_at"],
+        chunk["polls_cpu_s"] if polled else [],
+        True,
+        False,
+    )
+
+
+class LedgerCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / "budget.json"
+        self.clock = FakeClock()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def init(self, cap=700.0):
+        with Ledger.open(self.path, cap_core_h=cap, clock=self.clock) as ledger:
+            ledger.init(profile=PROFILE, root=REPO, authority=AUTHORITY)
+
+    def open(self, cap=700.0):
+        return Ledger.open(self.path, cap_core_h=cap, clock=self.clock)
+
+    def assertRefused(self, code, fn, *args, **kwargs):
+        with self.assertRaises(BudgetRefused) as caught:
+            fn(*args, **kwargs)
+        self.assertIn(code, caught.exception.codes, str(caught.exception))
+        return caught.exception
+
+
+class BoundAndChargeTests(unittest.TestCase):
+    def test_job_bound_uses_300s_tail(self):
+        self.assertEqual(job_bound(8, 600), 7200.0)
+        self.assertEqual(cpu_budget.CLEANUP_TAIL_S, 300.0)
+        # Spec §8 table: a search selection chunk is 2.40 core-h, a PG update in A 3.33.
+        self.assertAlmostEqual(job_bound(8, 780) / CORE_H, 2.40)
+        self.assertAlmostEqual(job_bound(8, 1200) / CORE_H, 10 / 3)
+        for cpus, timeout in ((0, 600), (-1, 600), (8, 0), (8, -5), (math.nan, 1), (8, math.inf), (True, 600)):
+            with self.subTest(cpus=cpus, timeout=timeout):
+                with self.assertRaises(ValueError):
+                    job_bound(cpus, timeout)
+
+    def test_measured_charge_rules(self):
+        polls = [(110.0, 5.0), (115.0, 9.0), (120.0, 12.5)]
+        # Reliable: last poll's CPU plus (end - last poll) x cpus.
+        self.assertEqual(measured_charge(8, 100.0, 130.0, polls, True, False), 12.5 + 10.0 * 8)
+        # The last persisted poll is used, not the largest counter or the elapsed quota.
+        self.assertEqual(measured_charge(4, 100.0, 120.0, polls, True, False), 12.5)
+        # Unreliable evidence: elapsed x cpus.
+        self.assertEqual(measured_charge(8, 100.0, 130.0, [], True, False), 30.0 * 8)
+        self.assertEqual(measured_charge(8, 100.0, 130.0, polls, False, False), 30.0 * 8)
+        self.assertEqual(measured_charge(8, 100.0, 130.0, polls, True, True), 30.0 * 8)
+        # No start time: the caller charges the bound.
+        self.assertIsNone(measured_charge(8, None, 130.0, polls, True, False))
+        self.assertIsNone(measured_charge(8, None, 130.0, [], False, True))
+        # Never clamped: a long orphan is charged in full.
+        self.assertEqual(measured_charge(8, 0.0, 10_000.0, [], False, False), 80_000.0)
+        # A poll recorded after the end adds no negative tail.
+        self.assertEqual(measured_charge(8, 100.0, 119.0, polls, True, False), 12.5)
+        for bad in (
+            dict(cpus=0, started=0.0, end=1.0, polls=[], id_confirmed=True, poll_failed=False),
+            dict(cpus=8, started=10.0, end=5.0, polls=[], id_confirmed=True, poll_failed=False),
+            dict(cpus=8, started=0.0, end=1.0, polls=[(0.5, -1.0)], id_confirmed=True, poll_failed=False),
+            dict(cpus=8, started=0.0, end=1.0, polls=[(0.6, 1.0), (0.5, 2.0)], id_confirmed=True, poll_failed=False),
+            dict(cpus=8, started=0.0, end=1.0, polls=[], id_confirmed=1, poll_failed=False),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    measured_charge(**bad)
+
+
+class ReplayTests(LedgerCase):
+    def test_replay_fixture_reproduces_archived_spend(self):
+        data, chunks = load_replay()
+        self.assertEqual(len(chunks), 32)
+        total = math.fsum(replay_charge(c) for c in chunks)
+        self.assertAlmostEqual(total, data["source"]["spend_json_counted_cpu_s"], places=6)
+        quota = math.fsum((c["ended_at"] - c["started_at"]) * c["cpus"] for c in chunks)
+        self.assertAlmostEqual(total / 256, 71.3, places=1)
+        self.assertAlmostEqual(quota / 256, 151.1, places=1)
+
+    def test_replay_light_search_job_billed_by_cpu(self):
+        _, chunks = load_replay()
+        light = chunks[9]  # 211 s wall on 8 CPUs, about 447 CPU-s used
+        last_t, last_cpu = light["polls_cpu_s"][-1]
+        charge = replay_charge(light)
+        self.assertAlmostEqual(charge, last_cpu + (light["ended_at"] - last_t) * 8)
+        elapsed_quota = (light["ended_at"] - light["started_at"]) * 8
+        self.assertLess(charge, elapsed_quota / 3)
+
+        def replay(charge_of):
+            ledger_path = self.dir / charge_of.__name__ / "budget.json"
+            ledger_path.parent.mkdir()
+            with Ledger.open(ledger_path, clock=self.clock) as ledger:
+                ledger.init(profile=PROFILE, root=REPO, authority=AUTHORITY)
+                ledger.admit_lane("base-search", 7.5)
+            started = []
+            for chunk in chunks:
+                jid = job_id("base-search", f"c-{chunk['chunk']:03d}")
+                with Ledger.open(ledger_path, clock=self.clock) as ledger:
+                    try:
+                        ledger.start_job("base-search", jid, 8, 780)
+                    except BudgetRefused as refused:
+                        self.assertEqual(refused.codes, ["lane_reservation"])
+                        self.assertFalse(refused.wait)
+                        break
+                    started.append(chunk["chunk"])
+                    ledger.end_job("base-search", jid, charge_of(chunk), "succeeded")
+            return started
+
+        def measured(chunk):
+            return replay_charge(chunk)
+
+        def quota_time(chunk):
+            return (chunk["ended_at"] - chunk["started_at"]) * chunk["cpus"]
+
+        self.assertEqual(replay(measured), list(range(32)))
+        # Quota time would bill idle CPUs and refuse chunk 17 onward.
+        self.assertEqual(replay(quota_time), list(range(17)))
+
+    def test_replay_orphan_overrun_preserved(self):
+        _, chunks = load_replay()
+        chunk = chunks[18]
+        timeout = 120.0
+        deadline = chunk["started_at"] + timeout + cpu_budget.CLEANUP_TAIL_S
+        # The container was not removed: polls continue past the deadline at the full quota.
+        polls = list(chunk["polls_cpu_s"])
+        t, cpu = polls[-1]
+        while t < deadline + 600:
+            t += 5.0
+            cpu += 5.0 * chunk["cpus"]
+            polls.append((t, cpu))
+        absent_at = t + 2.0
+        charge = measured_charge(chunk["cpus"], chunk["started_at"], absent_at, polls, True, False)
+        bound = job_bound(chunk["cpus"], timeout)
+        self.assertGreater(charge, bound)
+        self.assertAlmostEqual(charge, cpu + 2.0 * 8)
+
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("smoke-a", 4.0)
+            jid = job_id("smoke-a", "c-018")
+            ledger.start_job("smoke-a", jid, chunk["cpus"], timeout)
+            ledger.end_job("smoke-a", jid, charge, "failed")
+        with self.open() as ledger:
+            job = ledger.snapshot()["jobs"][jid]
+            self.assertEqual(job["charge_cpu_s"], charge)
+            self.assertEqual(job["status"], "reconciled")
+            self.assertTrue(ledger.cap_reached)
+
+    def test_replay_unpolled_job_elapsed_quota(self):
+        _, chunks = load_replay()
+        chunk = chunks[18]
+        elapsed = chunk["ended_at"] - chunk["started_at"]
+        self.assertAlmostEqual(replay_charge(chunk, polled=False), elapsed * 8)
+        self.assertGreater(replay_charge(chunk, polled=False), 2 * replay_charge(chunk))
+
+
+class LedgerTests(LedgerCase):
+    def test_header_written_once_and_required(self):
+        with self.open() as ledger:
+            self.assertRefused("uninitialised", ledger.admit_lane, "x", 1.0)
+            for bad in (
+                dict(profile="relative/runtime.json", root=REPO, authority=AUTHORITY),
+                dict(profile=PROFILE, root="", authority=AUTHORITY),
+                dict(profile=PROFILE, root=REPO, authority="  "),
+            ):
+                with self.subTest(bad=bad):
+                    self.assertRefused("invalid", ledger.init, **bad)
+        self.assertFalse(self.path.exists())
+        self.init()
+        with self.open() as ledger:
+            self.assertRefused("already_initialised", ledger.init, profile="/other", root="/other", authority="x")
+            header = ledger.header
+        self.assertEqual(header["profile"], PROFILE)
+        self.assertEqual(header["root"], REPO)
+        self.assertEqual(header["authority"], AUTHORITY)
+        self.assertEqual(header["cap_core_h"], 700.0)
+        state = json.loads(self.path.read_text())
+        self.assertEqual(state["schema"], "spire-learn-run-search-budget-v2")
+        self.assertEqual(state["log"][0]["event"], "init")
+
+    def test_open_refuses_cap_mismatch_and_base_cap_above_700(self):
+        self.init(cap=1.0)
+        self.assertRefused("cap_mismatch", Ledger.open, self.path, clock=self.clock)
+        with Ledger.open(self.path, cap_core_h=1.0, clock=self.clock) as ledger:
+            self.assertEqual(ledger.cap_core_h, 1.0)
+        self.assertRefused("invalid", Ledger.open, self.dir / "other" / "budget.json", cap_core_h=750.0)
+        self.assertRefused("invalid", Ledger.open, self.dir / "budget2.json")
+
+    def test_refuses_unknown_schema(self):
+        self.path.write_text(json.dumps({"schema": "spire-learn-run-search-budget-v1"}))
+        self.assertRefused("schema", Ledger.open, self.path, clock=self.clock)
+
+    def test_overrun_charged_unclamped_sets_cap_reached(self):
+        self.init()
+        bound = job_bound(8, 600)
+        with self.open() as ledger:
+            ledger.admit_lane("a1-r9", 24.0)
+            ledger.start_job("a1-r9", "a1-r9.c-000.a1", 8, 600)
+            ledger.end_job("a1-r9", "a1-r9.c-000.a1", bound + 50, "succeeded")
+        with self.open() as ledger:
+            self.assertEqual(ledger.snapshot()["jobs"]["a1-r9.c-000.a1"]["charge_cpu_s"], bound + 50)
+            self.assertTrue(ledger.cap_reached)
+            self.assertRefused("cap_reached", ledger.admit_lane, "a2-r9", 1.0)
+            refused = self.assertRefused("cap_reached", ledger.start_job, "a1-r9", "a1-r9.c-001.a1", 8, 600)
+            self.assertFalse(refused.wait)
+            # A charge exactly at the bound does not trip it.
+        other = self.dir / "exact" / "budget.json"
+        other.parent.mkdir()
+        with Ledger.open(other, clock=self.clock) as ledger:
+            ledger.init(profile=PROFILE, root=REPO, authority=AUTHORITY)
+            ledger.admit_lane("a1-r9", 24.0)
+            ledger.start_job("a1-r9", "a1-r9.c-000.a1", 8, 600)
+            ledger.end_job("a1-r9", "a1-r9.c-000.a1", bound, "succeeded")
+            self.assertFalse(ledger.cap_reached)
+
+    def test_admit_refuses_over_cap(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("big", 600.0)
+            # 8 CPUs for 269,700 s plus the 300 s tail is exactly 600 core-h.
+            ledger.start_job("big", "big.c-000.a1", 8, 269_700)
+            ledger.end_job("big", "big.c-000.a1", 600 * CORE_H, "succeeded")
+            ledger.close_lane("big")
+        with self.open() as ledger:
+            self.assertRefused("global_cap", ledger.admit_lane, "next", 101.0)
+            ledger.admit_lane("next", 100.0)
+            self.assertRefused("global_cap", ledger.admit_lane, "more", 0.001)
+            self.assertRefused("duplicate_lane", ledger.admit_lane, "big", 0.0001)
+
+    def test_admit_validates_lane_fields(self):
+        self.init()
+        with self.open() as ledger:
+            for args, kwargs in (
+                (("", 1.0), {}),
+                (("a.b", 1.0), {}),
+                (("x", 0.0), {}),
+                (("x", -1.0), {}),
+                (("x", math.nan), {}),
+                (("x", True), {}),
+                (("x", 1.0), {"stop_censored_at": 0}),
+                (("x", 1.0), {"stop_censored_at": 1.5}),
+                (("x", 1.0), {"stop_censored_at": True}),
+                (("x", 1.0), {"abandon_cpu_s_per_run": 0.0}),
+                (("x", 1.0), {"abandon_cpu_s_per_run": math.inf}),
+            ):
+                with self.subTest(args=args, kwargs=kwargs):
+                    self.assertRefused("invalid", ledger.admit_lane, *args, **kwargs)
+            ledger.admit_lane("b-r9", 173.4, stop_censored_at=164, abandon_cpu_s_per_run=90.0)
+            ledger.admit_lane("a1-r9", 24.0, stop_censored_at=328)
+        with self.open() as ledger:
+            lanes = ledger.snapshot()["lanes"]
+        self.assertEqual(lanes["b-r9"]["stop_censored_at"], 164)
+        self.assertEqual(lanes["b-r9"]["abandon_cpu_s_per_run"], 90.0)
+        self.assertEqual(lanes["a1-r9"]["stop_censored_at"], 328)
+        self.assertIsNone(lanes["a1-r9"]["abandon_cpu_s_per_run"])
+        self.assertEqual(lanes["a1-r9"]["status"], "open")
+
+    def test_start_refuses_global_and_lane_bounds(self):
+        self.init(cap=10.0)
+        with self.open(cap=10.0) as ledger:
+            ledger.admit_lane("lane", 4.0)
+            # Lane: a 4.33 core-h selector cannot start in a 4 core-h lane.
+            refused = self.assertRefused("lane_reservation", ledger.start_job, "lane", "lane.sel.a1", 4, 3600)
+            self.assertFalse(refused.wait)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 600)
+            # Malformed or mismatched job IDs, unknown lanes and reuse are refused.
+            self.assertRefused("invalid", ledger.start_job, "lane", "other.c-001.a1", 8, 600)
+            self.assertRefused("invalid", ledger.start_job, "lane", "lane.c-001", 8, 600)
+            self.assertRefused("unknown_lane", ledger.start_job, "nope", "nope.c-001.a1", 8, 600)
+            self.assertRefused("duplicate_job", ledger.start_job, "lane", "lane.c-000.a1", 8, 600)
+            self.assertRefused("invalid", ledger.start_job, "lane", "lane.c-001.a1", 0, 600)
+        # Global: a ledger whose lanes over-commit the cap (written by hand) still cannot start past it.
+        state = json.loads(self.path.read_text())
+        state["lanes"]["extra"] = dict(state["lanes"]["lane"], reservation_core_h=9.0)
+        self.path.write_text(json.dumps(state))
+        with self.open(cap=10.0) as ledger:
+            # Two 2.00 jobs reconcile in the extra lane while lane.c-000 (2.00) still runs.
+            ledger.start_job("extra", "extra.c-000.a1", 8, 600)
+            ledger.end_job("extra", "extra.c-000.a1", 2 * CORE_H, "succeeded")
+            ledger.start_job("extra", "extra.c-001.a1", 8, 600)
+            ledger.end_job("extra", "extra.c-001.a1", 2 * CORE_H, "succeeded")
+            # Reconciled 4 + running 2 + new 4.33 = 10.33 > 10.
+            refused = self.assertRefused("global_cap", ledger.start_job, "extra", "extra.sel.a1", 4, 3600)
+            self.assertNotIn("lane_reservation", refused.codes)
+            self.assertTrue(refused.wait)
+            ledger.end_job("lane", "lane.c-000.a1", 2 * CORE_H, "succeeded")
+            # Reconciled 6 + new 4.33 > 10 with nothing running: not a wait.
+            refused = self.assertRefused("global_cap", ledger.start_job, "extra", "extra.sel.a1", 4, 3600)
+            self.assertFalse(refused.wait)
+            ledger.start_job("extra", "extra.c-002.a1", 8, 600)
+
+    def test_two_slot_limit_counts_orphans(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("a1-r9", 24.0)
+            ledger.admit_lane("a2-r9", 24.0)
+            ledger.start_job("a1-r9", "a1-r9.c-000.a1", 8, 600)
+            ledger.start_job("a2-r9", "a2-r9.c-000.a1", 8, 600)
+            refused = self.assertRefused("slots", ledger.start_job, "a1-r9", "a1-r9.c-001.a1", 8, 600)
+            self.assertTrue(refused.wait)
+            ledger.mark_orphaned("a1-r9", "a1-r9.c-000.a1", "docker rm failed")
+            self.assertRefused("slots", ledger.start_job, "a1-r9", "a1-r9.c-001.a1", 8, 600)
+        with self.open() as ledger:
+            job = ledger.snapshot()["jobs"]["a1-r9.c-000.a1"]
+            self.assertEqual(job["status"], "orphaned")
+            self.assertEqual(job["orphan_reason"], "docker rm failed")
+            self.assertEqual(ledger.running_exposure_cpu_s(), 2 * job_bound(8, 600))
+            self.assertRefused("slots", ledger.start_job, "a1-r9", "a1-r9.c-001.a1", 8, 600)
+            ledger.end_job("a1-r9", "a1-r9.c-000.a1", 900.0, "failed")
+            ledger.start_job("a1-r9", "a1-r9.c-001.a1", 8, 600)
+            self.assertRefused("invalid", ledger.mark_orphaned, "a1-r9", "a1-r9.c-000.a1", "late")
+            self.assertRefused("invalid", ledger.mark_orphaned, "a2-r9", "a2-r9.c-000.a1", "")
+
+    def test_lane_throttles_to_one_near_reservation(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("a1-r10", 24.0)
+            # One long job whose bound is exactly 20.5 core-h, charged at its bound (no overrun).
+            ledger.start_job("a1-r10", "a1-r10.long.a1", 8, 8925)
+            ledger.end_job("a1-r10", "a1-r10.long.a1", 20.5 * CORE_H, "succeeded")
+            self.assertFalse(ledger.cap_reached)
+            # Reconciled 20.5: one 2.00 job fits, a second concurrent one does not (20.5 + 2 + 2 > 24).
+            ledger.start_job("a1-r10", "a1-r10.c-001.a1", 8, 600)
+            refused = self.assertRefused("lane_reservation", ledger.start_job, "a1-r10", "a1-r10.c-002.a1", 8, 600)
+            self.assertEqual(refused.codes, ["lane_reservation"])
+            self.assertTrue(refused.wait)  # C26: refused only by a running sibling's exposure -> wait
+            ledger.end_job("a1-r10", "a1-r10.c-001.a1", 0.5 * CORE_H, "succeeded")
+            ledger.start_job("a1-r10", "a1-r10.c-002.a1", 8, 600)
+            ledger.end_job("a1-r10", "a1-r10.c-002.a1", 2.0 * CORE_H, "succeeded")
+            # Reconciled 23 + 2 > 24 with nothing running: exhausted, not a wait (C26 HALT case).
+            refused = self.assertRefused("lane_reservation", ledger.start_job, "a1-r10", "a1-r10.c-003.a1", 8, 600)
+            self.assertFalse(refused.wait)
+            self.assertEqual(ledger.lane_spend_cpu_s("a1-r10"), 23.0 * CORE_H)
+
+    def test_reservation_held_until_reconciled(self):
+        self.init(cap=10.0)
+        with self.open(cap=10.0) as ledger:
+            ledger.admit_lane("a", 6.0)
+            ledger.start_job("a", "a.c-000.a1", 8, 600)
+            self.assertRefused("global_cap", ledger.admit_lane, "b", 5.0)
+            self.assertRefused("lane_busy", ledger.close_lane, "a")
+            ledger.mark_orphaned("a", "a.c-000.a1", "removal timed out")
+            self.assertRefused("lane_busy", ledger.close_lane, "a")
+            ledger.end_job("a", "a.c-000.a1", 0.5 * CORE_H, "succeeded")
+            # The lane is still open: its whole reservation stays committed.
+            self.assertRefused("global_cap", ledger.admit_lane, "b", 5.0)
+            ledger.close_lane("a")
+            self.assertRefused("lane_closed", ledger.close_lane, "a")
+            self.assertRefused("lane_closed", ledger.start_job, "a", "a.c-001.a1", 8, 600)
+            # Closed: only its reconciled 0.5 counts.
+            self.assertEqual(ledger.committed_cpu_s(), 0.5 * CORE_H)
+            ledger.admit_lane("b", 9.5)
+            self.assertRefused("unknown_lane", ledger.close_lane, "zzz")
+
+    def test_end_job_refusals(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("x", 10.0)
+            ledger.start_job("x", "x.c-000.a1", 8, 600)
+            self.assertRefused("unknown_job", ledger.end_job, "x", "x.c-999.a1", 1.0, "succeeded")
+            self.assertRefused("invalid", ledger.end_job, "y", "x.c-000.a1", 1.0, "succeeded")
+            for bad in (-1.0, math.nan, math.inf, None, True):
+                with self.subTest(charge=bad):
+                    self.assertRefused("invalid", ledger.end_job, "x", "x.c-000.a1", bad, "succeeded")
+            self.assertRefused("invalid", ledger.end_job, "x", "x.c-000.a1", 1.0, "")
+            ledger.end_job("x", "x.c-000.a1", 0, "no-launch")
+            self.assertRefused("invalid", ledger.end_job, "x", "x.c-000.a1", 1.0, "succeeded")
+            self.assertRefused("duplicate_job", ledger.start_job, "x", "x.c-000.a1", 8, 600)
+
+    def test_halt_refuses_everything_until_clear_halt(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("checks", 6.0)
+            ledger.start_job("checks", "checks.sel-1.a1", 4, 3600)
+            ledger.halt("failed cgroup read of checks.sel-1.a1")
+            self.assertTrue((self.dir / "HALT").exists())
+        with self.open() as ledger:
+            self.assertTrue(ledger.halted)
+            self.assertRefused("halt", ledger.admit_lane, "other", 1.0)
+            self.assertRefused("halt", ledger.start_job, "checks", "checks.sel-2.a1", 4, 3600)
+            # Live jobs are still reconciled under HALT, and lanes can close.
+            ledger.end_job("checks", "checks.sel-1.a1", 1000.0, "succeeded")
+            self.assertRefused("halt", ledger.start_job, "checks", "checks.sel-2.a1", 4, 3600)
+            self.assertRefused("invalid", ledger.clear_halt, "")
+            self.assertRefused("invalid", ledger.clear_halt, "   ")
+            self.assertRefused("invalid", ledger.clear_halt, None)
+            self.assertTrue((self.dir / "HALT").exists())
+            self.clock.now += 60
+            ledger.clear_halt("cgroup read failure was a racing removal; job reconciled")
+            self.assertFalse((self.dir / "HALT").exists())
+            self.assertFalse(ledger.halted)
+            ledger.start_job("checks", "checks.sel-2.a1", 4, 3600)
+            self.assertRefused("not_halted", ledger.clear_halt, "again")
+        log = json.loads(self.path.read_text())["log"]
+        events = [entry["event"] for entry in log]
+        self.assertIn("halt", events)
+        cleared = [entry for entry in log if entry["event"] == "clear_halt"]
+        self.assertEqual(len(cleared), 1)
+        self.assertEqual(cleared[0]["reason"], "cgroup read failure was a racing removal; job reconciled")
+        self.assertEqual(cleared[0]["at"], iso(self.clock.now))
+        self.assertIn("failed cgroup read", cleared[0]["halt_text"])
+
+    def test_halt_file_written_externally_refuses(self):
+        self.init()
+        (self.dir / "HALT").write_text("manual\n")
+        with self.open() as ledger:
+            self.assertRefused("halt", ledger.admit_lane, "x", 1.0)
+
+    def test_set_cap_750_rule(self):
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("used", 690.0)
+            self.assertRefused("stage_b_not_routed", ledger.set_cap, 750.0, "B round 3 needs it")
+            self.assertRefused("invalid", ledger.set_stage_b_routed, "")
+            ledger.set_stage_b_routed("two stage-A FAILs: A1 exit 5, A2 exit 5")
+            self.assertRefused("invalid", ledger.set_stage_b_routed, "again")
+            self.assertRefused("invalid", ledger.set_cap, 750.0, "")
+            self.assertRefused("invalid", ledger.set_cap, 750.01, "too high")
+            self.assertRefused("invalid", ledger.set_cap, 700.0, "not a raise")
+            self.assertRefused("global_cap", ledger.admit_lane, "b-r3", 20.0)
+            self.clock.now += 5
+            ledger.set_cap(750.0, "funded-path check fails at 700, passes at 750 (B round 3)")
+            self.assertEqual(ledger.cap_core_h, 750.0)
+            self.assertRefused("cap_already_raised", ledger.set_cap, 740.0, "second change")
+            ledger.admit_lane("b-r3", 60.0)
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 750.0)
+            self.assertEqual(ledger.header["cap_core_h"], 700.0)
+            raised = ledger.snapshot()["cap_raise"]
+        self.assertEqual(raised["from_core_h"], 700.0)
+        self.assertEqual(raised["to_core_h"], 750.0)
+        self.assertEqual(raised["reason"], "funded-path check fails at 700, passes at 750 (B round 3)")
+        self.assertEqual(raised["at"], iso(self.clock.now))
+        events = [entry["event"] for entry in json.loads(self.path.read_text())["log"]]
+        self.assertIn("set_stage_b_routed", events)
+        self.assertIn("set_cap", events)
+
+    def test_job_id_format(self):
+        self.assertEqual(job_id("a1-r10", "c-012"), "a1-r10.c-012.a1")
+        self.assertEqual(job_id("a1-r10", "c-012", attempt=2), "a1-r10.c-012.a2")
+        for args, kwargs in (
+            (("a.b", "c"), {}),
+            (("a", "c.d"), {}),
+            (("", "c"), {}),
+            (("a", "c"), {"attempt": 0}),
+            (("a", "c"), {"attempt": True}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    job_id(*args, **kwargs)
+
+    def test_closed_ledger_refuses_use(self):
+        self.init()
+        with self.open() as ledger:
+            pass
+        self.assertRefused("closed", ledger.admit_lane, "x", 1.0)
+
+    def test_failed_commit_leaves_state_unchanged(self):
+        self.init()
+        with self.open() as ledger:
+            with patch.object(cpu_budget.os, "replace", side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    ledger.admit_lane("x", 1.0)
+            self.assertNotIn("x", ledger.snapshot()["lanes"])
+            self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith(".tmp")], [])
+        with self.open() as ledger:
+            self.assertNotIn("x", ledger.snapshot()["lanes"])
+
+    def test_atomic_replace_keeps_lock_inode(self):
+        self.init()
+        lock = self.dir / "budget.lock"
+        lock_inode = lock.stat().st_ino
+        json_inode = self.path.stat().st_ino
+        real_fsync = os.fsync
+        synced = []
+
+        def counting_fsync(fd):
+            synced.append(fd)
+            return real_fsync(fd)
+
+        with self.open() as ledger:
+            with patch.object(cpu_budget.os, "fsync", side_effect=counting_fsync):
+                ledger.admit_lane("x", 1.0)
+        self.assertGreaterEqual(len(synced), 2)  # the temporary file and the directory
+        self.assertEqual(lock.stat().st_ino, lock_inode)
+        self.assertNotEqual(self.path.stat().st_ino, json_inode)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["budget.json", "budget.lock"])
+        # The lock is taken on budget.lock, never on the replaced budget.json.
+        with self.open():
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            fd = os.open(self.path, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def test_simultaneous_admissions(self):
+        self.init(cap=10.0)
+        ctx = multiprocessing.get_context("fork")
+        barrier = ctx.Barrier(2)
+        results = ctx.Queue()
+        workers = [ctx.Process(target=_admit_worker, args=(str(self.path), name, barrier, results)) for name in ("p", "q")]
+        for worker in workers:
+            worker.start()
+        outcomes = sorted(results.get(timeout=30) for _ in workers)
+        for worker in workers:
+            worker.join(timeout=30)
+            self.assertEqual(worker.exitcode, 0)
+        self.assertEqual([outcome for _, outcome in outcomes].count("admitted"), 1)
+        self.assertEqual([outcome for _, outcome in outcomes].count("global_cap"), 1)
+        with self.open(cap=10.0) as ledger:
+            self.assertEqual(len(ledger.snapshot()["lanes"]), 1)
+
+
+def _admit_worker(path, name, barrier, results):
+    barrier.wait(timeout=30)
+    try:
+        with Ledger.open(Path(path), cap_core_h=10.0) as ledger:
+            time.sleep(0.2)  # widen the window: without the lock both would read an empty ledger
+            ledger.admit_lane(name, 6.0)
+        results.put((name, "admitted"))
+    except BudgetRefused as refused:
+        results.put((name, refused.codes[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

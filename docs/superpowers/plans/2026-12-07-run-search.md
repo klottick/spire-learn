@@ -1,4 +1,4 @@
-# RUN-SEARCH M1 Implementation Plan (revision 4)
+# RUN-SEARCH M1 Implementation Plan (revision 5)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -20,7 +20,7 @@
 - `scripts/neural/runtime_container.py`.
 - CPU only.
 
-**Spec:** `docs/superpowers/specs/2026-12-07-run-search-design.md`, revision 4. Its authority is `~/scratch/spire-learn/decisions/2026-12-07-next-steps-fable.md` with Addenda 1 and 2, plus the controller rulings RS-C1 and RS-C2 in `~/scratch/spire-learn/run-search/rulings.md`. The reviews it answers are `~/scratch/spire-learn/reviews/run-search-plan-codex.md`, `run-search-plan-codex-r1.md` and `run-search-plan-codex-r2.md`.
+**Spec:** `docs/superpowers/specs/2026-12-07-run-search-design.md`, revision 5. Its authority is `~/scratch/spire-learn/decisions/2026-12-07-next-steps-fable.md` with Addenda 1 and 2, plus the controller rulings RS-C1, RS-C2 and RS-C3 in `~/scratch/spire-learn/run-search/rulings.md`. The reviews it answers are `~/scratch/spire-learn/reviews/run-search-plan-codex.md`, `run-search-plan-codex-r1.md`, `run-search-plan-codex-r2.md` and `run-search-plan-codex-r3.md`.
 
 ## Global Constraints
 
@@ -109,7 +109,7 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - It reads `budget.json` (schema `spire-learn-run-search-budget-v2`). The header pins the profile path, root and authority text for argv rendering.
   - `commit()` writes a temporary file, fsyncs it, calls `os.replace`, then fsyncs the directory.
 - **`job_bound(cpus: float, timeout_s: float) -> float`** returns `cpus × (timeout_s + 300)` CPU-s (RS-C2).
-- **`measured_charge(cpus, started, ended, last_poll, absent_at) -> float | None`**: the last persisted cgroup poll plus the unobserved tail × cpus; or elapsed × cpus from the runner manifests; `None` when neither is available (the caller then charges `bound`). Never clamped.
+- **`measured_charge(cpus, started, end, polls, id_confirmed, poll_failed) -> float | None`** (RS-C3): with reliable evidence (`id_confirmed`, at least one poll, no failed poll), the last poll's cgroup CPU plus `(end − last poll) × cpus`; otherwise elapsed × cpus; `None` with no start time (the caller then charges `bound`). `end` is `ended_at` only when the runner proved removal, else the confirmed-absence time. Never clamped.
 - **Ledger methods** (each raises `BudgetRefused` on a refusal and commits on success):
   - `admit_lane(name, reservation_core_h)`;
   - `start_job(lane, job_id, cpus, timeout_s)`: books `running` with exposure `bound`;
@@ -126,7 +126,11 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
 
 - [ ] **Step 1: Failing tests.**
   - `test_job_bound_uses_300s_tail`: (8, 600) → 7,200 CPU-s.
-  - `test_measured_charge_rules`: polled, unpolled and neither (→ `None`).
+  - `test_measured_charge_rules`: reliable polls → CPU plus tail; never polled, unresolved ID or a failed poll → elapsed × cpus; no start → `None`.
+  - Replay fixtures (`tests/fixtures/run-search/charge-replay/`: timestamps, quotas and CPU counters extracted from the archived `s1-search` chunk manifests and `spend.json`; no game data):
+    - `test_replay_light_search_job_billed_by_cpu`: a lightly utilised search chunk is charged its cgroup CPU plus tail, not quota time; replaying all 32 chunks in a 7.5 core-h lane starts chunk 17 and every later chunk;
+    - `test_replay_orphan_overrun_preserved`: polls continuing past the deadline → the charge exceeds the bound and is kept;
+    - `test_replay_unpolled_job_elapsed_quota`: the same chunk with no polls → elapsed × quota.
   - `test_overrun_charged_unclamped_sets_cap_reached`: a charge of bound + 50 is stored as is, and the next `admit_lane` and `start_job` are refused.
   - `test_admit_refuses_over_cap`, with cap 700: a closed lane of 600, then 101 → refused and 100 → admitted.
   - `test_start_refuses_global_and_lane_bounds`.
@@ -157,7 +161,7 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - **`run`.** Registers the job (record, then `start_job`) before spawning. Writes `spawn_intent`, spawns, then records the PID and its start time. Reads `container_name` from `<job dir>/manifest.json` (it must name this job's directory) within 60 s, resolves it to an ID with `docker inspect`, and persists the ID and the deadline `start + timeout + 300`. If the name never resolves, the only clean finish is: runner exited, final manifest `container_removed: true`, and `inspect <name>` absent; anything else HALTs and holds the slot. Polls `cpu.stat` every 5 s, persisting each poll. Past the deadline: `docker kill <id>`, then `docker rm -f <id>`. Ends only when `docker inspect <id>` reports absence; then writes the end block and calls `end_job` with the measured charge, whose elapsed end is `ended_at` only if the runner proved removal and otherwise the confirmed-absence time. Exits 0 only on the full success contract (process exit 0, final `exit_status` 0, no `manifest-post.json`, learner clean with `learner_changed: false`).
   - **HALT** on: a failed cgroup read of a running owned job; a failed kill or removal; a manifest naming another job; no manifest after 60 s; an unowned `spire-learn-runtime-*` container; a lane at its reservation. Live jobs continue to their deadlines and are reconciled.
   - **`recover`.** Re-adopts live runners (matched by PID and start time), with or without a manifest, and running owned containers, with their deadlines. Reconciles finished ones once absent. Closes a job at 0 only on positive proof of no launch: no `spawn_intent`, or the runner PID gone and no `manifest.json`. A `spawn_intent` with no PID HALTs and keeps the slot and bound. HALTs on anything else ambiguous.
-  - **`lane --spec FILE`.** Runs a JSON list of jobs (label, kind, scope, cpus, timeout, entry, args, expect) serially, or two at a time where the invariants allow. One spare job named in the spec per rollout round lane; a second failure, or any failure in another lane, writes `HALT`.
+  - **`lane --spec FILE`.** Runs a JSON list of jobs (label, kind, scope, cpus, timeout, entry, args, expect, optional `expected_failure` with its exit code and diagnostic text) serially, or two at a time where the invariants allow. One spare job named in the spec per rollout round lane; a second failure, or any failure in another lane, writes `HALT`. A job whose failure matches its declared `expected_failure` is a pass, not a lane failure; a mismatched outcome (including an unexpected success) HALTs.
   - **`clear-halt --reason TEXT`.**
   - The I/O (`docker`, the cgroup root, the clock, sleep, process spawn) is injectable.
 
@@ -179,6 +183,10 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - `test_recover_dead_runner_without_manifest_closes_at_zero`.
   - `test_unpolled_orphan_charged_to_absence`: final manifest `container_removed: false`, no polls, absence proven 600 s after `ended_at` → charged from start to absence × cpus, above the bound if so.
   - `test_fast_finish_name_never_resolves`: removed before the first inspect, with a final manifest proving removal → reconciled; without that proof → HALT.
+  - `test_expected_negative_job_does_not_halt`: the qualification's pre-admission play fails with the declared diagnostic → the lane continues to the next job; another exit or text, or success, → HALT.
+  - `test_fresh_gated_lane_after_exhaustion`: a selector refused before spawn by the lane reservation is distinguished from a failed selector; the old lane is reconciled and closed, HALT is cleared with a reason, and a fresh lane runs the remaining selectors with fresh IDs against the same ledger; completed selectors stay completed and their charges remain; a failed selector or a global cap refusal stays a STOP.
+  - `test_renderer_scope_refusals`: a job booked with scope production whose entry args carry `--policy-scope smoke` or `--batch-scope qualification` is refused before booking.
+  - `test_earlier_record_stable_after_spare_or_fresh_lane`: a duplicate ID is refused, and the failed job's record stays readable and unchanged after its spare or a fresh lane runs.
   - `test_halt_with_live_job`: HALT is written while a job runs; the job reaches its deadline and is reconciled; new launches stay refused until `clear-halt --reason`.
   - `test_monitor_restart_readopts_and_reconciles`.
   - `test_parity_and_replacement_jobs_owned_separately`: labels `c-000` … `c-063` and the spare `c-064` each have their own directory and record.
@@ -352,11 +360,12 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - `test_registry_cycle_and_over_depth_refused`.
   - `test_registry_writable_in_runner_refused`.
   - `test_registry_outside_writable_tree`: the registry path is not under `artifacts/development/neural-combat`, and `runtime_container._output_path` refuses it and every ancestor.
+  - `test_real_mount_layout`: for one rendered command of each production kind, the real `runtime_container.docker_command` mounts no writable path that contains the registry or an ancestor (the root read-only, the job output, the fixed ledger file only); no production override is used.
   - `test_qualification_or_smoke_entry_not_a_production_parent`.
   - `test_scope_relabel_refused`: a smoke or qualification job admitted with `--scope production` → refused.
-  - `test_production_gameplay_refuses_smoke_policy`: `stage2_summary` with the default scope on a smoke entry → refused.
+  - `test_production_gameplay_refuses_smoke_policy`: `stage2_summary` and the Stage-2 worker's model load, with the default scope, on a smoke entry → refused.
   - `test_job_admitted_once`: a second admission of the same job (for example after its round was replaced) → refused.
-  - `test_historical_run_policy_loads_without_registry`: a gym-1.2.4 run policy loads through the shared reader and `stage2_summary` with no registry file, for `evaluate` and `resume`.
+  - `test_historical_run_policy_loads_without_registry`: a gym-1.2.4 run policy loads with no registry file through `read_verified_run_policy` for `resume` and through the Stage-2 wrapper (`stage2_summary`) on its normal `evaluate` route.
   - `test_resume_refused`.
   - `test_publish_directory_removes_partial_on_failure`.
   - `test_save_refuses_registry_epoch_without_native`.
@@ -402,7 +411,7 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - `test_batch_refuses_teacher_mismatch`.
   - `test_batch_refuses_search_in_stage_a`.
   - `test_batch_replacement_accounting`.
-  - `test_spare_end_to_end`: chunk 7 fails, spare `16384:256` succeeds → the batch admits with 16,384 runs and the spare's seeds, and `load_admitted_batch` plus the PG row loader accept it.
+  - `test_spare_end_to_end`, parameterised for A and B: chunk 7 fails and the spare (`16384:256` of 16,384; `8192:256` of 8,192) succeeds → the batch admits with the scheduled count and the spare's seeds, and `load_admitted_batch` plus the PG row loader accept it.
   - `test_replacement_keeping_failed_range_refused`: a `J_NEW` overlapping `J_OLD`'s range or the schedule → refused.
   - `test_load_binds_batch_before_reading`: a coherent batch of the wrong round, parent, search identity, rules epoch, checkpoint or scope is refused before any file is opened.
   - `test_production_pg_refuses_qualification_batch`; `test_smoke_update_positive`: a smoke-scope batch, update and admission succeed and the smoke play loads it with `--policy-scope smoke`.
@@ -414,7 +423,7 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - `test_entry_gym_124_keeps_rollouts`: the CLI with `--rollouts` on gym-1.2.4 fixtures reaches `pg_update` with the legacy rows; `--batch-seq` there exits 2.
   - `test_legacy_loader_refuses_gym_129_chunks`.
   - `test_qual_entry_scope`: a production batch, or an output outside `$A/run-search-qual/`, exits 2.
-  - `test_qual_orchestration_with_fake_runner`: the four jobs, the two admissions in order, the pre-admission refusal expected, a failure at any step reported as STOP.
+  - `test_qual_orchestration_with_fake_runner`: through the real supervisor, the four jobs, the two admissions in order, and the pre-admission refusal declared as `expected_failure` so the lane does not HALT before the positive play; a failure at any other step is reported as STOP.
   - `test_qual_rendered_commands_parse`: the four real rendered commands parse with the real `runtime_container`, `full_run_entry` and `run_policy_pg_entry` (through the qual entry) parsers; the gameplay outputs resolve under `full-run` and inside the job directory, and the PG output under `$A/run-search-qual/`; the qual config loads and pins 8 runs.
 - [ ] **Step 2:** Run the host modules. Expected: FAIL.
 - [ ] **Step 3:** Implement.
@@ -482,7 +491,7 @@ Passing unit suites alone do not release the hold or authorize runs. That needs 
   - `test_final_mode_pins`: paired and one-arm pass; `--b-arm` without `--b-policy-sha`, and the reverse → exit 2.
   - `test_boss_search_unchanged`: the BOSS-SEARCH fixtures give the same verdicts, and `_check_search` still refuses search in arm b.
   - `test_arm_coherent_substitution_refused`: an arm entry for policy X offered with pin Y; chunk bytes swapped for another arm's coherent chunks; a forged entry outside the chain.
-  - `test_self_consistent_alternate_chain_refused`: a complete, internally valid chain with fabricated arms, placed at the canonical path under the test override, whose `job_record_sha256` values match no host record → refused; and `--registry` is not accepted by `pair` or `stage2-round` (exit 2).
+  - `test_self_consistent_alternate_chain_refused`: a complete, internally valid chain with fabricated arms, placed at the canonical path under the test override, whose `job_record_sha256` values match no host record → refused; an entry citing a real but unrelated job record (another path, scope, policy, schedule or digests) → refused; and `--registry` is not accepted by `pair` or `stage2-round` (exit 2).
   - `test_admit_arm_refuses_manifest_post_or_failed_job`.
   - `test_admit_arm_refuses_incomplete_panel`.
   - `test_qualification_arm_refused`.

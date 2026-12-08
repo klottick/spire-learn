@@ -1,11 +1,11 @@
-# RUN-SEARCH M1: run-policy PG arms, design (2026-12-07, revision 4)
+# RUN-SEARCH M1: run-policy PG arms, design (2026-12-07, revision 5)
 
 ## Authority
 
 - **The decision.** `~/scratch/spire-learn/decisions/2026-12-07-next-steps-fable.md`, with Addendum 1 and Addendum 2. The user delegated the decision to Fable and approved the 700 core-h cap. Addendum 2 overrides Addendum 1, which overrides the original decision.
 - **Fixed requirements.** The following are taken as written: the arms, numbers, gate thresholds, budget, abandon rules, both "decisions made on your behalf" tables, and Addendum 2's rulings. Items Addendum 2 decides are marked **Ruled (Fable, Addendum 2, #n)**.
 - **Controller calls.** Choices the decision leaves open are marked **Proposed (controller call)**, with the cost if wrong. Both kinds are collected at the end.
-- **Review.** Revision 2 answered the Codex review `~/scratch/spire-learn/reviews/run-search-plan-codex.md` (C1–C2, I1–I8, M1–M2). Revision 3 answered the re-review `run-search-plan-codex-r1.md` (C1, C2, I1, I3, I5–I8, N1) under the controller rulings RS-C1 and RS-C2 in `~/scratch/spire-learn/run-search/rulings.md`. Revision 4 answers `run-search-plan-codex-r2.md` (C2, I3, I5–I8, N1, scope, job IDs).
+- **Review.** Revision 2 answered the Codex review `~/scratch/spire-learn/reviews/run-search-plan-codex.md` (C1–C2, I1–I8, M1–M2). Revision 3 answered the re-review `run-search-plan-codex-r1.md` (C1, C2, I1, I3, I5–I8, N1) under the controller rulings RS-C1 and RS-C2 in `~/scratch/spire-learn/run-search/rulings.md`. Revision 4 answered `run-search-plan-codex-r2.md` (C2, I3, I5–I8, N1, scope, job IDs). Revision 5 answers `run-search-plan-codex-r3.md` (the charge rule, under controller ruling RS-C3, and the implementation acceptance tests).
 - **Vocabulary.** STOP means the run halts for the user. FAIL is a gate result. The two are never merged.
 - **Beads.** Epic `spire_learn-xxc`, tasks .2–.7. Prerequisites `spire_learn-1wl`, `spire_learn-5hx` and `spire_learn-mcl`. `spire_learn-dj9` (the RS-256 re-pin) is not used by M1 and stays open.
 
@@ -388,7 +388,13 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 - **Ownership.** The supervisor reads `container_name` from the job's `manifest.json`, resolves it to a container ID, and persists the ID with a deadline of `start + timeout + 300 s`. If the name never resolves, the only clean finish is: the runner process has exited, `manifest-final.json` says `container_removed: true`, and `docker inspect <name>` reports absence. Anything else HALTs and holds the slot.
 - **The deadline.** Past it, the supervisor runs `docker kill <id>` and then `docker rm -f <id>`.
 - **Absence.** The job's exposure and slot are released only once `docker inspect <id>` reports the container absent. Until then the job is an orphan that keeps its slot and its full exposure. A runner process that died, a `manifest-final.json` with `container_removed` false or "uncertain", or a cleanup that timed out all stay unreconciled. They never close at a fixed charge.
-- **Charges.** When absence is proven, the job is charged as measured: the last persisted cgroup poll plus the unobserved tail × cpus, or elapsed × cpus. The end of elapsed is `ended_at` only when the runner proved removal (`container_removed: true`); otherwise it is the supervisor's confirmed-absence time. With neither a poll nor a start time, it is charged `bound`. The charge is the larger of these measures, never clamped, so a measured overrun is kept.
+- **Charges (Ruled, controller, RS-C3).** The charge is made once absence is proven.
+  - **Normal.** When the poll evidence is reliable (the container ID was confirmed and at least one poll exists), the charge is the measured cgroup CPU at the last persisted poll plus the conservative unobserved tail, (end − last poll) × cpus.
+  - **Fallback.** Only when the evidence is unreliable (never polled, an unresolved ID, or a failed poll): elapsed × cpus.
+  - **The end.** For the tail or elapsed, the end is `ended_at` only when the runner proved removal (`container_removed: true`); otherwise it is the supervisor's confirmed-absence time.
+  - With no start time at all, the charge is `bound`.
+  - Never clamped: a measured overrun is kept and sets `cap_reached`. The bound `cpus × (timeout + 300 s)` stays the booked admission exposure (RS-C2).
+  - Quota time is not the normal charge, because it bills idle CPUs: on the archived `s1-search` chunks it gives about 151 CPU-s per run against about 69 measured.
 - **Launch invariants** (under the lock, at every start and admission):
   - `Σ reconciled + Σ running exposures + new bound ≤ 700`;
   - at most 2 running jobs, orphans included;
@@ -427,6 +433,7 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 | Boss check | 2 | 3,600 | 2.17 | — |
 
 **Reservations** (core-h). Every reservation lets the lane's last job start after the expected spend before it.
+- **One metric.** Every rate here (the expected bases, the 4.4 s smoke threshold, `c_A`, `c_B`, `c_meas` and the 90 s abandon test) is measured cgroup CPU per run, the same metric the ledger charges under RS-C3. The reservations and the B funding figures are derived from it.
 - **"Expected"** uses the decision's bases: 3.75 s per S1 rollout run, 69 s per search run and ≤ 6.9 s per S1 selection run. The measured gym-1.2.9 rate is 2.2 s per S1 rollout run.
 - **"Max"** is the reservation: the most the ledger lets the lane charge before HALT, apart from an RS-C2 overrun.
 - **Last launch.** In a lane with a replacement (the rollout rounds), the last launch must fit after the successful chunks, the failed job at its bound and the next job's bound. Other lanes have no replacement (a failure is a STOP), so they need only the expected spend before the last job plus its bound.
@@ -459,6 +466,7 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 | Two A FAILs, B unfunded (a budget STOP, no `final-512`) | 152 | 269.5 |
 | Two A FAILs, short B after round 1 or 2, gate and `final-512` (paired if admitted) | ≈ 335 or ≈ 493 | ≤ 700 |
 | Any STOP | spend to the STOP | ≤ 700, or the measured overrun under RS-C2 |
+| Contingency: a fresh gated lane after a `pre-gated` or `checks` lane exhausts its reservation (§8) | its selectors' spend | adds up to that lane's reservation to the branch max above, still under the 700 cap |
 
 **Stage-B threshold.** With RS-C1's figures, the round-1 check passes for `R_B ≤ (700 − reconciled − 3 × 4 − 20) / 3`.
 These cutoffs assume the smoke gives `T_B` = 4,500 s; a longer `T_B` lowers them.
@@ -548,6 +556,7 @@ The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticip
 |---|---|
 | RS-C1 | Stage B's update, diagnostic and gate reserve is 19.5 core-h and its final candidate reserve 12.5, not #4a's 13 and 12 (§5, §8) |
 | RS-C2 | The conditional accounting bound `cpus × (timeout + 300 s)`: kill by ID at the deadline, orphans hold their slot and exposure until absence is proven, an explicit HALT clear, and overruns charged as measured, after which the cap is reached (§8) |
+| RS-C3 | The charge is measured cgroup CPU plus the unobserved tail × quota whenever the poll evidence is reliable; elapsed × quota only as the fallback; uncertain removals run to confirmed absence; overruns kept; RS-C2's exposure, deadline and HALT unchanged (§8) |
 
 **Proposed (controller calls).**
 

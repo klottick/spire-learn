@@ -87,8 +87,9 @@ class LineageTests(unittest.TestCase):
     def test_pg_lineage_gym_129(self):
         self.assertEqual(PSHA, ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"])
         self.assertEqual(dict(PG_REFERENCES), {NEW: PSHA})
+        # The child records its reward variant (Task 8: a later parent's lineage requires it; floors is the default).
         child = {"parents": {"parent_summary_sha256": PSHA, "reference_summary_sha256": PSHA},
-                 "provenance": {"round": 9}}
+                 "provenance": {"round": 9, "reward": "floors"}}
         # Accepted: the reference PSHA (recorded round 8, not 0) as the first parent at round 9, and an admitted
         # child of it (recording PSHA as its reference) as the parent at round 10.
         self.lineage()
@@ -376,6 +377,60 @@ class RegistryRouteTests(registry_tests._Batches):
         self.assertEqual(code, 0, errors)
         self.assertEqual((seen["rows"].round, seen["save"]["parents"]["parent_summary_sha256"]),
                          (10, entry_["digests"]["summary.json"]))
+
+    def test_entry_trains_and_records_the_reward_variant(self):
+        """Task 8: a ``floors+wins-v1`` config loads its batch under that variant (the counters reconciled, the bonus
+        in the targets), records ``provenance.reward``; the admitted output then parents only a same-variant update,
+        refused under the other variant before any rollout stream is read."""
+        jobs = self.chunk_jobs(8, 4, parent=self.psha, stories=registry_tests.WINS_STORY, lane="a2-r9")
+        seq = self.admit_batch(jobs, parent=self.psha)["seq"]
+        wins = self.root / "configs/neural/run-decisions/a2.toml"
+        wins.write_bytes(b'threads = 1\nrollout_runs = 8\nreward = "floors+wins-v1"\n')
+        config_sha = hashlib.sha256(wins.read_bytes()).hexdigest()
+        args = ["--parent", str(self.dest), "--reference", str(self.dest), "--batch-seq", str(seq),
+                "--search-identity", "none", "--config", str(wins), "--round", "9",
+                "--combat-checkpoint", registry_tests.S1CK, "--output", "{job_dir}/policy"]
+        seen = {}
+
+        def update(output: Path) -> None:
+            from scripts.neural import cpu_budget
+
+            with lift_training_holds("pg"):
+                code, errors, seen["run"] = self.run_patched(cpu_budget._substitute(args, output.parent))
+            self.assertEqual(code, 0, errors)
+
+        jid, _ = self.job("pg-update", lane="pg-a2", entry_args=args, build=update,
+                          expect={"parent_sha256": self.psha, "batch_seq": seq, "config_sha256": config_sha,
+                                  "round": 9, "search_identity": "none"})
+        rows, provenance = seen["run"]["rows"], seen["run"]["save"]["provenance"]
+        self.assertEqual((rows.reward, seen["run"]["config"].reward), ("floors+wins-v1", "floors+wins-v1"))
+        self.assertEqual([row.return_to_go for row in rows], [34.0, 12.0] * 8)
+        self.assertEqual((provenance["reward"], provenance["pg_config"]["reward"]), ("floors+wins-v1",) * 2)
+        admitted = self.admit(jid, seq, config_sha=config_sha)
+        self.assertEqual(admitted["reward"], "floors+wins-v1")
+        # The next round from the admitted A2 policy: a floors (A1) config is refused by the lineage, before the
+        # batch is read; the A2 config is accepted.
+        parent = admitted["digests"]["summary.json"]
+        policy = Path(registry_tests.nr.load_job(jid)[0]["entry_output"])
+        child_jobs = self.chunk_jobs(8, 4, parent=parent, round_index=10, stories=registry_tests.WINS_STORY,
+                                     lane="a2-r10")
+        child_seq = self.admit_batch(child_jobs, parent=parent, round_index=10)["seq"]
+
+        def child(config: Path, output: str) -> list[str]:
+            values = {"--parent": str(policy), "--batch-seq": str(child_seq), "--round": "10", "--config": str(config),
+                      "--output": str(self.root / output)}
+            return [values.get(args[i - 1], arg) if i else arg for i, arg in enumerate(args)]
+
+        with lift_training_holds("pg"), registry_tests.counting_opens() as opened:
+            code, errors, refused = self.run_patched(child(self.config, "a1-child"))
+        self.assertEqual(code, 1)
+        self.assertIn("was trained under reward 'floors+wins-v1', not 'floors'", errors)
+        self.assertNotIn("runs.jsonl", opened)
+        self.assertNotIn("rows", refused)
+        with lift_training_holds("pg"):
+            code, errors, accepted = self.run_patched(child(wins, "a2-child"))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((accepted["rows"].round, accepted["rows"].reward), (10, "floors+wins-v1"))
 
     def test_entry_binds_batch_before_reading(self):
         """The production entry refuses a qualification batch (and a wrong round or checkpoint) before any rollout

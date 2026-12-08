@@ -28,7 +28,7 @@ the file atomically (temporary file, fsync, ``os.replace``, directory fsync), so
      parent_sha256,       # the summary's parents.parent_summary_sha256: PSHA or an admitted entry's summary
      depth,               # 1 for a child of the pinned import; parent depth + 1 otherwise (at most 32)
      round,               # the summary's provenance.round
-     reward,              # the summary's provenance.reward (null until Task 8 records it)
+     reward,              # the summary's provenance.reward: a REWARD_VARIANTS key (Task 8; the variant lineage)
      inputs}              # {batch_seq, config_sha256, g_run}: what the admission was asked to bind
 
 **The ``batch`` entry** (preflight ruling C3, option 1; Task 7's ``admit-batch`` appends it; exactly these fields)::
@@ -82,9 +82,10 @@ schedule's cardinality. A batch is one round's booking: all its jobs, and a repl
 scope). Each cited record is read and parsed once. The
 chunks are then checked complete (``repin_determinism.load_arm``: ownership, uniqueness, and the scored and virtual
 decision rules of ``check_policy_rows``), every file read through the trusted root and checked against the job
-record's digest. Task 8 adds the win-counter reconciliation (``check_win_counters``). A host recheck of a batch entry
-reruns all of these checks from the records it cites, with its recorded schedule and replacement as the inputs, and
-requires the entry's index set, job order and replacement to be what they derive.
+record's digest. Whenever the rows carry them, the public win counters are reconciled (``check_win_counters``,
+which delegates each run to ``win_counters.check_win_counters``, the PG loader's own check). A host recheck of a batch
+entry reruns all of these checks from the records it cites, with its recorded schedule and replacement as the inputs,
+and requires the entry's index set, job order and replacement to be what they derive.
 
 Commands (exit 0 on success, 2 on a refusal or a usage error):
 
@@ -120,6 +121,7 @@ from scripts.neural import cpu_budget as cb  # noqa: E402
 from scripts.neural import repin_determinism as completeness  # noqa: E402
 from spire_learn.neural import epoch_import as ei  # noqa: E402
 from spire_learn.neural import rollout_batch as rb  # noqa: E402
+from spire_learn.neural import win_counters  # noqa: E402
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT  # noqa: E402
 
 EXIT_OK, EXIT_REFUSED = 0, 2
@@ -587,8 +589,8 @@ def recheck_entry(entry: dict, entries=()) -> None:
     - ``batch``: every job is a ``rollout-chunk`` (``qual-rollout`` for qualification) that succeeded, all at one
       revision, and the entry's digests per job are its record's.
     - ``run-policy``: the job is the PG job of the entry's scope that succeeded at ``inputs.g_run``; its output is the
-      entry's path and digests; the summary those digests cover names the entry's parent and round; its registered
-      inputs are the entry's (``require_pg_inputs``).
+      entry's path and digests; the summary those digests cover names the entry's parent, round and reward; its
+      registered inputs are the entry's (``require_pg_inputs``).
     - ``boss-init``: the job is a ``boss-init`` job that succeeded at its registration revision, with the entry's
       path, digests and parent. (Task 3b adds its role checks.)"""
     kind, scope, seq = entry["kind"], entry["scope"], entry.get("seq")
@@ -617,6 +619,7 @@ def recheck_entry(entry: dict, entries=()) -> None:
         psha = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
         for name, found, claimed in (
                 ("round", provenance.get("round"), entry["round"]),
+                ("reward", provenance.get("reward"), entry["reward"]),
                 ("batch seq", provenance.get("batch_seq"), inputs["batch_seq"]),
                 ("input config SHA-256", provenance.get("input_config_sha256"), inputs["config_sha256"]),
                 ("reference", parents.get("reference_summary_sha256"), psha),
@@ -795,8 +798,20 @@ def check_rollout_chunk(rec: dict, summary: dict, span: tuple[int, int], round_i
 
 
 def check_win_counters(arm: dict) -> None:
-    """Task 8's seam: the win-counter reconciliation (spec §3 "Counters") of the completeness-checked ``arm``
-    (``repin_determinism.load_arm``'s result). Nothing to reconcile until the producer writes the counters."""
+    """The win-counter reconciliation (spec §3 "Counters"; Task 8) of the completeness-checked ``arm``
+    (``repin_determinism.load_arm``'s result), whenever the counters are present: each run goes through the one shared
+    check, ``win_counters.check_win_counters`` (C19; the PG loader runs the same one under ``floors+wins-v1``). A batch
+    whose rows carry no counter field at all is admitted without them (only ``floors`` can train on it); one where any
+    run or row carries a counter must carry them on every run and row, and every run must reconcile."""
+    runs = arm["runs"]
+    decisions = [arm["decisions"].get(run["run_id"], []) for run in runs]
+    if not any(win_counters.counters_present(run, rows) for run, rows in zip(runs, decisions)):
+        return
+    for run, rows in zip(runs, decisions):
+        try:
+            win_counters.check_win_counters(run, rows, arm["fights"].get(run["index"], []))
+        except win_counters.WinCounterError as error:
+            raise AdmissionRefused(f"batch win counters: {error}") from None
 
 
 def _verified_reader(records: dict[str, dict]):
@@ -1082,6 +1097,10 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
               f"job {job}: its summary's provenance.batch_seq is {provenance.get('batch_seq')!r}, not {batch_seq}")
         _need(provenance.get("input_config_sha256") == config_sha,
               f"job {job}: its summary's provenance.input_config_sha256 is not --config-sha {config_sha}")
+        reward = provenance.get("reward")
+        _need(type(reward) is str and reward in win_counters.REWARD_VARIANTS,
+              f"job {job}: its summary's provenance.reward is {reward!r}, not one of "
+              f"{sorted(win_counters.REWARD_VARIANTS)}")
         # The batch: entry --batch-seq, a batch of this scope, round and parent, rechecked against its host records.
         _need(batch_seq <= len(entries), f"registry entry {batch_seq} does not exist")
         batch = entries[batch_seq - 1]
@@ -1109,6 +1128,10 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
                 raise AdmissionRefused(str(error)) from None
             for ancestor in chain:
                 recheck_entry(ancestor, entries)
+            # The variant lineage (spec §3): a run-policy parent was trained under this variant; a boss-init (a base
+            # role, like the pinned import) carries none.
+            _need(found[0]["kind"] != "run-policy" or found[0].get("reward") == reward,
+                  f"job {job}: parent {parent} was trained under reward {found[0].get('reward')!r}, not {reward!r}")
             depth = found[0]["depth"] + 1
             _need(depth <= ei.MAX_LINEAGE_DEPTH, f"job {job}: its lineage would be deeper than "
                                                  f"{ei.MAX_LINEAGE_DEPTH}")
@@ -1118,7 +1141,7 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
         return _append_locked(epoch, {
             "kind": "run-policy", "scope": scope, "job": job, "path": relative, "digests": digests,
             "job_record_sha256": record_sha, "parent_sha256": parent, "depth": depth, "round": round_index,
-            "reward": provenance.get("reward"),
+            "reward": reward,
             "inputs": {"batch_seq": batch_seq, "config_sha256": config_sha, "g_run": g_run}})
 
 

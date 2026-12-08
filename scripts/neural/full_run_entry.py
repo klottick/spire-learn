@@ -94,6 +94,13 @@ rows plus the run, act, floor, kind and root counts), ``report.json`` (CPU and w
 ``policy_decisions.jsonl`` with the public state record and cumulative Gym reward before the decision.
 Stage 1 also writes ``clone_decisions.jsonl`` for rule-played decisions.
 
+Public win counters (RUN-SEARCH M1 spec §3, ``win_counters``): a fight that exits in ``victory`` on an elite or boss
+map node (its ``kind``) is an eligible win. Each run row records ``elites_won``, ``bosses_won`` and ``bonus_fights``
+(``{case_id, kind, settled_before}`` per eligible win, ``settled_before`` being ``decisions`` when the fight was
+finished; a terminal win's equals the final ``decisions``); every decision row, virtual rows included, records the
+``elites_won_before`` and ``bosses_won_before`` settled so far. Escapes and censored fights earn nothing; only public
+fight outcomes and map kinds are read.
+
 ``--record-replay`` (stage 3; ``stage2-train`` and ``selection-256`` only) plays every run with
 ``RunEnv(..., record_replay=True)``. Each worker checks that the finished run's record holds exactly its accepted actions
 and loads each fight start as a one-entry Gym reachable recipe (``run_recipes.classify_start``): ``supported``,
@@ -149,6 +156,7 @@ from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, C
 from spire_learn.neural import run_recipes
 from spire_learn.neural import censor as fault_censors
 from spire_learn.neural import search_view
+from spire_learn.neural import win_counters
 from spire_learn.neural.scenario_support import content_sha256
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE
 
@@ -732,6 +740,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
     fallbacks_by_kind = Counter(dict.fromkeys(FALLBACK_KINDS, 0))
     act_bosses: dict[str, str] = {}
     fights, boss_entries, starts = [], [], []
+    # Public win counters (RUN-SEARCH M1 spec §3): each eligible won fight, with the decisions count when it was
+    # finished (the first decision row that can see the win).
+    bonus_fights = []
     potions_used = potions_discarded = branch_refusals = 0
     decisions = combat_decisions = 0
     floor_max = act_max = 0
@@ -785,7 +796,14 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
             "roots": dict(fight["roots"]),
             "cpu_seconds": process_time() - fight["cpu"], "wall_seconds": perf_counter() - fight["wall"],
         })
+        if censor_reason is None and outcome == "victory" and fight["kind"] in win_counters.BONUS_KINDS:
+            bonus_fights.append({"case_id": case_id, "kind": fight["kind"], "settled_before": decisions})
         fight = None
+
+    def won_before() -> dict:
+        """The elite and boss wins settled before the decision about to be made (every one finished so far)."""
+        won = Counter(item["kind"] for item in bonus_fights)
+        return {"elites_won_before": won["elite"], "bosses_won_before": won["boss"]}
 
     while True:
         act = _context_value(heuristic, observation, "act") or 0
@@ -874,7 +892,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                            "record": heuristic_reader.record(observation).to_json()}
             metadata = {"run": job.run_id, "decision": decisions, "return_before": episode_return,
                         "partition": panel_partition(context.panel), "round": context.round_index,
-                        "policy_summary_sha256": context.policy_summary_sha256, "logp": None, "sampled": False}
+                        "policy_summary_sha256": context.policy_summary_sha256, "logp": None, "sampled": False,
+                        **won_before()}
             if stage2 is not None and stage2.last_virtual is not None:
                 policy_rows.append({**metadata, **stage2.last_virtual})
                 rules[stage2.last_virtual['rule']] += 1
@@ -947,6 +966,8 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
         "heuristic_rules": dict(rules), "episode_return": episode_return, "reward_events": dict(reward_events),
         "branch_censor_refusals": dict(sorted(branch_censors.items())), "fallbacks_by_kind": dict(fallbacks_by_kind),
         "act_bosses": act_bosses,
+        "elites_won": sum(item["kind"] == "elite" for item in bonus_fights),
+        "bosses_won": sum(item["kind"] == "boss" for item in bonus_fights), "bonus_fights": bonus_fights,
     }
     timing = {"index": job.index, "run_id": job.run_id, "cpu_seconds": process_time() - cpu_start,
               "wall_seconds": perf_counter() - wall_start, "decisions": decisions}

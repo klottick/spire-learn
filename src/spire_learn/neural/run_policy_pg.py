@@ -10,6 +10,14 @@ Two batch routes (RUN-SEARCH M1 spec §1, N1):
   loader refuses a registry epoch.
 
 Both go through ``parse_rollout_chunks``, the one truncation parser.
+
+**Reward variants** (spec §3, ``win_counters``): ``PgConfig.reward`` is ``floors`` (the plain floors return, today's
+targets; the counters are never read) or ``floors+wins-v1``, which adds +2 per won elite and +10 per won boss settled
+after the decision. Under ``floors+wins-v1`` the counters are required: an admitted batch's loader also reads each
+chunk's admitted ``fights.jsonl`` once, and every run is reconciled by the one shared check
+(``win_counters.check_win_counters``) before its rows are returned. The rows record their variant
+(``RolloutRows.reward``, part of the verified payload), ``pg_update`` trains them only under that variant, and
+``check_lineage`` refuses a parent trained under the other variant (the base roles carry none).
 """
 
 from __future__ import annotations
@@ -36,6 +44,9 @@ from spire_learn.neural.run_policy import (
 )
 from spire_learn.neural.run_policy_features import ALL_TYPES
 from spire_learn.neural.run_record import Option, RunStateRecord
+from spire_learn.neural.win_counters import (
+    FLOORS, REWARD_VARIANTS, WinCounterError, check_win_counters, require_reward,
+)
 
 
 MAX_CENSORED_SHARE = 0.02
@@ -60,8 +71,12 @@ class PgConfig:
     max_censored_share: float = MAX_CENSORED_SHARE
     threads: int = 8
     device: str = "cpu"
+    # The return variant (spec §3, ``REWARD_VARIANTS``): ``floors`` (stage A arm A1) or ``floors+wins-v1`` (A2).
+    reward: str = FLOORS
 
     def __post_init__(self):
+        if type(self.reward) is not str or self.reward not in REWARD_VARIANTS:
+            raise RunPolicyError(f"reward must be one of {sorted(REWARD_VARIANTS)}, not {self.reward!r}")
         for name in ("epochs", "minibatch", "threads", "seed_base", "rollout_runs"):
             value = getattr(self, name)
             minimum = 0 if name in ("seed_base", "rollout_runs") else 1
@@ -112,15 +127,18 @@ def pg_base_roles(epoch: str, entries: Sequence[Mapping]) -> frozenset[str]:
 
 
 def check_lineage(*, epoch: str, round: int, parent_summary: Mapping, parent_sha: str, parent_round: int,
-                  ref_sha: str, ref_round: int, base_roles) -> None:
-    """The update's parent and reference (``RunPolicyError`` on a refusal).
+                  ref_sha: str, ref_round: int, base_roles, reward: str = FLOORS) -> None:
+    """The update's parent and reference (``RunPolicyError`` on a refusal), under the update's ``reward`` variant.
 
     - An epoch with a ``PG_REFERENCES`` entry (gym-1.2.9): the reference is that policy, whatever its recorded round;
       the parent is from an earlier round; a parent among ``base_roles`` (the reference, an admitted ``boss-init``) is
-      a first parent, and any other parent records the reference as its ``parents.reference_summary_sha256``. That a
-      parent is admitted is the verified reader's to decide.
+      a first parent and carries no variant, and any other parent records the reference as its
+      ``parents.reference_summary_sha256`` and was trained under this very variant (its ``provenance.reward``; spec §3
+      "Lineage"). That a parent is admitted is the verified reader's to decide.
     - Any other epoch: the historical round-0 rule, unchanged (a round-0 reference; a round-0 parent is the reference;
-      a later parent records it)."""
+      a later parent records it); it trains ``floors`` only (its chunks carry no win counters)."""
+    if type(reward) is not str or reward not in REWARD_VARIANTS:
+        raise RunPolicyError(f"reward must be one of {sorted(REWARD_VARIANTS)}, not {reward!r}")
     if epoch in PG_REFERENCES:
         reference = PG_REFERENCES[epoch]
         if ref_sha != reference:
@@ -137,7 +155,18 @@ def check_lineage(*, epoch: str, round: int, parent_summary: Mapping, parent_sha
         if recorded != reference:
             raise RunPolicyError(f"a parent that is not a base role records reference {reference}; parent "
                                  f"{parent_sha} records {recorded!r}")
+        provenance = parent_summary.get("provenance") if isinstance(parent_summary, Mapping) else None
+        trained = provenance.get("reward") if isinstance(provenance, Mapping) else None
+        if trained is None:
+            raise RunPolicyError(f"parent {parent_sha} is not a base role and records no reward variant; a later "
+                                 f"parent must have been trained under {reward!r}")
+        if type(trained) is not str or trained != reward:
+            raise RunPolicyError(f"parent {parent_sha} was trained under reward {trained!r}, not {reward!r}: a variant "
+                                 "continues only its own lineage")
         return
+    if reward != FLOORS:
+        raise RunPolicyError(f"rules epoch {epoch} trains only the {FLOORS!r} return (its rollouts carry no win "
+                             f"counters), not {reward!r}")
     if ref_round != 0:
         raise RunPolicyError("PG requires a round-0 reference and a parent from an earlier round")
     if parent_round >= round:
@@ -159,6 +188,9 @@ class RolloutRow:
     chosen: int
     logp: float
     return_to_go: float
+    # The win counters settled before the decision (``floors+wins-v1``; None under ``floors``, which never reads them).
+    elites_won_before: int | None = None
+    bosses_won_before: int | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +215,8 @@ class RolloutRows(Sequence[RolloutRow]):
     batch_seq: int | None = None
     search_identity: dict | None = None
     scope: str | None = None
+    # The return variant the targets were built under (``REWARD_VARIANTS``); ``pg_update`` trains only under it.
+    reward: str = FLOORS
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -261,10 +295,18 @@ def _check_chunk_summary(directory, raw: bytes, round_index: int, parent_sha256:
     return provenance, count
 
 
-def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str, *,
-                masked: bool = False) -> RolloutRow | None:
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str, *, masked: bool = False,
+                totals: Mapping | None = None, weights: tuple[float, float] | None = None) -> RolloutRow | None:
     """A validated policy decision row with its return-to-go; for a ``masked`` row (a censored run), every field is
-    validated but no target is built (its run's return is partial), and None is returned."""
+    validated but no target is built (its run's return is partial), and None is returned.
+
+    ``weights`` (a ``REWARD_VARIANTS`` value other than ``floors``) adds ``e * (elites_won - elites_won_before) + b *
+    (bosses_won - bosses_won_before)`` from the run's ``totals`` and the row's counters (which the caller reconciles
+    with ``check_win_counters``); without it the counters are not read."""
     run = data.get("run")
     if not isinstance(run, str) or run not in returns:
         raise RunPolicyError(f"{run!r}: policy decision has no matching run in this chunk")
@@ -293,7 +335,16 @@ def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str,
     if masked:
         return None
     target = _number(returns[run] - before, f"{run}: return-to-go")
-    return RolloutRow(run, index, kind, record, options, chosen, logp, target)
+    if weights is None:
+        return RolloutRow(run, index, kind, record, options, chosen, logp, target)
+    elites, bosses = data.get("elites_won_before"), data.get("bosses_won_before")
+    if not (_count(elites) and _count(bosses)):
+        raise RunPolicyError(f"{run}: decision {index} records no win counters (elites_won_before {elites!r}, "
+                             f"bosses_won_before {bosses!r})")
+    won_elites, won_bosses = totals[run]
+    bonus = weights[0] * (won_elites - elites) + weights[1] * (won_bosses - bosses)
+    target = _number(target + bonus, f"{run}: return-to-go")
+    return RolloutRow(run, index, kind, record, options, chosen, logp, target, elites, bosses)
 
 
 @dataclass(frozen=True)
@@ -304,6 +355,7 @@ class RolloutChunk:
     runs: bytes  # runs.jsonl
     decisions: bytes  # policy_decisions.jsonl
     expected_runs: int  # the chunk summary's completed run count
+    fights: bytes | None = None  # fights.jsonl: read (and required) only under a reward that reads the win counters
 
 
 @dataclass(frozen=True)
@@ -350,7 +402,7 @@ def _censor_boundary(run: str, data: dict) -> dict | None:
 
 
 def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, round: int,
-                         parent_sha256: str) -> ParsedRollouts:
+                         parent_sha256: str, reward: str = FLOORS) -> ParsedRollouts:
     """Join sampled train decisions to their runs' returns, masking every censored run whole (spec 5hx).
 
     The one truncation parser for every PG batch loader. User Ruling 2 makes a fault censor (``capacity`` or
@@ -359,7 +411,18 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
     Monte Carlo targets need the whole trajectory. ``scheduled`` is the batch's unique scheduled run count, which the
     chunks' runs must equal; the batch is refused when more than 2% of it is censored, or when no row is eligible.
     ``chunks`` is consumed in order, once, so a loader may yield each chunk's bytes as it reads them.
+
+    ``reward`` (spec §3): under ``floors`` the targets are ``episode_return - return_before`` and no counter, and no
+    fight row, is read. Under ``floors+wins-v1`` each chunk's ``fights`` bytes and every counter are required, every
+    decision and fight row must be owned by a run of its chunk, each run (censored ones included) must pass
+    ``win_counters.check_win_counters``, and each eligible row's target adds its run's bonus for the wins settled
+    after it.
     """
+    try:
+        weights = REWARD_VARIANTS[require_reward(reward)]
+    except WinCounterError as error:
+        raise RunPolicyError(str(error)) from None
+    counted = reward != FLOORS
     if type(scheduled) is not int or scheduled < 1:
         raise RunPolicyError("the scheduled run count must be a positive integer")
     rows, truncations, chunk_censored = [], [], []
@@ -368,6 +431,8 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
     digest = hashlib.sha256()
     for chunk in chunks:
         returns, boundaries, seen = {}, {}, set()
+        # Under a counted reward: each run's row, its won totals, and its decision and fight rows, for the check.
+        run_rows, totals, owned_rows, owned_fights = {}, {}, {}, {}
         for _, data in _jsonl_records(io.BytesIO(chunk.runs), f"{chunk.label}/runs.jsonl"):
             run = data.get("run_id")
             if not isinstance(run, str) or not run or run in run_ids:
@@ -377,8 +442,17 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
             boundary = _censor_boundary(run, data)
             if boundary is not None:
                 boundaries[run] = boundary
+            if counted:
+                elites, bosses = data.get("elites_won"), data.get("bosses_won")
+                if not (_count(elites) and _count(bosses)):
+                    raise RunPolicyError(f"{run}: {reward} needs the run's win counters (elites_won {elites!r}, "
+                                         f"bosses_won {bosses!r})")
+                run_rows[run], totals[run], owned_rows[run], owned_fights[run] = data, (elites, bosses), [], []
         if len(returns) != chunk.expected_runs:
             raise RunPolicyError(f"{chunk.label}: completed run count disagrees with runs.jsonl")
+        if counted and chunk.fights is None:
+            raise RunPolicyError(f"{chunk.label}: {reward} needs the chunk's fights.jsonl to reconcile its win "
+                                 "counters")
 
         for raw_line, data in _jsonl_records(io.BytesIO(chunk.decisions), f"{chunk.label}/policy_decisions.jsonl"):
             rule = data.get("rule")
@@ -394,9 +468,14 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
                 if index >= boundary["committed_decisions"]:
                     raise RunPolicyError(f"{run}: decision row {index} ({rule}) is past the censored run's "
                                          f"boundary ({boundary['committed_decisions']} committed decisions)")
+            if counted:
+                if not isinstance(run, str) or run not in owned_rows:
+                    raise RunPolicyError(f"{chunk.label}: decision row of {run!r}, not a run of this chunk")
+                owned_rows[run].append(data)
             if not rule.startswith("policy:"):
                 continue
-            row = _policy_row(data, returns, round, parent_sha256, masked=boundary is not None)
+            row = _policy_row(data, returns, round, parent_sha256, masked=boundary is not None,
+                              totals=totals, weights=weights if counted else None)
             key = (run, data["decision"], data.get("virtual", False))
             if key in seen:
                 raise RunPolicyError(f"{chunk.label}: duplicate policy decision {key!r}")
@@ -409,6 +488,18 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
                 continue
             digest.update(raw_line)
             rows.append(row)
+        if counted:
+            for _, fight in _jsonl_records(io.BytesIO(chunk.fights), f"{chunk.label}/fights.jsonl"):
+                owner = fight.get("run_id")
+                if not isinstance(owner, str) or owner not in owned_fights:
+                    raise RunPolicyError(f"{chunk.label}: fight row {fight.get('case_id')!r} of {owner!r}, not a run "
+                                         "of this chunk")
+                owned_fights[owner].append(fight)
+            for run, data in run_rows.items():
+                try:
+                    check_win_counters(data, owned_rows[run], owned_fights[run])
+                except WinCounterError as error:
+                    raise RunPolicyError(f"{chunk.label}: {error}") from None
         truncations.extend(boundaries.values())
         chunk_censored.append(len(boundaries))
 
@@ -488,7 +579,7 @@ _ISSUED_BATCHES: dict[int, "_Issued"] = {}
 # The fields whose values pg_update (or its caller's provenance) reads, besides the rows themselves.
 _PAYLOAD_FIELDS = ("round", "total_runs", "censored_runs", "censored_rows", "dataset_sha256", "chunks",
                    "combat_checkpoint_sha256", "rules_epoch", "truncations", "censor_rates", "batch_seq",
-                   "search_identity", "scope")
+                   "search_identity", "scope", "reward")
 
 
 @dataclass(frozen=True)
@@ -498,6 +589,7 @@ class _Issued:
     scope: str
     rules_epoch: str
     payload_sha256: str
+    reward: str  # the variant the loader built the targets under (Task 8)
 
 
 _DIGEST_PRIMITIVES = (str, int, float, bool)
@@ -588,7 +680,7 @@ def _issue_batch_rows(rows: "RolloutRows", entry: Mapping) -> "RolloutRows":
         _ISSUED_BATCHES.pop(key, None)
 
     _ISSUED_BATCHES[key] = _Issued(weakref.ref(rows, forget), entry["seq"], entry["scope"], entry["rules_epoch"],
-                                   _payload_sha256(rows))
+                                   _payload_sha256(rows), rows.reward)
     return rows
 
 
@@ -602,7 +694,7 @@ def _issued_batch(rows: object) -> _Issued | None:
 
 
 def _check_issued_fields(rows: object, issued: _Issued) -> None:
-    """Issued rows still carry the epoch, scope and batch recorded at issue (a changed field is refused, never
+    """Issued rows still carry the epoch, scope, batch and reward recorded at issue (a changed field is refused, never
     followed: an issued object never takes the historical route). Its type must still be exactly ``RolloutRows``,
     and each field's type is compared by identity before its value, so no substitute's code runs here (fix round
     4)."""
@@ -610,7 +702,8 @@ def _check_issued_fields(rows: object, issued: _Issued) -> None:
         raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
                              f"after issue: they are a {type(rows).__module__}.{type(rows).__qualname__}, not "
                              "RolloutRows")
-    recorded = {"batch_seq": issued.batch_seq, "scope": issued.scope, "rules_epoch": issued.rules_epoch}
+    recorded = {"batch_seq": issued.batch_seq, "scope": issued.scope, "rules_epoch": issued.rules_epoch,
+                "reward": issued.reward}
     for name, value in recorded.items():
         current = getattr(rows, name, None)
         if type(current) is not type(value) or current != value:
@@ -671,7 +764,7 @@ def _admitted_batch_entry(batch: int, *, round: int, parent_sha256: str, search_
 
 def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_identity, expected_epoch: str,
                         combat_checkpoint_sha256: str, scope: str = "production",
-                        hold_override: str | None = None) -> RolloutRows:
+                        hold_override: str | None = None, reward: str = FLOORS) -> RolloutRows:
     """The rows of admitted batch ``batch`` (its registry seq) of ``expected_epoch``'s native registry (spec §3).
 
     The batch entry's round, parent, search identity (None: no search), recorded rules epoch, recorded combat
@@ -682,9 +775,18 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
     the admitted index set, and each chunk's run rows must be exactly its range; the rows then go through
     ``parse_rollout_chunks`` with the index set's cardinality (spares included, replaced chunks excluded) as the
     scheduled denominator. Refused, before anything is read, where ``pg`` is held, unless the one explicit lift
-    (``hold_override="qualification"``, a qualification batch) applies."""
+    (``hold_override="qualification"``, a qualification batch) applies.
+
+    ``reward`` (spec §3) is the variant the targets are built under, recorded on the rows: under ``floors+wins-v1``
+    each chunk's admitted ``fights.jsonl`` is read once too (digest-checked like the rest) and the parser reconciles
+    every run's win counters; under ``floors`` no fight row or counter is read."""
     from spire_learn.neural import epoch_import as ei
 
+    try:
+        require_reward(reward)
+    except WinCounterError as error:
+        raise RunPolicyError(str(error)) from None
+    names = (SUMMARY, "runs.jsonl", "policy_decisions.jsonl", *(("fights.jsonl",) if reward != FLOORS else ()))
     if not isinstance(scope, str) or scope not in ei.SCOPES:
         raise RunPolicyError(f"scope must be one of {ei.SCOPES}, not {scope!r}")
     _check_pg_hold(expected_epoch, scope=scope, hold_override=hold_override)
@@ -715,7 +817,7 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
             fd, relative = ei._open_policy_directory(output, what)
             data, digests = {}, {}
             try:
-                for name in (SUMMARY, "runs.jsonl", "policy_decisions.jsonl"):
+                for name in names:
                     key = f"{rollout_batch.CHUNK_OUTPUT}/{name}"
                     if key not in admitted:
                         raise RunPolicyError(f"{what}: the batch admitted no {key}")
@@ -744,10 +846,13 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
             ranges.append(tuple(recorded))
             chunks.append({"job": job, "path": relative, "summary_sha256": digests[SUMMARY],
                            "runs_sha256": digests["runs.jsonl"], "decisions_sha256": digests["policy_decisions.jsonl"],
+                           **({"fights_sha256": digests["fights.jsonl"]} if "fights.jsonl" in digests else {}),
                            "provenance": provenance, "runs": count})
-            yield RolloutChunk(what, data["runs.jsonl"], data["policy_decisions.jsonl"], count)
+            yield RolloutChunk(what, data["runs.jsonl"], data["policy_decisions.jsonl"], count,
+                               data.get("fights.jsonl"))
 
-    parsed = parse_rollout_chunks(read(), scheduled=scheduled, round=round, parent_sha256=parent_sha256)
+    parsed = parse_rollout_chunks(read(), scheduled=scheduled, round=round, parent_sha256=parent_sha256,
+                                  reward=reward)
     if not rollout_batch.tiles(ranges, entry["index_set"]):
         raise RunPolicyError(f"batch {batch}: its chunks' ranges {sorted(ranges)} do not tile its admitted index set "
                              f"{entry['index_set']}")
@@ -756,7 +861,7 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
     return _issue_batch_rows(RolloutRows(
         parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows, parsed.dataset_sha256,
         tuple(chunks), combat_checkpoint_sha256, expected_epoch, parsed.truncations, parsed.censor_rates,
-        batch_seq=batch, search_identity=entry["search_identity"], scope=entry["scope"]), entry)
+        batch_seq=batch, search_identity=entry["search_identity"], scope=entry["scope"], reward=reward), entry)
 
 
 @dataclass(frozen=True)
@@ -809,7 +914,8 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
     recorded: the hold, the lift and the epoch check use the recorded epoch and scope, any changed epoch, scope or
     batch field is refused (an issued object never takes the historical route), and the complete training payload
     must still have the digest recorded at issue. ``hold_override="qualification"`` (C19) lifts the hold only for
-    rows that loader issued from a qualification-scope batch entry."""
+    rows that loader issued from a qualification-scope batch entry. ``config`` must be a ``PgConfig`` whose ``reward``
+    is the variant the rows' targets were built under (the issued record's, for issued rows)."""
     from spire_learn.neural.epoch_import import REGISTRY_EPOCHS
 
     issued = _issued_batch(rows)
@@ -819,6 +925,7 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
         _check_pg_hold(issued.rules_epoch, scope=issued.scope, hold_override=hold_override)
         _require_rules_epoch(issued.rules_epoch)
         _check_issued_payload(rows, issued)
+        built_under = issued.reward
     else:
         if hold_override is not None:
             raise RunPolicyError("the qualification hold lift applies only to rows load_admitted_batch issued from "
@@ -828,6 +935,12 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
         if rows.rules_epoch in REGISTRY_EPOCHS:
             raise RunPolicyError(f"rules epoch {rows.rules_epoch} is a registry epoch: PG updates only from rows "
                                  "load_admitted_batch issued, not hand-built rollout rows")
+        built_under = rows.reward
+    if type(config) is not PgConfig:
+        raise RunPolicyError(f"PG requires a PgConfig, not a {type(config).__name__}")
+    if type(built_under) is not str or type(config.reward) is not str or built_under != config.reward:
+        raise RunPolicyError(f"the rollout rows' targets were built under reward {built_under!r}; the config trains "
+                             f"reward {config.reward!r}")
     import torch
     import torch.nn.functional as F
 

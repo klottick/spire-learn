@@ -14,6 +14,11 @@ The route is the pinned contract's rules epoch's (RUN-SEARCH M1 spec §1, N1):
 - **Any other epoch** (gym-1.2.4): ``--rollouts DIR ...``, the chunk-list loader ``load_rollout_rows`` and the round-0
   lineage, unchanged; ``--batch-seq``, ``--batch-scope`` and ``--search-identity`` are refused.
 
+The config's ``reward`` (``run_policy_pg.REWARD_VARIANTS``: ``floors`` or ``floors+wins-v1``) is the return the update
+trains: the lineage requires a non-base parent trained under the same variant, the batch is loaded under it (the win
+counters reconciled for ``floors+wins-v1``), and the output records it as ``provenance.reward``. The legacy route
+trains ``floors`` only.
+
 PG is held in an epoch of ``TRAINING_HOLDS["pg"]`` (read at call time). The qualification entry
 (``run_search_qual_entry.py``) lifts it in process through ``main(..., hold_override="qualification")``, accepted only
 with ``--batch-scope qualification`` and passed on to the loader and the update, which recheck it.
@@ -154,9 +159,10 @@ def _search_identity(value: str) -> dict | None:
     return rollout_batch.parse_search_identity(Path(value).read_bytes(), f"--search-identity {value}")
 
 
-def _registry_update(args, epoch: str, hold_override: str | None):
-    """The registry route up to the update: the verified parent and reference, the lineage, then the admitted
-    batch (bound before any rollout stream is read), then the models from the bytes already read."""
+def _registry_update(args, epoch: str, hold_override: str | None, reward: str):
+    """The registry route up to the update: the verified parent and reference, the lineage (under ``reward``), then
+    the admitted batch (bound before any rollout stream is read, loaded under ``reward``), then the models from the
+    bytes already read."""
     scope = args.batch_scope or "production"
     identity = _search_identity(args.search_identity)
     parent_files = read_verified_run_policy(args.parent, expected_epoch=epoch, purpose="warm_start")
@@ -165,10 +171,10 @@ def _registry_update(args, epoch: str, hold_override: str | None):
     ref_summary, ref_sha, ref_round = _summary_identity(reference_files.summary, f"PG reference {args.reference}")
     check_lineage(epoch=epoch, round=args.round, parent_summary=parent_summary, parent_sha=parent_sha,
                   parent_round=parent_round, ref_sha=ref_sha, ref_round=ref_round,
-                  base_roles=pg_base_roles(epoch, registry_entries(epoch)))
+                  base_roles=pg_base_roles(epoch, registry_entries(epoch)), reward=reward)
     rows = load_admitted_batch(args.batch_seq, round=args.round, parent_sha256=parent_sha, search_identity=identity,
                                expected_epoch=epoch, combat_checkpoint_sha256=args.combat_checkpoint, scope=scope,
-                               hold_override=hold_override)
+                               hold_override=hold_override, reward=reward)
     actor = _load_run_policy_bytes(parent_files, summary=parent_summary)
     reference = _load_run_policy_bytes(reference_files, summary=ref_summary)
     native = {"writer": "run_policy_pg_entry", "batch_seq": args.batch_seq, "batch_scope": scope,
@@ -177,15 +183,16 @@ def _registry_update(args, epoch: str, hold_override: str | None):
     return rows, actor, reference, parent_sha, ref_sha, native, extra
 
 
-def _legacy_update(args, epoch: str):
-    """The legacy route, unchanged: ``--rollouts`` and the round-0 lineage."""
+def _legacy_update(args, epoch: str, reward: str):
+    """The legacy route, unchanged: ``--rollouts`` and the round-0 lineage (which trains ``floors`` only)."""
     parent, reference_dir = Path(args.parent), Path(args.reference)
     parent_summary, parent_sha, parent_round = _policy_identity(parent)
     ref_summary, ref_sha, ref_round = _policy_identity(reference_dir)
     require_epoch(update_epoch(parent, parent_summary, reference_dir, ref_summary, args.rollouts), epoch,
                   what=f"PG parent {parent}")
     check_lineage(epoch=epoch, round=args.round, parent_summary=parent_summary, parent_sha=parent_sha,
-                  parent_round=parent_round, ref_sha=ref_sha, ref_round=ref_round, base_roles=frozenset())
+                  parent_round=parent_round, ref_sha=ref_sha, ref_round=ref_round, base_roles=frozenset(),
+                  reward=reward)
     rows = load_rollout_rows(args.rollouts, round=args.round, parent_sha256=parent_sha,
                              combat_checkpoint_sha256=args.combat_checkpoint, expected_epoch=epoch)
     actor = _load_run_policy(parent, parent_summary, expected_epoch=epoch)
@@ -210,9 +217,10 @@ def main(argv=None, *, hold_override: str | None = None) -> int:
         _check_output(args.output.resolve())
         if pinned_epoch in REGISTRY_EPOCHS:
             rows, actor, reference, parent_sha, ref_sha, native, extra = _registry_update(args, pinned_epoch,
-                                                                                          hold_override)
+                                                                                          hold_override, config.reward)
         else:
-            rows, actor, reference, parent_sha, ref_sha, native, extra = _legacy_update(args, pinned_epoch)
+            rows, actor, reference, parent_sha, ref_sha, native, extra = _legacy_update(args, pinned_epoch,
+                                                                                        config.reward)
         cpu_start, wall_start = process_time(), perf_counter()
         report = pg_update(actor, reference, rows, config, hold_override=hold_override)
         summary = save_run_policy_v4(actor.model, actor.vocab, {
@@ -228,6 +236,8 @@ def main(argv=None, *, hold_override: str | None = None) -> int:
             "truncations": list(rows.truncations), "censor_rates": rows.censor_rates,
             "combat_checkpoint_sha256": rows.combat_checkpoint_sha256, "stale_value_heads": list(STALE_VALUE_HEADS),
             "pg_report": asdict(report), "pg_config": asdict(config), "input_config_sha256": config_sha,
+            # The return variant the targets were built under (spec §3); a later update's lineage requires it.
+            "reward": config.reward,
             # The registry route binds the output to its admitted batch (admit-policy checks batch_seq).
             **extra,
             "learner": _learner_state(), "training_cpu_seconds": process_time() - cpu_start,

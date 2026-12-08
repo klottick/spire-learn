@@ -32,7 +32,7 @@ from scripts.neural import native_registry as nr
 from scripts.neural import runtime_container as rc
 from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import rollout_batch as rb
-from spire_learn.neural import run_policy, run_policy_pg, stage2_player
+from spire_learn.neural import run_policy, run_policy_pg, stage2_player, win_counters
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, EpochMismatchError
 from spire_learn.neural.run_record import Option, RunStateRecord
 from tests.support import lift_training_holds
@@ -68,13 +68,15 @@ def fake_sha(text: str) -> str:
 
 def write_policy(directory: Path, *, parent: str = PSHA, reference: str = PSHA, batch_seq: int | None = 1,
                  config_sha: str = CONFIG_SHA, round_index: int = 9, epoch: str = NEW, weights: bytes = b"weights",
-                 extra: dict | None = None) -> str:
-    """A v4 PG output policy directory (fake bytes; the loader never reaches torch here). Returns its summary SHA."""
+                 extra: dict | None = None, reward: str | None = "floors") -> str:
+    """A v4 PG output policy directory (fake bytes; the loader never reaches torch here). Returns its summary SHA.
+    ``reward`` is the recorded ``provenance.reward`` (Task 8), None to record none."""
     directory.mkdir(parents=True)
     (directory / "config.toml").write_text("seed = 1\n")
     (directory / "vocab.json").write_text(json.dumps({"schema": "vocab"}))
     (directory / "checkpoint-best.pt").write_bytes(weights)
-    provenance = {"round": round_index, "input_config_sha256": config_sha, **(extra or {})}
+    provenance = {"round": round_index, "input_config_sha256": config_sha,
+                  **({"reward": reward} if reward is not None else {}), **(extra or {})}
     if batch_seq is not None:
         provenance["batch_seq"] = batch_seq
     summary = {"schema": run_policy.SUMMARY_SCHEMA_V4, "architecture": run_policy.ARCHITECTURE_V4,
@@ -130,11 +132,50 @@ _RECORD = RunStateRecord("ironclad", 20, 1, 5, 50, 80, 100, (), (), (), (False,)
 _OPTIONS = [Option("key", "emerald_key").to_json(), Option("skip", "skip").to_json()]
 
 
+def won_run(run_id: str, index: int, events, *, episode_return: float = 20.0, round_index: int = 9,
+            parent: str = PSHA) -> tuple[dict, list[dict], list[dict]]:
+    """One run in ``full_run_entry``'s shape with its public win counters (RUN-SEARCH M1 Task 8): its run row's
+    fields (no ``seed``), fight rows and policy rows. Each event is one decision: ``("decision", return_before)`` a
+    scored ``policy:potion_reward`` row, ``(kind, outcome)`` a one-decision fight of ``kind`` (``hallway``, ``elite``,
+    ``boss``) that exits with ``outcome``. A fight is finished at the next decision (so ``settled_before`` is its
+    decision + 1; the last event's fight settles at the terminal step, the run's ``decisions``)."""
+    fights, decisions, bonus = [], [], []
+    for number, event in enumerate(events):
+        if event[0] == "decision":
+            won = Counter(fight["kind"] for fight in bonus if fight["settled_before"] <= number)
+            decisions.append({"run": run_id, "decision": number, "type": "potion_reward",
+                              "rule": "policy:potion_reward", "record": _RECORD, "options": _OPTIONS,
+                              "scores": [0.0, 0.0], "chosen": 0, "virtual": False, "return_before": event[1],
+                              "partition": "train", "round": round_index, "policy_summary_sha256": parent,
+                              "sampled": True, "logp": -0.5, "elites_won_before": won["elite"],
+                              "bosses_won_before": won["boss"]})
+            continue
+        kind, outcome = event
+        case_id = f"{run_id}/fight-{len(fights):03d}"
+        fights.append({"run": index, "run_id": run_id, "case_id": case_id, "kind": kind, "outcome": outcome})
+        if outcome == "victory" and kind in ("elite", "boss"):
+            bonus.append({"case_id": case_id, "kind": kind, "settled_before": number + 1})
+    run = {"index": index, "run_id": run_id, "censored": False, "censor_reason": None, "decisions": len(events),
+           "fights": len(fights), "noncombat_decisions": len(decisions), "mechanical": 0,
+           "heuristic_rules": {"policy:potion_reward": len(decisions)} if decisions else {},
+           "episode_return": episode_return, "elites_won": sum(fight["kind"] == "elite" for fight in bonus),
+           "bosses_won": sum(fight["kind"] == "boss" for fight in bonus), "bonus_fights": bonus}
+    return run, fights, decisions
+
+
+# A run that wins two elites and a boss: rows before (0, 0) and (1, 1); the last elite is a terminal win.
+WINS_STORY = (("decision", 0.0), ("elite", "victory"), ("boss", "victory"), ("decision", 10.0), ("elite", "victory"))
+# The two Act 3 bosses back to back, no decision between them: a legitimate jump of 2.
+ACT3_STORY = (("decision", 0.0), ("hallway", "victory"), ("boss", "victory"), ("boss", "victory"),
+              ("decision", 5.0))
+
+
 def chunk_files(first: int, count: int, *, round_index: int = 9, parent: str = PSHA, identity: dict | None = None,
-                censored=()) -> dict[str, bytes]:
+                censored=(), stories=None) -> dict[str, bytes]:
     """A complete ``stage2-train`` chunk in ``full_run_entry``'s shape: its summary (the scheduled seeds, the pinned
     Gym, S1 and the sampled parent), and one run row, one fight row and one scored policy row per run. A run index in
-    ``censored`` is fault-censored (a Capacity fault after 7 committed decisions)."""
+    ``censored`` is fault-censored (a Capacity fault after 7 committed decisions). ``stories`` (a ``won_run`` event
+    list, or a map from run index to one) plays those runs with their win counters instead."""
     indices = range(first, first + count)
     seeds = [full.stage2_train_seed("ironclad", round_index, index) for index in indices]
     provenance = {"schema": nr.CHUNK_SUMMARY_SCHEMA, "gym_revision": PINNED_CONTRACT.source_revision,
@@ -149,6 +190,13 @@ def chunk_files(first: int, count: int, *, round_index: int = 9, parent: str = P
     runs, fights, decisions = [], [], []
     for index, seed in zip(indices, seeds):
         run_id = full.run_id(index, panel="stage2-train")
+        story = stories.get(index) if isinstance(stories, dict) else stories
+        if story is not None:
+            run, run_fights, run_decisions = won_run(run_id, index, story, round_index=round_index, parent=parent)
+            runs.append({"seed": seed, **run})
+            fights.extend(run_fights)
+            decisions.extend(run_decisions)
+            continue
         run = {"index": index, "seed": seed, "run_id": run_id, "censored": False, "censor_reason": None,
                "decisions": 10, "fights": 1, "noncombat_decisions": 1, "mechanical": 0,
                "heuristic_rules": {"policy:potion_reward": 1}, "episode_return": 5.0}
@@ -304,11 +352,11 @@ class _Registry(unittest.TestCase):
     def chunk_job(self, first: int, count: int, *, scope: str = "production", round_index: int = 9,
                   parent: str = PSHA, lane: str = "a1-r9", identity: dict | None = None, censored=(), edit=None,
                   revision: str = G_RUN, failed: bool = False, inline_runs: bool = False,
-                  argv_round: int | None = None, argv_parent: str | None = None) -> tuple[str, dict]:
+                  argv_round: int | None = None, argv_parent: str | None = None, stories=None) -> tuple[str, dict]:
         """A rollout job of ``scope`` that played ``first:count``; ``edit(files)`` changes the chunk's bytes before
         the supervisor digests them, and a ``failed`` job's record ends in a runner failure."""
         files = chunk_files(first, count, round_index=round_index, parent=parent, identity=identity,
-                            censored=censored)
+                            censored=censored, stories=stories)
         if edit is not None:
             edit(files)
 
@@ -453,7 +501,7 @@ class AdmissionTests(_Registry):
                                                       "parent_sha256", "depth", "round", "reward", "inputs")},
                          {"seq": 2, "kind": "run-policy", "scope": "production", "job": jid,
                           "path": policy.relative_to(self.root).as_posix(), "job_record_sha256": self.record_sha(jid),
-                          "parent_sha256": PSHA, "depth": 1, "round": 9, "reward": None,
+                          "parent_sha256": PSHA, "depth": 1, "round": 9, "reward": "floors",
                           "inputs": {"batch_seq": seq, "config_sha256": CONFIG_SHA, "g_run": G_RUN}})
         self.assertEqual(entry["digests"], policy_digests(policy))
         files = self.read(policy)
@@ -653,6 +701,33 @@ class AdmissionTests(_Registry):
                 with self.refused(f"has scope {scope}; ancestors are production entries or base roles"):
                     self.read(child)
 
+    def test_admit_policy_variant_lineage(self):
+        """Task 8: a PG output records its reward variant (``provenance.reward``), which the entry records and the
+        recheck rederives; a run-policy parent must have been trained under the same variant (the pinned import and
+        a boss-init, the base roles, carry none)."""
+        wins = "floors+wins-v1"
+        for reward, pattern in ((None, "provenance.reward is None"), ("wins", "provenance.reward is 'wins'")):
+            with self.subTest(reward=reward):
+                seq = self.batch()
+                jid, _, _ = self.pg_job(batch_seq=seq, reward=reward)
+                with self.admission_refused(pattern):
+                    self.admit(jid, seq)
+        seq = self.batch()
+        jid, _, _ = self.pg_job(batch_seq=seq, reward=wins)
+        parent_entry = self.admit(jid, seq)  # a child of the pinned import, under either variant
+        self.assertEqual(parent_entry["reward"], wins)
+        parent = parent_entry["digests"]["summary.json"]
+        child_seq = self.batch(round_index=10, parent=parent)
+        jid, _, _ = self.pg_job(batch_seq=child_seq, parent=parent, round_index=10, reward="floors")
+        with self.admission_refused("was trained under reward 'floors\\+wins-v1', not 'floors'"):
+            self.admit(jid, child_seq)
+        jid, _, _ = self.pg_job(batch_seq=child_seq, parent=parent, round_index=10, reward=wins)
+        self.assertEqual(self.admit(jid, child_seq)["reward"], wins)
+        # An entry whose recorded reward is not its attested summary's is refused by the host recheck.
+        self.rewrite_entry(parent_entry["seq"], lambda entry: entry.update(reward="floors"))
+        with self.admission_refused("its reward 'floors' is not what its attested summary records"):
+            nr.recheck_entry(ei.registry_entries(NEW)[parent_entry["seq"] - 1], ei.registry_entries(NEW))
+
     def test_admit_rechecks_cited_records(self):
         """A batch or parent entry whose cited host record is missing or different is refused at admission."""
         seq = self.batch()
@@ -728,8 +803,8 @@ class AdmissionTests(_Registry):
         forged = nr._append_entry(NEW, {
             "kind": "run-policy", "scope": "production", "job": jid, "path": policy.relative_to(self.root).as_posix(),
             "digests": {name[len(prefix):]: digest for name, digest in record["end"]["digests"].items()},
-            "job_record_sha256": self.record_sha(jid), "parent_sha256": PSHA, "depth": 1, "round": 9, "reward": None,
-            "inputs": {"batch_seq": seq, "config_sha256": CONFIG_SHA, "g_run": G_RUN}})
+            "job_record_sha256": self.record_sha(jid), "parent_sha256": PSHA, "depth": 1, "round": 9,
+            "reward": "floors", "inputs": {"batch_seq": seq, "config_sha256": CONFIG_SHA, "g_run": G_RUN}})
         with self.admission_refused("its reference .* is not what its attested summary records"):
             nr.recheck_entry(forged, ei.registry_entries(NEW))
 
@@ -1438,11 +1513,116 @@ class _Batches(_Registry):
                               search_identity=identity, jobs=list(jobs), replaces=list(replaces), g_run=g_run)
 
     def load(self, seq: int, *, scope: str = "production", round_index: int = 9, parent: str = PSHA,
-             identity: dict | None = None, epoch: str = NEW, checkpoint: str = S1CK):
+             identity: dict | None = None, epoch: str = NEW, checkpoint: str = S1CK, reward: str = "floors"):
         with lift_training_holds("pg"):
             return run_policy_pg.load_admitted_batch(seq, round=round_index, parent_sha256=parent,
                                                      search_identity=identity, expected_epoch=epoch,
-                                                     combat_checkpoint_sha256=checkpoint, scope=scope)
+                                                     combat_checkpoint_sha256=checkpoint, scope=scope,
+                                                     reward=reward)
+
+
+def edit_jsonl(name: str, select, change):
+    """A ``chunk_job`` edit: ``change(row)`` on every row of chunk file ``name`` that ``select(row)`` picks."""
+    def edit(files):
+        rows = [json.loads(line) for line in files[name].splitlines()]
+        for row in rows:
+            if select(row):
+                change(row)
+        files[name] = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode()
+    return edit
+
+
+def first_run(row) -> bool:
+    return row.get("run_id", row.get("run")) == full.run_id(0, panel="stage2-train")
+
+
+class WinCounterAdmissionTests(_Batches):
+    """``admit-batch`` reconciles the public win counters (spec §3) whenever they are present, through the one shared
+    check (``win_counters.check_win_counters``) the PG loader runs under ``floors+wins-v1``."""
+
+    def story_jobs(self, story=WINS_STORY, *, edit=None, lane="wins") -> list[str]:
+        return [self.chunk_job(0, 4, stories=story, edit=edit, lane=lane)[0],
+                self.chunk_job(4, 4, stories=story, lane=lane)[0]]
+
+    def test_counters_reconciled_at_admission(self):
+        """Admission and the loader run the one shared check, once per run (C19)."""
+        shared = win_counters.check_win_counters
+        self.assertIs(run_policy_pg.check_win_counters, shared)
+        with patch.object(win_counters, "check_win_counters", wraps=shared) as admitted:
+            seq = self.admit_batch(self.story_jobs())["seq"]
+        self.assertEqual(sorted(call.args[0]["index"] for call in admitted.call_args_list), list(range(8)))
+        with patch.object(run_policy_pg, "check_win_counters", wraps=shared) as loaded:
+            rows = self.load(seq, reward="floors+wins-v1")
+        self.assertEqual(loaded.call_count, 8)
+        self.assertEqual([row.return_to_go for row in rows], [34.0, 12.0] * 8)
+
+    def test_adjacent_act3_bosses_jump_two(self):
+        seq = self.admit_batch(self.story_jobs(ACT3_STORY, lane="act3"))["seq"]
+        rows = self.load(seq, reward="floors+wins-v1")
+        self.assertEqual([(row.elites_won_before, row.bosses_won_before) for row in rows][:2], [(0, 0), (0, 2)])
+        self.assertEqual([row.return_to_go for row in rows][:2], [40.0, 15.0])
+
+    def refused_story(self, edit, pattern, *, story=WINS_STORY, lane="refused"):
+        with self.admission_refused(pattern):
+            self.admit_batch(self.story_jobs(story, edit=edit, lane=lane))
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_counter_jump_without_settled_win_refused(self):
+        jump = edit_jsonl("policy_decisions.jsonl", lambda row: first_run(row) and row["decision"] == 0,
+                          lambda row: row.update(bosses_won_before=1))
+        self.refused_story(jump, "jump without a settled win")
+
+    def test_counter_decrease_refused(self):
+        decrease = edit_jsonl("policy_decisions.jsonl", lambda row: first_run(row) and row["decision"] == 2,
+                              lambda row: row.update(elites_won_before=0))
+        self.refused_story(decrease, "decrease",
+                           story=(("elite", "victory"), ("decision", 0.0), ("decision", 1.0)))
+
+    def test_bonus_fights_mismatch_with_fights_refused(self):
+        cases = {
+            "escaped": edit_jsonl("fights.jsonl", lambda row: first_run(row) and row["case_id"].endswith("-000"),
+                                  lambda row: row.update(outcome="escaped")),
+            "kind": edit_jsonl("fights.jsonl", lambda row: first_run(row) and row["kind"] == "boss",
+                               lambda row: row.update(kind="hallway")),
+            "total": edit_jsonl("runs.jsonl", first_run, lambda row: row.update(bosses_won=2)),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                self.refused_story(edit, "not its fight rows' elite and boss victories|bosses_won is 2",
+                                   lane=f"mismatch-{name}")
+
+    def test_missing_owned_row_refused(self):
+        drop = edit_jsonl("policy_decisions.jsonl", lambda row: first_run(row) and row["decision"] == 3,
+                          lambda row: row.update(drop=True))
+
+        def dropped(files):
+            drop(files)
+            files["policy_decisions.jsonl"] = b"".join(line for line in files["policy_decisions.jsonl"].splitlines(
+                keepends=True) if b'"drop": true' not in line)
+
+        self.refused_story(dropped, "scored policy rows|owned row is missing")
+        # The shared check names it too, on the same rows (the run's heuristic_rules still count the row).
+        files = chunk_files(0, 4, stories=WINS_STORY)
+        dropped(files)
+        runs = [json.loads(line) for line in files["runs.jsonl"].splitlines()]
+        rows = [json.loads(line) for line in files["policy_decisions.jsonl"].splitlines()]
+        fights = [json.loads(line) for line in files["fights.jsonl"].splitlines()]
+        with self.assertRaisesRegex(win_counters.WinCounterError, "owned row is missing"):
+            win_counters.check_win_counters(runs[0], [r for r in rows if r["run"] == runs[0]["run_id"]],
+                                            [f for f in fights if f["run_id"] == runs[0]["run_id"]])
+
+    def test_counters_absent_or_partial(self):
+        """A batch without counters is admitted (they are reconciled whenever present); one with counters on some
+        rows only is refused."""
+        def strip(row):
+            for field in ("elites_won", "bosses_won", "bonus_fights", "elites_won_before", "bosses_won_before"):
+                row.pop(field, None)
+
+        self.refused_story(edit_jsonl("policy_decisions.jsonl", first_run, strip), "elites_won_before",
+                           lane="partial-rows")
+        self.refused_story(edit_jsonl("runs.jsonl", first_run, strip), "bonus_fights|elites_won", lane="partial-run")
+        jobs = self.chunk_jobs(8, 4, lane="absent")
+        self.assertEqual(self.admit_batch(jobs)["kind"], "batch")
 
 
 class BatchAdmissionTests(_Batches):

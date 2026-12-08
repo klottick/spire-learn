@@ -475,7 +475,8 @@ class WriterEpochTests(unittest.TestCase):
     def test_written_epoch_round_trips(self):
         for epoch in (NEW, OLD):  # a historical gym-1.2.4 write stays valid
             with self.subTest(epoch=epoch):
-                summary = self.save(epoch, rules_epoch=epoch)
+                # gym-1.2.9 is a registry epoch: its writer passes a (descriptive) native block.
+                summary = self.save(epoch, rules_epoch=epoch, **({"native": {"writer": "test"}} if epoch == NEW else {}))
                 written = json.loads((self.root / epoch / run_policy.SUMMARY).read_bytes())
                 self.assertEqual((summary["rules_epoch"], written["rules_epoch"]), (epoch, epoch))
                 self.assertEqual(run_policy.run_policy_epoch(written), epoch)
@@ -486,7 +487,8 @@ class WriterEpochTests(unittest.TestCase):
             run_policy.require_run_policy_epoch(written, OLD, what="written policy")
         # The training summary's fields never override the recorded epoch.
         training = {"chosen": {}, "hashes": {}, "rules_epoch": OLD}
-        self.assertEqual(self.save("merged", rules_epoch=NEW, training=training)["rules_epoch"], NEW)
+        self.assertEqual(self.save("merged", rules_epoch=NEW, training=training, native={"writer": "test"})[
+            "rules_epoch"], NEW)
 
     def test_unregistered_epoch_is_refused_before_writing(self):
         for epoch in (None, "", "gym-9.9.9", 4):

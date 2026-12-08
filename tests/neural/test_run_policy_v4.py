@@ -144,6 +144,60 @@ class RunPolicyV4Tests(unittest.TestCase):
                 options = [Option.from_json(option) for option in row["options"]]
                 self.assert_close(player.scores(record, options, row["decision_type"]), row["logits"])
 
+    def test_caller_pin_and_torch_use_one_snapshot(self):
+        """RUN-SEARCH M1 (spec §1, "One snapshot"): the Stage-2 load reads the policy once. The directory swapped for
+        another policy right after the verified read changes neither the caller's pin check nor the loaded weights."""
+        import shutil
+        from unittest.mock import patch
+
+        from spire_learn.neural import epoch_import, stage2_player
+        from spire_learn.neural.run_policy import SUMMARY, RunPolicy, save_run_policy_v4, sha256_file
+        from spire_learn.neural.run_record import Stage2Error
+
+        _, _, vocab = self.fixture()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.torch.manual_seed(1)
+        first = RunPolicy(vocab.sizes, value_outputs=3, **SETTINGS)
+        self.torch.manual_seed(2)
+        second = RunPolicy(vocab.sizes, value_outputs=3, **SETTINGS)
+        for name, model, round_index in (("a", first, 9), ("b", second, 10)):
+            save_run_policy_v4(model, vocab, {}, root / name, rules_epoch=LEGACY, provenance={"round": round_index},
+                               parents={})
+        pin = sha256_file(root / "a" / SUMMARY)
+        policy = root / "policy"
+        shutil.copytree(root / "a", policy)
+        real = epoch_import.read_verified_run_policy
+        reads = []
+
+        def read_then_swap(*args, **kwargs):
+            files = real(*args, **kwargs)
+            reads.append(files)
+            for path in (root / "b").iterdir():  # every file replaced by the other policy's
+                shutil.copyfile(path, policy / path.name)
+            return files
+
+        stage2_player.load_stage2_policy.cache_clear()
+        self.addCleanup(stage2_player.load_stage2_policy.cache_clear)
+        with patch.object(stage2_player, "read_verified_run_policy", side_effect=read_then_swap):
+            summary = stage2_player.stage2_summary(policy, pin, expected_epoch=LEGACY)
+            shutil.rmtree(policy)
+            shutil.copytree(root / "a", policy)
+            scorer = stage2_player.load_stage2_policy(policy, pin, expected_epoch=LEGACY)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(summary["provenance"]["round"], 9)
+        self.assertNotEqual(sha256_file(policy / SUMMARY), pin)  # the directory now holds the other policy
+        loaded = scorer.model.state_dict()
+        self.assertEqual(set(loaded), set(first.state_dict()))
+        for name, tensor in first.state_dict().items():
+            self.assertTrue(self.torch.equal(loaded[name], tensor), name)
+        self.assertTrue(any(not self.torch.equal(second.state_dict()[name], tensor)
+                            for name, tensor in first.state_dict().items()))
+        # A fresh load of the swapped directory is refused by the same pin.
+        with self.assertRaisesRegex(Stage2Error, "SHA-256 does not match"):
+            stage2_player.stage2_summary(policy, pin, expected_epoch=LEGACY)
+
     def test_round0_summary_records_parents(self):
         from spire_learn.neural.run_policy import (
             SUMMARY, Round0Config, build_clone_rows, load_run_policy, round0_holdout, sha256_file, train_round0,

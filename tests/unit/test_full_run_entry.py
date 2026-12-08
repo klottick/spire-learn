@@ -712,7 +712,9 @@ class Stage1HarnessTests(unittest.TestCase):
             "options": [{"kind": "skip", "ident": "skip", "upgrades": 0, "extra": []}],
             "scores": [0.5], "chosen": 0, "rule": "policy:card_reward",
             "return_before": 0.0, "partition": "selection", "round": None,
-            "policy_summary_sha256": "test-sha", "logp": None, "sampled": False}])
+            "policy_summary_sha256": "test-sha", "logp": None, "sampled": False,
+            # RUN-SEARCH M1 Task 8: the public win counters settled before the decision.
+            "elites_won_before": 0, "bosses_won_before": 0}])
         self.assertNotIn("987654321", json.dumps(result["policy_decisions"]))
 
     def test_heuristic_run_is_unchanged(self):
@@ -1008,6 +1010,11 @@ class NoSearchPlayerTests(unittest.TestCase):
                  "fallbacks_by_kind": {"public_root_refusal": 0, "s1_branch_refusal": 0}}
     TASK5_AGGREGATES = {"branch_censor_refusals": {},
                         "fallbacks_by_kind": {"public_root_refusal": 0, "s1_branch_refusal": 0}}
+    # RUN-SEARCH M1 Task 8 adds the public win counters to every run row: the elite (fight 2, finished at the room
+    # boundary of decision 8) and the boss (fight 3, decision 11) are won; nothing else changes.
+    TASK8_RUN = {"elites_won": 1, "bosses_won": 1, "bonus_fights": [
+        {"case_id": "run-000/fight-002", "kind": "elite", "settled_before": 8},
+        {"case_id": "run-000/fight-003", "kind": "boss", "settled_before": 11}]}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -1018,7 +1025,7 @@ class NoSearchPlayerTests(unittest.TestCase):
         harness = SearchHarness()
         summary = harness.run(self.output, SearchHarness.args(search=None))
         runs, fights = _jsonl(self.output / "runs.jsonl"), _untimed(_jsonl(self.output / "fights.jsonl"))
-        self.assertEqual(runs, [{**self.BASE_RUN, **self.TASK5_RUN}])
+        self.assertEqual(runs, [{**self.BASE_RUN, **self.TASK5_RUN, **self.TASK8_RUN}])
         self.assertEqual([{key: value for key, value in row.items() if key != "kind"} for row in fights],
                          self.BASE_FIGHTS)
         self.assertEqual([row["kind"] for row in fights], ["hallway", "event", "elite", "boss"])

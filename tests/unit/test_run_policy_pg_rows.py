@@ -481,7 +481,7 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
 
         def update(rows, **options):
             with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
-                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+                run_policy_pg.pg_update(object(), object(), rows, run_policy_pg.PgConfig(), **options)
 
         def hand_built(epoch=NEW, **fields):
             return RolloutRows((), 9, 0, 0, 0, "0" * 64, (), registry_tests.S1CK, epoch, (), {}, **fields)
@@ -534,7 +534,7 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
 
         def update(rows, **options):
             with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
-                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+                run_policy_pg.pg_update(object(), object(), rows, run_policy_pg.PgConfig(), **options)
 
         production = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
         jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
@@ -582,7 +582,8 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
 
         def update(rows):
             with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
-                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+                run_policy_pg.pg_update(object(), object(), rows, run_policy_pg.PgConfig(),
+                                        hold_override="qualification")
 
         jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
         seq = self.admit_batch(jobs, scope="qualification")["seq"]
@@ -653,7 +654,8 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
 
         def update(rows):
             with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
-                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+                run_policy_pg.pg_update(object(), object(), rows, run_policy_pg.PgConfig(),
+                                        hold_override="qualification")
 
         return load, update
 
@@ -756,3 +758,281 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
         self.rewrite_entry(seq, lambda entry: entry.update(search_identity=registry_tests.IDENTITY))
         with self.assertRaisesRegex(RunPolicyError, "search provenance None is not batch"):
             self.load(seq, identity=registry_tests.IDENTITY)
+
+
+# --- the floors+wins-v1 return and the win counters (RUN-SEARCH M1 Task 8, spec §3) ----------------------------------
+
+WINS = "floors+wins-v1"
+
+
+def jsonl(rows) -> bytes:
+    return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+
+def story_chunk(stories, *, edit=None, fights=True, strip=False) -> RolloutChunk:
+    """A chunk of runs ``r0``.. each played as ``registry_tests.won_run`` (round 1, parent ``PARENT``); ``edit(runs,
+    fights, rows)`` changes the rows before they are written, ``strip`` drops every counter field and ``fights=False``
+    passes no fight rows."""
+    runs, fight_rows, rows = [], [], []
+    for index, story in enumerate(stories):
+        run, run_fights, run_rows = registry_tests.won_run(f"r{index}", index, story, round_index=1, parent=PARENT)
+        runs.append(run)
+        fight_rows.extend(run_fights)
+        rows.extend(run_rows)
+    if edit is not None:
+        edit(runs, fight_rows, rows)
+    if strip:
+        for row in (*runs, *rows):
+            for field in ("elites_won", "bosses_won", "bonus_fights", "elites_won_before", "bosses_won_before"):
+                row.pop(field, None)
+    runs_raw, rows_raw = chunk_bytes(runs, rows)
+    return RolloutChunk("chunk", runs_raw, rows_raw, len(runs), jsonl(fight_rows) if fights else None)
+
+
+def parse_story(stories, *, reward=WINS, **options):
+    chunk = story_chunk(stories, **options)
+    return parse_rollout_chunks([chunk], scheduled=chunk.expected_runs, round=1, parent_sha256=PARENT, reward=reward)
+
+
+def targets(parsed):
+    return [row.return_to_go for row in parsed.rows]
+
+
+def befores(parsed):
+    return [(row.elites_won_before, row.bosses_won_before) for row in parsed.rows]
+
+
+class WinsReturnTests(unittest.TestCase):
+    """``G_t = (episode_return - return_before) + e (elites_won - elites_won_before) + b (bosses_won -
+    bosses_won_before)``, ``(e, b) = REWARD_VARIANTS[reward]``; the counters are reconciled by the one shared check."""
+
+    def test_reward_variants(self):
+        self.assertEqual(dict(run_policy_pg.REWARD_VARIANTS), {"floors": (0.0, 0.0), "floors+wins-v1": (2.0, 10.0)})
+        self.assertEqual(run_policy_pg.PgConfig().reward, "floors")
+        self.assertEqual(run_policy_pg.parse_pg_config(b'reward = "floors+wins-v1"\n').reward, WINS)
+        for bad in ("wins", "Floors", 1, None):
+            with self.subTest(reward=bad), self.assertRaisesRegex(RunPolicyError, "reward"):
+                run_policy_pg.PgConfig(reward=bad)
+        with self.assertRaisesRegex(RunPolicyError, "reward"):
+            parse_story([registry_tests.WINS_STORY], reward="wins")
+
+    def test_wins_v1_return(self):
+        parsed = parse_story([registry_tests.WINS_STORY])
+        # episode_return 20, return_before [0, 10]; elites 2 with before [0, 1], bosses 1 with before [0, 1].
+        self.assertEqual([row.decision for row in parsed.rows], [0, 3])
+        self.assertEqual(befores(parsed), [(0, 0), (1, 1)])
+        self.assertEqual(targets(parsed), [34.0, 12.0])
+
+    def test_floors_targets_unchanged(self):
+        """Under ``floors`` the counters are not read: the targets are the plain return-to-go, the same whether the
+        rows carry counters (even broken ones, with no fight rows) or not."""
+        floors = parse_story([registry_tests.WINS_STORY], reward="floors", fights=False)
+        stripped = parse_story([registry_tests.WINS_STORY], reward="floors", fights=False, strip=True)
+
+        def broken(runs, fights, rows):
+            runs[0]["bosses_won"] = 9
+            rows[0]["elites_won_before"] = "x"
+            fights.clear()
+
+        unread = parse_story([registry_tests.WINS_STORY], reward="floors", fights=False, edit=broken)
+        self.assertEqual(targets(floors), [20.0, 10.0])
+        for other in (stripped, unread):
+            self.assertEqual(targets(other), targets(floors))
+        self.assertEqual(floors.rows, stripped.rows)
+        self.assertEqual(befores(floors), [(None, None), (None, None)])
+        # The default reward is floors, and the historical parse (no fight rows at all) gives the same targets.
+        default = story_chunk([registry_tests.WINS_STORY], fights=False)
+        self.assertEqual(targets(parse_rollout_chunks([default], scheduled=1, round=1, parent_sha256=PARENT)),
+                         targets(floors))
+
+    def test_adjacent_act3_bosses_jump_two(self):
+        parsed = parse_story([registry_tests.ACT3_STORY])
+        self.assertEqual(befores(parsed), [(0, 0), (0, 2)])
+        self.assertEqual(targets(parsed), [20.0 + 2 * 10.0, 15.0])
+
+    def test_counters_required_under_wins(self):
+        for label, options, pattern in (("no fight rows", dict(fights=False), "fights.jsonl"),
+                                        ("no counters", dict(strip=True), "bonus_fights|elites_won")):
+            with self.subTest(label), self.assertRaisesRegex(RunPolicyError, pattern):
+                parse_story([registry_tests.WINS_STORY], **options)
+
+    def test_counter_jump_without_settled_win_refused(self):
+        def jump(runs, fights, rows):
+            rows[0]["bosses_won_before"] = 1  # decision 0: no boss has settled
+
+        with self.assertRaisesRegex(RunPolicyError, "jump without a settled win"):
+            parse_story([registry_tests.WINS_STORY], edit=jump)
+
+        def early(runs, fights, rows):
+            runs[0]["bonus_fights"][1]["settled_before"] = 4  # the boss settles after the row at decision 3
+
+        with self.assertRaisesRegex(RunPolicyError, "jump without a settled win"):
+            parse_story([registry_tests.WINS_STORY], edit=early)
+
+    def test_counter_decrease_refused(self):
+        story = (("elite", "victory"), ("decision", 0.0), ("decision", 1.0))
+
+        def decrease(runs, fights, rows):
+            rows[1]["elites_won_before"] = 0
+
+        self.assertEqual(befores(parse_story([story])), [(1, 0), (1, 0)])
+        with self.assertRaisesRegex(RunPolicyError, "decrease"):
+            parse_story([story], edit=decrease)
+
+    def test_bonus_fights_mismatch_with_fights_refused(self):
+        def outcome(runs, fights, rows):
+            fights[0]["outcome"] = "escaped"  # the first elite was not won
+
+        def kind(runs, fights, rows):
+            fights[1]["kind"] = "elite"  # the boss node is recorded as an elite
+
+        def extra(runs, fights, rows):
+            fights.append({"run": 0, "run_id": "r0", "case_id": "r0/fight-003", "kind": "boss",
+                           "outcome": "victory"})
+
+        def total(runs, fights, rows):
+            runs[0]["elites_won"] = 3
+
+        def foreign(runs, fights, rows):
+            fights[0]["run_id"] = "r9"
+
+        for label, edit, pattern in (("escaped", outcome, "not its fight rows' elite and boss victories"),
+                                     ("kind", kind, "not its fight rows' elite and boss victories"),
+                                     ("unlisted win", extra, "not its fight rows' elite and boss victories"),
+                                     ("total", total, "elites_won is 3"),
+                                     ("foreign fight", foreign, "not a run of this chunk")):
+            with self.subTest(label), self.assertRaisesRegex(RunPolicyError, pattern):
+                parse_story([registry_tests.WINS_STORY], edit=edit)
+
+    def test_missing_owned_row_refused(self):
+        def drop(runs, fights, rows):
+            del rows[1]  # the run's heuristic_rules still count it
+
+        with self.assertRaisesRegex(RunPolicyError, "owned row is missing"):
+            parse_story([registry_tests.WINS_STORY], edit=drop)
+        # Under floors the counters (and this reconciliation) are not read.
+        self.assertEqual(targets(parse_story([registry_tests.WINS_STORY], reward="floors", edit=drop)), [20.0])
+
+    def test_censored_run_counters_checked_and_masked(self):
+        """A censored run's rows are masked whatever the reward, but its counters are still reconciled."""
+        stories = [registry_tests.WINS_STORY] * 100
+
+        def censor(runs, fights, rows):
+            runs[0].update(censored=True, censor_reason="turn_cap")
+
+        parsed = parse_story(stories, edit=censor)
+        self.assertEqual((parsed.censored_runs, parsed.censored_rows, len(parsed.rows)), (1, 2, 198))
+
+        def censor_and_jump(runs, fights, rows):
+            censor(runs, fights, rows)
+            rows[0]["elites_won_before"] = 1
+
+        with self.assertRaisesRegex(RunPolicyError, "jump without a settled win"):
+            parse_story(stories, edit=censor_and_jump)
+
+
+class VariantLineageTests(unittest.TestCase):
+    """The variant is recorded in provenance; a parent's recorded variant must equal the config's, except for the
+    base roles (``PSHA``, an admitted ``boss-init``), which carry none."""
+
+    PSHA = run_policy_pg.PG_REFERENCES[PINNED_CONTRACT.rules_epoch]
+    CHILD, BOSS_INIT = "c1" * 32, "b0" * 32
+
+    def lineage(self, reward, *, parent_sha=None, recorded=None, epoch=PINNED_CONTRACT.rules_epoch):
+        summary = {"parents": {"parent_summary_sha256": self.PSHA, "reference_summary_sha256": self.PSHA},
+                   "provenance": {"round": 9, **({"reward": recorded} if recorded is not None else {})}}
+        return run_policy_pg.check_lineage(
+            epoch=epoch, round=10, parent_summary=summary, parent_sha=parent_sha or self.CHILD, parent_round=9,
+            ref_sha=self.PSHA, ref_round=8, base_roles=frozenset({self.PSHA, self.BOSS_INIT}), reward=reward)
+
+    def test_variant_lineage(self):
+        # A1 on an A2 parent, and A2 on an A1 parent: refused.
+        with self.assertRaisesRegex(RunPolicyError, "trained under reward 'floors\\+wins-v1', not 'floors'"):
+            self.lineage("floors", recorded=WINS)
+        with self.assertRaisesRegex(RunPolicyError, "trained under reward 'floors', not 'floors\\+wins-v1'"):
+            self.lineage(WINS, recorded="floors")
+        # The same variant: accepted.
+        self.lineage("floors", recorded="floors")
+        self.lineage(WINS, recorded=WINS)
+        # A non-base parent that records no variant: refused.
+        with self.assertRaisesRegex(RunPolicyError, "records no reward variant"):
+            self.lineage(WINS)
+        # The base roles carry none: accepted under either variant.
+        for parent in (self.PSHA, self.BOSS_INIT):
+            for reward in ("floors", WINS):
+                with self.subTest(parent=parent, reward=reward):
+                    self.lineage(reward, parent_sha=parent)
+        # An unknown variant is refused; the legacy route trains floors only.
+        with self.assertRaisesRegex(RunPolicyError, "reward"):
+            self.lineage("wins", recorded="wins")
+        legacy = dict(epoch=EPOCH, round=1, parent_summary={}, parent_sha="a" * 64, parent_round=0,
+                      ref_sha="a" * 64, ref_round=0, base_roles=frozenset())
+        run_policy_pg.check_lineage(**legacy, reward="floors")
+        with self.assertRaisesRegex(RunPolicyError, "floors"):
+            run_policy_pg.check_lineage(**legacy, reward=WINS)
+
+    def test_pg_update_refuses_rows_of_another_variant(self):
+        """Hand-built (legacy) rows carry their loader's variant; an update under another variant is refused before
+        torch is imported."""
+        def update(rows, config):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, config)
+
+        rows = RolloutRows((), 1, 0, 0, 0, "0" * 64, (), COMBAT, EPOCH, (), {})
+        self.assertEqual(rows.reward, "floors")
+        with self.assertRaisesRegex(RunPolicyError, "reward"):
+            update(rows, run_policy_pg.PgConfig(reward=WINS))
+        with self.assertRaisesRegex(RunPolicyError, "PgConfig"):
+            update(rows, object())
+        with self.assertRaises(registry_tests.TorchReached):
+            update(rows, run_policy_pg.PgConfig())
+
+
+class WinsBatchLoaderTests(registry_tests._Batches):
+    """``load_admitted_batch(..., reward=)``: under ``floors+wins-v1`` it also reads each chunk's admitted
+    ``fights.jsonl`` once and reconciles the counters; under ``floors`` it reads what it always read."""
+
+    def test_admitted_batch_wins_return(self):
+        jobs = self.chunk_jobs(8, 4, stories=registry_tests.WINS_STORY, lane="wins")
+        seq = self.admit_batch(jobs)["seq"]
+        with registry_tests.counting_opens() as opened:
+            wins = self.load(seq, reward=WINS)
+        self.assertEqual(sorted(name for name in opened if name in AdmittedBatchLoaderTests.CHUNK_FILES),
+                         sorted(["summary.json", "runs.jsonl", "fights.jsonl", "policy_decisions.jsonl"] * 2))
+        self.assertEqual(wins.reward, WINS)
+        self.assertEqual(targets(wins), [34.0, 12.0] * 8)
+        with registry_tests.counting_opens() as opened:
+            floors = self.load(seq)
+        self.assertNotIn("fights.jsonl", opened)
+        self.assertEqual((floors.reward, targets(floors)), ("floors", [20.0, 10.0] * 8))
+        self.assertEqual(floors.dataset_sha256, wins.dataset_sha256)
+        # The issued rows train only under their own variant; the reward is part of the verified payload.
+        def update(rows, config):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch), lift_training_holds("pg"):
+                run_policy_pg.pg_update(object(), object(), rows, config)
+
+        with self.assertRaisesRegex(RunPolicyError, "reward"):
+            update(floors, run_policy_pg.PgConfig(reward=WINS))
+        with self.assertRaisesRegex(RunPolicyError, "reward"):
+            update(wins, run_policy_pg.PgConfig())
+        with self.assertRaises(registry_tests.TorchReached):
+            update(wins, run_policy_pg.PgConfig(reward=WINS))
+        object.__setattr__(wins, "reward", "floors")
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: reward"):
+            update(wins, run_policy_pg.PgConfig())
+        bumped = self.load(seq, reward=WINS)
+        rows = list(bumped.rows)
+        rows[0] = dataclasses.replace(rows[0], elites_won_before=0, bosses_won_before=1)
+        object.__setattr__(bumped, "rows", tuple(rows))
+        with self.assertRaisesRegex(RunPolicyError, "training payload is not the one the loader verified"):
+            update(bumped, run_policy_pg.PgConfig(reward=WINS))
+
+    def test_admitted_batch_without_counters_refused_under_wins(self):
+        """A pre-Task-8 batch (no counters; only a legacy entry can be one) loads under floors only."""
+        seq = self.legacy_batch()
+        self.assertEqual(targets(self.load(seq)), [4.0] * 4)
+        with self.assertRaisesRegex(RunPolicyError, "bonus_fights|elites_won"):
+            self.load(seq, reward=WINS)
+        with registry_tests.counting_opens() as opened, self.assertRaisesRegex(RunPolicyError, "reward"):
+            self.load(seq, reward="wins")
+        self.assertEqual([name for name in opened if name in AdmittedBatchLoaderTests.CHUNK_FILES], [])

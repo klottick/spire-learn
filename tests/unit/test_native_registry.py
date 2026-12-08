@@ -1768,6 +1768,66 @@ class WinCounterAdmissionTests(_Batches):
         with self.admission_refused("its rows carry no win counters"):
             nr.recheck_entry(forged, ei.registry_entries(NEW))
 
+    def a2_policy_entry(self, batch_seq: int) -> tuple[dict, str]:
+        """An A2 run-policy entry citing batch ``batch_seq``, written directly (as a forger, or an older admission,
+        would leave it) over a real PG job; returns the entry and its summary SHA-256."""
+        jid, record, policy = self.pg_job(batch_seq=batch_seq, config="a2")
+        entry = nr._append_entry(NEW, {
+            "kind": "run-policy", "scope": "production", "job": jid, "path": policy.relative_to(self.root).as_posix(),
+            "digests": {name[len("policy/"):]: digest for name, digest in record["end"]["digests"].items()},
+            "job_record_sha256": self.record_sha(jid), "parent_sha256": PSHA, "depth": 1, "round": 9,
+            "reward": "floors+wins-v1",
+            "inputs": {"batch_seq": batch_seq, "config_sha256": A2_CONFIG_SHA, "g_run": G_RUN}})
+        return entry, entry["digests"]["summary.json"]
+
+    def test_policy_recheck_rederives_its_batch_marker(self):
+        """Fix round 2: a counted policy's recheck relies on its batch's win_counters marker only after rechecking that
+        batch, both standalone and as an ancestor inside a child's admission; one admission reads each batch at most
+        once."""
+        jid, record = self.chunk_job(0, 4, lane="forged-marker", counters=False)
+        forged = nr._append_entry(NEW, {
+            "kind": "batch", "scope": "production", "round": 9, "parent_sha256": PSHA, "rules_epoch": NEW,
+            "combat_checkpoint_sha256": S1CK, "search_identity": None,
+            "scheduled": {"first": 0, "count": 4}, "replaced": [], "index_set": [[0, 4]], "jobs": [jid],
+            "digests": {jid: record["end"]["digests"]}, "job_record_sha256s": {jid: self.record_sha(jid)},
+            "win_counters": "reconciled"})
+        policy, policy_sha = self.a2_policy_entry(forged["seq"])
+        # Standalone: the policy recheck rechecks the cited batch and refuses its forged marker.
+        with self.admission_refused("its rows carry no win counters"):
+            nr.recheck_entry(policy, ei.registry_entries(NEW))
+        # As an ancestor: a child's admission rechecks its parent, and so the parent's batch.
+        child_batch = self.batch(round_index=10, parent=policy_sha)
+        child, _, _ = self.pg_job(batch_seq=child_batch, parent=policy_sha, round_index=10, config="a2")
+        with self.admission_refused("its rows carry no win counters"):
+            self.admit(child, child_batch, config_sha=A2_CONFIG_SHA)
+        # The same lineage over a genuinely reconciled batch: accepted, each batch read once.
+        genuine = self.batch()
+        policy, policy_sha = self.a2_policy_entry(genuine)
+        nr.recheck_entry(policy, ei.registry_entries(NEW))
+        child_batch = self.batch(round_index=10, parent=policy_sha)
+        child, _, _ = self.pg_job(batch_seq=child_batch, parent=policy_sha, round_index=10, config="a2")
+        with patch.object(nr, "_recheck_batch", wraps=nr._recheck_batch) as rechecked:
+            self.assertEqual(self.admit(child, child_batch, config_sha=A2_CONFIG_SHA)["parent_sha256"], policy_sha)
+        self.assertEqual(sorted(call.args[0]["seq"] for call in rechecked.call_args_list),
+                         sorted([genuine, child_batch]))
+        # The per-operation cache: one recheck however often the batch is cited; an edited entry is a new key.
+        entries = ei.registry_entries(NEW)
+        checked: dict = {}
+        with patch.object(nr, "_recheck_batch", wraps=nr._recheck_batch) as rechecked:
+            for _ in range(3):
+                nr.recheck_entry(policy, entries, checked=checked)
+                nr.recheck_entry(entries[genuine - 1], entries, checked=checked)
+            self.assertEqual(rechecked.call_count, 1)
+            with self.admission_refused("its index set"):
+                nr.recheck_entry({**entries[genuine - 1], "index_set": [[0, 3]]}, entries, checked=checked)
+            self.assertEqual(rechecked.call_count, 2)
+        # A floors policy does not rely on the marker: its recheck reads no batch.
+        jid, _, _ = self.pg_job(batch_seq=genuine, config="a1")
+        floors = self.admit(jid, genuine)
+        with patch.object(nr, "_recheck_batch", wraps=nr._recheck_batch) as rechecked:
+            nr.recheck_entry(floors, ei.registry_entries(NEW))
+        self.assertEqual(rechecked.call_count, 0)
+
 
 class BatchAdmissionTests(_Batches):
     def test_admit_batch_round_trip(self):

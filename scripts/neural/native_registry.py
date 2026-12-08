@@ -78,7 +78,8 @@ the same reward. A run-policy entry admitted before Task 8 (no reward anywhere) 
 re-derived from the host job records it cites: the role (kind, entry, scope), the rendering, runner success at the
 authorized revision (a policy's ``inputs.g_run``; a batch's single registration revision), the designated output, the
 recorded digests, and for a policy the parent, round and reward its attested summary records (the reward bound
-to its config, as above).
+to its config, as above). A counted-reward policy's recheck first rechecks its batch, whose ``win_counters`` marker it
+relies on; one operation (an admission) shares a cache, so it reads each batch at most once.
 
 **``admit-batch``** (spec §3 "Rollout batches", Task 7) admits a rollout batch from its jobs' host records: each job is
 a ``rollout-chunk`` (``qual-rollout`` for qualification) of the requested scope, rendered, successful at ``--g-run``,
@@ -623,7 +624,7 @@ def attested_chunk_summary(rec: dict, *, round_index: int, parent_sha256: str, r
     return summary
 
 
-def recheck_entry(entry: dict, entries=()) -> None:
+def recheck_entry(entry: dict, entries=(), *, checked: dict | None = None) -> None:
     """A host consumer's recheck of an entry it uses, against the host job records it cites (spec §1, I3): each
     cited job is reloaded from the trusted state and must be the right role (kind, entry and scope), have the
     rendered argv, have succeeded at its authorized revision and own its designated output; the entry's own claims
@@ -635,10 +636,20 @@ def recheck_entry(entry: dict, entries=()) -> None:
       entry's path and digests; the summary those digests cover names the entry's parent, round and reward; its
       registered inputs are the entry's (``require_pg_inputs``).
     - ``boss-init``: the job is a ``boss-init`` job that succeeded at its registration revision, with the entry's
-      path, digests and parent. (Task 3b adds its role checks.)"""
+      path, digests and parent. (Task 3b adds its role checks.)
+
+    A run-policy trained on a counted reward (any but ``floors``) relies on its batch's ``win_counters`` marker, so
+    that batch is rechecked first (``_recheck_batch``: the marker is re-derived from its chunks; fix round 2).
+    ``checked`` is one operation's cache of batch entries already rechecked (keyed by seq and the entry line's
+    SHA-256), so an operation reads each batch at most once however many of its entries cite it."""
     kind, scope, seq = entry["kind"], entry["scope"], entry.get("seq")
     if kind == "batch":
+        key = (seq, _sha256(ei.canonical_entry_line(entry)))
+        if checked is not None and key in checked:
+            return
         _recheck_batch(entry, entries)
+        if checked is not None:
+            checked[key] = True
         return
     _need(kind in ei.POLICY_ENTRY_KINDS, f"registry entry seq {seq}: no host recheck exists for a {kind} entry yet")
     jid = entry["job"]
@@ -682,6 +693,9 @@ def recheck_entry(entry: dict, entries=()) -> None:
                   f"registry entry seq {seq} records no reward, but its job ran at {rec['revision'].get('head')!r} "
                   f"(not {PRE_COUNTER_REVISION} or an ancestor) or its config trains {effective!r}")
         else:
+            if effective != win_counters.FLOORS:
+                # The binding relies on the batch's win_counters marker: re-derive it from the host evidence first.
+                recheck_entry(batch, entries, checked=checked)
             require_reward_binding(f"registry entry seq {seq}", effective=effective, claimed=entry["reward"],
                                    batch=batch, batch_seq=inputs["batch_seq"])
 
@@ -1209,7 +1223,8 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
         _need(batch["rules_epoch"] == epoch and batch["round"] == round_index and batch["parent_sha256"] == parent,
               f"batch {batch_seq} (round {batch['round']}, parent {batch['parent_sha256']}) is not the update's "
               f"inputs (round {round_index}, parent {parent})")
-        recheck_entry(batch, entries)
+        checked: dict = {}  # this admission's rechecked batches: each is read at most once (fix round 2)
+        recheck_entry(batch, entries, checked=checked)
         # The parent: the pinned import (base role) or an admitted policy whose lineage is production.
         if parent == psha:
             depth = 1
@@ -1225,7 +1240,7 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
             except ei.NativeTrustError as error:
                 raise AdmissionRefused(str(error)) from None
             for ancestor in chain:
-                recheck_entry(ancestor, entries)
+                recheck_entry(ancestor, entries, checked=checked)
             # The variant lineage (spec §3): a run-policy parent was trained under this variant; a boss-init (a base
             # role, like the pinned import) carries none.
             _need(found[0]["kind"] != "run-policy" or found[0].get("reward") == reward,

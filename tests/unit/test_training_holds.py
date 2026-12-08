@@ -12,6 +12,7 @@ export refuses another epoch's record. Stdlib only: nothing here imports torch, 
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import inspect
 import io
 import json
@@ -47,21 +48,38 @@ FAULTS = ("capacity", "issued_combat_cards")
 PPO_TEMPLATE = ROOT / "configs/neural/baseline-standard-1.2.5-distill/template.toml"  # a gym-1.2.4 PPO template
 
 
+_UNSET = object()
+
+
 def emerald_chunk(root: Path, name: str, *, epoch: str = NEW, censors: dict | None = None,
                   runs: bool = True, run_ids: list[str] | None = None, count: object = None,
-                  decisions: list[str] | None = None) -> Path:
+                  decisions: list[str] | None = None, others: list[dict] = (), panel: dict | None = None,
+                  stage2_round: object = _UNSET) -> Path:
     """A completed sampled stage2-train chunk of emerald decisions; ``censors`` maps a run to its censor reason.
 
     ``run_ids`` (default run0..run39) are the ``runs.jsonl`` rows, ``count`` the summary's completed run count (default
-    their number) and ``decisions`` the runs of the emerald decision rows (default run0..run39)."""
+    their number), ``decisions`` the runs of the emerald decision rows (default run0..run39) and ``others`` further
+    (non-emerald) decision rows. The recorded panel is round 1 of a panel whose identity is derived from ``name``;
+    ``panel`` overrides its fields (None deletes one), and ``stage2.round`` follows the panel round unless given."""
     chunk = root / "train" / name / "runs"
     chunk.mkdir(parents=True)
     ids = [f"run{index}" for index in range(40)]
     run_ids = ids if run_ids is None else run_ids
+    recorded = {"name": "stage2-train", "identity": hashlib.sha256(name.encode()).hexdigest(), "round": 1}
+    for key, value in (panel or {}).items():
+        if value is None:
+            recorded.pop(key, None)
+        else:
+            recorded[key] = value
+    stage2 = {"sample": True}
+    stage2_round = recorded.get("round") if stage2_round is _UNSET else stage2_round
+    if stage2_round is not None:
+        stage2["round"] = stage2_round
     (chunk / "summary.json").write_text(json.dumps({"aggregates": {"runs": len(run_ids) if count is None else count},
                                                     "provenance": {
-        "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True}, "rules_epoch": epoch}}))
-    write_rows(chunk / "policy_decisions.jsonl", [clone_row(run) for run in (ids if decisions is None else decisions)])
+        "partition": "train", "panel": recorded, "stage2": stage2, "rules_epoch": epoch}}))
+    write_rows(chunk / "policy_decisions.jsonl",
+               [clone_row(run) for run in (ids if decisions is None else decisions)] + list(others))
     if runs:
         censors = censors or {}
         write_rows(chunk / "runs.jsonl", [{"run_id": run, "episode_return": 1, "censored": run in censors,
@@ -343,11 +361,44 @@ class RepairCompletenessTests(unittest.TestCase):
             "invalid run ID": (dict(run_ids=ids + [""]), "invalid rollout run ID"),
             "orphan decision": (dict(decisions=ids + ["ghost"]), "'ghost'.*no matching run"),
             "orphan with matching count": (dict(run_ids=ids[1:] + ["other"], decisions=ids), "'run0'.*no matching run"),
+            # Every decision row joins to its chunk's runs, whatever its type (fix round 1, I1).
+            "non-emerald orphan": (dict(others=[{"type": "card_reward", "run": "ghost"}]), "'ghost'.*no matching run"),
+            "non-emerald row without a run": (dict(others=[{"type": "card_reward"}]), "None.*no matching run"),
+            # The recorded panel identity and round scope run IDs across chunks; missing or ambiguous is refused.
+            "no panel identity": (dict(panel={"identity": None}), "recorded panel identity and round"),
+            "malformed panel identity": (dict(panel={"identity": "panel-a"}), "recorded panel identity and round"),
+            "no panel round": (dict(panel={"round": None}), "recorded panel identity and round"),
+            "boolean panel round": (dict(panel={"round": True}, stage2_round=1), "recorded panel identity and round"),
+            "no stage2 round": (dict(stage2_round=None), "recorded panel identity and round"),
+            "stage2 round disagrees": (dict(stage2_round=2), "recorded panel identity and round"),
         }
         for case, (changes, pattern) in cases.items():
             chunk = emerald_chunk(self.root, case.replace(" ", "-"), **changes)
             with self.subTest(case), self.assertRaisesRegex(RunPolicyError, pattern):
                 run_policy_repair.load_emerald_rows([complete, chunk], expected_epoch=NEW)
+        # A non-emerald row naming a real run is admitted and ignored.
+        joined = emerald_chunk(self.root, "joined", others=[{"type": "card_reward", "run": "run3"}])
+        rows = run_policy_repair.load_emerald_rows([joined], expected_epoch=NEW)
+        self.assertEqual(len(rows.train) + len(rows.holdout), 40)
+
+    def test_emerald_rows_refuse_same_panel_overlap(self):
+        """Two chunks of one recorded panel and round may not share a run (it could land in train and holdout)."""
+        ids = [f"run{index}" for index in range(40)]
+        shared = {"identity": "a" * 64, "round": 1}
+        first = emerald_chunk(self.root, "first", panel=shared)
+        for name, overlap, first_shared in (("copy", ids, "run0"),
+                                            ("partial", [f"run{index}" for index in range(39, 79)], "run39")):
+            chunk = emerald_chunk(self.root, name, panel=shared, run_ids=overlap, decisions=overlap)
+            pattern = f"'{first_shared}' is already in another chunk of panel {'a' * 64} round 1"
+            with self.subTest(name), self.assertRaisesRegex(RunPolicyError, pattern):
+                run_policy_repair.load_emerald_rows([first, chunk], expected_epoch=NEW)
+        # Disjoint chunks of one panel are admitted; so is the same ordinal in another round or another panel.
+        later = [f"run{index}" for index in range(40, 80)]
+        disjoint = emerald_chunk(self.root, "disjoint", panel=shared, run_ids=later, decisions=later)
+        other_round = emerald_chunk(self.root, "round2", panel={"identity": "b" * 64, "round": 2})
+        other_panel = emerald_chunk(self.root, "panel-c", panel={"identity": "c" * 64, "round": 1})
+        rows = run_policy_repair.load_emerald_rows([first, disjoint, other_round, other_panel], expected_epoch=NEW)
+        self.assertEqual(len(rows.train) + len(rows.holdout), 160)
 
 
 class Round0EpochTests(unittest.TestCase):

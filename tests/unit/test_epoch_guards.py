@@ -260,7 +260,8 @@ class RunPolicyEpochTests(unittest.TestCase):
         """A completed sampled stage2-train rollout chunk of emerald decisions recorded in ``epoch``."""
         chunk = self.root / "train" / name / "runs"
         chunk.mkdir(parents=True)
-        provenance = {"partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True}}
+        provenance = {"partition": "train", "panel": {"name": "stage2-train", "identity": hashlib.sha256(
+            name.encode()).hexdigest(), "round": 1}, "stage2": {"sample": True, "round": 1}}
         if epoch is not None:
             provenance["rules_epoch"] = epoch
         (chunk / "summary.json").write_text(json.dumps({"aggregates": {"runs": 40}, "provenance": provenance}))

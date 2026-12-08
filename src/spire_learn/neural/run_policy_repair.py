@@ -12,7 +12,7 @@ import tomllib
 
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, check_training_hold,
+    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _SHA256, _load_run_policy, check_training_hold,
     refuse_fault_censored_run, require_run_policy_epoch, to_tensors,
 )
 from spire_learn.neural.run_policy_features import FeatureVocab, UNKNOWN_ID, collate, encode
@@ -91,11 +91,15 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
     same bytes that admit the chunk), and its ``runs.jsonl`` must hold no fault-censored run (user Ruling 2: a
     training truncation, which no trainer implements yet). As the PG reader does, decisions are admitted only from
     complete, matching run evidence: ``runs.jsonl`` must hold exactly the summary's completed run count of distinct
-    run IDs, and every emerald decision must join to one of them. Any shortfall is refused, never skipped. Refused in
-    an epoch where ``emerald_repair`` is held."""
+    run IDs, and every decision row, of any type, must join to one of them. A run ID is unique across the chunks of
+    one recorded panel (its ``panel.identity`` and ``panel.round``, which ``stage2.round`` must repeat), so overlapping
+    chunks cannot put a run in both splits; the same ordinal in another round or panel is another run. Missing or
+    ambiguous panel metadata, and any shortfall, is refused, never skipped. Refused in an epoch where
+    ``emerald_repair`` is held."""
     check_training_hold(expected_epoch, trainer="emerald_repair")
     train, holdout = [], []
     digest = hashlib.sha256()
+    panel_runs: dict[tuple[str, int], set[str]] = {}
     directories = sorted(map(Path, chunks))
     if len({directory.resolve() for directory in directories}) != len(directories):
         raise RunPolicyError("duplicate emerald rollout chunk")
@@ -113,6 +117,13 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
                 or panel.get("name") != "stage2-train" or panel.get("partition", "train") != "train"
                 or stage2.get("sample") is not True):
             raise RunPolicyError(f"{directory}: expected a completed sampled stage2-train chunk")
+        identity, panel_round = panel.get("identity"), panel.get("round")
+        if (not isinstance(identity, str) or not _SHA256.fullmatch(identity)
+                or type(panel_round) is not int or panel_round < 0
+                or type(stage2.get("round")) is not int or stage2["round"] != panel_round):
+            raise RunPolicyError(f"{directory}: expected the recorded panel identity and round (a SHA-256 "
+                                 "panel.identity and a nonnegative integer panel.round that stage2.round repeats)")
+        seen_in_panel = panel_runs.setdefault((identity, panel_round), set())
         expected_count = (summary.get("aggregates") or {}).get("runs")
         if type(expected_count) is not int or expected_count < 1:
             raise RunPolicyError(f"{directory}: expected a positive completed run count")
@@ -126,7 +137,11 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
                 raise RunPolicyError(f"{directory}: invalid rollout run ID {run_id!r}")
             if run_id in run_ids:
                 raise RunPolicyError(f"{directory}: duplicate rollout run ID {run_id!r}")
+            if run_id in seen_in_panel:
+                raise RunPolicyError(f"{directory}: rollout run {run_id!r} is already in another chunk of panel "
+                                     f"{identity} round {panel_round}")
             run_ids.add(run_id)
+            seen_in_panel.add(run_id)
             refuse_fault_censored_run(run, f"{directory}: rollout run {run_id!r}")
         if len(run_ids) != expected_count:
             raise RunPolicyError(f"{directory}: completed run count disagrees with runs.jsonl "
@@ -135,13 +150,14 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
         train_root = next((parent for parent in resolved.parents if parent.name == "train"), None)
         chunk_id = resolved.relative_to(train_root).as_posix() if train_root is not None else resolved.as_posix()
         for _, data in _jsonl_bytes(directory / "policy_decisions.jsonl"):
+            run = data.get("run")
+            if not isinstance(run, str) or run not in run_ids:  # every row joins its chunk's runs, whatever its type
+                raise RunPolicyError(f"{directory}: {data.get('type')!r} decision for {run!r} has no matching run in "
+                                     "runs.jsonl")
             if data.get("type") != EMERALD_TYPE:
                 continue
-            run = data.get("run")
-            if not isinstance(run, str) or not run or data.get("partition", "train") != "train":
+            if data.get("partition", "train") != "train":
                 raise RunPolicyError(f"{directory}: expected an emerald decision with a train run ID")
-            if run not in run_ids:
-                raise RunPolicyError(f"{directory}: emerald decision for {run!r} has no matching run in runs.jsonl")
             try:
                 record = RunStateRecord.from_json(data["record"])
                 options = tuple(Option.from_json(option) for option in data["options"])

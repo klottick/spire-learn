@@ -75,10 +75,11 @@ replica 200 at the pinned Gym, of exactly its rendered ``--runs`` range with the
 declared search identity (or none). At most one failed chunk of a production batch is replaced (``--replaces``, given
 at most once; a failed smoke or qualification rollout is a STOP): the failed job is this batch's (its round, parent,
 revision, scope and lane, and its effective argv's round and parent pin) and justifies no other replacement; its
-spare, in the same lane as the failed job and every kept job, plays the M1 schedule's predeclared spare
+spare plays the M1 schedule's predeclared spare
 (``SPARE_RANGES``: ``16384:256`` of ``0:16384``, ``8192:256`` of ``0:8192``; no other schedule has one). The expected
 index set is the schedule, minus the failed job's range, plus the spare's; the jobs' ranges must tile it with the
-schedule's cardinality. Each cited record is read and parsed once. The
+schedule's cardinality. A batch is one round's booking: all its jobs, and a replaced job, ran in one lane (every
+scope). Each cited record is read and parsed once. The
 chunks are then checked complete (``repin_determinism.load_arm``: ownership, uniqueness, and the scored and virtual
 decision rules of ``check_policy_rows``), every file read through the trusted root and checked against the job
 record's digest. Task 8 adds the win-counter reconciliation (``check_win_counters``). A host recheck of a batch entry
@@ -918,14 +919,21 @@ def _batch_evidence(*, scope: str, round_index: int, parent_sha: str, scheduled:
         _need(new in jobs, f"spare {new} is not one of --jobs")
     replaced = _replacement_ranges(replaces, scope=scope, schedule=schedule, round_index=round_index,
                                    parent_sha=parent_sha, g_run=g_run, entries=entries, loaded=loaded, seq=seq)
+    # One round's booking is one lane (fix round 3): every job, kept or spare, and the failed job it replaces ran in
+    # the same lane, in every scope (the plan books r9, <arm>-r$k, b-r$k; smoke and qualification are one lane too),
+    # so the lane's censor and CPU checks (C11) covered every chunk of the batch.
+    lanes = {loaded[jid][0]["lane"] for jid in jobs}
+    _need(len(lanes) == 1, f"the batch's jobs ran in lanes {sorted(map(str, lanes))}; a batch is one round's booking "
+                           "and its jobs run in one lane")
+    if replaced:
+        old = replaced[0][0]
+        old_lane = loaded[old][0]["lane"]
+        _need(lanes == {old_lane}, f"the batch's jobs ran in lane {next(iter(lanes))}, not lane {old_lane} of the "
+                                   f"round's booking (its failed job {old})")
     records, record_shas, spans = {}, {}, {}
     for jid in jobs:
         rec, record_sha = loaded[jid]
         _require_rollout_role(rec, scope)
-        if replaced:  # the round's booking: the kept jobs, the spare and the failed job share one lane
-            old_lane = loaded[replaced[0][0]][0]["lane"]
-            _need(rec["lane"] == old_lane, f"job {jid} ran in lane {rec['lane']}, not lane {old_lane} of the round's "
-                                           f"booking (its failed job {replaced[0][0]} and spare)")
         require_success(rec, g_run=g_run)
         require_designated_output(rec)
         require_current_digests(rec)

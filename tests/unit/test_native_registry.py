@@ -1509,7 +1509,7 @@ class BatchAdmissionTests(_Batches):
         with self.admission_refused("manifest-post.json was present"):
             self.admit_batch([good, posted])
         # A job that is not a rollout of the batch's scope, or whose argv is not its rendering.
-        smoke = self.chunk_job(4, 4, scope="smoke", lane="smoke-a")[0]
+        smoke = self.chunk_job(4, 4, scope="smoke")[0]  # same lane: the scope is what is refused
         with self.admission_refused("scope smoke"):
             self.admit_batch([good, smoke])
         edited, record = self.chunk_job(4, 4)
@@ -1731,6 +1731,34 @@ class BatchAdmissionTests(_Batches):
         with self.admission_refused("its index set"):
             self.admit(jid, seq)
 
+    def test_batch_is_one_lane(self):
+        """Fix round 3: a batch is one round's booking, so its jobs ran in one lane, with no replacement too (and in
+        smoke and qualification as in production)."""
+        for scope, lane in (("production", "a1-r9"), ("smoke", "smoke-a"), ("qualification", "native-qual")):
+            with self.subTest(scope):
+                jobs = [self.chunk_job(0, 4, scope=scope, lane=lane)[0],
+                        self.chunk_job(4, 4, scope=scope, lane=f"{lane}-other")[0]]
+                with self.admission_refused(rf"ran in lanes \['{lane}', '{lane}-other'\]; a batch is one round's "
+                                            "booking"):
+                    self.admit_batch(jobs, scope=scope)
+        self.assertEqual(ei.registry_entries(NEW), ())
+        jobs = self.chunk_jobs(8, 4)
+        self.assertEqual(self.admit_batch(jobs)["jobs"], jobs)
+        # A rewritten entry whose second job is from another lane is refused by the host recheck too.
+        other = self.chunk_job(4, 4, lane="a1-r9-other")[0]
+        seq = 1
+
+        def swap(entry):
+            entry["jobs"] = [jobs[0], other]
+            entry["digests"] = {jobs[0]: entry["digests"][jobs[0]], other: nr.load_job(other)[0]["end"]["digests"]}
+            entry["job_record_sha256s"] = {jobs[0]: entry["job_record_sha256s"][jobs[0]],
+                                           other: self.record_sha(other)}
+
+        self.rewrite_entry(seq, swap)
+        entries = ei.registry_entries(NEW)
+        with self.admission_refused(r"ran in lanes \['a1-r9', 'a1-r9-other'\]"):
+            nr.recheck_entry(entries[0], entries)
+
     def test_spare_is_the_m1_spare_range(self):
         """Fix round 2 (I2): the real table. Schedule ``0:16384`` has only the spare ``16384:256``, ``0:8192`` only
         ``8192:256``; a failed 128-run job never justifies a 128-run spare, and no other schedule has a spare."""
@@ -1771,11 +1799,11 @@ class BatchAdmissionTests(_Batches):
                 self.admit_batch([first, spare], replaces=[(failed, spare)])
         failed = self.chunk_job(4, 4, failed=True)[0]
         elsewhere = self.chunk_job(0, 4, lane="elsewhere")[0]
-        with self.admission_refused(f"job {elsewhere} ran in lane elsewhere, not lane a1-r9 of the round's booking"):
+        with self.admission_refused(r"ran in lanes \['a1-r9', 'elsewhere'\]"):
             self.admit_batch([elsewhere, spare], replaces=[(failed, spare)])
         moved_failed = self.chunk_job(4, 4, failed=True, lane="moved")[0]
         moved_spare = self.chunk_job(8, 4, lane="moved")[0]
-        with self.admission_refused(f"job {first} ran in lane a1-r9, not lane moved"):
+        with self.admission_refused(r"ran in lanes \['a1-r9', 'moved'\]"):
             self.admit_batch([first, moved_spare], replaces=[(moved_failed, moved_spare)])
         self.assertEqual(ei.registry_entries(NEW), ())
         self.assertEqual(self.admit_batch([first, spare], replaces=[(failed, spare)])["replaced"],
@@ -1860,7 +1888,7 @@ class BatchAdmissionTests(_Batches):
 
     def test_fault_censored_run_masked_and_counted(self):
         """Ruling 2 in an admitted batch: a fault-censored run is admitted, then masked whole and counted."""
-        jobs = [self.chunk_job(0, 4, censored=(1,))[0], *self.chunk_jobs(52, 4, lane="rest")[1:]]
+        jobs = [self.chunk_job(0, 4, censored=(1,))[0], *self.chunk_jobs(52, 4)[1:]]  # one round's lane
         entry = self.admit_batch(jobs, scheduled=(0, 52))
         rows = self.load(entry["seq"])
         self.assertEqual((rows.total_runs, rows.censored_runs, rows.censored_rows, len(rows)), (52, 1, 1, 51))

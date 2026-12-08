@@ -15,7 +15,7 @@ Both go through ``parse_rollout_chunks``, the one truncation parser.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 from fractions import Fraction
 import hashlib
 import io
@@ -500,23 +500,78 @@ class _Issued:
     payload_sha256: str
 
 
+_DIGEST_PRIMITIVES = (str, int, float, bool)
+
+
+def _digest_value(value, what: str):
+    """``value`` as plain JSON data, checking exact types all the way down: exactly ``str``, ``int``, ``float``
+    (finite), ``bool`` or ``None``; exactly a ``tuple`` or ``list`` of such values; exactly a ``dict`` with exactly
+    ``str`` keys. Anything else (a subclass, a substitute with the same text, another container) is refused, so what
+    is hashed is what the update reads."""
+    kind = type(value)
+    if value is None or kind in _DIGEST_PRIMITIVES:
+        if kind is float and not math.isfinite(value):
+            raise RunPolicyError(f"the rollout rows' {what} is not finite")
+        return value
+    if kind is tuple or kind is list:
+        return [_digest_value(item, f"{what}[{index}]") for index, item in enumerate(value)]
+    if kind is dict:
+        out = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise RunPolicyError(f"the rollout rows' {what} has a {type(key).__name__} key, not str")
+            out[key] = _digest_value(item, f"{what}.{key}")
+        return out
+    raise RunPolicyError(f"the rollout rows' {what} is a {kind.__module__}.{kind.__qualname__}, not plain data")
+
+
+def _digest_dataclass(value, expected: type, what: str) -> dict:
+    """An exact ``expected`` dataclass instance as ``{field: value}``, read field by field (each value as
+    ``_digest_value`` checks it)."""
+    if type(value) is not expected:
+        raise RunPolicyError(f"the rollout rows' {what} is a {type(value).__module__}.{type(value).__qualname__}, not "
+                             f"{expected.__qualname__}")
+    return {item.name: _digest_value(getattr(value, item.name), f"{what}.{item.name}")
+            for item in dataclass_fields(expected)}
+
+
+def _digest_row(row, index: int) -> dict:
+    """One row's training values as plain data: the exact ``RolloutRow``'s fields, its record an exact
+    ``RunStateRecord`` and its options an exact tuple of exact ``Option`` values, each field read and checked."""
+    what = f"row {index}"
+    if type(row) is not RolloutRow:
+        raise RunPolicyError(f"the rollout rows hold a {type(row).__name__}, not a RolloutRow")
+    out = {}
+    for item in dataclass_fields(RolloutRow):
+        value = getattr(row, item.name)
+        if item.name == "record":
+            out["record"] = _digest_dataclass(value, RunStateRecord, f"{what}.record")
+        elif item.name == "options":
+            if type(value) is not tuple:
+                raise RunPolicyError(f"the rollout rows' {what}.options is a {type(value).__name__}, not a tuple")
+            out["options"] = [_digest_dataclass(option, Option, f"{what}.options[{number}]")
+                              for number, option in enumerate(value)]
+        else:
+            out[item.name] = _digest_value(value, f"{what}.{item.name}")
+    return out
+
+
 def _payload_sha256(rows: object) -> str:
-    """The SHA-256 of everything an update trains on or records: every ``_PAYLOAD_FIELDS`` value (canonical JSON) and
-    every row in order (the ``repr`` of the frozen row: its run, decision, type, record, options, chosen option,
-    behaviour log-probability and return-to-go, with every nested value)."""
+    """The SHA-256 of everything an update trains on or records, streamed row by row: every ``_PAYLOAD_FIELDS`` value
+    and every row in order (its run, decision, type, record, options, chosen option, behaviour log-probability and
+    return-to-go), each built from the actual field values with exact types checked recursively (``_digest_row``,
+    ``_digest_value``) and hashed as canonical JSON."""
     try:
-        header = rollout_batch.canonical_json({name: getattr(rows, name) for name in _PAYLOAD_FIELDS})
+        header = {name: getattr(rows, name) for name in _PAYLOAD_FIELDS}
         payload = getattr(rows, "rows")
-        if type(payload) is not tuple:
-            raise TypeError(f"rows is a {type(payload).__name__}, not a tuple")
-    except (AttributeError, TypeError, ValueError) as error:
+    except AttributeError as error:
         raise RunPolicyError(f"the rollout rows' training payload cannot be digested ({error})") from None
-    digest = hashlib.sha256(header)
+    if type(payload) is not tuple:
+        raise RunPolicyError(f"the rollout rows' rows is a {type(payload).__name__}, not a tuple")
+    digest = hashlib.sha256(rollout_batch.canonical_json(_digest_value(header, "header")))
     digest.update(len(payload).to_bytes(8, "big"))
-    for row in payload:
-        if type(row) is not RolloutRow:
-            raise RunPolicyError(f"the rollout rows hold a {type(row).__name__}, not a RolloutRow")
-        digest.update(b"\n" + repr(row).encode())
+    for index, row in enumerate(payload):
+        digest.update(b"\n" + rollout_batch.canonical_json(_digest_row(row, index)))
     return digest.hexdigest()
 
 

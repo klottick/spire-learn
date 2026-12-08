@@ -575,6 +575,71 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
         with self.assertRaisesRegex(RunPolicyError, "changed after issue: rules_epoch"):
             update(flipped, hold_override="qualification")
 
+    def test_pg_update_digest_reads_actual_values(self):
+        """Fix round 3 (I1): the payload digest is built from the actual field values with exact types checked
+        recursively, so a nested substitute that keeps the original text (its ``repr``) but gives ``encode`` other
+        values or attributes is refused before torch is imported."""
+
+        def update(rows):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        seq = self.admit_batch(jobs, scope="qualification")["seq"]
+
+        def load():
+            return run_policy_pg.load_admitted_batch(
+                seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None,
+                expected_epoch=registry_tests.NEW, combat_checkpoint_sha256=registry_tests.S1CK,
+                scope="qualification", hold_override="qualification")
+
+        def same_text(value, text):
+            """A ``type(value)`` subclass instance equal to ``value`` whose ``repr`` is ``text``."""
+            masked = type(f"Masked{type(value).__name__}", (type(value),), {"__repr__": lambda self: text})
+            return masked(value)
+
+        class RecordLike(RunStateRecord):
+            """A record whose repr is the original's while encode reads another hp and deck."""
+
+        class OptionLike:
+            def __init__(self, original, ident):
+                self.kind, self.ident, self.upgrades = original.kind, ident, original.upgrades
+                self.extra, self.extra2, self.action, self._text = original.extra, original.extra2, None, repr(original)
+
+            def __repr__(self):
+                return self._text
+
+        def masked_ident(rows):
+            option = rows.rows[0].options[0]
+            object.__setattr__(option, "ident", same_text("Forged Card", repr(option.ident)))
+
+        def masked_record(rows):
+            original = rows.rows[0].record
+            text = repr(original)
+            substitute = RecordLike(**{**{f.name: getattr(original, f.name) for f in dataclasses.fields(original)},
+                                       "hp": 1, "deck": (("Forged", 0, 0),)})
+            RecordLike.__repr__ = lambda self: text
+            object.__setattr__(rows.rows[0], "record", substitute)
+
+        def option_lookalike(rows):
+            options = rows.rows[0].options
+            object.__setattr__(rows.rows[0], "options", (OptionLike(options[0], "Forged Card"), *options[1:]))
+
+        def masked_return(rows):
+            value = rows.rows[0].return_to_go
+            object.__setattr__(rows.rows[0], "return_to_go", same_text(value + 100.0, repr(value)))
+
+        substitutions = {"option ident": masked_ident, "record": masked_record, "option": option_lookalike,
+                         "return-to-go": masked_return}
+        for name, substitute in substitutions.items():
+            with self.subTest(name):
+                rows = load()
+                before = repr(rows.rows[0])
+                substitute(rows)
+                self.assertEqual(repr(rows.rows[0]), before)  # the text is unchanged
+                with self.assertRaisesRegex(RunPolicyError, "not plain data|not RunStateRecord|not Option"):
+                    update(rows)
+
     def test_loader_compares_search_provenance_with_summary(self):
         """Fix round 1 (I3): the loader compares each chunk summary's search provenance (the bytes it already
         reads) with the entry's identity, so an entry claiming a search identity its chunks lack is refused."""

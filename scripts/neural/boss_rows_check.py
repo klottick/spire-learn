@@ -36,12 +36,17 @@ Exit status: 0 with a completed verdict (TRAINED or UNTRAINED) written to ``--ou
 exclusively); 6 on a STOP (any missing, malformed or unverifiable input, a recorded Gym fault, a mapping defect or a
 roster boss without live rows), with nothing written; 2 on an input error (malformed arguments, or an ``--out`` that
 exists, has no parent directory or cannot be created).
+Any other ``Exception`` raised while reading, validating, assigning or encoding the evidence (or loading and
+verifying the policy) is a named STOP too (``stop_on_error``): the message names the exception type and the input. A
+missing torch (``ImportError``) is a runtime failure, not a verdict, and propagates. Every public Act 2 assignment a run
+records must be a roster boss, and a run that reached Act 2 must record one, whether or not it has Act 2 rows.
 Callers branch on the attested ``check.json``, never on the exit status alone.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
@@ -84,6 +89,22 @@ class CheckStop(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+@contextmanager
+def stop_on_error(reason: str, where: str, *, passthrough: tuple[type[BaseException], ...] = ()):
+    """Turn any ``Exception`` raised while reading, validating, assigning or encoding evidence (an ``OverflowError``
+    from a huge number, an ``AttributeError`` from a wrong shape, ...) into ``CheckStop(reason)`` naming its type and
+    ``where`` it came from: an input that cannot be verified is a STOP. ``CheckStop`` and ``passthrough`` types pass
+    unchanged, and a ``BaseException`` that is not an ``Exception`` (an interrupt) is never caught."""
+    try:
+        yield
+    except CheckStop:
+        raise
+    except passthrough:
+        raise
+    except Exception as error:
+        raise CheckStop(reason, f"{where}: {type(error).__name__}: {error}") from error
 
 
 # --- (a) provenance --------------------------------------------------------------------------------------------------
@@ -182,7 +203,14 @@ def _run_assignment(run: Mapping, where: str) -> str | None:
     if not _is_int(act_reached) or not isinstance(act_bosses, dict) or not all(
             isinstance(act, str) and isinstance(boss, str) for act, boss in act_bosses.items()):
         raise CheckStop("rollouts", f"{where} has a malformed act_reached or act_bosses")
-    return assignment(run, ACT)
+    observed = act_bosses.get(str(ACT))
+    if observed is not None and observed not in ACT2_BOSSES:
+        raise CheckStop("mapping", f"{where}: public Act 2 assignment {observed!r} is outside the Act 2 roster "
+                                   f"{list(ACT2_BOSSES)}")
+    public = assignment(run, ACT)
+    if public is not None and public not in ACT2_BOSSES:
+        raise CheckStop("mapping", f"{where} reached Act 2 without a recorded public Act 2 assignment")
+    return public
 
 
 def _row(row: Mapping, where: str) -> tuple[RunStateRecord, tuple[Option, ...], str]:
@@ -193,10 +221,8 @@ def _row(row: Mapping, where: str) -> tuple[RunStateRecord, tuple[Option, ...], 
             or not all(isinstance(option, dict) and isinstance(option.get("kind"), str)
                        and isinstance(option.get("ident"), str) for option in options)):
         raise CheckStop("rollouts", f"{where} has a malformed record, options or type")
-    try:
+    with stop_on_error("rollouts", f"{where} (record or options)"):
         return RunStateRecord.from_json(record), tuple(Option.from_json(option) for option in options), kind
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
-        raise CheckStop("rollouts", f"{where} has an unreadable record or options ({error})") from error
 
 
 def live_mapping(chunk_dirs: Sequence[Path], vocab: FeatureVocab, *, policy_sha256: str | None = None,
@@ -207,10 +233,8 @@ def live_mapping(chunk_dirs: Sequence[Path], vocab: FeatureVocab, *, policy_sha2
     ``policy_sha256``, every chunk and row must be that policy's; with ``expected_epoch``, every chunk that epoch's.
     ``snapshot`` (a ``Snapshot``) reads the files and keeps their hashes; a fresh one is used by default."""
     snapshot = Snapshot() if snapshot is None else snapshot
-    try:
+    with stop_on_error("rollouts", "the rollout chunks are unreadable or incomplete"):
         arm = load_arm("rollout", [Path(directory) for directory in chunk_dirs], seeds=False, read=snapshot)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise CheckStop("rollouts", f"the rollout chunks are unreadable or incomplete ({error})") from error
     for directory, summary in arm["summaries"]:
         provenance = summary["provenance"]
         if expected_epoch is not None:
@@ -225,9 +249,10 @@ def live_mapping(chunk_dirs: Sequence[Path], vocab: FeatureVocab, *, policy_sha2
     live: dict[str, dict] = {}
     for run in arm["runs"]:
         run_id = run["run_id"]
-        public = _run_assignment(run, f"run {run_id}")
+        with stop_on_error("rollouts", f"run {run_id}"):
+            public = _run_assignment(run, f"run {run_id}")
         for row in arm["decisions"].get(run_id, ()):
-            where = f"run {run_id} decision {row.get('decision')}"
+            where = f"run {run_id} decision {row.get('decision')!r}"
             if policy_sha256 is not None and row.get("policy_summary_sha256") != policy_sha256:
                 raise CheckStop("rollouts", f"{where} was not played by policy {policy_sha256}")
             record, options, kind = _row(row, where)
@@ -236,10 +261,8 @@ def live_mapping(chunk_dirs: Sequence[Path], vocab: FeatureVocab, *, policy_sha2
             if public != record.boss:
                 raise CheckStop("mapping", f"{where}: record.boss {record.boss!r} is not the run's public Act 2 "
                                            f"assignment {public!r}")
-            try:
+            with stop_on_error("rollouts", f"{where} (encoding)"):
                 encoded = encode(vocab, record, options, kind)["boss_id"]
-            except (KeyError, TypeError, ValueError, AttributeError) as error:
-                raise CheckStop("rollouts", f"{where} cannot be encoded ({error})") from error
             unit = live.setdefault(record.boss, {"rows": 0, "ids": set()})
             unit["rows"] += 1
             unit["ids"].add(encoded)
@@ -352,16 +375,19 @@ def build_parser() -> argparse.ArgumentParser:
 def run_check(args: argparse.Namespace, *, policy_reader: PolicyReader, round0_sha256: str) -> dict:
     """Every step of the check; returns the ``check.json`` document or raises ``CheckStop``."""
     epoch = PINNED_CONTRACT.rules_epoch
-    expert_path, expert_sha, expert = _round0_expert(args.round0_summary, round0_sha256)
-    try:
+    with stop_on_error("provenance", f"round-0 summary {args.round0_summary} or its expert dataset"):
+        expert_path, expert_sha, expert = _round0_expert(args.round0_summary, round0_sha256)
+    # A policy that cannot be loaded or verified is a STOP; a missing torch (ImportError) is a runtime failure.
+    with stop_on_error("policy", f"policy {args.policy} is refused", passthrough=(ImportError,)):
         vocab, table = policy_reader(args.policy, args.policy_sha, expected_epoch=epoch)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
-        raise CheckStop("policy", f"policy {args.policy} is refused ({type(error).__name__}: {error})") from error
     snapshot = Snapshot()
-    live = live_mapping(args.rollouts, vocab, policy_sha256=args.policy_sha, expected_epoch=epoch, snapshot=snapshot)
+    with stop_on_error("rollouts", "the rollout chunks"):
+        live = live_mapping(args.rollouts, vocab, policy_sha256=args.policy_sha, expected_epoch=epoch,
+                            snapshot=snapshot)
     rollouts = [snapshot.chunk(directory) for directory in args.rollouts]
     result = verdict(expert, live, vocab)
-    distances = boss_distances(table, vocab)
+    with stop_on_error("policy", f"policy {args.policy} bosses.weight"):
+        distances = boss_distances(table, vocab)
     return {
         "schema": SCHEMA, **result, "rules_epoch": epoch,
         "policy": {"path": str(args.policy), "summary_sha256": args.policy_sha,
@@ -381,7 +407,12 @@ def main(argv: Sequence[str] | None = None, *, policy_reader: PolicyReader = rea
     if not _SHA256.fullmatch(args.policy_sha):
         print("boss_rows_check: --policy-sha must be 64 lowercase hex characters", file=sys.stderr)
         return EXIT_INPUT
-    if args.out.exists() or args.out.is_symlink() or not args.out.parent.is_dir():
+    try:
+        usable = not (args.out.exists() or args.out.is_symlink()) and args.out.parent.is_dir()
+    except OSError as error:
+        print(f"boss_rows_check: --out {args.out} cannot be checked ({error})", file=sys.stderr)
+        return EXIT_INPUT
+    if not usable:
         print(f"boss_rows_check: --out {args.out} must be a new file in an existing directory", file=sys.stderr)
         return EXIT_INPUT
     try:

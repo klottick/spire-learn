@@ -313,13 +313,14 @@ class VerdictTests(unittest.TestCase):
                 with self.assertRaises(check.CheckStop) as caught:
                     check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
                 self.assertEqual(caught.exception.reason, "mapping")
-        # A live record naming the hidden boss encodes (through the real encoder) to the boss_unknown row.
+        # The real encoder sends a hidden-boss record to the boss_unknown row; such a public assignment is outside the
+        # Act 2 roster, so the live mapping already stops on it (fix round 2).
+        self.assertEqual(VOCAB.boss_id("boss_hidden"), unknown)
         fixture = Fixture(self)
         hidden = run_spec({"1": "hexaghost", "2": "boss_hidden"}, [(2, "boss_hidden")])
-        live = check.live_mapping(fixture.chunks([*good_runs(), hidden]), VOCAB)
-        self.assertEqual(live["boss_hidden"]["ids"], {unknown})
-        with self.assertRaises(check.CheckStop):
-            check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
+        with self.assertRaises(check.CheckStop) as caught:
+            check.live_mapping(fixture.chunks([*good_runs(), hidden]), VOCAB)
+        self.assertEqual(caught.exception.reason, "mapping")
 
     def test_stop_on_zero_coverage(self):
         for missing in ("champ", "collector"):
@@ -620,8 +621,12 @@ class FixRound1Tests(unittest.TestCase):
 
     def test_stop_on_foreign_act2_assignment(self):
         foreign = run_spec({"1": "slime_boss", "2": "hexaghost"}, [(2, "hexaghost")])
-        live = check.live_mapping(self.fixture.chunks([*good_runs(), foreign]), VOCAB)
-        self.assertEqual(live["hexaghost"]["ids"], {VOCAB.boss_id("hexaghost")})
+        with self.assertRaises(check.CheckStop) as caught:
+            check.live_mapping(self.fixture.chunks([*good_runs(), foreign]), VOCAB)
+        self.assertEqual(caught.exception.reason, "mapping")
+        # The verdict refuses a foreign boss in the live rows on its own, too.
+        live = {**live_for(VOCAB, champ=3, collector=3, bronze_automaton=3), "hexaghost": {
+            "rows": 1, "ids": {VOCAB.boss_id("hexaghost")}}}
         with self.assertRaises(check.CheckStop) as caught:
             check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
         self.assertEqual(caught.exception.reason, "mapping")
@@ -714,6 +719,107 @@ class FixRound1Tests(unittest.TestCase):
         for error in (FileExistsError("appeared"), PermissionError("read-only")):
             with self.subTest(type(error).__name__), mock.patch.object(check, "_write_json_new", side_effect=error):
                 self.assertEqual(self.main(chunks, self.fixture.root / "check.json"), 2)
+
+
+class FixRound2Tests(unittest.TestCase):
+    """Review fix round 2: numeric overflow is a STOP, every public Act 2 assignment is checked, output preflight."""
+
+    def setUp(self):
+        self.fixture = Fixture(self)
+        self.policy = self.fixture.root / "policy"
+        self.policy.mkdir()
+        self.summary, self.digest = self.fixture.round0(TRAINED_COUNTS)
+
+    def reader(self, policy_dir, policy_sha256, *, expected_epoch):
+        return VOCAB, weights()
+
+    def main(self, chunks, out: Path, *, reader=None) -> tuple[int, str]:
+        argv = ["--policy", str(self.policy), "--policy-sha", POLICY_SHA, "--round0-summary", str(self.summary),
+                "--rollouts", *map(str, chunks), "--out", str(out)]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            code = check.main(argv, policy_reader=reader or self.reader, round0_sha256=self.digest)
+        return code, stderr.getvalue()
+
+    def test_numeric_overflow_is_a_stop(self):
+        def hp_1e309(chunk):  # json.loads reads 1e309 as inf, and the record reader's int() overflows
+            path = chunk / "policy_decisions.jsonl"
+            path.write_text(path.read_text().replace('"hp": 50', '"hp": 1e309'))
+
+        def huge_floor(chunk):  # an exact JSON integer that the encoder's floor / FLOOR_SCALE cannot convert
+            edit_jsonl(chunk / "policy_decisions.jsonl", lambda row: row["record"].update(floor=10 ** 400))
+
+        for edit in (hp_1e309, huge_floor):
+            with self.subTest(edit.__name__):
+                root = self.fixture.root / edit.__name__
+                chunk = write_chunk(root / "run", 0, good_runs())
+                edit(chunk)
+                out = root / "check.json"
+                code, stderr = self.main([chunk], out)
+                self.assertEqual(code, 6)
+                self.assertFalse(out.exists())
+                self.assertIn("OverflowError", stderr)
+                self.assertIn("run run-000", stderr)
+
+    def test_any_evidence_error_is_a_named_stop(self):
+        chunk = write_chunk(self.fixture.root / "run", 0, good_runs())
+        out = self.fixture.root / "check.json"
+        for stage, target in (("rollouts", "load_arm"), ("rollouts", "encode"), ("provenance", "read_rows"),
+                              ("policy", "boss_distances")):
+            with self.subTest(target), mock.patch.object(check, target, side_effect=ArithmeticError("boom")):
+                code, stderr = self.main([chunk], out)
+                self.assertEqual(code, 6)
+                self.assertIn(f"STOP ({stage}", stderr)
+                self.assertIn("ArithmeticError", stderr)
+                self.assertFalse(out.exists())
+
+        def broken(policy_dir, policy_sha256, *, expected_epoch):
+            raise ArithmeticError("unloadable")
+
+        code, stderr = self.main([chunk], out, reader=broken)
+        self.assertEqual((code, "STOP (policy" in stderr), (6, True))
+
+        def no_torch(policy_dir, policy_sha256, *, expected_epoch):
+            raise ModuleNotFoundError("No module named 'torch'")
+
+        # A missing torch is a runtime failure, not a verdict: it propagates (the job fails).
+        with self.assertRaises(ModuleNotFoundError):
+            self.main([chunk], out, reader=no_torch)
+        self.assertFalse(out.exists())
+
+    def test_stop_on_foreign_assignment_without_act2_rows(self):
+        cases = {
+            "foreign, capped before any Act 2 decision": run_spec(
+                {"1": "slime_boss", "2": "hexaghost"}, [(1, "slime_boss")], act_reached=2, censor="turn_cap"),
+            "foreign, never reached": run_spec({"1": "slime_boss", "2": "hexaghost"}, [(1, "slime_boss")]),
+            "reached Act 2 with no assignment": run_spec({"1": "slime_boss"}, [(1, "slime_boss")], act_reached=2),
+        }
+        for label, run in cases.items():
+            with self.subTest(label):
+                root = self.fixture.root / label.replace(" ", "-").replace(",", "")
+                chunk = write_chunk(root / "run", 0, [*good_runs(), run])  # all three roster bosses have rows
+                with self.assertRaises(check.CheckStop) as caught:
+                    check.live_mapping([chunk], VOCAB)
+                self.assertEqual(caught.exception.reason, "mapping")
+                out = root / "check.json"
+                self.assertEqual(self.main([chunk], out)[0], 6)
+                self.assertFalse(out.exists())
+
+    def test_output_preflight_errors_exit_two(self):
+        chunk = write_chunk(self.fixture.root / "run", 0, good_runs())
+        out = self.fixture.root / "check.json"
+        original = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if Path(path) == out:
+                raise PermissionError(13, "Permission denied", str(path))
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", stat):
+            code, stderr = self.main([chunk], out)
+        self.assertEqual(code, 2)
+        self.assertIn("--out", stderr)
+        self.assertFalse(out.exists())
 
 
 class BossWeightTorchTests(unittest.TestCase):

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+import errno
 import hashlib
 import json
 import math
@@ -395,12 +396,23 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, rul
 
 
 def save_run_policy_v4(model, vocab, settings, output: Path, *, rules_epoch: str, provenance: Mapping,
-                       parents: Mapping, training: Mapping | None = None) -> dict:
-    """Write a new v4 policy directory, with the complete summary published last.
+                       parents: Mapping, training: Mapping | None = None, native: Mapping | None = None) -> dict:
+    """Publish a new v4 policy directory at ``output`` (``epoch_import.publish_directory``: a partial directory, fsync,
+    a no-replace rename, a parent fsync), with the complete summary written last.
 
     ``rules_epoch`` is the trainer's rules epoch (a historical gym-1.2.4 write passes ``"gym-1.2.4"``); the summary
-    records it, so ``run_policy_epoch`` never reads a new policy as a legacy one."""
+    records it, so ``run_policy_epoch`` never reads a new policy as a legacy one. In a registry epoch
+    (``epoch_import.REGISTRY_EPOCHS``) a ``native`` block is required; it is recorded in the summary as ``native`` and
+    is descriptive only: what makes the policy loadable there is its admission to the registry, never this block."""
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS, publish_directory
+
     rules_epoch = _require_rules_epoch(rules_epoch)
+    if native is None and rules_epoch in REGISTRY_EPOCHS:
+        raise RunPolicyError(f"a run policy written in registry epoch {rules_epoch} needs a native block (it then "
+                             "loads only once admitted to the native registry)")
+    if native is not None and (not isinstance(native, Mapping) or not native
+                               or not all(isinstance(key, str) for key in native)):
+        raise RunPolicyError("native must be a non-empty mapping with text keys")
     import torch
 
     if (model.value_outputs != 3 or vocab.extra_features != EXTRA_FEATURES
@@ -419,30 +431,36 @@ def save_run_policy_v4(model, vocab, settings, output: Path, *, rules_epoch: str
             not isinstance(dataset_sha256, str) or not _SHA256.fullmatch(dataset_sha256)):
         raise RunPolicyError("dataset_sha256 must be a 64-hex sha256")
 
-    output = Path(output)
-    output.mkdir(parents=True)
-    _write_json_new(output / VOCAB, vocab.to_json())
-    with (output / CONFIG).open("x", encoding="utf-8") as handle:
-        for key, value in asdict(config).items():
-            handle.write(f"{key} = {json.dumps(value, allow_nan=False)}\n")
-    torch.save({"schema": CHECKPOINT_SCHEMA_V4, "architecture": ARCHITECTURE_V4,
-                "vocab_sizes": vocab.sizes, "settings": model.settings, "state_dict": model.state_dict()},
-               output / CHECKPOINT)
-    hashes = {"config_sha256": sha256_file(output / CONFIG), "vocab_sha256": sha256_file(output / VOCAB),
-              "checkpoint_sha256": sha256_file(output / CHECKPOINT)}
-    if dataset_sha256 is not None:
-        hashes["dataset_sha256"] = dataset_sha256
-    summary = {"schema": SUMMARY_SCHEMA_V4, "architecture": ARCHITECTURE_V4, "status": "complete",
-               "seed": config.seed, "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes,
-               "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
-               "torch_version": torch.__version__, "rules_epoch": rules_epoch, "provenance": dict(provenance),
-               "parents": dict(parents)}
-    if training is not None:
-        summary = {**training, **summary,
-                   "chosen": {**training["chosen"], **summary["chosen"]},
-                   "hashes": {**training["hashes"], **hashes}}
-    _write_json_new(output / SUMMARY, summary)
-    return summary
+    written: dict = {}
+
+    def build(directory: Path) -> None:
+        _write_json_new(directory / VOCAB, vocab.to_json())
+        with (directory / CONFIG).open("x", encoding="utf-8") as handle:
+            for key, value in asdict(config).items():
+                handle.write(f"{key} = {json.dumps(value, allow_nan=False)}\n")
+        torch.save({"schema": CHECKPOINT_SCHEMA_V4, "architecture": ARCHITECTURE_V4,
+                    "vocab_sizes": vocab.sizes, "settings": model.settings, "state_dict": model.state_dict()},
+                   directory / CHECKPOINT)
+        hashes = {"config_sha256": sha256_file(directory / CONFIG), "vocab_sha256": sha256_file(directory / VOCAB),
+                  "checkpoint_sha256": sha256_file(directory / CHECKPOINT)}
+        if dataset_sha256 is not None:
+            hashes["dataset_sha256"] = dataset_sha256
+        summary = {"schema": SUMMARY_SCHEMA_V4, "architecture": ARCHITECTURE_V4, "status": "complete",
+                   "seed": config.seed, "chosen": {"checkpoint": CHECKPOINT}, "hashes": hashes,
+                   "vocab_sizes": vocab.sizes, "device": config.device, "threads": config.threads,
+                   "torch_version": torch.__version__, "rules_epoch": rules_epoch, "provenance": dict(provenance),
+                   "parents": dict(parents)}
+        if native is not None:
+            summary["native"] = dict(native)
+        if training is not None:
+            summary = {**training, **summary,
+                       "chosen": {**training["chosen"], **summary["chosen"]},
+                       "hashes": {**training["hashes"], **hashes}}
+        _write_json_new(directory / SUMMARY, summary)
+        written.update(summary)
+
+    publish_directory(Path(output), build)
+    return written
 
 
 class RunPolicyPlayerModel:
@@ -490,26 +508,42 @@ def require_run_policy_epoch(summary: Mapping, expected_epoch: str, *, what: str
     require_epoch(run_policy_epoch(summary), expected_epoch, what=what)
 
 
-def load_run_policy(directory: Path, *, expected_epoch: str) -> RunPolicyPlayerModel:
+def load_run_policy(directory: Path, *, expected_epoch: str, scope: str = "production") -> RunPolicyPlayerModel:
     """Load the chosen checkpoint after checking the config, vocab and checkpoint hashes against the summary."""
-    directory = Path(directory)
-    summary = json.loads((directory / SUMMARY).read_bytes())
-    return _load_run_policy(directory, summary, expected_epoch=expected_epoch)
+    from spire_learn.neural.epoch_import import read_verified_run_policy
 
-
-def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str) -> RunPolicyPlayerModel:
-    """Every run-policy load: the summary's rules epoch must be ``expected_epoch``, and the directory must be loadable
-    in it (``epoch_import.require_loadable``: in gym-1.2.9 only the pinned Ruling-1 import); both before torch loads.
-
-    In a receipt-only epoch ``summary`` must be the directory's own ``summary.json`` (the one the receipt covers)."""
-    from spire_learn.neural.epoch_import import RECEIPT_ONLY_EPOCHS, require_loadable
-
-    directory = Path(directory)
+    files = read_verified_run_policy(directory, expected_epoch=expected_epoch, purpose="evaluate", scope=scope)
+    summary = json.loads(files.summary)
     require_run_policy_epoch(summary, expected_epoch, what=f"run policy {directory}")
-    require_loadable("run-policy", directory, expected_epoch=expected_epoch, purpose="evaluate")
-    if expected_epoch in RECEIPT_ONLY_EPOCHS and json.loads((directory / SUMMARY).read_bytes()) != summary:
+    return _load_run_policy_bytes(files, summary=summary)
+
+
+def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str,
+                     scope: str = "production") -> RunPolicyPlayerModel:
+    """Every run-policy load: the summary's rules epoch must be ``expected_epoch``, and the directory must be loadable
+    in it (``epoch_import.read_verified_run_policy``: in gym-1.2.9 the pinned import or an admitted entry of
+    ``scope``); both before torch loads. The model is built from the bytes that reader read, never from a reopen.
+
+    In a receipt-only or registry epoch ``summary`` must be the directory's own ``summary.json`` (the verified one)."""
+    from spire_learn.neural.epoch_import import RECEIPT_ONLY_EPOCHS, REGISTRY_EPOCHS, read_verified_run_policy
+
+    # The raw spelling reaches the reader: in a registry epoch an aliased path is refused, never normalised.
+    require_run_policy_epoch(summary, expected_epoch, what=f"run policy {directory}")
+    files = read_verified_run_policy(directory, expected_epoch=expected_epoch, purpose="evaluate", scope=scope)
+    if (expected_epoch in RECEIPT_ONLY_EPOCHS | REGISTRY_EPOCHS) and json.loads(files.summary) != summary:
         raise EpochMismatchError(f"run policy {directory}: the summary offered is not the directory's summary.json, "
-                                 f"which is the pinned Ruling-1 import loadable in rules epoch {expected_epoch}")
+                                 f"which is the verified policy loadable in rules epoch {expected_epoch}")
+    return _load_run_policy_bytes(files, summary=summary)
+
+
+def _load_run_policy_bytes(files, *, summary: Mapping | None = None) -> RunPolicyPlayerModel:
+    """Build the scorer from one verified snapshot (``epoch_import.VerifiedPolicyFiles``): the summary, the TOML config
+    and the vocab JSON are parsed from its bytes and the checkpoint is ``torch.load(io.BytesIO(...))`` of its bytes.
+    ``summary`` (default: the snapshot's) supplies the hashes the bytes must match. Nothing reopens the directory."""
+    import io
+
+    if summary is None:
+        summary = json.loads(files.summary)
     import torch
 
     architecture = summary.get("architecture")
@@ -528,25 +562,31 @@ def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str) -> 
     name = chosen.get("checkpoint")
     if not isinstance(name, str) or not name or Path(name).name != name:
         raise RunPolicyError("chosen checkpoint must be a file name inside the directory")
+    if name != files.checkpoint_name:
+        raise RunPolicyError(f"chosen checkpoint {name} is not the checkpoint that was read and verified")
+    for file, data in ((CONFIG, files.config), (VOCAB, files.vocab), (name, files.checkpoint)):
+        if data is None:
+            raise FileNotFoundError(errno.ENOENT, "run-policy file is missing", str(Path(files.path) / file))
     required_hashes = ("config_sha256", "vocab_sha256", "checkpoint_sha256")
     if architecture == ARCHITECTURE or "dataset_sha256" in hashes:
         required_hashes += ("dataset_sha256",)
     for key in required_hashes:
         if not (isinstance(hashes.get(key), str) and _SHA256.fullmatch(hashes[key])):
             raise RunPolicyError(f"summary.json {key} must be a 64-hex sha256")
-    for label, file, key in (("config", CONFIG, "config_sha256"), ("vocab", VOCAB, "vocab_sha256"),
-                             ("checkpoint", name, "checkpoint_sha256")):
-        if sha256_file(directory / file) != hashes[key]:
+    for label, data, key in (("config", files.config, "config_sha256"), ("vocab", files.vocab, "vocab_sha256"),
+                             ("checkpoint", files.checkpoint, "checkpoint_sha256")):
+        if hashlib.sha256(data).hexdigest() != hashes[key]:
             raise RunPolicyError(f"{label} hash does not match summary.json")
+    config_data = tomllib.loads(files.config.decode("utf-8"))
     if architecture == ARCHITECTURE_V4 and "clone_counts" in summary:
-        load_round0_config(directory / CONFIG)
+        _run_policy_config(config_data, Round0Config)
     else:
-        load_run_policy_config(directory / CONFIG)
+        _run_policy_config(config_data)
     torch.set_num_threads(1)
-    vocab = FeatureVocab.from_json(json.loads((directory / VOCAB).read_text(encoding="utf-8")))
+    vocab = FeatureVocab.from_json(json.loads(files.vocab.decode("utf-8")))
     if isinstance(vocab, V3FeatureVocab) != (architecture == ARCHITECTURE):
         raise RunPolicyError("vocabulary schema disagrees with the run-policy architecture")
-    payload = torch.load(directory / name, map_location="cpu", weights_only=True)
+    payload = torch.load(io.BytesIO(files.checkpoint), map_location="cpu", weights_only=True)
     if payload.get("schema") in _RETIRED_SCHEMAS or payload.get("architecture") not in _POLICY_SCHEMAS:
         raise RunPolicyError(f"checkpoint is from a retired run-policy architecture; "
                              f"this code needs {ARCHITECTURE} or {ARCHITECTURE_V4}: retrain")

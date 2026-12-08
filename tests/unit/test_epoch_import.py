@@ -14,6 +14,7 @@ real hashes and ``PINNED_IMPORTS`` to the fixture receipts. The identities are t
 from __future__ import annotations
 
 import builtins
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import hashlib
@@ -186,7 +187,9 @@ class _Imports(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="epoch-import-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
+        # A gym-1.2.9 run policy is read only under the repository root: the fixtures' root stands in for it.
+        self.enterContext(patch.object(ei, "_TEST_ROOT", self.root))
 
     def import_student(self, *, dest_name: str = "s1") -> tuple[Path, Path, ei.Receipt]:
         source = write_student_source(self.root, name=f"{dest_name}-source")
@@ -474,15 +477,20 @@ class StudentImportTests(_Imports):
         self.pinned(**{"stage2-policy": receipt})
         target_sha = receipt.document["target_summary_sha256"]
         stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
-        # The summary edited but still labelled gym-1.2.9, offered with the original pinned SHA: the refusal names the
-        # import's source epoch and the expected epoch.
+        # The summary edited but still labelled gym-1.2.9, offered with the original pinned SHA: the verified reader
+        # refuses it first (it is neither the import nor admitted); the caller's pin never sees other bytes.
         original = (dest / "summary.json").read_bytes()
         edited = json.loads(original)
         edited["provenance"]["round"] = 9
         (dest / "summary.json").write_text(json.dumps(edited))
-        with self.assertRaisesRegex(Stage2Error, f"rules epoch {NEW}; expected {NEW}; the expected SHA-256 pins "
-                                                 f"Ruling-1 import stage2-policy, from rules epoch {OLD} into {NEW}"):
+        with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import and not admitted"):
             stage2_player.stage2_summary(dest, target_sha, expected_epoch=NEW)
+        # The pinned import offered under another pin: the refusal names the import's source epoch and the expected
+        # epoch.
+        (dest / "summary.json").write_bytes(original)
+        with self.assertRaisesRegex(Stage2Error, f"rules epoch {NEW}; expected {NEW}; rules epoch {NEW} loads only "
+                                                 f"the receipted Ruling-1 imports from {OLD}"):
+            stage2_player.stage2_summary(dest, "0" * 64, expected_epoch=NEW)
         (dest / "summary.json").write_bytes(original)
         (dest / "train_log.jsonl").write_text("{}\n")
         with self.assertRaisesRegex(ei.EpochImportError, f"does not match its receipt.*{PAIR}"):
@@ -934,6 +942,167 @@ class PinsTests(unittest.TestCase):
                 pinned_imports_present(imports)
             (imports / "s1" / ei.RECEIPT_NAME).write_text("{}")
             self.assertTrue(pinned_imports_present(imports))  # present: then verify_published decides
+
+
+class NativeBoundaryTests(_Imports):
+    """RUN-SEARCH M1 Task 6: the registry epochs, the historical route, publication and the receipt-only checkpoints."""
+
+    def test_registry_epochs(self):
+        """Preflight ruling C2: gym-1.2.9 is the one registry epoch (Task 7 adds ``PG_REFERENCES``)."""
+        self.assertEqual(ei.REGISTRY_EPOCHS, frozenset({NEW}))
+        self.assertTrue(ei.REGISTRY_EPOCHS <= ei.RECEIPT_ONLY_EPOCHS)
+        self.assertEqual(ei.REGISTRY_DIR, Path("artifacts/development/run-search-registry"))
+
+    def test_historical_run_policy_loads_without_registry(self):
+        source = write_policy_source(self.root)  # a gym-1.2.4 arch-v4 policy (no rules_epoch: legacy)
+        summary_sha = sha(source / "summary.json")
+        elsewhere = self.root / "another-root"
+        elsewhere.mkdir()
+        # No registry exists, none may be read, and the historical route has no repository-root rule.
+        with patch.object(ei, "_TEST_ROOT", elsewhere), \
+                patch.object(ei, "registry_entries", side_effect=_fail("registry_entries")), \
+                patch.object(ei, "_read_registry", side_effect=_fail("_read_registry")):
+            for purpose in ("evaluate", "warm_start", "resume"):
+                with self.subTest(purpose=purpose):
+                    files = ei.read_verified_run_policy(source, expected_epoch=OLD, purpose=purpose)
+                    self.assertEqual((files.route, files.summary, files.checkpoint_name, files.checkpoint),
+                                     ("historical", (source / "summary.json").read_bytes(), "checkpoint-best.pt",
+                                      b"policy weights"))
+                    ei.require_loadable("run-policy", source, expected_epoch=OLD, purpose=purpose)
+            # The Stage-2 wrapper on its normal evaluate route, and the loader, which reaches torch.
+            self.assertEqual(stage2_player.stage2_summary(source, summary_sha, expected_epoch=OLD)["provenance"],
+                             {"round": 8})
+            with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+                run_policy.load_run_policy(source, expected_epoch=OLD)
+            with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+                stage2_player.load_stage2_policy(source, summary_sha, expected_epoch=OLD)
+        stage2_player.load_stage2_policy.cache_clear()
+        self.assertFalse(ei.registry_path(NEW).exists())
+        # The same policy is still refused in gym-1.2.9, naming both epochs.
+        with self.assertRaisesRegex(EpochMismatchError, f"{OLD}, not {NEW}"):
+            ei.read_verified_run_policy(source, expected_epoch=NEW, purpose="evaluate")
+
+    def test_publish_directory_removes_partial_on_failure(self):
+        dest = self.root / "out" / "published"
+
+        def no_partials() -> list:
+            return list(dest.parent.glob(f"{dest.name}.partial-*"))
+
+        def failing_build(partial: Path) -> None:
+            (partial / "a.bin").write_bytes(b"a")
+            raise OSError("injected build failure")
+
+        def symlink_build(partial: Path) -> None:
+            (partial / "a.bin").write_bytes(b"a")
+            (partial / "link").symlink_to(partial / "a.bin")
+
+        for name, build, seam, error in (
+                ("build", failing_build, None, OSError),
+                ("symlink", symlink_build, None, ValueError),
+                ("rename", lambda partial: (partial / "a.bin").write_bytes(b"a"),
+                 (checkpoint_module, "_rename_directory_noreplace"), OSError)):
+            with self.subTest(stage=name):
+                patcher = (patch.object(*seam, side_effect=OSError("injected rename failure")) if seam
+                           else contextlib.nullcontext())
+                with patcher, self.assertRaises(error):
+                    ei.publish_directory(dest, build)
+                self.assertFalse(dest.exists())
+                self.assertEqual(no_partials(), [])
+        # Success: the files, fsynced and renamed into place; an existing destination is refused before building.
+        ei.publish_directory(dest, lambda partial: (partial / "sub").mkdir() or (partial / "sub/b.bin").write_bytes(b"b"))
+        self.assertEqual((dest / "sub/b.bin").read_bytes(), b"b")
+        self.assertEqual(no_partials(), [])
+        with self.assertRaises(FileExistsError):
+            ei.publish_directory(dest, _fail("build"))
+        # A parent fsync failure after the rename: published, durability unconfirmed (not a refusal).
+        later = self.root / "out" / "later"
+        original = checkpoint_module._fsync_directory
+
+        def failing_parent(path):
+            if Path(path) == later.parent and later.exists():
+                raise OSError("injected parent fsync failure")
+            return original(path)
+
+        with patch.object(checkpoint_module, "_fsync_directory", failing_parent), \
+                self.assertRaises(ei.DirectoryDurabilityError) as raised:
+            ei.publish_directory(later, lambda partial: (partial / "c.bin").write_bytes(b"c"))
+        self.assertNotIsInstance(raised.exception, ValueError)
+        self.assertEqual(raised.exception.path, later)
+        self.assertEqual((later / "c.bin").read_bytes(), b"c")
+
+    def test_save_refuses_registry_epoch_without_native(self):
+        from spire_learn.neural.run_policy_features import EXTRA_FEATURES
+
+        sizes = {"cards": 3}
+        model = SimpleNamespace(value_outputs=3, vocab_sizes=sizes, state_dict=dict,
+                                settings={"embed": 64, "hidden": 256, "layers": 2})
+        vocab = SimpleNamespace(extra_features=EXTRA_FEATURES, sizes=sizes, to_json=lambda: {"sizes": sizes})
+
+        class FakeTorch:
+            __version__ = "fake"
+            fail = False
+
+            @classmethod
+            def save(cls, payload, path):
+                if cls.fail:
+                    raise OSError("injected save failure")
+                Path(path).write_bytes(json.dumps(sorted(payload)).encode())
+
+        def save(name: str, epoch: str, **kwargs) -> dict:
+            return run_policy.save_run_policy_v4(model, vocab, {}, self.root / name, rules_epoch=epoch,
+                                                 provenance={"round": 9}, parents={}, **kwargs)
+
+        # Refused before torch is imported and before anything is written.
+        with patch.object(builtins, "__import__", _refuse_torch):
+            for native in (None, {}, {1: "x"}):
+                with self.subTest(native=native), self.assertRaisesRegex(run_policy.RunPolicyError, "native"):
+                    save("refused", NEW, native=native)
+        self.assertFalse((self.root / "refused").exists())
+        with patch.dict(sys.modules, {"torch": FakeTorch}):
+            summary = save("native", NEW, native={"writer": "pg", "job": "a1-r9.update.a1"})
+            self.assertEqual(summary["native"], {"writer": "pg", "job": "a1-r9.update.a1"})
+            self.assertEqual(json.loads((self.root / "native/summary.json").read_bytes()), summary)
+            self.assertEqual(sorted(path.name for path in (self.root / "native").iterdir()),
+                             ["checkpoint-best.pt", "config.toml", "summary.json", "vocab.json"])
+            self.assertNotIn("native", save("historical", OLD))  # gym-1.2.4 needs none
+            with self.assertRaises(FileExistsError):
+                save("native", NEW, native={"writer": "pg"})
+            FakeTorch.fail = True
+            with self.assertRaisesRegex(OSError, "injected save failure"):
+                save("failed", NEW, native={"writer": "pg"})
+        self.assertFalse((self.root / "failed").exists())
+        self.assertEqual(list(self.root.glob("failed.partial-*")), [])
+        # The native block is descriptive only: the written policy is not loadable until admitted.
+        with self.assertRaisesRegex(EpochMismatchError, "not admitted"):
+            ei.read_verified_run_policy(self.root / "native", expected_epoch=NEW, purpose="evaluate")
+
+    def test_combat_checkpoints_stay_receipt_only(self):
+        from scripts.neural import native_registry
+
+        identity = ei.template_identity(TARGET_TEMPLATE)
+        directory = self.root / "artifacts/development/neural-combat/native-student"
+        checkpoint = write_checkpoint(directory / "checkpoint-best", identity, training=False)
+        (directory / "summary.json").write_text(json.dumps({"rules_epoch": NEW, "chosen": {
+            "checkpoint": "checkpoint-best"}}))
+        # Even a registry entry naming these directories admits nothing: checkpoints and students never read it.
+        for path in (checkpoint, directory):
+            native_registry._append_entry(NEW, {
+                "kind": "run-policy", "scope": "production", "job": "fixture.ckpt.a1",
+                "path": path.relative_to(self.root).as_posix(), "digests": {"summary.json": "1" * 64},
+                "job_record_sha256": "2" * 64, "parent_sha256": "3" * 64, "depth": 1, "round": 9, "reward": None,
+                "inputs": {"batch_seq": 1, "config_sha256": "4" * 64, "g_run": "5" * 40}})
+        with patch.object(ei, "registry_entries", side_effect=_fail("registry_entries")), \
+                patch.object(ei, "read_verified_run_policy", side_effect=_fail("read_verified_run_policy")):
+            for purpose in ("evaluate", "warm_start"):
+                with self.subTest(purpose=purpose):
+                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                        ei.require_loadable("checkpoint", checkpoint, expected_epoch=NEW, purpose=purpose)
+                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                        preflight_checkpoint(checkpoint, identity, purpose=purpose)
+                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                        ei.require_loadable("student", directory, expected_epoch=NEW, purpose=purpose)
+            with self.assertRaisesRegex(EpochMismatchError, "resume is refused"):
+                ei.require_loadable("checkpoint", checkpoint, expected_epoch=NEW, purpose="resume")
 
 
 def _fail_torch_load(*args, **kwargs):

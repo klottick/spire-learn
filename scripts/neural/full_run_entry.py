@@ -14,7 +14,9 @@ and uses up to
 ``TRAIN_CHUNK_RUNS`` runs per call. Other panels use up to ``CHUNK_RUNS``.
 ``--noncombat-player heuristic|stage1:<abs dir>[,arm=..][,keys=..]`` picks the non-combat
 player. Stage 1 requires a fast combat player and a panel other than r1-64.
-Stage 2 uses stage2:<abs dir>,sha=<summary sha>[,sample=on]. New panels set ``victory`` to
+Stage 2 uses stage2:<abs dir>,sha=<summary sha>[,sample=on]; in a registry epoch the policy is the pinned
+import or a native-registry entry admitted with ``--policy-scope`` (production, the default; smoke and
+qualification only for their dedicated jobs). New panels set ``victory`` to
 ``heart_victory``; every run row also has ``heart_victory``, ``act3_cleared`` and ``keys``.
 
 Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: combat boundaries
@@ -119,6 +121,7 @@ from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 import contextlib
+import dataclasses
 from dataclasses import dataclass
 import hashlib
 import json
@@ -161,6 +164,8 @@ TRAIN_CHUNK_RUNS = 256
 STAGE2_TRAIN_REPLICA = 200
 S2_TRAIN_SEED = 2026120201
 STAGE2_TRAIN_PANEL = "stage2-train"
+# ``--policy-scope`` values (``epoch_import.SCOPES``, kept literal so the parser needs no package import).
+POLICY_SCOPES = ("production", "smoke", "qualification")
 STAGE2_TRAIN_ROUNDS = 64
 STAGE2_TRAIN_ROUND_SIZE = 2 ** 16
 # --record-replay (stage 3): the panels whose runs may be recorded as Gym recipe sources (train and RS-256 chunks).
@@ -330,6 +335,8 @@ class NoncombatSpec:
     keys: bool = True
     summary_sha256: str | None = None
     sample: bool = False
+    # The native-registry scope a stage-2 policy must be admitted with (``--policy-scope``; RUN-SEARCH M1).
+    scope: str = "production"
 
     def describe(self) -> dict | str:
         if self.kind == "heuristic":
@@ -392,9 +399,10 @@ def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordina
         from spire_learn.neural.run_record import RunObservationReader
         from spire_learn.neural.stage2_player import Stage2Player
 
-        player = Stage2Player(Path(spec.policy), expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
+        # spec.policy keeps the argument's raw spelling: the verified reader refuses an alias, never normalises it.
+        player = Stage2Player(spec.policy, expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
                               research_seed=research_seed, round=context.round_index or 0, run_index=run_index,
-                              expected_epoch=context.rules_epoch)
+                              expected_epoch=context.rules_epoch, scope=spec.scope)
         player.reader = RunObservationReader(env.observation_spec())
         return player
     if combat_player is None:
@@ -585,7 +593,7 @@ def _stage1_resources(context: PlayContext, env):
         from spire_learn.neural.run_policy import load_run_policy
         from spire_learn.neural.run_record import RunObservationReader
 
-        scorer = load_run_policy(Path(spec.policy), expected_epoch=context.rules_epoch)
+        scorer = load_run_policy(spec.policy, expected_epoch=context.rules_epoch)
         act_elites, burning_types = load_act_elites(_ROOT / ACT_ELITES_PATH)
         rules = (PathRules.load(_ROOT / PATH_RULES_PATH, smoke=context.panel == "smoke")
                  if spec.arm == "full" else None)
@@ -1195,12 +1203,17 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str, *, expected_epoch: str) 
     """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe.
 
     The policy summary is read once: its rules epoch must be ``expected_epoch`` (the live contract's) and its bytes
-    are the recorded SHA."""
+    are the recorded SHA. In a registry epoch it is read by the verified reader (the raw path spelling; the pinned
+    import or an admitted production entry) before anything else opens the policy, and its summary bytes are used."""
     from spire_learn.neural.elite_probe import PROBE_PARTITION
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS, read_verified_run_policy
     from spire_learn.neural.run_policy import require_run_policy_epoch
 
-    path = Path(spec.policy) / "summary.json"
-    data = path.read_bytes()
+    if expected_epoch in REGISTRY_EPOCHS:
+        data = read_verified_run_policy(spec.policy, expected_epoch=expected_epoch, purpose="evaluate",
+                                        scope=spec.scope).summary
+    else:
+        data = (Path(spec.policy) / "summary.json").read_bytes()
     require_run_policy_epoch(json.loads(data), expected_epoch, what=f"stage1 policy {spec.policy}")
     full_arm = spec.arm == "full"
     return {
@@ -1216,14 +1229,15 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str, *, expected_epoch: str) 
 
 
 def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_seed: int, *,
-                       expected_epoch: str) -> dict:
+                       expected_epoch: str, scope: str = "production") -> dict:
     """``round`` is the panel round (0 off stage2-train); ``policy_round`` is the policy's own training round.
 
-    The policy summary's rules epoch must be ``expected_epoch`` (the live contract's)."""
+    The policy summary's rules epoch must be ``expected_epoch`` (the live contract's), and in a registry epoch the
+    policy must be the pinned import or admitted with ``scope`` (``--policy-scope``)."""
     from spire_learn.neural.run_record import MECHANICAL, Stage2Error
     from spire_learn.neural.stage2_player import stage2_summary
 
-    summary = stage2_summary(Path(spec.policy), spec.summary_sha256, expected_epoch=expected_epoch)
+    summary = stage2_summary(spec.policy, spec.summary_sha256, expected_epoch=expected_epoch, scope=scope)
     policy_round = (summary.get("provenance") or {}).get("round")
     if type(policy_round) is not int or policy_round < 0:
         raise Stage2Error("stage2 policy summary must record a nonnegative integer provenance.round")
@@ -1312,7 +1326,8 @@ def run_chunk(args, output: Path) -> dict:
     # Run policies must be from the live contract's rules epoch (refused here, before any worker starts).
     stage1_provenance = (_stage1_provenance(noncombat, panel, expected_epoch=live.rules_epoch)
                          if noncombat.kind == "stage1" else None)
-    stage2_provenance = (_stage2_provenance(noncombat, round_index, args.seed, expected_epoch=live.rules_epoch)
+    stage2_provenance = (_stage2_provenance(noncombat, round_index, args.seed, expected_epoch=live.rules_epoch,
+                                            scope=noncombat.scope)
                          if noncombat.kind == "stage2" else None)
     policy_provenance = stage1_provenance or stage2_provenance
     context = PlayContext(player_kind=kind, teacher=teacher, checkpoint=(None if checkpoint is None else
@@ -1465,6 +1480,9 @@ def main(argv=None):
     parser.add_argument("--noncombat-player", type=parse_noncombat_player, default=NoncombatSpec(),
                         help="heuristic (default), stage1:<abs dir>[,arm=..][,keys=..], "
                              "or stage2:<abs dir>,sha=<summary sha>[,sample=on]")
+    parser.add_argument("--policy-scope", choices=POLICY_SCOPES, default="production",
+                        help="the native-registry scope the stage2: policy must be admitted with (default production; "
+                             "smoke and qualification only for their dedicated jobs)")
     parser.add_argument("--seed", type=int, required=True, help="research seed base")
     parser.add_argument("--priority", type=Path, default=PRIORITY_PATH)
     parser.add_argument("--output", type=Path, required=True, help=f"a fresh directory under {OUTPUT_ROOT}/")
@@ -1506,6 +1524,9 @@ def main(argv=None):
         parser.error("stage1 needs a fast combat player (checkpoint: or student:), not teacher:")
     if args.noncombat_player.kind == "stage1" and args.panel == LEGACY_PANEL:
         parser.error(STAGE1_LEGACY_REFUSAL)
+    if args.policy_scope != "production" and args.noncombat_player.kind != "stage2":
+        parser.error("--policy-scope applies only to a stage2: non-combat player")
+    args.noncombat_player = dataclasses.replace(args.noncombat_player, scope=args.policy_scope)
     relaxed = args.smoke or args.panel == "smoke"
     try:
         _validate_panel_request(args.panel, args.character, args.round, args.smoke, args.runs, args.seed)

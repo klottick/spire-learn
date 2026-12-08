@@ -16,22 +16,33 @@ preflight_checkpoint``, for every purpose) and every run-policy load (``run_poli
 ``stage2_player.stage2_summary``) runs before it reaches the weights. In a ``RECEIPT_ONLY_EPOCHS`` epoch the only
 loadable artifacts are the pinned imports: the artifact must match a pinned digest, its import tree must match the
 pinned receipt file and the receipt must target the expected epoch. Warm start from a pinned import is allowed;
-resume is not. Nothing native exists in gym-1.2.9 yet (no training runs in this re-pin); the next training plan adds
-native acceptance with its own durable provenance rule. In a historical epoch loading behaves as before, but only
-when the artifact's recorded epoch is the expected one.
+resume is not. In a historical epoch loading behaves as before, but only when the artifact's recorded epoch is the
+expected one.
 
-Every refusal is an ``EpochMismatchError`` naming both epochs, or its subclass ``EpochImportError`` for an import that
-cannot be made or a receipt that does not verify.
+**Native run policies (RUN-SEARCH M1, spec §1 "Native trust and admission").** In a ``REGISTRY_EPOCHS`` epoch a run
+policy loads only if it is a pinned import or an entry admitted to the epoch's hash-chained native registry
+(``registry_entries``), which only ``scripts/neural/native_registry.py`` writes, on the host, from the host job record of
+a supervised container job that succeeded. ``read_verified_run_policy`` is the one run-policy reader: it reads the
+summary, config, vocab and checkpoint once into ``VerifiedPolicyFiles`` and every check, the caller's pin and the
+weights use those bytes. Combat checkpoints and students stay receipt-only (``_require_pinned``). The registry's path
+is derived from the repository root only (``registry_path``); ``_TEST_ROOT`` is a test-only override of that root.
+
+Every refusal is an ``EpochMismatchError`` naming both epochs, its subclass ``EpochImportError`` for an import that
+cannot be made or a receipt that does not verify, or its subclass ``NativeTrustError`` for a registry, path or
+admission refusal.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tomllib
@@ -73,6 +84,11 @@ _NOUNS = {"checkpoint": "checkpoint", "student": "student", "run-policy": "run p
 
 class EpochImportError(EpochMismatchError):
     """A Ruling-1 import that cannot be made, or an import whose receipt does not verify."""
+
+
+class NativeTrustError(EpochMismatchError):
+    """A run policy refused by the native trust boundary: neither a pinned import nor an admitted registry entry of the
+    requested scope, a refused path, or a native registry that does not verify."""
 
 
 @dataclass(frozen=True)
@@ -284,30 +300,62 @@ def _write_receipt(partial: Path, name: str, ruled: RuledImport) -> tuple[dict, 
     return document, _sha256(data)
 
 
-class PublicationDurabilityError(RuntimeError):
+class DirectoryDurabilityError(RuntimeError):
+    """``publish_directory`` published ``path`` (the no-replace rename succeeded) but the parent directory's fsync
+    failed, so its durability is unconfirmed. It is not a refusal: the directory is complete."""
+
+    def __init__(self, path: Path, error: BaseException, message: str | None = None):
+        self.path, self.error = Path(path), error
+        super().__init__(message or f"published {path}, durability unconfirmed (parent directory fsync failed: "
+                                    f"{error!r})")
+
+
+class PublicationDurabilityError(DirectoryDurabilityError):
     """The import was published at ``path`` (the no-replace rename succeeded) but the parent directory's fsync failed,
     so its durability is unconfirmed. It is not a refusal: verify the published receipt (``verify_published``, or
     ``epoch_import_entry.py --verify``) before any recovery, and never re-run the import over it."""
 
     def __init__(self, path: Path, receipt_sha256: str, error: BaseException):
-        self.path, self.receipt_sha256 = Path(path), receipt_sha256
-        super().__init__(f"published {path}, durability unconfirmed (parent directory fsync failed: {error!r}); "
-                         f"before recovery verify its receipt {Path(path) / RECEIPT_NAME} (SHA-256 {receipt_sha256}) "
-                         f"with `scripts/neural/epoch_import_entry.py --verify --name <name> --dest {path} "
-                         f"--receipt-sha {receipt_sha256}`")
+        self.receipt_sha256 = receipt_sha256
+        super().__init__(path, error, (
+            f"published {path}, durability unconfirmed (parent directory fsync failed: {error!r}); "
+            f"before recovery verify its receipt {Path(path) / RECEIPT_NAME} (SHA-256 {receipt_sha256}) "
+            f"with `scripts/neural/epoch_import_entry.py --verify --name <name> --dest {path} "
+            f"--receipt-sha {receipt_sha256}`"))
 
 
-def _build(dest: Path, build) -> str:
-    """Run ``build(partial)`` in a fresh ``<dest>.partial-<pid>`` and publish it (no-replace rename).
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-    Before the rename any failure removes the partial and propagates. After it the destination is complete: a failed
-    parent fsync raises ``PublicationDurabilityError`` naming the published path, never a refusal. Returns the
-    receipt's SHA-256."""
+
+def publish_directory(dest: Path, build) -> None:
+    """Publish a new directory at ``dest``: run ``build(partial)`` in a fresh ``<dest>.partial-<pid>``, fsync every
+    file and directory in it, rename it to ``dest`` without replacing anything, then fsync the parent.
+
+    ``dest`` must not exist. Before the rename any failure (``build``'s, an fsync's, the rename's, or a symlink or
+    special file in the partial) removes the partial and propagates, so nothing is published. After it the destination
+    is complete: a failed parent fsync raises ``DirectoryDurabilityError`` naming the published path, never a
+    refusal."""
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(f"{dest} already exists; a directory is published only to a fresh path")
     partial = _partial(dest)
     try:
         build(partial)
-        receipt_sha256 = _sha256((partial / RECEIPT_NAME).read_bytes())
-        for directory in sorted({path for path in partial.rglob("*") if path.is_dir()} | {partial}, reverse=True):
+        directories = {partial}
+        for path in sorted(partial.rglob("*")):
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                directories.add(path)
+            elif stat.S_ISREG(mode):
+                _fsync_file(path)
+            else:
+                raise ValueError(f"{path} in the partial publication is not a regular file or directory")
+        for directory in sorted(directories, reverse=True):
             _checkpoint._fsync_directory(directory)
         _checkpoint._rename_directory_noreplace(partial, dest)
     except BaseException:
@@ -316,8 +364,25 @@ def _build(dest: Path, build) -> str:
     try:
         _checkpoint._fsync_directory(dest.parent)
     except Exception as error:
-        raise PublicationDurabilityError(dest, receipt_sha256, error) from error
-    return receipt_sha256
+        raise DirectoryDurabilityError(dest, error) from error
+
+
+def _build(dest: Path, build) -> str:
+    """Run ``build(partial)`` and publish it through ``publish_directory``; returns the receipt's SHA-256.
+
+    Before the rename any failure removes the partial and propagates. After it the destination is complete: a failed
+    parent fsync raises ``PublicationDurabilityError`` naming the published path and its receipt, never a refusal."""
+    receipt: list[str] = []
+
+    def build_with_receipt(partial: Path) -> None:
+        build(partial)
+        receipt.append(_sha256((partial / RECEIPT_NAME).read_bytes()))
+
+    try:
+        publish_directory(dest, build_with_receipt)
+    except DirectoryDurabilityError as error:
+        raise PublicationDurabilityError(dest, receipt[0], error.error) from error.error
+    return receipt[0]
 
 
 # --- the importers ----------------------------------------------------------------------------------------------
@@ -512,16 +577,11 @@ def _pair(name: str, ruled: RuledImport, expected_epoch: str) -> str:
             f"expected {expected_epoch})")
 
 
-def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
+def _check_receipt_fields(receipt: Mapping, path: Path, name: str, pin: Mapping[str, str],
+                          expected_epoch: str) -> None:
+    """A receipt document's target epoch and its fields against the ruling and the pin."""
     ruled = RULED_IMPORTS[name]
     pair = _pair(name, ruled, expected_epoch)
-    path = root / RECEIPT_NAME
-    if path.is_symlink() or not path.is_file():
-        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
-    data = path.read_bytes()
-    if _sha256(data) != pin.get("receipt_sha256"):
-        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
-    receipt = _loads(data, f"receipt {path}")
     if receipt.get("target_epoch") != expected_epoch or ruled.target_epoch != expected_epoch:
         raise EpochImportError(f"Ruling-1 import {name} receipt targets rules epoch {receipt.get('target_epoch')}, "
                                f"not {expected_epoch} (ruled from {ruled.source_epoch} into {ruled.target_epoch})")
@@ -532,6 +592,19 @@ def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoc
     wrong = sorted(key for key, value in expected.items() if receipt.get(key) != value)
     if wrong:
         raise EpochImportError(f"receipt {path} disagrees with the ruling or its pin: {wrong}{pair}")
+
+
+def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
+    ruled = RULED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    path = root / RECEIPT_NAME
+    if path.is_symlink() or not path.is_file():
+        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
+    data = path.read_bytes()
+    if _sha256(data) != pin.get("receipt_sha256"):
+        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
+    receipt = _loads(data, f"receipt {path}")
+    _check_receipt_fields(receipt, path, name, pin, expected_epoch)
     files, recorded = _tree_files(root), receipt.get("target_files")
     if not isinstance(recorded, dict) or files != recorded:
         recorded = recorded if isinstance(recorded, dict) else {}
@@ -649,18 +722,565 @@ def _require_pinned(kind: str, path: Path, expected_epoch: str, purpose: str) ->
                                    f"{_pair(name, ruled, expected_epoch)}")
 
 
+# --- the native registry (RUN-SEARCH M1, spec §1) ----------------------------------------------------------------
+
+# Rules epochs whose run policies load only as a pinned import or an admitted registry entry (preflight ruling C2).
+REGISTRY_EPOCHS = frozenset({"gym-1.2.9"})
+# Where each registry epoch's chain lives, relative to the repository root: never under the runner's only writable
+# tree (``artifacts/development/neural-combat``), so neither the registry nor any of its ancestors is ever mounted
+# writable.
+REGISTRY_DIR = Path("artifacts/development/run-search-registry")
+SCOPES = ("production", "smoke", "qualification")
+ZERO_SHA256 = "0" * 64
+MAX_LINEAGE_DEPTH = 32
+RUNNER_OUTPUT_ENV = "SPIRE_LEARN_RUNNER_OUTPUT"
+REGISTRY_KINDS = ("batch", "run-policy", "boss-init", "arm")
+POLICY_ENTRY_KINDS = ("run-policy", "boss-init")
+_COMMON_ENTRY_FIELDS = frozenset({"seq", "prev_sha256", "kind", "scope"})
+# The exact fields of the entry kinds fixed so far (preflight ruling C3, option 1); ``native_registry.py`` documents
+# them. ``boss-init`` and ``arm`` are fixed by the tasks that add their admissions; until then only their common
+# fields (and, for ``boss-init``, the policy-entry fields the reader uses) are checked.
+RUN_POLICY_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
+    "job", "path", "digests", "job_record_sha256", "parent_sha256", "depth", "round", "reward", "inputs"}
+BATCH_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
+    "round", "parent_sha256", "rules_epoch", "combat_checkpoint_sha256", "search_identity", "scheduled", "replaced",
+    "index_set", "jobs", "digests", "job_record_sha256s"}
+_POLICY_ENTRY_CORE = frozenset({"job", "path", "digests", "job_record_sha256", "parent_sha256", "depth"})
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+# Test-only: the repository root the registry path and the policy path rule are derived from. Production code never
+# sets it, and no production CLI or function takes a registry path.
+_TEST_ROOT: Path | None = None
+
+
+def repository_root() -> Path:
+    """The trusted repository root (this checkout's, or the test-only ``_TEST_ROOT``), resolved."""
+    return _ROOT if _TEST_ROOT is None else Path(_TEST_ROOT).resolve()
+
+
+def _registry_epoch(epoch: object) -> str:
+    if not isinstance(epoch, str) or epoch not in REGISTRY_EPOCHS:
+        raise ValueError(f"{epoch!r} is not a registry epoch ({', '.join(sorted(REGISTRY_EPOCHS))})")
+    return epoch
+
+
+def registry_path(epoch: str) -> Path:
+    """The canonical registry of ``epoch``: ``<root>/artifacts/development/run-search-registry/<epoch>.jsonl``."""
+    return repository_root() / REGISTRY_DIR / f"{_registry_epoch(epoch)}.jsonl"
+
+
+def registry_lock_path(epoch: str) -> Path:
+    """The registry's lock, ``<epoch>.lock`` beside it (only the host writer takes it)."""
+    return repository_root() / REGISTRY_DIR / f"{_registry_epoch(epoch)}.lock"
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and _HEX64.match(value) is not None
+
+
+def _components_exist(root: Path, target: Path, what: str) -> bool:
+    """Refuse a symlink at any component from ``root`` to ``target``; True if every component exists."""
+    current = root
+    for part in target.relative_to(root).parts:
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(mode):
+            raise NativeTrustError(f"{what}: {current} is a symlink (no component from the repository root may be)")
+    return True
+
+
+def canonical_entry_line(entry: Mapping) -> bytes:
+    """An entry's one canonical JSON line (sorted keys, no spaces, no trailing newline)."""
+    return json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def _check_entry_shape(entry: dict, number: int, what: str) -> None:
+    def need(ok: bool, why: str) -> None:
+        if not ok:
+            raise NativeTrustError(f"{what} line {number}: {why}")
+
+    kind = entry.get("kind")
+    need(kind in REGISTRY_KINDS, f"unknown entry kind {kind!r}")
+    need(entry.get("scope") in SCOPES, f"unknown scope {entry.get('scope')!r}")
+    need(_COMMON_ENTRY_FIELDS <= set(entry), "the entry lacks seq, prev_sha256, kind or scope")
+    if kind == "run-policy":
+        need(set(entry) == RUN_POLICY_ENTRY_FIELDS, f"a run-policy entry has exactly {sorted(RUN_POLICY_ENTRY_FIELDS)}")
+    if kind in POLICY_ENTRY_KINDS:
+        need(_POLICY_ENTRY_CORE <= set(entry), f"a {kind} entry needs {sorted(_POLICY_ENTRY_CORE)}")
+        path = entry["path"]
+        need(isinstance(path, str) and bool(path) and not path.startswith("/")
+             and all(part not in ("", ".", "..") for part in path.split("/")),
+             "path is not a plain repository-relative path")
+        digests = entry["digests"]
+        need(isinstance(digests, dict) and SUMMARY in digests and all(
+            isinstance(name, str) and _is_sha256(digest) for name, digest in digests.items()),
+             "digests is not {file: SHA-256} with the summary")
+        need(_is_sha256(entry["parent_sha256"]) and _is_sha256(entry["job_record_sha256"]),
+             "parent_sha256 and job_record_sha256 must be SHA-256 values")
+        need(type(entry["depth"]) is int and 1 <= entry["depth"] <= MAX_LINEAGE_DEPTH,
+             f"depth must be an integer in 1..{MAX_LINEAGE_DEPTH}")
+        need(isinstance(entry["job"], str) and bool(entry["job"]), "job is not a job ID")
+    if kind == "batch":
+        need(set(entry) == BATCH_ENTRY_FIELDS, f"a batch entry has exactly {sorted(BATCH_ENTRY_FIELDS)}")
+        need(type(entry["round"]) is int and entry["round"] >= 0, "round is not a nonnegative integer")
+        need(_is_sha256(entry["parent_sha256"]) and _is_sha256(entry["combat_checkpoint_sha256"]),
+             "parent_sha256 and combat_checkpoint_sha256 must be SHA-256 values")
+        need(isinstance(entry["rules_epoch"], str) and bool(entry["rules_epoch"]), "rules_epoch is not text")
+        need(entry["search_identity"] is None or isinstance(entry["search_identity"], dict),
+             "search_identity is not null or an object")
+        scheduled = entry["scheduled"]
+        need(isinstance(scheduled, dict) and set(scheduled) == {"first", "count"}
+             and all(type(scheduled[key]) is int and scheduled[key] >= 0 for key in ("first", "count")),
+             "scheduled is not {first, count}")
+        need(isinstance(entry["replaced"], list) and all(
+            isinstance(pair, dict) and set(pair) == {"old", "new"} and all(isinstance(v, str) for v in pair.values())
+            for pair in entry["replaced"]), "replaced is not a list of {old, new}")
+        need(isinstance(entry["index_set"], list) and all(
+            isinstance(span, list) and len(span) == 2 and all(type(v) is int and v >= 0 for v in span)
+            for span in entry["index_set"]), "index_set is not a list of [first, count]")
+        jobs = entry["jobs"]
+        need(isinstance(jobs, list) and bool(jobs) and all(isinstance(job, str) and job for job in jobs)
+             and len(set(jobs)) == len(jobs), "jobs is not a nonempty list of distinct job IDs")
+        need(isinstance(entry["digests"], dict) and set(entry["digests"]) == set(jobs) and all(
+            isinstance(files, dict) and all(isinstance(k, str) and _is_sha256(v) for k, v in files.items())
+            for files in entry["digests"].values()), "digests is not {job: {file: SHA-256}} over the jobs")
+        need(isinstance(entry["job_record_sha256s"], dict) and set(entry["job_record_sha256s"]) == set(jobs)
+             and all(_is_sha256(v) for v in entry["job_record_sha256s"].values()),
+             "job_record_sha256s is not {job: SHA-256} over the jobs")
+
+
+def parse_registry(data: bytes, *, what: str) -> tuple[dict, ...]:
+    """Verify a registry's bytes and return its entries. Each line is one canonical JSON object; line ``n`` has
+    ``seq == n`` and ``prev_sha256`` equal to the SHA-256 of line ``n - 1``'s bytes (64 zeros for line 1)."""
+    if not data:
+        return ()
+    if not data.endswith(b"\n"):
+        raise NativeTrustError(f"{what} does not end with a newline (a truncated or edited chain)")
+    entries, previous = [], ZERO_SHA256
+    for number, line in enumerate(data[:-1].split(b"\n"), 1):
+        try:
+            entry = _loads(line, f"{what} line {number}")
+        except ValueError as error:
+            raise NativeTrustError(str(error)) from None
+        if canonical_entry_line(entry) != line:
+            raise NativeTrustError(f"{what} line {number} is not the canonical form of its entry")
+        if type(entry.get("seq")) is not int or entry["seq"] != number:
+            raise NativeTrustError(f"{what} line {number} has seq {entry.get('seq')!r}, not {number}")
+        if entry.get("prev_sha256") != previous:
+            raise NativeTrustError(f"{what} line {number}: prev_sha256 does not chain to the previous line")
+        _check_entry_shape(entry, number, what)
+        entries.append(entry)
+        previous = _sha256(line)
+    return tuple(entries)
+
+
+def _refuse_runner_writable(path: Path, what: str) -> None:
+    """Inside a runner the registry must come from the read-only repository mount: neither it nor its directory may
+    be writable, and it may not be under the runner's output."""
+    output = os.environ.get(RUNNER_OUTPUT_ENV)
+    if not output:
+        return
+    if os.access(path, os.W_OK) or os.access(path.parent, os.W_OK):
+        raise NativeTrustError(f"{what} is writable inside a runner ({RUNNER_OUTPUT_ENV} is set); the registry is "
+                               "read only from the read-only repository mount")
+    if path.resolve().is_relative_to(Path(output).resolve()):
+        raise NativeTrustError(f"{what} is under the runner output {output}")
+
+
+def _read_registry(epoch: str) -> tuple[Path, bytes | None]:
+    path = registry_path(epoch)
+    what = f"native registry {path}"
+    if not _components_exist(repository_root(), path, what):
+        return path, None
+    _refuse_runner_writable(path, what)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise NativeTrustError(f"{what} cannot be opened as a regular file ({error})") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NativeTrustError(f"{what} is not a regular file")
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return path, b"".join(chunks)
+
+
+def registry_entries(epoch: str) -> tuple[dict, ...]:
+    """The verified entries of ``epoch``'s canonical registry (empty if it does not exist yet).
+
+    Refuses a symlink at any component from the repository root to the registry file, a chain that does not verify
+    (``parse_registry``) and, inside a runner, a writable registry or one under the runner output."""
+    path, data = _read_registry(epoch)
+    return () if data is None else parse_registry(data, what=f"native registry {path}")
+
+
+@dataclass(frozen=True)
+class VerifiedPolicyFiles:
+    """A run policy's files, each read once, and the route that admitted them.
+
+    ``route`` is ``pinned-import``, ``admitted`` (``entry`` is the registry entry), ``receipt-only`` or
+    ``historical``. Only on the historical route may ``config``, ``vocab`` or ``checkpoint`` be None: a missing file,
+    or (``checkpoint``) a summary that names no plain checkpoint file; the loader then refuses it, as before, after
+    its summary checks."""
+
+    path: Path
+    summary: bytes
+    config: bytes | None
+    vocab: bytes | None
+    checkpoint: bytes | None
+    checkpoint_name: str | None
+    route: str
+    entry: Mapping | None = None
+
+    @property
+    def summary_sha256(self) -> str:
+        return _sha256(self.summary)
+
+    def named(self) -> dict[str, bytes | None]:
+        """``{file name: bytes}`` of the four files read."""
+        return {SUMMARY: self.summary, RUN_POLICY_CONFIG: self.config, RUN_POLICY_VOCAB: self.vocab,
+                **({self.checkpoint_name: self.checkpoint} if self.checkpoint_name else {})}
+
+
+def _chosen_name(summary_bytes: bytes) -> str | None:
+    try:
+        document = json.loads(summary_bytes)
+    except ValueError:
+        return None
+    chosen = document.get("chosen") if isinstance(document, dict) else None
+    name = chosen.get("checkpoint") if isinstance(chosen, dict) else None
+    if isinstance(name, str) and name and name not in (".", "..") and Path(name).name == name and "/" not in name:
+        return name
+    return None
+
+
+def _read_policy_files(directory: Path, *, route: str, check_summary=None) -> VerifiedPolicyFiles:
+    """Historical and receipt-only routes: read the summary, config, vocab and chosen checkpoint once, as before
+    (paths followed, a missing file recorded as None for the loader to refuse). ``check_summary(summary_bytes)`` runs
+    on the summary before any other file is read (the epoch refusals)."""
+    def read(name: str) -> bytes | None:
+        try:
+            return (directory / name).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    summary = (directory / SUMMARY).read_bytes()
+    if check_summary is not None:
+        check_summary(summary)
+    name = _chosen_name(summary)
+    return VerifiedPolicyFiles(path=directory, summary=summary, config=read(RUN_POLICY_CONFIG),
+                               vocab=read(RUN_POLICY_VOCAB), checkpoint=None if name is None else read(name),
+                               checkpoint_name=name, route=route)
+
+
+def _open_policy_directory(directory: Path, what: str) -> tuple[int, str]:
+    """Before any file is opened: ``directory`` must be lexically under the repository root with no ``.partial-``
+    component; then it is reached from a descriptor of the trusted root, one ``O_NOFOLLOW | O_DIRECTORY`` open per
+    component, so a symlink anywhere below the root is refused. Returns the directory's descriptor and its
+    repository-relative path."""
+    root = repository_root()
+    try:
+        relative = Path(directory).relative_to(root)
+    except ValueError:
+        raise NativeTrustError(f"{what} is outside the repository root {root}") from None
+    if not relative.parts:
+        raise NativeTrustError(f"{what} is the repository root itself")
+    for part in relative.parts:
+        if ".partial-" in part:
+            raise NativeTrustError(f"{what}: {part} is a partial publication, never a loadable policy")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        current = root
+        for part in relative.parts:
+            current = current / part
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError as error:
+                try:
+                    link = stat.S_ISLNK(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode)
+                except OSError:
+                    link = False
+                reason = ("is a symlink (no component from the repository root may be)" if link
+                          else f"is not a directory that can be opened ({error.strerror})")
+                raise NativeTrustError(f"{what}: {current} {reason}") from None
+            os.close(fd)
+            fd = child
+        return fd, relative.as_posix()
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_leaf(directory_fd: int, name: str, what: str) -> bytes:
+    """One file of an opened policy directory: opened without following a symlink and without blocking (a FIFO
+    never stalls the reader), refused unless it is a regular file, then read once."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
+    except OSError as error:
+        reason = "is a symlink" if error.errno == errno.ELOOP else f"cannot be read ({error.strerror})"
+        raise NativeTrustError(f"{what}: {name} {reason}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NativeTrustError(f"{what}: {name} is not a regular file")
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _lexical_policy_path(path: object) -> tuple[Path, str]:
+    """A registry-epoch policy path: absolute, with no empty, ``.`` or ``..`` component and no trailing slash (an
+    alias or an escape is refused, not normalised)."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("a run-policy path must be text")
+    what = f"run policy {text}"
+    if not text.startswith("/"):
+        raise NativeTrustError(f"{what}: a run policy in a registry epoch is named by an absolute path")
+    parts = text[1:].split("/")
+    if ".." in parts:
+        raise NativeTrustError(f"{what}: '..' components are refused (a path may not escape or alias)")
+    if text.endswith("/") or any(part in ("", ".") for part in parts):
+        raise NativeTrustError(f"{what}: an aliased path (empty or '.' component, or a trailing slash) is refused")
+    return Path(text), what
+
+
+def policy_relative_path(directory: Path, what: str) -> str:
+    """``directory`` as a repository-relative POSIX path: it must be under the repository root, with no symlink and
+    no ``.partial-`` component, and be a directory."""
+    root = repository_root()
+    try:
+        relative = Path(directory).relative_to(root)
+    except ValueError:
+        raise NativeTrustError(f"{what} is outside the repository root {root}") from None
+    if not relative.parts:
+        raise NativeTrustError(f"{what} is the repository root itself")
+    current, mode = root, None
+    for part in relative.parts:
+        if ".partial-" in part:
+            raise NativeTrustError(f"{what}: {part} is a partial publication, never a loadable policy")
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except OSError as error:
+            raise NativeTrustError(f"{what}: {current} cannot be inspected ({error.strerror})") from None
+        if stat.S_ISLNK(mode):
+            raise NativeTrustError(f"{what}: {current} is a symlink (no component from the repository root may be)")
+    if not stat.S_ISDIR(mode):
+        raise NativeTrustError(f"{what} is not a directory")
+    return relative.as_posix()
+
+
+def _pinned_policy_name(summary_sha256: str) -> str | None:
+    matches = [name for name, pin in PINNED_IMPORTS.items()
+               if name in RULED_IMPORTS and RULED_IMPORTS[name].kind == "run-policy"
+               and pin.get("target_summary_sha256") == summary_sha256]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _check_pinned_snapshot(files: VerifiedPolicyFiles, summary: Mapping, receipt: Mapping, name: str,
+                           expected_epoch: str, what: str) -> VerifiedPolicyFiles:
+    """The import's marker is present and the bytes read are exactly the receipted files."""
+    ruled = RULED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    if summary.get("epoch_import") != epoch_import_block(name, ruled) or summary.get("rules_epoch") != expected_epoch:
+        raise EpochImportError(f"{what} does not carry the epoch_import marker{pair}")
+    recorded = receipt.get("target_files")
+    named = files.named()
+    if not isinstance(recorded, dict) or files.checkpoint_name is None or set(named) != set(recorded):
+        raise EpochImportError(f"{what}: the files read are not the receipted files{pair}")
+    differ = sorted(file for file, data in named.items() if data is None or recorded[file] != _sha256(data))
+    if differ or receipt.get("target_summary_sha256") != files.summary_sha256:
+        raise EpochImportError(f"{what} does not match its receipt: {', '.join(differ) or SUMMARY} changed{pair}")
+    return dataclasses.replace(files, route="pinned-import")
+
+
+def _bind_to_receipt(files: VerifiedPolicyFiles, summary: Mapping, name: str, expected_epoch: str,
+                     what: str) -> VerifiedPolicyFiles:
+    """Receipt-only (non-registry) route: the receipt verified over the tree as today, then the bytes bound to it."""
+    receipt = _verify_receipt(files.path, name, PINNED_IMPORTS[name], expected_epoch)
+    return _check_pinned_snapshot(files, summary, receipt, name, expected_epoch, what)
+
+
+def _bind_pinned_snapshot(files: VerifiedPolicyFiles, summary: Mapping, name: str, expected_epoch: str, what: str,
+                          directory_fd: int) -> VerifiedPolicyFiles:
+    """Registry route, the pinned import: the receipt (read through the same directory descriptor) is the pinned one
+    and agrees with the ruling, the directory holds exactly the receipted run-policy files and the receipt, all
+    regular, and the four digests are checked against the bytes already read; no file is read twice."""
+    ruled = RULED_IMPORTS[name]
+    pin = PINNED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    path = files.path / RECEIPT_NAME
+    try:
+        data = _read_leaf(directory_fd, RECEIPT_NAME, what)
+    except NativeTrustError:
+        raise EpochImportError(f"{files.path} has no receipt {RECEIPT_NAME} that is a regular file{pair}") from None
+    if _sha256(data) != pin.get("receipt_sha256"):
+        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
+    receipt = _loads(data, f"receipt {path}")
+    _check_receipt_fields(receipt, path, name, pin, expected_epoch)
+    recorded = receipt.get("target_files")
+    if not isinstance(recorded, dict) or set(recorded) != _TARGET_FILES["run-policy"]:
+        raise EpochImportError(f"receipt {path} does not list exactly the run-policy files{pair}")
+    present = set(os.listdir(directory_fd))
+    expected = set(recorded) | {RECEIPT_NAME}
+    if present != expected:
+        differ = sorted(present ^ expected)
+        raise EpochImportError(f"{files.path} does not match its receipt: {', '.join(differ)} added, removed or "
+                               f"changed{pair}")
+    for entry in sorted(present):
+        if not stat.S_ISREG(os.stat(entry, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+            raise EpochImportError(f"{files.path} does not match its receipt: {entry} is not a regular file{pair}")
+    return _check_pinned_snapshot(files, summary, receipt, name, expected_epoch, what)
+
+
+def policy_lineage(entry: Mapping, entries: Sequence[Mapping], *, what: str) -> list[Mapping]:
+    """The admitted chain from ``entry`` to the pinned stage-2 import: ``[entry, parent entry, ...]``.
+
+    Every ancestor must be an admitted ``run-policy`` or ``boss-init`` entry of scope ``production`` (the base role,
+    ``PINNED_IMPORTS["stage2-policy"]``, ends the chain); the chain has no cycle and is at most ``MAX_LINEAGE_DEPTH``
+    entries; each entry's recorded depth is its distance from the import."""
+    base = PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
+    by_summary: dict[str, list[Mapping]] = {}
+    for candidate in entries:
+        if candidate.get("kind") in POLICY_ENTRY_KINDS:
+            by_summary.setdefault(candidate["digests"][SUMMARY], []).append(candidate)
+    chain, seen = [entry], {entry["digests"][SUMMARY]}
+    parent = entry["parent_sha256"]
+    while parent != base:
+        if parent in seen:
+            raise NativeTrustError(f"{what}: its admitted lineage has a cycle at {parent}")
+        found = by_summary.get(parent, [])
+        if len(found) != 1:
+            raise NativeTrustError(f"{what}: parent {parent} is {'ambiguous' if found else 'not admitted'}; the "
+                                   "lineage must run through admitted entries to the pinned stage-2 import")
+        ancestor = found[0]
+        if ancestor["scope"] != "production":
+            raise NativeTrustError(f"{what}: ancestor {parent} (seq {ancestor['seq']}) has scope "
+                                   f"{ancestor['scope']}; ancestors are production entries or base roles")
+        chain.append(ancestor)
+        seen.add(parent)
+        if len(chain) > MAX_LINEAGE_DEPTH:
+            raise NativeTrustError(f"{what}: its admitted lineage is deeper than {MAX_LINEAGE_DEPTH}")
+        parent = ancestor["parent_sha256"]
+    for distance, node in enumerate(chain):
+        if node["depth"] != len(chain) - distance:
+            raise NativeTrustError(f"{what}: entry seq {node['seq']} records depth {node['depth']}, but its lineage "
+                                   f"has depth {len(chain) - distance}")
+    return chain
+
+
+def _admitted_policy(files: VerifiedPolicyFiles, summary: Mapping, relative: str, expected_epoch: str, scope: str,
+                     what: str) -> VerifiedPolicyFiles:
+    entries = registry_entries(expected_epoch)
+    matches = [entry for entry in entries if entry["kind"] in POLICY_ENTRY_KINDS and entry["path"] == relative]
+    if not matches:
+        raise NativeTrustError(f"{what} is not a pinned Ruling-1 import and not admitted to the {expected_epoch} "
+                               f"native registry: rules epoch {expected_epoch} loads only the receipted imports and "
+                               "the policies admitted from successful supervised jobs")
+    if len(matches) > 1:
+        raise NativeTrustError(f"{what} is admitted more than once (seq {[entry['seq'] for entry in matches]})")
+    entry = matches[0]
+    if entry["scope"] != scope:
+        raise NativeTrustError(f"{what} is admitted with scope {entry['scope']} (seq {entry['seq']}), not the "
+                               f"requested scope {scope}")
+    if files.checkpoint_name is None:
+        raise NativeTrustError(f"{what} names no checkpoint file")
+    for file, data in files.named().items():
+        if entry["digests"].get(file) != _sha256(data):
+            raise NativeTrustError(f"{what}: the {file} read does not match the admitted digest (seq {entry['seq']})")
+    parents = summary.get("parents")
+    if not isinstance(parents, dict) or parents.get("parent_summary_sha256") != entry["parent_sha256"]:
+        raise NativeTrustError(f"{what}: its summary's parent is not the admitted parent {entry['parent_sha256']}")
+    policy_lineage(entry, entries, what=what)
+    return dataclasses.replace(files, route="admitted", entry=MappingProxyType(dict(entry)))
+
+
+def read_verified_run_policy(path, *, expected_epoch: str | None, purpose: str,
+                             scope: str = "production") -> VerifiedPolicyFiles:
+    """The one run-policy reader: each of the summary, config, vocab and checkpoint is read once, and the returned
+    bytes are what every later check and the loader use.
+
+    - **A registry epoch** (``REGISTRY_EPOCHS``): before any file is opened, ``path`` (its raw spelling) is absolute
+      and plain (no alias, no ``..``) and lexically under the repository root with no ``.partial-`` component; it is
+      then reached from a root descriptor with no-follow directory opens, and each file is opened no-follow and
+      nonblocking and must be regular. The summary's
+      rules epoch must be ``expected_epoch`` and ``resume`` is refused. Accepted are a pinned import (its receipt, its
+      marker and the bytes read equal to the receipted files) or an admitted ``run-policy``/``boss-init`` entry of
+      ``scope`` whose path and digests equal what was read, with a lineage through admitted entries to the pinned
+      stage-2 import (``policy_lineage``).
+    - **Another receipt-only epoch**: ``_require_pinned``, unchanged, then the bytes read are bound to the receipt.
+    - **Any other epoch** (gym-1.2.4, pre-epoch): the historical rule, unchanged; no registry is read."""
+    if purpose not in _PURPOSES:
+        raise ValueError(f"purpose must be one of {_PURPOSES}")
+    if scope not in SCOPES:
+        raise ValueError(f"scope must be one of {SCOPES}, not {scope!r}")
+    if expected_epoch is not None and (not isinstance(expected_epoch, str) or not expected_epoch):
+        raise ValueError("the expected rules epoch must be non-empty text or None")
+    if expected_epoch in REGISTRY_EPOCHS:
+        directory, what = _lexical_policy_path(path)
+        directory_fd, relative = _open_policy_directory(directory, what)
+        try:
+            summary_bytes = _read_leaf(directory_fd, SUMMARY, what)
+            summary = _loads(summary_bytes, f"{what} {SUMMARY}")
+            _mismatch(summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch, what)
+            if purpose == "resume":
+                raise NativeTrustError(f"{what}: resume is refused in rules epoch {expected_epoch}; a run policy "
+                                       "loads there for evaluation and warm start only")
+            name = _chosen_name(summary_bytes)
+            if name is None:
+                raise NativeTrustError(f"{what}: its summary names no plain checkpoint file")
+            files = VerifiedPolicyFiles(
+                path=directory, summary=summary_bytes, config=_read_leaf(directory_fd, RUN_POLICY_CONFIG, what),
+                vocab=_read_leaf(directory_fd, RUN_POLICY_VOCAB, what),
+                checkpoint=_read_leaf(directory_fd, name, what), checkpoint_name=name, route="registry")
+            pinned = _pinned_policy_name(files.summary_sha256)
+            if pinned is not None:
+                return _bind_pinned_snapshot(files, summary, pinned, expected_epoch, what, directory_fd)
+        finally:
+            os.close(directory_fd)
+        return _admitted_policy(files, summary, relative, expected_epoch, scope, what)
+    directory = Path(path)
+    what = f"{_NOUNS['run-policy']} {directory}"
+    if expected_epoch in RECEIPT_ONLY_EPOCHS:
+        _require_pinned("run-policy", directory, expected_epoch, purpose)
+        files = _read_policy_files(directory, route="receipt-only")
+        summary = _loads(files.summary, f"{what} {SUMMARY}")
+        name = _pinned_policy_name(files.summary_sha256)
+        if name is None:
+            raise EpochImportError(f"{what} changed after its pinned receipt was verified")
+        return dataclasses.replace(_bind_to_receipt(files, summary, name, expected_epoch, what), route="receipt-only")
+    def historical(data: bytes) -> None:
+        summary = _loads(data, f"{what} {SUMMARY}")
+        _refuse_import_provenance(summary, what, expected_epoch)
+        _mismatch(summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch, what)
+
+    return _read_policy_files(directory, route="historical", check_summary=historical)
+
+
 def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpose: str) -> None:
     """Refuse ``path`` unless it may load in rules epoch ``expected_epoch`` for ``purpose``.
 
     ``kind`` is ``checkpoint`` (a checkpoint directory), ``student`` (a distillation output: ``summary.json`` and its
-    chosen ``checkpoint-best``) or ``run-policy`` (a run-policy directory). ``expected_epoch`` None is a pre-epoch
-    identity (historical)."""
+    chosen ``checkpoint-best``) or ``run-policy`` (a run-policy directory, which ``read_verified_run_policy`` decides,
+    in scope ``production``). ``expected_epoch`` None is a pre-epoch identity (historical). Checkpoints and students
+    stay receipt-only in a receipt-only epoch: no registry entry ever admits one."""
     if kind not in LOADABLE_KINDS:
         raise ValueError(f"loadable kind must be one of {LOADABLE_KINDS}")
     if purpose not in _PURPOSES:
         raise ValueError(f"purpose must be one of {_PURPOSES}")
     if expected_epoch is not None and (not isinstance(expected_epoch, str) or not expected_epoch):
         raise ValueError("the expected rules epoch must be non-empty text or None")
+    if kind == "run-policy":  # the raw spelling: a registry epoch refuses an aliased path, never normalises it
+        read_verified_run_policy(path, expected_epoch=expected_epoch, purpose=purpose)
+        return
     path = Path(path)
     if expected_epoch in RECEIPT_ONLY_EPOCHS:
         _require_pinned(kind, path, expected_epoch, purpose)
@@ -669,9 +1289,13 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 
 __all__ = [
-    "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LOADABLE_KINDS", "PINNED_IMPORTS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS",
-    "RECEIPT_SCHEMA", "RULED_IMPORTS", "RULING_1", "STUDENT_TEMPLATES", "EpochImportError",
-    "PublicationDurabilityError", "Receipt", "RuledImport",
-    "epoch_import_block", "identity_epoch", "import_run_policy", "import_student", "mapping_epoch",
-    "expected_import_context", "require_loadable", "ruled_import", "template_identity", "verify_published",
+    "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LOADABLE_KINDS", "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
+    "POLICY_ENTRY_KINDS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS", "RECEIPT_SCHEMA", "REGISTRY_DIR", "REGISTRY_EPOCHS",
+    "REGISTRY_KINDS", "RULED_IMPORTS", "RULING_1", "RUN_POLICY_ENTRY_FIELDS", "SCOPES", "STUDENT_TEMPLATES",
+    "ZERO_SHA256", "DirectoryDurabilityError", "EpochImportError", "NativeTrustError", "PublicationDurabilityError",
+    "Receipt", "RuledImport", "VerifiedPolicyFiles",
+    "canonical_entry_line", "epoch_import_block", "expected_import_context", "identity_epoch", "import_run_policy",
+    "import_student", "mapping_epoch", "parse_registry", "policy_lineage", "policy_relative_path", "publish_directory",
+    "read_verified_run_policy", "registry_entries", "registry_lock_path", "registry_path", "repository_root",
+    "require_loadable", "ruled_import", "template_identity", "verify_published",
 ]

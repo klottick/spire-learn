@@ -9,19 +9,24 @@ import math
 from pathlib import Path
 import random
 
-from spire_learn.neural.epoch_import import expected_import_context, require_loadable
+from spire_learn.neural.epoch_import import VerifiedPolicyFiles, expected_import_context, read_verified_run_policy
 from spire_learn.neural.noncombat_heuristic import Choice
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, _load_run_policy, require_run_policy_epoch, run_policy_epoch,
+    ARCHITECTURE_V4, _load_run_policy_bytes, require_run_policy_epoch, run_policy_epoch,
 )
 from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
 
 
-def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str) -> dict:
-    """The pinned v4 summary, whose rules epoch must be ``expected_epoch`` (the live contract's), of a policy loadable
-    in that epoch (``epoch_import.require_loadable``)."""
-    data = (policy_dir / SUMMARY).read_bytes()
+def stage2_files(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
+                 scope: str = "production") -> tuple[VerifiedPolicyFiles, dict]:
+    """The verified snapshot of a pinned v4 policy and its parsed summary.
+
+    The directory is read once by ``epoch_import.read_verified_run_policy`` (in gym-1.2.9: the pinned import, or an
+    admitted entry of ``scope``); the caller's pin is checked against those summary bytes, whose rules epoch must be
+    ``expected_epoch`` (the live contract's)."""
+    files = read_verified_run_policy(policy_dir, expected_epoch=expected_epoch, purpose="evaluate", scope=scope)
+    data = files.summary
     if hashlib.sha256(data).hexdigest() != expected_summary_sha256:
         # Name the epochs: an archived summary offered under a current pin is a cross-epoch refusal.
         try:
@@ -38,24 +43,31 @@ def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_e
     if summary.get("architecture") != ARCHITECTURE_V4:
         raise Stage2Error(f"stage2 requires {ARCHITECTURE_V4}")
     require_run_policy_epoch(summary, expected_epoch, what=f"stage2 policy {policy_dir}")
-    # In gym-1.2.9 the only loadable run policy is the pinned Ruling-1 import (its receipt is checked here).
-    require_loadable("run-policy", policy_dir, expected_epoch=expected_epoch, purpose="evaluate")
-    return summary
+    return files, summary
+
+
+def stage2_summary(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
+                   scope: str = "production") -> dict:
+    """The pinned v4 summary (``stage2_files``): the caller's pin is checked against the verified summary bytes."""
+    return stage2_files(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch, scope=scope)[1]
 
 
 @lru_cache(maxsize=4)
-def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str):
-    return _load_run_policy(policy_dir, stage2_summary(policy_dir, expected_summary_sha256,
-                                                       expected_epoch=expected_epoch),
-                            expected_epoch=expected_epoch)
+def load_stage2_policy(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
+                       scope: str = "production"):
+    """The scorer built from the same verified snapshot the pin was checked against (nothing reopens the directory)."""
+    files, summary = stage2_files(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch, scope=scope)
+    return _load_run_policy_bytes(files, summary=summary)
 
 
 class Stage2Player:
     """Choose using a pinned v4 policy and a reader bound to the live public descriptor."""
 
-    def __init__(self, policy_dir: Path, *, expected_summary_sha256: str, sample: bool,
-                 research_seed: int, round: int, run_index: int, expected_epoch: str):
-        self.scorer = load_stage2_policy(Path(policy_dir), expected_summary_sha256, expected_epoch=expected_epoch)
+    def __init__(self, policy_dir: str | Path, *, expected_summary_sha256: str, sample: bool,
+                 research_seed: int, round: int, run_index: int, expected_epoch: str, scope: str = "production"):
+        # The raw spelling (a str stays a str) reaches the verified reader, which refuses an aliased path.
+        self.scorer = load_stage2_policy(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch,
+                                         scope=scope)
         self.reader = None
         self.sample = sample
         digest = hashlib.sha256(f"{research_seed}:{round}:{run_index}".encode()).digest()

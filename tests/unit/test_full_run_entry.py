@@ -341,6 +341,31 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("teacher:<name> or checkpoint:<path>",
                       self._main("--combat-player", "random", "--runs", "0:1", "--seed", "1", "--output", "x"))
 
+    def test_policy_scope_parses_into_the_stage2_spec(self):
+        """``--policy-scope`` (default production) is the native-registry scope the stage2: policy must carry; it rides
+        on the non-combat spec into the chunk check and every worker (RUN-SEARCH M1, preflight C13)."""
+        seen = []
+
+        def capture(args, output):
+            seen.append(args.noncombat_player)
+            raise AssertionError("run_chunk reached")
+
+        stage2 = f"stage2:/abs/policy,sha={'a' * 64},sample=on"
+        common = ("--combat-player", "student:/abs/train", "--runs", "0:1", "--seed", "1", "--panel", "smoke",
+                  "--noncombat-player", stage2)
+        with patch.object(full, "run_chunk", side_effect=capture):
+            for scope in (None, "smoke", "qualification", "production"):
+                argv = [*common, "--output", str(self.root / f"out-{scope}"),
+                        *(("--policy-scope", scope) if scope else ())]
+                with self.subTest(scope=scope), self.assertRaisesRegex(AssertionError, "run_chunk reached"):
+                    full.main(argv)
+        self.assertEqual([spec.scope for spec in seen], ["production", "smoke", "qualification", "production"])
+        self.assertEqual({(spec.kind, spec.sample) for spec in seen}, {("stage2", True)})
+        self.assertIn("invalid choice", self._main(*common, "--policy-scope", "staging", "--output",
+                                                   str(self.root / "bad")))
+        self.assertIn("--policy-scope applies only to a stage2", self._main(
+            *self.TEACHER, "--runs", "0:1", "--policy-scope", "smoke", "--output", str(self.root / "heuristic")))
+
     def test_runs_outside_the_panel_need_smoke(self):
         for runs in ("60:5", "64:1", "100:2"):
             with self.subTest(runs=runs):
@@ -1151,6 +1176,48 @@ class SearchPlayerTests(unittest.TestCase):
         self.assertEqual(_jsonl(self.root / "alone/runs.jsonl"), _jsonl(self.root / "pair/runs.jsonl")[1:])
         self.assertEqual(_untimed(_jsonl(self.root / "alone/fights.jsonl")),
                          _untimed(_jsonl(self.root / "pair/fights.jsonl"))[4:])
+
+
+class PolicyScopeThreadingTests(unittest.TestCase):
+    """``--policy-scope`` reaches the chunk-start check and every worker's Stage-2 load (preflight C13)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="full-run-scope-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_policy_scope_threads_to_the_chunk_check_and_the_worker(self):
+        spec = full.dataclasses.replace(full.parse_noncombat_player(f"stage2:/abs/policy,sha={'a' * 64}"),
+                                        scope="smoke")
+        # The chunk-start check: run_chunk passes the spec's scope to _stage2_provenance.
+        args = types.SimpleNamespace(panel="selection-256", round=None, character="ironclad", smoke=False,
+                                     runs=(0, 1), seed=2026120101, parallel=1, combat_player=("checkpoint", "/fake"),
+                                     noncombat_player=spec, priority=ROOT / full.PRIORITY_PATH, teachers=None)
+        live = types.SimpleNamespace(rules_epoch="gym-1.2.9", standard_combat_fingerprint="fake")
+        with patch.object(full, "_check_gym", return_value=({}, "0" * 40, live, None)), \
+                patch.object(full.label, "checkpoint_sha256", return_value="fake"), \
+                patch.object(full, "_stage2_provenance", side_effect=AssertionError("stage2 checked")) as check, \
+                self.assertRaisesRegex(AssertionError, "stage2 checked"):
+            full.run_chunk(args, self.root / "never")
+        self.assertEqual(check.call_args.kwargs, {"expected_epoch": "gym-1.2.9", "scope": "smoke"})
+        self.assertFalse((self.root / "never").exists())
+        # The worker's player: Stage2Player (and so its cached loader) gets the same scope.
+        context = types.SimpleNamespace(noncombat=spec, round_index=9, rules_epoch="gym-1.2.9")
+        env = types.SimpleNamespace(observation_spec=lambda: {})
+        with patch("spire_learn.neural.stage2_player.Stage2Player") as player, \
+                patch("spire_learn.neural.run_record.RunObservationReader"):
+            full.noncombat_player(context, None, env=env, research_seed=1, run_index=2)
+        self.assertEqual(player.call_args.kwargs["scope"], "smoke")
+        self.assertEqual(player.call_args.kwargs["expected_epoch"], "gym-1.2.9")
+        # The default spec is production; the cached loader keys on the scope.
+        self.assertEqual(full.parse_noncombat_player("heuristic").scope, "production")
+        import inspect
+
+        from spire_learn.neural import stage2_player
+        for function in (stage2_player.stage2_summary, stage2_player.load_stage2_policy.__wrapped__,
+                         stage2_player.Stage2Player, full._stage2_provenance):
+            with self.subTest(function=function.__qualname__):
+                self.assertEqual(inspect.signature(function).parameters["scope"].default, "production")
 
 
 if __name__ == "__main__":

@@ -2306,5 +2306,408 @@ class BatchAdmissionTests(_Batches):
             self.admit_batch(self.chunk_jobs(8, 4, lane="prod"), scope="qualification")
 
 
+
+# -- admitted evaluation arms (RUN-SEARCH M1 Task 9, spec §6) --------------------------------------------------------
+
+SELECTION, FINAL = "selection-256", "final-512"
+# panel -> (job kind, research seed, runs, partition); the seeds are run_gates' R3_SEED and S2_FINAL_SEED.
+ARM_PANELS = {SELECTION: ("selection-chunk", 2026120101, 256, "selection"),
+              FINAL: ("final-chunk", 2026120301, 512, "final")}
+ENCOUNTERS = {(1, "boss"): "hexaghost", (2, "boss"): "champ", (3, "boss"): "time_eater", (1, "hallway"): "cultist",
+              (1, "elite"): "gremlin_nob", (2, "hallway"): "chosen", (2, "elite"): "book_of_stabbing"}
+ARM_STUDENT = {"checkpoint": "/students/s1/checkpoint-best", "training_output": "/students/s1",
+               "training_summary_sha256": fake_sha("s1 training"), "chosen_name": "checkpoint-best", "chosen_step": 1,
+               "final_step": 2, "tied_steps": [1],
+               "identity": {"model_id": "ff", "config_hashes": {"model": "m", "distill": "d"}},
+               "template": "template.toml", "template_sha256": "ts"}
+
+
+def default_story(index: int) -> dict:
+    """A run that reaches Act 2 on floor 20 after one Act 1 hallway win (no Act 1 boss fight)."""
+    return {"floors": 20, "act": 2, "fights": [(1, "hallway", "victory")]}
+
+
+_PANEL_IDENTITIES: dict = {}
+
+
+def panel_identity(panel: str) -> str:
+    if panel not in _PANEL_IDENTITIES:
+        _PANEL_IDENTITIES[panel] = full.panel_identity(panel)
+    return _PANEL_IDENTITIES[panel]
+
+
+def arm_run(index: int, *, panel: str, floors: int = 20, act: int = 2, heart: bool = False, censored: bool = False,
+            fights=(), search: bool = False) -> tuple[dict, list[dict]]:
+    """One evaluation run in ``full_run_entry``'s shape: its run row and fight rows. Each fight is ``(act, kind,
+    outcome)``; a censored outcome settles no encounter."""
+    run_id = full.run_id(index, panel=panel)
+    rows = []
+    for number, (fight_act, kind, outcome) in enumerate(fights):
+        rows.append({"case_id": f"{run_id}/fight-{number:03d}", "run": index, "run_id": run_id, "act": fight_act,
+                     "floor": 3 + number, "boss": kind == "boss", "kind": kind,
+                     "encounter": None if outcome == "censored" else ENCOUNTERS[(fight_act, kind)],
+                     "outcome": outcome, "censor_reason": "run_cap" if outcome == "censored" else None,
+                     "steps": 5, **({"player": "search" if kind in ("elite", "boss") else "combat"} if search else {})})
+    run = {"index": index, "seed": full.run_seed(index, panel=panel), "run_id": run_id, "floors_reached": floors,
+           "act_reached": act, "heart_victory": heart, "victory": heart,
+           "terminal_reason": None if censored else ("heart_victory" if heart else "death"),
+           "censored": censored, "censor_reason": "run_cap" if censored else None, "decisions": 10,
+           "combat_decisions": 10, "noncombat_decisions": 0, "mechanical": 0, "heuristic_rules": {},
+           "fights": len(rows), "fight_outcomes": dict(Counter(row["outcome"] for row in rows)),
+           "act_bosses": {str(n): ENCOUNTERS[(n, "boss")] for n in range(1, min(act, 3) + 1)}}
+    if search:
+        run["search_fights"] = sum(row["player"] == "search" for row in rows)
+    return run, rows
+
+
+def arm_chunk_files(first: int, count: int, *, panel: str, policy: str, policy_round: int = 8,
+                    identity: dict | None = None, learner: str = G_RUN, story=None, checkpoint: str = S1CK) -> dict:
+    """A complete evaluation chunk (``selection-256`` or ``final-512``) in ``full_run_entry``'s shape: a stage-2
+    (argmax) policy ``policy`` with the S1 student, on the pinned Gym at learner ``learner``, optionally with the
+    search player ``identity``. ``story(index)`` gives each run's ``arm_run`` options (default ``default_story``)."""
+    _, seed, _, partition = ARM_PANELS[panel]
+    indices = range(first, first + count)
+    provenance = {
+        "schema": nr.CHUNK_SUMMARY_SCHEMA, "gym_revision": PINNED_CONTRACT.source_revision,
+        "gym_build": {"revision": PINNED_CONTRACT.source_revision, "dirty": False, "profile": "release"},
+        "rules_epoch": NEW, "learner": {"revision": learner, "dirty": False, "dirty_paths": [], "source": "runner"},
+        "combat_player": "student", "teacher": None, "config_sha256": None,
+        "checkpoint": {"sha256": checkpoint, "files": {"model.pt": fake_sha("model")}},
+        "checkpoint_model_config": {"m": 1}, "student": ARM_STUDENT,
+        "noncombat_player": {"kind": "stage2", "policy": f"/policies/{policy[:12]}", "sample": False},
+        "stage2": {"policy_summary_sha256": policy, "architecture": "run-policy-arch-v4", "round": 0,
+                   "policy_round": policy_round, "sample": False, "research_seed": seed,
+                   "mechanical_set_sha256": fake_sha("mechanical")},
+        "priority": {"id": "p", "sha256": "ps"},
+        "panel": {"identity": panel_identity(panel), "size": ARM_PANELS[panel][2], "name": panel},
+        "smoke": False, "partition": partition, "runs": [first, count],
+        "run_seeds": [full.run_seed(index, panel=panel) for index in indices], "seed": seed,
+        "turn_cap": 500, "fight_cap": 10000, "run_cap": 100000, "character": "ironclad",
+        "capacity_preset": "standard-combat-compact-v1", "compact_fingerprint": "cf", "combat_view_fingerprint": "cv",
+        "thread_pin": {"OMP_NUM_THREADS": "1", "torch_threads": 1}, "parallel": 8, "gpu_seconds": 0,
+        "record_replay": False}
+    if identity is not None:
+        provenance.update(identity, branch_refusal_fallback="combat_player")
+    runs, fights = [], []
+    for index in indices:
+        run, rows = arm_run(index, panel=panel, search=identity is not None, **(story or default_story)(index))
+        runs.append(run)
+        fights.extend(rows)
+    summary = {"schema": nr.CHUNK_SUMMARY_SCHEMA, "aggregates": {"runs": count}, "provenance": provenance}
+
+    def lines(rows):
+        return "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode()
+
+    return {"summary.json": json.dumps(summary).encode(), "runs.jsonl": lines(runs), "fights.jsonl": lines(fights),
+            "policy_decisions.jsonl": b""}
+
+
+def arm_args(first: int, count: int, *, panel: str, policy: str, identity: dict | None, root: Path) -> list[str]:
+    """An evaluation job's entry arguments, as the plan renders them (spec §6; Task 11 Step 3)."""
+    _, seed, _, _ = ARM_PANELS[panel]
+    stage2 = root / ei.IMPORT_ROOT / NEW / "stage2-policy"
+    args = ["--panel", panel, "--seed", str(seed), "--runs", f"{first}:{count}",
+            "--combat-player", f"student:{root / ei.IMPORT_ROOT / NEW / 's1'}",
+            "--noncombat-player", f"stage2:{stage2},sha={policy}", "--parallel", "8"]
+    if identity is not None:
+        args += ["--search-player", "teacher:onemove-10x-v2", "--teachers",
+                 str(root / "configs/neural/search-teacher-gym-1.2.4/teachers-probe.json"), "--search-kinds",
+                 "elite,boss"]
+    return args + ["--output", f"{cb.JOB_DIR_TOKEN}/run"]
+
+
+class _Arms(_Registry):
+    """Evaluation jobs with realistic chunks, admitted through ``admit-arm`` (Task 9)."""
+
+    def setUp(self):
+        super().setUp()
+        self.lanes = 0
+
+    def arm_job(self, first: int, count: int, *, panel: str = SELECTION, policy: str = PSHA, lane: str = "arm",
+                scope: str = "production", kind: str | None = None, identity: dict | None = None, story=None,
+                revision: str = G_RUN, learner: str | None = None, edit=None, policy_round: int = 8,
+                expect: dict | None = None, args=None) -> tuple[str, dict]:
+        """An evaluation job that played ``first:count`` of ``panel``; ``edit(files)`` changes the chunk's bytes
+        before the supervisor digests them, ``args(entry_args)`` its rendered arguments."""
+        files = arm_chunk_files(first, count, panel=panel, policy=policy, policy_round=policy_round,
+                                identity=identity, learner=revision if learner is None else learner, story=story)
+        if edit is not None:
+            edit(files)
+
+        def build(output: Path) -> None:
+            output.mkdir()
+            for name, data in files.items():
+                if data is not None:
+                    (output / name).write_bytes(data)
+
+        entry_args = arm_args(first, count, panel=panel, policy=policy, identity=identity, root=self.root)
+        if args is not None:
+            entry_args = args(entry_args)
+        return self.job(kind or ARM_PANELS[panel][0], scope=scope, lane=lane, build=build, revision=revision,
+                        entry_args=entry_args, expect={"parent_sha256": policy} if expect is None else expect)
+
+    def arm_jobs(self, *, panel: str = SELECTION, chunks: int = 2, lane: str | None = None, **options) -> list[str]:
+        """The jobs of one whole panel in ``chunks`` equal chunks, in one lane."""
+        if lane is None:
+            self.lanes += 1
+            lane = f"arm{self.lanes}"
+        size = ARM_PANELS[panel][2] // chunks
+        return [self.arm_job(first, size, panel=panel, lane=lane, **options)[0]
+                for first in range(0, ARM_PANELS[panel][2], size)]
+
+    def admit_arm(self, jobs, *, panel: str = SELECTION, policy: str = PSHA, identity: dict | None = None,
+                  g_run: str = G_RUN) -> dict:
+        return nr.admit_arm(panel=panel, policy_sha=policy, search_identity=identity, jobs=list(jobs), g_run=g_run)
+
+    def arm(self, *, panel: str = SELECTION, policy: str = PSHA, identity: dict | None = None, g_run: str = G_RUN,
+            chunks: int = 2, **options) -> int:
+        """A whole-panel arm, admitted; returns its registry seq."""
+        jobs = self.arm_jobs(panel=panel, policy=policy, identity=identity, revision=g_run, chunks=chunks, **options)
+        return self.admit_arm(jobs, panel=panel, policy=policy, identity=identity, g_run=g_run)["seq"]
+
+    def write_identity(self, identity: dict | None, name: str = "search-identity.json") -> str:
+        if identity is None:
+            return rb.NO_SEARCH
+        path = self.root.parent / name
+        path.write_text(json.dumps(identity))
+        return str(path)
+
+    def cli_admit_arm(self, jobs, *, panel: str = SELECTION, policy: str = PSHA, identity: dict | None = None,
+                      g_run: str = G_RUN) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = nr.main(["admit-arm", "--panel", panel, "--policy-sha", policy, "--search-identity",
+                            self.write_identity(identity), "--jobs", *jobs, "--g-run", g_run])
+        return code, err.getvalue()
+
+
+ARM_POLICY = fake_sha("candidate policy")
+
+
+class ArmAdmissionTests(_Arms):
+    def test_admit_arm_round_trip(self):
+        jobs = self.arm_jobs(policy=ARM_POLICY, policy_round=10)
+        code, err = self.cli_admit_arm(jobs, policy=ARM_POLICY)
+        self.assertEqual(code, 0, err)
+        entry = ei.registry_entries(NEW)[-1]
+        self.assertEqual(set(entry), ei.ARM_ENTRY_FIELDS)
+        self.assertEqual((entry["kind"], entry["scope"], entry["panel"], entry["policy_sha256"],
+                          entry["policy_round"], entry["search_identity"]),
+                         ("arm", "production", SELECTION, ARM_POLICY, 10, None))
+        self.assertEqual(entry["jobs"], jobs)
+        self.assertEqual(entry["job_record_sha256s"], {jid: self.record_sha(jid) for jid in jobs})
+        evidence = nr.load_admitted_arm(entry["seq"], panel=SELECTION, policy_sha=ARM_POLICY)
+        self.assertIsInstance(evidence, nr.ArmEvidence)
+        self.assertEqual((evidence.seq, evidence.policy_round, len(evidence.runs), evidence.revision),
+                         (entry["seq"], 10, 256, G_RUN))
+        self.assertEqual([run["index"] for run in evidence.runs], list(range(256)))
+        nr.recheck_entry(entry, ei.registry_entries(NEW))
+        # With search: the identity is recorded and rechecked; a final-512 arm covers 512 runs.
+        seq = self.arm(panel=FINAL, identity=IDENTITY)
+        evidence = nr.load_admitted_arm(seq, panel=FINAL, policy_sha=PSHA)
+        self.assertEqual((evidence.search_identity, len(evidence.runs)), (IDENTITY, 512))
+        # A job is admitted once.
+        with self.admission_refused("already admitted"):
+            self.admit_arm(jobs, policy=ARM_POLICY)
+
+    def test_load_reads_each_chunk_file_once(self):
+        seq = self.arm(chunks=2)
+        with counting_opens() as opened:
+            nr.load_admitted_arm(seq, panel=SELECTION, policy_sha=PSHA)
+        for name in ("summary.json", "runs.jsonl", "fights.jsonl"):
+            self.assertEqual(opened.count(name), 2, name)
+
+    def test_admit_arm_refuses_manifest_post_or_failed_job(self):
+        def admit(mutate, pattern, *, on_disk=None):
+            jobs = self.arm_jobs()
+            rec = json.loads((self.state / cb.JOBS_SUBDIR / f"{jobs[1]}.json").read_text())
+            if mutate is not None:
+                mutate(rec)
+                self.write_record(rec)
+            if on_disk is not None:
+                on_disk(Path(rec["job_dir"]))
+            with self.subTest(pattern=pattern), self.admission_refused(pattern):
+                self.admit_arm(jobs)
+
+        admit(lambda rec: rec["end"].update(status="failed", runner_success=False, process_exit=1,
+                                            final_exit_status=1), "did not succeed")
+        admit(lambda rec: rec["end"].update(manifest_post_present=True), "manifest-post.json was present")
+        admit(None, "manifest-post.json exists",
+              on_disk=lambda job_dir: (job_dir / "manifest-post.json").write_text("{}"))
+        admit(None, "not the final manifest",
+              on_disk=lambda job_dir: (job_dir / "manifest-final.json").write_text('{"exit_status": 0}'))
+        admit(lambda rec: rec["end"].update(learner_clean=False), "not clean and unchanged")
+        admit(lambda rec: rec.update(runner_argv=rec["runner_argv"][:-1] + ["--output=/elsewhere"]),
+              "runner argv is not the rendering")
+        admit(None, "output changed after the job ended",
+              on_disk=lambda job_dir: (job_dir / "run" / "fights.jsonl").write_text(""))
+        # At another revision than --g-run.
+        jobs = self.arm_jobs()
+        with self.admission_refused("not clean at --g-run"):
+            self.admit_arm(jobs, g_run=OTHER_REVISION)
+
+    def test_admit_arm_refuses_incomplete_panel(self):
+        lane = "partial"
+        first = self.arm_job(0, 128, lane=lane)[0]
+        with self.admission_refused("do not tile"):
+            self.admit_arm([first])
+        overlap = self.arm_job(64, 128, lane=lane)[0]
+        rest = self.arm_job(128, 128, lane=lane)[0]
+        with self.admission_refused("do not tile"):
+            self.admit_arm([first, overlap, rest])
+        # A chunk whose run rows miss one of its recorded runs.
+        short = self.arm_job(128, 128, lane="short", edit=edit_jsonl("runs.jsonl", lambda row: row["index"] == 200,
+                                                                    lambda row: row.update(index=999)))[0]
+        with self.admission_refused("run rows are not exactly"):
+            self.admit_arm([self.arm_job(0, 128, lane="short")[0], short])
+        # A chunk that attests a range other than its rendered --runs.
+        good = self.arm_job(0, 128, lane="argv")[0]
+        bad = self.arm_job(128, 128, lane="argv", args=lambda args: [
+            "128:64" if arg == "128:128" else arg for arg in args])[0]
+        with self.admission_refused("not a complete chunk of 64 runs"):
+            self.admit_arm([good, bad])
+        # Jobs in two lanes (one arm is one booking).
+        with self.admission_refused("one lane"):
+            self.admit_arm([self.arm_job(0, 128, lane="la")[0], self.arm_job(128, 128, lane="lb")[0]])
+        # The whole panel in one lane is admitted.
+        self.assertEqual(self.admit_arm(self.arm_jobs())["kind"], "arm")
+
+    def test_admit_arm_binds_policy_panel_and_identity(self):
+        for label, options, admit_options, pattern in (
+                ("another policy", {"policy": ARM_POLICY}, {}, "parent"),
+                ("expect another policy", {"expect": {"parent_sha256": ARM_POLICY}}, {}, "registered expecting"),
+                ("final chunks as selection", {"panel": FINAL, "chunks": 4, "kind": "selection-chunk"}, {},
+                 "panel"),
+                ("selection kind for final", {"kind": "selection-chunk"}, {"panel": FINAL}, "not final-chunk"),
+                ("search undeclared", {"identity": IDENTITY}, {}, "records search provenance"),
+                ("search missing", {}, {"identity": IDENTITY}, "records no search provenance"),
+                ("another learner", {"learner": OTHER_REVISION}, {}, "learner"),
+                ("sampled play", {"edit": edit_summary(lambda p: p["stage2"].update(sample=True))}, {}, "sample"),
+                ("another seed", {"edit": edit_summary(lambda p: p.update(seed=1))}, {}, "seed"),
+                ("not the S1 checkpoint", {"edit": edit_summary(lambda p: p["checkpoint"].update(sha256="0" * 64))},
+                 {}, "combat checkpoint"),
+                ("mixed policy rounds", None, {}, "policy round")):
+            with self.subTest(label):
+                if options is None:
+                    jobs = [self.arm_job(0, 128, lane="rounds", policy_round=8)[0],
+                            self.arm_job(128, 128, lane="rounds", policy_round=9)[0]]
+                else:
+                    jobs = self.arm_jobs(**options)
+                with self.admission_refused(pattern):
+                    self.admit_arm(jobs, **admit_options)
+
+    def test_qualification_arm_refused(self):
+        # A qualification play job, a smoke-scope selection job and a rollout job are not production arm chunks.
+        qual = self.arm_job(0, 256, lane="native-qual", kind="qual-play", scope="qualification",
+                            args=lambda args: args)[0]
+        with self.admission_refused("is a qual-play job, not selection-chunk"):
+            self.admit_arm([qual])
+        smoke = self.arm_jobs(scope="smoke")
+        with self.admission_refused("scope"):
+            self.admit_arm(smoke)
+        rollout, _ = self.chunk_job(0, 4, lane="rollout-arm")
+        with self.admission_refused("is a rollout-chunk job, not selection-chunk"):
+            self.admit_arm([rollout])
+        # An arm entry of qualification scope in the chain (the forger's relabel) is refused to a production
+        # consumer, and its relabelled production twin fails the host recheck.
+        seq = self.arm()
+        self.rewrite_entry(seq, lambda entry: entry.update(scope="qualification"))
+        with self.admission_refused("scope qualification"):
+            nr.load_admitted_arm(seq, panel=SELECTION, policy_sha=PSHA)
+        # Asked for by its own scope, it still fails the host recheck: its jobs are production jobs.
+        with self.admission_refused("scope"):
+            nr.load_admitted_arm(seq, panel=SELECTION, policy_sha=PSHA, scope="qualification")
+
+    def test_fight_evidence_refusals(self):
+        win = {"floors": 30, "act": 2, "fights": [(1, "boss", "victory"), (1, "boss", "death")]}
+
+        def story(index):
+            return win if index == 3 else default_story(index)
+
+        def duplicate_victory(files):
+            rows = [json.loads(line) for line in files["fights.jsonl"].splitlines()]
+            first = next(row for row in rows if row["run"] == 3)
+            rows.insert(rows.index(first), dict(first))
+            files["fights.jsonl"] = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+            edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                       lambda row: row.update(fights=3, fight_outcomes={"victory": 2, "death": 1}))(files)
+
+        def missing_loss(files):
+            edit = [json.loads(line) for line in files["fights.jsonl"].splitlines()]
+            edit = [row for row in edit if not (row["run"] == 3 and row["outcome"] == "death")]
+            files["fights.jsonl"] = b"".join(json.dumps(row).encode() + b"\n" for row in edit)
+
+        def other_chunk(files):
+            rows = [json.loads(line) for line in files["fights.jsonl"].splitlines()]
+            rows.append({**rows[0], "run": 200, "run_id": full.run_id(200, panel=SELECTION),
+                         "case_id": f"{full.run_id(200, panel=SELECTION)}/fight-001"})
+            files["fights.jsonl"] = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+        cases = (
+            ("duplicate victory", duplicate_victory, "fight rows"),
+            ("missing loss", missing_loss, "fight rows"),
+            ("a fight of another chunk", other_chunk, "another chunk"),
+            ("malformed case_id", edit_jsonl("fights.jsonl", lambda row: row["run"] == 3,
+                                             lambda row: row.update(case_id=row["case_id"].replace("fight-", "f-"))),
+             "fight rows"),
+            ("histogram", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                     lambda row: row.update(fight_outcomes={"victory": 2})), "fight_outcomes"),
+            ("unknown outcome", edit_jsonl("fights.jsonl", lambda row: row["run"] == 3 and row["outcome"] == "death",
+                                           lambda row: row.update(outcome="fled")), "outcome"),
+            ("act_reached 0", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                         lambda row: row.update(act_reached=0)), "act_reached"),
+            ("act_reached 5", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                         lambda row: row.update(act_reached=5)), "act_reached"),
+            ("act_reached text", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                            lambda row: row.update(act_reached="3")), "act_reached"),
+            ("act_reached bool", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                            lambda row: row.update(act_reached=True)), "act_reached"),
+            ("aggregates", edit_summary(lambda p: None, aggregates={"runs": 127}), "complete chunk"),
+        )
+        for n, (label, edit, pattern) in enumerate(cases):
+            with self.subTest(label):
+                lane = f"fights{n}"
+                jobs = [self.arm_job(0, 128, lane=lane, story=story, edit=edit)[0],
+                        self.arm_job(128, 128, lane=lane)[0]]
+                with self.admission_refused(pattern):
+                    self.admit_arm(jobs)
+                # An entry the host never admitted over the same jobs fails the gate's load the same way.
+                entry = nr._append_entry(NEW, forged_arm_entry(self, jobs))
+                with self.admission_refused(pattern):
+                    nr.load_admitted_arm(entry["seq"], panel=SELECTION, policy_sha=PSHA)
+        # The control: the same story without the defect is admitted.
+        jobs = [self.arm_job(0, 128, lane="fights-ok", story=story)[0], self.arm_job(128, 128, lane="fights-ok")[0]]
+        self.assertEqual(self.admit_arm(jobs)["policy_round"], 8)
+
+    def test_no_registry_flag_for_arms(self):
+        self.assertFalse({"registry", "registry_path", "path_override"} & set(
+            inspect.signature(nr.load_admitted_arm).parameters))
+        self.assertFalse({"registry", "registry_path", "path_override"} & set(
+            inspect.signature(nr.admit_arm).parameters))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            nr.main(["admit-arm", "--registry", "/x"])
+        self.assertEqual(raised.exception.code, 2)
+
+
+def edit_summary(change, **top):
+    """An ``arm_job`` edit: ``change(provenance)`` on the chunk summary, and top-level fields replaced by ``top``."""
+    def edit(files):
+        summary = json.loads(files["summary.json"])
+        change(summary["provenance"])
+        summary.update(top)
+        files["summary.json"] = json.dumps(summary).encode()
+    return edit
+
+
+def forged_arm_entry(case: _Registry, jobs, *, panel: str = SELECTION, policy: str = PSHA, policy_round: int = 8,
+                     identity: dict | None = None) -> dict:
+    """The arm entry ``admit-arm`` would write for ``jobs`` (their real records), appended without admission."""
+    records = {jid: json.loads((case.state / cb.JOBS_SUBDIR / f"{jid}.json").read_text()) for jid in jobs}
+    return {"kind": "arm", "scope": "production", "panel": panel, "policy_sha256": policy,
+            "policy_round": policy_round, "search_identity": identity, "jobs": list(jobs),
+            "digests": {jid: records[jid]["end"]["digests"] for jid in jobs},
+            "job_record_sha256s": {jid: case.record_sha(jid) for jid in jobs}}
+
+
 if __name__ == "__main__":
     unittest.main()

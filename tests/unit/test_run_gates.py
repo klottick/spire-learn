@@ -1358,5 +1358,479 @@ class ClusterBootstrapTest(unittest.TestCase):
             rg.cluster_bootstrap_ci([1], ["a"], resamples=0, seed=1)
 
 
+
+# -- RUN-SEARCH and RUN-SEARCH-FINAL on admitted arms (RUN-SEARCH M1 Task 9, spec §6) ---------------------------------
+
+import inspect  # noqa: E402
+import os  # noqa: E402
+
+from scripts.neural import native_registry as nr  # noqa: E402
+from spire_learn.neural import epoch_import as ei  # noqa: E402
+from spire_learn.neural import rollout_batch as rb  # noqa: E402
+from tests.unit import test_native_registry as tnr  # noqa: E402
+
+CANDIDATE = tnr.fake_sha("run-search candidate")
+PSHA = tnr.PSHA
+OTHER_IDENTITY = {**tnr.IDENTITY, "search_teachers_sha256": tnr.fake_sha("other teachers")}
+RUN_SEARCH_PINS = {"--checkpoint": tnr.S1CK, "--a-policy-sha": CANDIDATE, "--b-policy-sha": PSHA,
+                   "--search-config-sha": rb.SCFG, "--alpha": "0.025"}
+
+
+def gains(higher, lower: int) -> dict:
+    """Paired floor differences: runs 0.. gain ``higher`` (one value per run), the next ``lower`` runs lose one."""
+    out = dict(enumerate(higher))
+    out.update({len(out) + k: -1 for k in range(lower)})
+    return out
+
+
+def story(diffs=None, *, act3: int = 13, boss_won: int = 53, boss_entered: int = 100, heart=(), censored=()):
+    """A run story for ``tnr.arm_chunk_files``: floors 20 plus ``diffs``; Act 3 reached by runs below ``act3``; an Act 1
+    boss fight in runs below ``boss_entered``, won below ``boss_won``; the Act 3 runs also beat the Act 2 boss, and
+    run ``act3`` has a censored Act 2 boss fight."""
+    diffs = diffs or {}
+
+    def play(index: int) -> dict:
+        fights = [(1, "hallway", "victory")]
+        if index < boss_entered:
+            fights.append((1, "boss", "victory" if index < boss_won else "death"))
+        if index < act3:
+            fights.append((2, "boss", "victory"))
+        elif index == act3:
+            fights.append((2, "boss", "censored"))
+        return {"floors": 20 + diffs.get(index, 0), "act": 3 if index < act3 else 2, "heart": index in heart,
+                "censored": index in censored, "fights": fights}
+    return play
+
+
+BASELINE = story(act3=5, boss_won=40, boss_entered=100)
+PASSING = gains([6] * 27 + [5] * 33, 20)  # 60 higher, 20 lower, sum 307: mean 1.199
+
+
+class RunSearchGateTest(tnr._Arms):
+    s3_arm = S3GateTest.s3_arm
+    run_s3 = S3GateTest.run_s3
+    boss_arms = BossSearchGateTest.boss_arms
+    run_boss = BossSearchGateTest.run_boss
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(rg, "BOOTSTRAP_RESAMPLES", 500))  # the interval is reported only
+        self.outputs = 0
+
+    def run_cli(self, *args: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = rg.main(list(args))
+        return code, err.getvalue()
+
+    def out(self) -> Path:
+        self.outputs += 1
+        directory = self.root.parent / "gates"
+        directory.mkdir(exist_ok=True)
+        return directory / f"gate-{self.outputs}.json"
+
+    def gate(self, a, b=None, *, gate: str = rg.RUN_SEARCH, pins=None, drop=(), extra=()):
+        """``pair --gate GATE --a-arm A [--b-arm B]`` with the pins (``RUN_SEARCH_PINS`` by default, less ``drop``);
+        returns the exit code, stderr and the document (None if none was written)."""
+        out = self.out()
+        pins = {**RUN_SEARCH_PINS, **(pins or {})}
+        argv = ["pair", "--gate", gate, "--a-arm", str(a), *(("--b-arm", str(b)) if b is not None else ()),
+                "--out", str(out), *extra]
+        for flag, value in pins.items():
+            if flag not in drop:
+                argv += [flag, value]
+        code, err = self.run_cli(*argv)
+        return code, err, (json.loads(out.read_text()) if out.exists() else None)
+
+    def search_arm(self, play=None, *, policy: str = CANDIDATE, panel: str = tnr.SELECTION, identity=tnr.IDENTITY,
+                   **options) -> int:
+        return self.arm(panel=panel, policy=policy, identity=identity, story=play, policy_round=10, **options)
+
+    def baseline(self, play=BASELINE, **options) -> int:
+        return self.search_arm(play, policy=PSHA, **options)
+
+    def test_run_search_pass(self):
+        a, b = self.search_arm(story(PASSING)), self.baseline()
+        code, err, doc = self.gate(a, b)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((doc["gate"], doc["verdict"]), ("RUN-SEARCH", "PASS"))
+        self.assertEqual((doc["higher"], doc["lower"], doc["ties"], doc["n"]), (60, 20, 176, 256))
+        self.assertAlmostEqual(doc["mean_floor_diff"], 307 / 256)
+        self.assertEqual(doc["rank_key"], ["floors_reached"])
+        criteria = doc["criteria"]
+        self.assertTrue(all(criterion["pass"] for criterion in criteria.values()), criteria)
+        self.assertEqual((criteria["act3"]["reached"], criteria["act3"]["threshold"]), (13, 13))
+        self.assertEqual((criteria["act1_boss"]["won"], criteria["act1_boss"]["entered"]), (53, 100))
+        self.assertEqual(criteria["p"]["alpha"], 0.025)
+        self.assertEqual(doc["arms"]["b"]["act1_boss"]["won"], 40)
+        self.assertEqual(doc["arms"]["a"]["act2_bosses"],
+                         {"assigned": {"champ": 256}, "bosses": {"champ": {"fights": 13, "wins": 13, "losses": 0,
+                                                                           "other": 0}},
+                          "censored": 1, "unmatched": 0})
+        self.assertIn("descriptive after selection", doc["wording"])
+        self.assertEqual(doc["provenance"]["admitted"]["a"]["seq"], a)
+        self.assertEqual(doc["provenance"]["admitted"]["b"]["policy_sha256"], PSHA)
+        self.assertEqual(doc["provenance"]["search"], tnr.IDENTITY)
+        self.assertEqual(doc["a_minus_b_censored"], 0)
+
+    def test_run_search_each_criterion_fails(self):
+        b = self.baseline()
+        cases = (
+            ("mean 0.99", story(gains([5] * 33 + [4] * 27, 20)), "mean_floor_diff"),
+            ("Act 3 12", story(PASSING, act3=12), "act3"),
+            ("Act 1 boss 52/100", story(PASSING, boss_won=52), "act1_boss"),
+            ("lower > higher", story(gains([16] * 20, 60)), "signs"),
+            ("40/22 at 0.025", story(gains([7] * 40, 22)), "p"),
+        )
+        for label, play, failing in cases:
+            with self.subTest(label):
+                code, err, doc = self.gate(self.search_arm(play), b)
+                self.assertEqual(code, 5, err)
+                self.assertEqual(doc["verdict"], "FAIL")
+                self.assertEqual([name for name, c in doc["criteria"].items() if not c["pass"]], [failing])
+        code, err, doc = self.gate(self.search_arm(story(gains([7] * 40, 22))), b, pins={"--alpha": "0.05"})
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(doc["p"], 0.030015864, places=6)
+        self.assertEqual(doc["alpha"], 0.05)
+
+    def test_heart_does_not_break_floor_ties(self):
+        # 40 floor gains and 22 losses (p = 0.030), and 10 floor ties the candidate settles with a Heart victory: the
+        # historical rank key would count 50 higher (p < 0.025); the floor-sign test keeps them tied.
+        diffs = gains([7] * 40, 22)
+        a = self.search_arm(story(diffs, heart=range(100, 110)))
+        b = self.baseline()
+        code, err, doc = self.gate(a, b)
+        self.assertEqual(code, 5, err)
+        self.assertEqual((doc["higher"], doc["lower"], doc["ties"]), (40, 22, 194))
+        self.assertEqual(doc["arms"]["a"]["heart_victory"], 10)
+        rows = {name: [dict(row) for row in nr.load_admitted_arm(seq, panel=tnr.SELECTION, policy_sha=sha).runs]
+                for name, seq, sha in (("a", a, CANDIDATE), ("b", b, PSHA))}
+        self.assertEqual(rg.compare(rows["a"], rows["b"])["higher"], 50)
+        self.assertLess(rg.compare(rows["a"], rows["b"])["p"], 0.025)
+        signs = rg.compare_floor_signs(rows["a"], rows["b"])
+        self.assertEqual((signs["higher"], signs["lower"], signs["ties"]), (40, 22, 194))
+
+    def test_run_search_censor_stop_reports_both(self):
+        a = self.search_arm(story(PASSING, censored=(200, 201, 202)))
+        code, err, doc = self.gate(a, self.baseline())
+        self.assertEqual(code, 6, err)
+        self.assertEqual((doc["verdict"], doc["a_minus_b_censored"], doc["censor_stop_margin"]), ("STOP", 3, 3))
+        self.assertTrue(all(criterion["pass"] for criterion in doc["criteria"].values()))
+        self.assertEqual(doc["floors"], "observed floors")
+        settled = doc["settled_sensitivity"]
+        self.assertEqual((settled["excluded_censored"], settled["n"], settled["higher"], settled["lower"]),
+                         (3, 253, 60, 20))
+        self.assertIn("criteria", settled)
+        # Two more censored runs in the baseline than the candidate is not a STOP.
+        code, err, doc = self.gate(self.search_arm(story(PASSING)), self.baseline(story(act3=5, boss_won=40,
+                                                                                         censored=(1, 2, 3))))
+        self.assertEqual((code, doc["a_minus_b_censored"]), (0, -3), err)
+
+    def test_input_errors(self):
+        a, b = self.search_arm(story(PASSING)), self.baseline()
+        cases = [
+            ("mismatched search identity", a, self.baseline(identity=OTHER_IDENTITY), {}, "search"),
+            ("baseline without search", a, self.baseline(identity=None), {}, "search"),
+            ("candidate without search", self.search_arm(story(PASSING), identity=None), b, {}, "search"),
+            ("search config pin", a, b, {"--search-config-sha": "0" * 64}, "search_config_sha256"),
+            ("checkpoint pin", a, b, {"--checkpoint": "0" * 64}, "checkpoint"),
+            ("learner revision", a, self.baseline(g_run=tnr.OTHER_REVISION), {}, "learner_revision"),
+            ("alpha 0.01", a, b, {"--alpha": "0.01"}, "alpha"),
+            ("alpha 0.050", a, b, {"--alpha": "0.050"}, "alpha"),
+            ("b policy pin", a, b, {"--b-policy-sha": CANDIDATE}, "policy"),
+        ]
+        for label, a_seq, b_seq, pins, pattern in cases:
+            with self.subTest(label):
+                code, err, doc = self.gate(a_seq, b_seq, pins=pins)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(pattern, err)
+        for flag in ("--alpha", "--search-config-sha", "--checkpoint", "--a-policy-sha", "--b-policy-sha"):
+            with self.subTest(missing=flag):
+                code, err, doc = self.gate(a, b, drop=(flag,))
+                self.assertEqual(code, 2, err)
+                self.assertIn(flag, err)
+        for label, extra in (("--b-sha", ("--b-sha", PSHA)), ("--policy-sha", ("--policy-sha", PSHA))):
+            with self.subTest(refused=label):
+                code, err, _ = self.gate(a, b, extra=extra)
+                self.assertEqual(code, 2, err)
+                self.assertIn(label, err)
+        # RUN-SEARCH reads only admitted arms: chunk directories, a missing --b-arm, or a mix are refused.
+        dirs = [str(Path(rec["entry_output"])) for rec in (
+            json.loads((self.state / "state/jobs" / f"{jid}.json").read_text())
+            for jid in ei.registry_entries(tnr.NEW)[a - 1]["jobs"])]
+        for label, argv in (("directories", ["--a", *dirs, "--b", *dirs]), ("no b", ["--a-arm", str(a)]),
+                            ("mixed", ["--a-arm", str(a), "--b", *dirs])):
+            with self.subTest(label):
+                out = self.out()
+                code, err = self.run_cli("pair", "--gate", rg.RUN_SEARCH, *argv, "--out", str(out),
+                                         *(x for item in RUN_SEARCH_PINS.items() for x in item))
+                self.assertEqual(code, 2, err)
+                self.assertFalse(out.exists())
+        # A checkpoint difference between the arms (an admitted arm is always S1's, so it is shown on the loaded
+        # arms) and a learner-revision difference are refused by the gate itself.
+        candidate = rg.load_admitted(a, "a", panel=tnr.SELECTION, policy_sha=CANDIDATE, panel_runs=256)
+        baseline = rg.load_admitted(b, "b", panel=tnr.SELECTION, policy_sha=PSHA, panel_runs=256)
+        pins = {key.lstrip("-").replace("-", "_"): value for key, value in RUN_SEARCH_PINS.items()}
+        self.assertEqual(rg.evaluate_pair(candidate, baseline, gate=rg.RUN_SEARCH, pins=pins)["verdict"], "PASS")
+        baseline["identity"] = {**baseline["identity"], "checkpoint": {"sha256": "0" * 64}}
+        with self.assertRaisesRegex(rg.GateInputError, "checkpoint"):
+            rg.evaluate_pair(candidate, baseline, gate=rg.RUN_SEARCH, pins=pins)
+        # An arm played on another Gym is refused (admission refuses it too: check_arm_chunk).
+        old_gym = {**candidate, "identity": {**candidate["identity"], "gym_revision": "f" * 40}}
+        with self.assertRaisesRegex(rg.GateInputError, "not the pinned Gym"):
+            rg.evaluate_pair(old_gym, rg.load_admitted(b, "b", panel=tnr.SELECTION, policy_sha=PSHA, panel_runs=256),
+                             gate=rg.RUN_SEARCH, pins=pins)
+        self.assertEqual(rg.ALL_PAIR_GATES, (*rg.PAIR_GATES, rg.RUN_SEARCH, rg.RUN_SEARCH_FINAL))
+        # Arms not loaded from the registry are refused by the new modes.
+        unadmitted = {key: value for key, value in candidate.items() if key != "admitted"}
+        with self.assertRaisesRegex(rg.GateInputError, "admitted"):
+            rg.evaluate_pair(unadmitted, candidate, gate=rg.RUN_SEARCH, pins=pins)
+
+    def test_final_mode_pins(self):
+        a = self.search_arm(story(PASSING), panel=tnr.FINAL)
+        b = self.baseline(panel=tnr.FINAL)
+
+        def gate(a_seq, b_seq, drop=(), extra=()):
+            return self.gate(a_seq, b_seq, gate=rg.RUN_SEARCH_FINAL, drop=("--alpha", *drop), extra=extra)
+
+        code, err, doc = gate(a, b)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((doc["gate"], doc["verdict"], doc["report_only"], doc["paired"], doc["n"]),
+                         (rg.RUN_SEARCH_FINAL, "PASS", True, True, 512))
+        self.assertNotIn("wording", doc)
+        code, err, doc = gate(a, None, drop=("--b-policy-sha",))
+        self.assertEqual(code, 0, err)
+        self.assertEqual((doc["verdict"], doc["paired"], list(doc["arms"])), ("PASS", False, ["a"]))
+        self.assertEqual(doc["arms"]["a"]["act3_reached"], 13)
+        for label, b_seq, drop in (("--b-arm without --b-policy-sha", b, ("--b-policy-sha",)),
+                                   ("--b-policy-sha without --b-arm", None, ())):
+            with self.subTest(label):
+                code, err, doc = gate(a, b_seq, drop=drop)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+        with self.subTest("--alpha on final"):
+            code, err, doc = self.gate(a, b, gate=rg.RUN_SEARCH_FINAL)
+            self.assertEqual(code, 2, err)
+            self.assertIn("--alpha", err)
+        with self.subTest("selection arms on final"):
+            code, err, doc = gate(self.search_arm(story(PASSING)), self.baseline())
+            self.assertEqual(code, 2, err)
+            self.assertIn("final-512", err)
+        with self.subTest("final arms on RUN-SEARCH"):
+            code, err, doc = self.gate(a, b)
+            self.assertEqual(code, 2, err)
+            self.assertIn("selection-256", err)
+        # A censor margin of 3 is still a STOP on the report-only final.
+        code, err, doc = gate(self.search_arm(story(PASSING, censored=(1, 2, 3)), panel=tnr.FINAL), b)
+        self.assertEqual((code, doc["verdict"]), (6, "STOP"), err)
+
+    def test_boss_search_unchanged(self):
+        a, b = self.boss_arms(a_floors=lambda i: 21)
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual((code, doc["verdict"], doc["higher"]), (0, "PASS", 256), err)
+        a, b = self.boss_arms(a_floors=lambda i: 20 + (i % 2), tag="half")
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual((code, doc["verdict"], doc["mean_floor_diff"]), (5, "FAIL", 0.5), err)
+        a, b = self.boss_arms(a_floors=lambda i: 21, b_over={"search": SEARCH}, tag="b-search")
+        code, err, doc = self.run_boss(a, b)
+        self.assertEqual(code, 2, err)
+        self.assertIn("search", err)
+        loaded = {name: rg.load_arm(dirs, name, pair=True) for name, dirs in (("a", a), ("b", b))}
+        with self.assertRaisesRegex(rg.GateInputError, "arm b: .* records search provenance"):
+            rg._check_search(loaded, "search-sha")
+        # The new modes take search in both arms through their own check.
+        self.assertEqual(rg._check_search_both(loaded, "search-sha"), {key: SEARCH[key] for key in SEARCH})
+        self.assertEqual(rg.BOSS_SEARCH_PINS, ("checkpoint", "policy_sha", "search_config_sha"))
+        self.assertNotIn(rg.BOSS_SEARCH, rg.GATE_PANEL)
+
+    def test_arm_coherent_substitution_refused(self):
+        a, b = self.search_arm(story(PASSING)), self.baseline()
+        # The candidate's arm entry offered under the baseline's pin, and the reverse.
+        code, err, _ = self.gate(a, b, pins={"--a-policy-sha": PSHA})
+        self.assertEqual(code, 2, err)
+        self.assertIn("policy", err)
+        # A coherent substitute: a second baseline arm (same policy, panel and revision) whose chunk is copied over
+        # the first's after admission.
+        other = self.baseline(story(act3=9, boss_won=70))
+        entries = ei.registry_entries(tnr.NEW)
+        victim = json.loads((self.state / "state/jobs" / f"{entries[b - 1]['jobs'][0]}.json").read_text())
+        donor = json.loads((self.state / "state/jobs" / f"{entries[other - 1]['jobs'][0]}.json").read_text())
+        for name in ("summary.json", "runs.jsonl", "fights.jsonl"):
+            (Path(victim["entry_output"]) / name).write_bytes((Path(donor["entry_output"]) / name).read_bytes())
+        code, err, _ = self.gate(a, b)
+        self.assertEqual(code, 2, err)
+        self.assertIn("not the file the supervisor digested", err)
+        self.assertEqual(self.gate(a, other)[0], 0)
+        # Entries outside the chain: past its end, a line that does not chain, and an entry that is not an arm.
+        code, err, _ = self.gate(a, len(ei.registry_entries(tnr.NEW)) + 1)
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not exist", err)
+        path = ei.registry_path(tnr.NEW)
+        original = path.read_bytes()
+        forged = {**json.loads(original.splitlines()[other - 1]), "seq": len(entries) + 1, "prev_sha256": "0" * 64}
+        os.chmod(path, 0o644)
+        path.write_bytes(original + ei.canonical_entry_line(forged) + b"\n")
+        code, err, _ = self.gate(a, len(entries) + 1)
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not chain", err)
+        path.write_bytes(original)
+        batch = self.batch()
+        code, err, _ = self.gate(a, batch)
+        self.assertEqual(code, 2, err)
+        self.assertIn("not an arm", err)
+
+    def test_self_consistent_alternate_chain_refused(self):
+        a, b = self.search_arm(story(PASSING)), self.baseline()
+        self.assertEqual(self.gate(a, b)[0], 0)
+        path = ei.registry_path(tnr.NEW)
+        original = path.read_bytes()
+        entries = [dict(entry) for entry in ei.registry_entries(tnr.NEW)]
+
+        def chain(rewritten) -> None:
+            data, previous = b"", ei.ZERO_SHA256
+            for seq, entry in enumerate(rewritten, 1):
+                entry = {**entry, "seq": seq, "prev_sha256": previous}
+                line = ei.canonical_entry_line(entry)
+                data += line + b"\n"
+                previous = tnr.sha(line)
+            os.chmod(path, 0o644)
+            path.write_bytes(data)
+            self.assertEqual(len(ei.registry_entries(tnr.NEW)), len(rewritten))
+
+        def refused(mutate, pattern):
+            rewritten = [dict(entry) for entry in entries]
+            mutate(rewritten[a - 1])
+            chain(rewritten)
+            with self.subTest(pattern=pattern):
+                code, err, doc = self.gate(a, b)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(pattern, err)
+            path.write_bytes(original)
+
+        # Fabricated arms whose records match no host record.
+        fabricated = {f"arm9.f{n}.a1": tnr.fake_sha(f"record {n}") for n in range(2)}
+        refused(lambda entry: entry.update(jobs=list(fabricated), job_record_sha256s=fabricated,
+                                           digests={jid: entry["digests"][old] for jid, old in
+                                                    zip(fabricated, entry["jobs"])}), "has no host job record")
+        refused(lambda entry: entry.update(job_record_sha256s={jid: tnr.fake_sha("forged") for jid in entry["jobs"]}),
+                "host record is not the one admitted")
+        # Real but unrelated job records: another arm's jobs (another policy and path), a smoke job, a rollout job,
+        # half the schedule, and digests that are not the records'.
+        unrelated = self.arm_jobs(policy=PSHA, identity=tnr.IDENTITY, policy_round=10)
+        refused(lambda entry: entry.update(jobs=unrelated, digests={jid: self.end_digests(jid) for jid in unrelated},
+                                           job_record_sha256s={jid: self.record_sha(jid) for jid in unrelated}),
+                "parent")
+        b_entry = entries[b - 1]
+        refused(lambda entry: entry.update(jobs=b_entry["jobs"], digests=b_entry["digests"],
+                                           job_record_sha256s=b_entry["job_record_sha256s"]), "also cited")
+        smoke = self.arm_jobs(scope="smoke", policy=CANDIDATE, identity=tnr.IDENTITY, policy_round=10)
+        refused(lambda entry: entry.update(jobs=smoke, digests={jid: self.end_digests(jid) for jid in smoke},
+                                           job_record_sha256s={jid: self.record_sha(jid) for jid in smoke}), "scope")
+        rollout, _ = self.chunk_job(0, 4, lane="unrelated")
+        refused(lambda entry: entry.update(jobs=[rollout], digests={rollout: self.end_digests(rollout)},
+                                           job_record_sha256s={rollout: self.record_sha(rollout)}),
+                "not selection-chunk")
+
+        def half(entry):
+            first = entry["jobs"][0]
+            entry.update(jobs=[first], digests={first: entry["digests"][first]},
+                         job_record_sha256s={first: entry["job_record_sha256s"][first]})
+        refused(half, "do not tile")
+        refused(lambda entry: entry.update(digests={jid: {**files, "run/runs.jsonl": "0" * 64}
+                                                    for jid, files in entry["digests"].items()}),
+                "digests are not job")
+        refused(lambda entry: entry.update(policy_round=11), "policy round")
+        refused(lambda entry: entry.update(search_identity=OTHER_IDENTITY), "search")
+        self.assertEqual(self.gate(a, b)[0], 0)
+        # No --registry anywhere.
+        for argv in (["pair", "--gate", rg.RUN_SEARCH, "--a-arm", str(a), "--b-arm", str(b), "--registry", "/x",
+                      "--out", str(self.out())],
+                     ["stage2-round", "--candidate-arm", "1", "--previous-arm", "2", "--previous-sha", PSHA,
+                      "--round0-arm", "2", "--round0-sha", PSHA, "--candidate-sha", CANDIDATE, "--candidate-round",
+                      "9", "--registry", "/x", "--out", str(self.out())]):
+            with self.subTest(argv=argv[0]), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as raised:
+                rg.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+        for function in (rg.load_admitted, rg.evaluate_pair, nr.load_admitted_arm):
+            self.assertFalse({"registry", "registry_path", "path_override"} & set(
+                inspect.signature(function).parameters))
+
+    def end_digests(self, jid: str) -> dict:
+        return json.loads((self.state / "state/jobs" / f"{jid}.json").read_text())["end"]["digests"]
+
+    def test_no_act1_entrants_fails(self):
+        code, err, doc = self.gate(self.search_arm(story(PASSING, boss_entered=0)), self.baseline())
+        self.assertEqual(code, 5, err)
+        self.assertEqual(doc["verdict"], "FAIL")
+        self.assertEqual(doc["criteria"]["act1_boss"],
+                         {"won": 0, "entered": 0, "rate": None, "threshold": 0.53, "pass": False})
+        self.assertEqual([name for name, c in doc["criteria"].items() if not c["pass"]], ["act1_boss"])
+
+    def round_cli(self, candidate, previous, round0, *, candidate_sha=CANDIDATE, candidate_round="10",
+                  previous_sha=PSHA, round0_sha=PSHA, extra=()):
+        out = self.out()
+        argv = ["stage2-round", "--candidate-arm", str(candidate), "--previous-arm", str(previous),
+                "--previous-sha", previous_sha, "--round0-arm", str(round0), "--round0-sha", round0_sha,
+                "--candidate-sha", candidate_sha, "--candidate-round", candidate_round, "--out", str(out), *extra]
+        code, err = self.run_cli(*argv)
+        return code, err, (json.loads(out.read_text()) if out.exists() else None)
+
+    def test_stage2_round_admitted_pins(self):
+        candidate = self.search_arm(story(PASSING), identity=None)
+        previous = self.baseline(identity=None)
+        code, err, doc = self.round_cli(candidate, previous, previous)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(doc["accepted"])
+        self.assertEqual(doc["admitted"]["candidate"]["seq"], candidate)
+        self.assertEqual(doc["admitted"]["previous"]["policy_sha256"], PSHA)
+        replay = self.baseline(story(act3=9), identity=None)  # another admitted arm of the previous policy
+        for label, arms, options, pattern in (
+                ("previous offered as the candidate", (previous, previous, previous), {"candidate_sha": PSHA},
+                 "previous"),
+                ("previous policy's other arm as the candidate", (replay, previous, previous), {}, "policy"),
+                ("previous policy's other arm under its own pin", (replay, previous, previous),
+                 {"candidate_sha": PSHA}, "previous"),
+                ("candidate policy not the pin", (candidate, previous, previous),
+                 {"candidate_sha": tnr.fake_sha("another policy")}, "policy"),
+                ("candidate round", (candidate, previous, previous), {"candidate_round": "11"}, "round"),
+                ("previous pin", (candidate, previous, previous), {"previous_sha": CANDIDATE}, "policy"),
+                ("round-0 arm as candidate", (candidate, previous, candidate), {}, "candidate")):
+            with self.subTest(label):
+                code, err, doc = self.round_cli(*arms, **options)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertIn(pattern, err)
+        # A significant loss is still exit 5 on admitted arms.
+        worse = self.search_arm(story(gains([], 80), boss_won=0), identity=None, policy=tnr.fake_sha("worse"))
+        code, err, doc = self.round_cli(worse, previous, previous, candidate_sha=tnr.fake_sha("worse"))
+        self.assertEqual(code, 5, err)
+        self.assertFalse(doc["accepted"])
+        # Arms and chunk directories are not mixed, and the arm flags come together.
+        dirs = [json.loads((self.state / "state/jobs" / f"{jid}.json").read_text())["entry_output"]
+                for jid in ei.registry_entries(tnr.NEW)[previous - 1]["jobs"]]
+        for label, argv in (
+                ("mixed", ["--candidate-arm", str(candidate), "--candidate-sha", CANDIDATE, "--candidate-round", "10",
+                           "--previous", *dirs, "--round0", *dirs]),
+                ("no candidate round", ["--candidate-arm", str(candidate), "--candidate-sha", CANDIDATE,
+                                        "--previous-arm", str(previous), "--round0-arm", str(previous)]),
+                ("pins without arms", ["--candidate", *dirs, "--candidate-sha", CANDIDATE, "--candidate-round", "10",
+                                       "--previous", *dirs, "--round0", *dirs])):
+            with self.subTest(label):
+                out = self.out()
+                code, err = self.run_cli("stage2-round", *argv, "--previous-sha", PSHA, "--round0-sha", PSHA,
+                                         "--out", str(out))
+                self.assertEqual(code, 2, err)
+                self.assertFalse(out.exists())
+        # pair --gate S2-ROUND on admitted arms (the boss-init selection check, Task 11 Step 4).
+        out = self.out()
+        code, err = self.run_cli("pair", "--gate", "S2-ROUND", "--a-arm", str(candidate), "--b-arm", str(previous),
+                                 "--b-sha", PSHA, "--out", str(out))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out.read_text())["provenance"]["admitted"]["b"]["seq"], previous)
+
+
 if __name__ == "__main__":
     unittest.main()

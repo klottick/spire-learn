@@ -67,14 +67,43 @@ no chunk of arm b records any ``search_*`` key; the ``search_*`` keys are the on
 provenance the arms may differ in. Every run row of arm a carries the producer's
 ``search_fights`` count and no run row of arm b does. PASS needs a mean per-run floor gain (a - b) of
 at least 1.0, higher > lower and p < 0.05; anything else is FAIL. The censor stop
-applies. ``--search-config-sha`` is refused on every other gate, and the other
-gates' pins on BOSS-SEARCH. Every other gate (r2, stage2-round and every other pair
+applies. ``--search-config-sha`` is refused on every gate but BOSS-SEARCH, RUN-SEARCH and RUN-SEARCH-FINAL, and
+the other gates' pins on BOSS-SEARCH. Every other gate (r2, stage2-round and every other pair
 mode) refuses an arm with search-player provenance or ``search_fights`` run rows.
+
+Admitted arms (RUN-SEARCH M1, spec §6). ``pair --a-arm SEQ --b-arm SEQ`` is the alternative to ``--a``/``--b``: each
+SEQ names an ``arm`` entry of the canonical native registry (``native_registry.load_admitted_arm``; no command takes a
+registry path), rechecked against its host job records, every chunk file read once and checked against its recorded
+digest. With them any gate (S2-ROUND for ``boss-init`` included) reads only admitted arms; the two new modes require
+them:
+
+  RUN-SEARCH        --a-arm --b-arm --checkpoint --a-policy-sha --b-policy-sha --search-config-sha
+                    --alpha {0.025,0.05}, on selection-256 (R3_SEED, 256 runs). Both arms play the pinned S1
+                    checkpoint and the pinned search player on elite and boss fights (``_check_search_both``), with
+                    every stage-3 precondition; only stage2.policy_summary_sha256 and policy_round differ. PASS needs
+                    all of: mean paired floor difference >= 1.0; higher > lower and exact two-sided p < alpha on the
+                    signs of the paired floor differences, ties dropped, never broken by a Heart victory
+                    (``compare_floor_signs``); Act 3 reached by >= 13 candidate runs; the candidate's Act 1 boss
+                    fights (every act-1 boss fight row, escapes and censors included) won at a rate >= 0.53, no
+                    entrant failing. Anything else is FAIL. Every p-value and interval on selection-256 is "an
+                    operational threshold on a reused panel, descriptive after selection" (#2c).
+  RUN-SEARCH-FINAL  the same arms checks and report on final-512 (S2_FINAL_SEED, 512 runs) without --alpha:
+                    report-only, PASS unless STOP; paired with --b-arm and --b-policy-sha, one arm with neither
+                    (exactly one is an input error).
+
+A censor margin (a minus b) of 3 or more is a STOP over either verdict (#2b); the report shows the observed-floors
+and settled-pair results side by side, and per arm the raw counts behind every criterion and the Act 2 bosses
+(``act2_bosses``). ``stage2-round`` also takes admitted arms: ``--candidate-arm SEQ --previous-arm SEQ
+--round0-arm SEQ --candidate-sha SHA --candidate-round K`` (all five, with the usual ``--previous-sha`` and
+``--round0-sha``, and no directories): each arm is loaded under its pin, the candidate arm is neither baseline arm, its
+pin neither baseline's, and its admitted policy round is ``--candidate-round``. Without them it is unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from fractions import Fraction
 import json
 import random
 import re
@@ -93,7 +122,13 @@ FINAL_PANEL_RUNS = 512
 S3_FINAL_SEED = 2026120701
 S3_GATES = ("S3-COMBAT", "S3-RUN", "S3-CYCLE", "S3-FINAL")
 BOSS_SEARCH = "BOSS-SEARCH"
+RUN_SEARCH = "RUN-SEARCH"
+RUN_SEARCH_FINAL = "RUN-SEARCH-FINAL"
+RUN_SEARCH_GATES = (RUN_SEARCH, RUN_SEARCH_FINAL)
+# The pair modes that read chunk directories (``--a``/``--b``, or admitted arms). The RUN-SEARCH modes read only
+# admitted arms and are listed apart (``ALL_PAIR_GATES`` holds both).
 PAIR_GATES = ("R3", "R4", "S2-ROUND", "S2-FINAL", *S3_GATES, BOSS_SEARCH)
+ALL_PAIR_GATES = (*PAIR_GATES, *RUN_SEARCH_GATES)
 # Gates whose baseline policy can be pinned by its summary SHA-256 (--b-sha), and those that require it.
 PINNED_GATES = ("S2-ROUND", "S2-FINAL")
 REQUIRED_PIN_GATES = ("S2-FINAL",)
@@ -109,9 +144,23 @@ S3_PIN_NAMES = ("a_checkpoint", "b_checkpoint", "checkpoint", "policy_sha", "a_p
 BOSS_SEARCH_PINS = ("checkpoint", "policy_sha", "search_config_sha")
 BOSS_SEARCH_KINDS = ["elite", "boss"]
 BOSS_SEARCH_MIN_MEAN = 1.0
+# RUN-SEARCH (spec §6) compares two admitted arms that both play the pinned search player on elite and boss fights
+# with different policies; RUN-SEARCH-FINAL reports the same on final-512 (paired, or one arm). Pre-registered.
+RUN_SEARCH_PINS = ("checkpoint", "a_policy_sha", "b_policy_sha", "search_config_sha", "alpha")
+RUN_SEARCH_FINAL_PINS = ("checkpoint", "a_policy_sha", "b_policy_sha", "search_config_sha")
+RUN_SEARCH_ALPHAS = ("0.025", "0.05")
+RUN_SEARCH_MIN_MEAN = 1.0
+RUN_SEARCH_MIN_ACT3 = 13
+RUN_SEARCH_MIN_ACT1_BOSS = 0.53
+# The panel (name, research seed, runs) each new mode reads; consulted only for RUN-SEARCH and RUN-SEARCH-FINAL.
+GATE_PANEL: dict[str, tuple[str, int, int]] = {RUN_SEARCH: ("selection-256", R3_SEED, 256),
+                                                RUN_SEARCH_FINAL: ("final-512", S2_FINAL_SEED, 512)}
+# Ruling #2c: how every p-value and interval on selection-256 is worded.
+SELECTION_WORDING = "an operational threshold on a reused panel, descriptive after selection"
 # The pins each pin-taking mode requires; every pin a mode does not list is refused.
-GATE_PINS: dict[str, tuple[str, ...]] = {**S3_PINS, BOSS_SEARCH: BOSS_SEARCH_PINS}
-PIN_NAMES = (*S3_PIN_NAMES, "search_config_sha")
+GATE_PINS: dict[str, tuple[str, ...]] = {**S3_PINS, BOSS_SEARCH: BOSS_SEARCH_PINS, RUN_SEARCH: RUN_SEARCH_PINS,
+                                         RUN_SEARCH_FINAL: RUN_SEARCH_FINAL_PINS}
+PIN_NAMES = (*S3_PIN_NAMES, "search_config_sha", "alpha")
 # The search-player provenance ``full_run_entry`` records with --search-player (and only then).
 SEARCH_PROVENANCE = ("search_player", "search_kinds", "search_config_sha256", "search_teacher_config",
                      "search_teachers_sha256", "search_calibrated")
@@ -148,8 +197,13 @@ def rank_key(row: dict) -> tuple[int, int]:
     return (int(row["floors_reached"]), int(bool(row["heart_victory"])))
 
 
-def compare(a_rows: list[dict], b_rows: list[dict]) -> dict:
-    """Pair by ``index``; ``higher`` counts runs where side a ranks above side b."""
+def floor_key(row: dict) -> tuple[int]:
+    """Floors reached alone: the RUN-SEARCH sign test (ruling #2a) never breaks a floor tie by a Heart victory."""
+    return (int(row["floors_reached"]),)
+
+
+def compare(a_rows: list[dict], b_rows: list[dict], *, key=rank_key) -> dict:
+    """Pair by ``index``; ``higher`` counts runs where side a ranks above side b (by ``key``)."""
     a, b = _by_index(a_rows, "a"), _by_index(b_rows, "b")
     if set(a) != set(b):
         raise GateInputError("the two sides must cover the same run indices")
@@ -159,7 +213,7 @@ def compare(a_rows: list[dict], b_rows: list[dict]) -> dict:
     higher = lower = ties = 0
     diffs: list[int] = []
     for index in sorted(a):
-        ka, kb = rank_key(a[index]), rank_key(b[index])
+        ka, kb = key(a[index]), key(b[index])
         higher += ka > kb
         lower += ka < kb
         ties += ka == kb
@@ -170,6 +224,16 @@ def compare(a_rows: list[dict], b_rows: list[dict]) -> dict:
             "mean_floor_diff": mean,
             "mean_floor_diff_ci95": [lo, hi],
             "bootstrap": {"resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED}}
+
+
+def compare_floor_signs(a_rows: list[dict], b_rows: list[dict]) -> dict:
+    """The RUN-SEARCH primary test (spec §6, ruling #2a): runs paired by index (and seed), the sign of each paired
+    floor difference, ties dropped (a Heart victory never breaks one), and the exact two-sided sign test on the
+    higher and lower counts. Adds ``floor_diff_sum``, so the mean criterion is decided exactly."""
+    result = compare(a_rows, b_rows, key=floor_key)
+    a, b = _by_index(a_rows, "a"), _by_index(b_rows, "b")
+    result["floor_diff_sum"] = sum(int(a[index]["floors_reached"]) - int(b[index]["floors_reached"]) for index in a)
+    return result
 
 
 def _by_index(rows: list[dict], side: str) -> dict[int, dict]:
@@ -334,24 +398,34 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
     """Rows and provenance for one arm's chunk directories."""
     if not dirs:
         raise GateInputError(f"arm {name} has no chunk directories")
+
+    def chunks():
+        for d in dirs:
+            root = Path(d)
+            try:
+                summary = json.loads((root / "summary.json").read_text())
+            except OSError as exc:
+                raise GateInputError(f"arm {name}: {d} has no readable summary.json ({exc.strerror})") from exc
+            except ValueError as exc:
+                raise GateInputError(f"arm {name}: {d}/summary.json is not valid JSON") from exc
+            yield d, summary, lambda root=root: [json.loads(line) for line in (root / "runs.jsonl").read_text()
+                                                 .splitlines() if line.strip()]
+    return _arm_from_chunks(chunks(), name, pair=pair, panel_runs=panel_runs)
+
+
+def _arm_from_chunks(chunks, name: str, *, pair: bool, panel_runs: int) -> dict:
+    """``load_arm``'s checks over ``(chunk name, summary, read_rows)`` triples, each chunk checked before the next is
+    taken: the chunk directories read from disk, or an admitted arm's verified chunks (``load_admitted``)."""
     rows: list[dict] = []
     provenances: list[tuple[str, dict]] = []
     identity = noncombat = stage1 = stage2 = None
-    for d in dirs:
-        root = Path(d)
-        try:
-            summary = json.loads((root / "summary.json").read_text())
-        except OSError as exc:
-            raise GateInputError(f"arm {name}: {d} has no readable summary.json ({exc.strerror})") from exc
-        except ValueError as exc:
-            raise GateInputError(f"arm {name}: {d}/summary.json is not valid JSON") from exc
+    for d, summary, read_rows in chunks:
         try:
             chunk_identity = _identity(summary, pair=pair)
             chunk_noncombat = summary["provenance"]["noncombat_player"]
             chunk_stage1 = summary["provenance"].get("stage1")
             chunk_stage2 = summary["provenance"].get("stage2")
-            lines = (root / "runs.jsonl").read_text().splitlines()
-            rows.extend(json.loads(line) for line in lines if line.strip())
+            rows.extend(read_rows())
             provenances.append((d, dict(summary["provenance"])))
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GateInputError(f"arm {name}: {d} is malformed ({exc!r})") from exc
@@ -383,9 +457,30 @@ def load_arm(dirs: list[str], name: str, *, pair: bool = False, panel_runs: int 
             "stage1": stage1, "stage2": stage2, "provenances": provenances}
 
 
+def load_admitted(seq: int, name: str, *, panel: str, policy_sha: str | None, panel_runs: int) -> dict:
+    """One admitted arm (``native_registry.load_admitted_arm``: the canonical registry only, its chain verified, the
+    entry rechecked against its host job records, each chunk file read once and checked against its digest, the
+    spec §6 completeness rules), shaped as ``load_arm`` shapes chunk directories, plus its ``fights`` (by run index)
+    and its ``admitted`` entry. ``policy_sha`` pins the arm's policy (None only where the mode pins none)."""
+    from scripts.neural import native_registry
+
+    try:
+        evidence = native_registry.load_admitted_arm(seq, panel=panel, policy_sha=policy_sha)
+    except native_registry.AdmissionRefused as error:
+        raise GateInputError(f"arm {name} (registry seq {seq}): {error}") from None
+    arm = _arm_from_chunks(((directory, summary, lambda rows=rows: [dict(row) for row in rows])
+                            for directory, summary, rows in evidence.chunks), name, pair=True, panel_runs=panel_runs)
+    by_index = {row["index"]: row for row in arm["rows"]}
+    arm["fights"] = {index: [dict(row) for row in evidence.fights.get(index, ())] for index in by_index}
+    arm["admitted"] = {"seq": evidence.seq, "panel": evidence.panel, "policy_sha256": evidence.policy_sha256,
+                       "policy_round": evidence.policy_round, "search_identity": evidence.search_identity,
+                       "revision": evidence.revision, "jobs": list(evidence.jobs)}
+    return arm
+
+
 def _refuse_search(arms: dict[str, dict], gate: str) -> None:
-    """Only BOSS-SEARCH compares a search player: every other gate refuses an arm whose chunks record one, in the
-    summary's provenance or in the run rows."""
+    """Only BOSS-SEARCH (and the RUN-SEARCH modes, through their own dispatch) compares a search player: every other
+    gate refuses an arm whose chunks record one, in the summary's provenance or in the run rows."""
     for name, arm in arms.items():
         for directory, provenance in arm["provenances"]:
             keys = sorted(key for key in provenance if key.startswith("search_"))
@@ -503,14 +598,17 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
 
     ``b_sha`` is the summary SHA-256 that arm b's stage-2 (S2-ROUND) or stage-1 (S2-FINAL) policy
     must record. S2-FINAL requires it, S2-ROUND checks it when given (the stage2-round command
-    always passes it), and the other gates refuse it. ``pins`` holds the stage-3 and BOSS-SEARCH pins
-    (``GATE_PINS``); only those modes take them.
+    always passes it), and the other gates refuse it. ``pins`` holds the stage-3, BOSS-SEARCH and RUN-SEARCH pins
+    (``GATE_PINS``); only those modes take them. ``baseline`` is None only for a one-arm RUN-SEARCH-FINAL.
     """
-    if gate not in PAIR_GATES:
+    if gate not in ALL_PAIR_GATES:
         raise GateInputError(f"unknown pair gate {gate!r}")
-    _require_pinned_gym({"a": candidate, "b": baseline})
-    if gate != BOSS_SEARCH:
-        _refuse_search({"a": candidate, "b": baseline}, gate)
+    if baseline is None and gate != RUN_SEARCH_FINAL:
+        raise GateInputError(f"{gate} compares two arms: arm b is required")
+    arms = {"a": candidate} if baseline is None else {"a": candidate, "b": baseline}
+    _require_pinned_gym(arms)
+    if gate not in (BOSS_SEARCH, *RUN_SEARCH_GATES):
+        _refuse_search(arms, gate)
     given = {name: value for name, value in (pins or {}).items() if value is not None}
     unknown = sorted(set(given) - set(PIN_NAMES))
     if unknown:
@@ -520,6 +618,8 @@ def evaluate_pair(candidate: dict, baseline: dict, *, gate: str = "R3", b_sha: s
             raise GateInputError(f"--b-sha applies only to {' and '.join(PINNED_GATES)}")
         if gate == BOSS_SEARCH:
             return _evaluate_boss_search(candidate, baseline, given)
+        if gate in RUN_SEARCH_GATES:
+            return _evaluate_run_search(candidate, baseline, gate, given)
         return _evaluate_s3(candidate, baseline, gate, given)
     if given:
         raise GateInputError(f"{', '.join(_flag(name) for name in sorted(given))} apply only to "
@@ -842,6 +942,289 @@ def _evaluate_boss_search(candidate: dict, baseline: dict, pins: dict[str, str])
     }
 
 
+def _check_search_both(arms: dict[str, dict], config_sha: str) -> dict:
+    """RUN-SEARCH and RUN-SEARCH-FINAL: every chunk of every arm records the teacher search player on elite and boss
+    fights with the pinned search config, every run row carries the producer's ``search_fights`` count, and every arm
+    records the same search provenance. Returns it."""
+    reference = None
+    for name, arm in arms.items():
+        for directory, provenance in arm["provenances"]:
+            player = provenance.get("search_player")
+            if not isinstance(player, str) or not player.startswith("teacher:"):
+                raise GateInputError(f"arm {name}: {directory} records no teacher search_player (got {player!r}); "
+                                     "both arms of a RUN-SEARCH gate play the search player")
+            if provenance.get("search_kinds") != BOSS_SEARCH_KINDS:
+                raise GateInputError(f"arm {name}: {directory} search_kinds {provenance.get('search_kinds')!r} is not "
+                                     f"{BOSS_SEARCH_KINDS!r}")
+            if provenance.get("search_config_sha256") != config_sha:
+                raise GateInputError(f"arm {name}: {directory} search_config_sha256 "
+                                     f"{provenance.get('search_config_sha256')!r} is not the pinned {config_sha!r}")
+            search = {key: provenance.get(key) for key in SEARCH_PROVENANCE}
+            if reference is None:
+                reference = search
+            elif search != reference:
+                diff = sorted(key for key in SEARCH_PROVENANCE if search[key] != reference[key])
+                raise GateInputError(f"arm {name}: {directory} search provenance differs from arm a's in {diff}")
+        for row in arm["rows"]:
+            count = row.get(SEARCH_ROW_MARKER)
+            if type(count) is not int or count < 0:
+                raise GateInputError(f"arm {name}: run {row['index']} lacks a {SEARCH_ROW_MARKER!r} count (got "
+                                     f"{count!r}); its row was not played by the search player its summary records")
+    return reference
+
+
+def _is_act(row: dict, act: int) -> bool:
+    return type(row.get("act")) is int and row["act"] == act
+
+
+def act1_boss(rows: list[dict], fights: dict) -> dict:
+    """The Act 1 boss criterion's counts (spec §6): ``entered`` counts every ``act == 1``, ``kind == "boss"`` fight row,
+    escapes and censors included; ``won`` those with outcome ``victory``. No entrant fails the criterion."""
+    entered = won = 0
+    for row in rows:
+        for fight in fights.get(row["index"], ()):
+            if _is_act(fight, 1) and fight.get("kind") == "boss":
+                entered += 1
+                won += fight.get("outcome") == "victory"
+    return {"won": won, "entered": entered, "rate": won / entered if entered else None,
+            "threshold": RUN_SEARCH_MIN_ACT1_BOSS,
+            "pass": entered > 0 and Fraction(won, entered) >= Fraction(str(RUN_SEARCH_MIN_ACT1_BOSS))}
+
+
+def act2_bosses(rows: list[dict], fights: dict) -> dict:
+    """Act 2 bosses, reported for each arm (spec §6): ``assigned`` counts the runs that reached Act 2 by their public
+    ``act_bosses["2"]`` (``"unknown"`` without one); each Act 2 boss fight that settled is attributed by its settled
+    ``encounter`` (wins, losses and other outcomes), and counted ``unmatched`` when that is not its run's assignment;
+    a censored fight settles no encounter and is counted under ``censored``."""
+    assigned: Counter = Counter()
+    bosses: dict[str, dict] = {}
+    censored = unmatched = 0
+    for row in rows:
+        bosses_seen = row.get("act_bosses") if isinstance(row.get("act_bosses"), dict) else {}
+        assignment = bosses_seen.get("2") or "unknown"
+        if type(row.get("act_reached")) is int and row["act_reached"] >= 2:
+            assigned[assignment] += 1
+        for fight in fights.get(row["index"], ()):
+            if not (_is_act(fight, 2) and fight.get("kind") == "boss"):
+                continue
+            encounter = fight.get("encounter")
+            if fight.get("outcome") == "censored" or encounter is None:
+                censored += 1
+                continue
+            unit = bosses.setdefault(str(encounter), {"fights": 0, "wins": 0, "losses": 0, "other": 0})
+            unit["fights"] += 1
+            unit[{"victory": "wins", "death": "losses"}.get(fight.get("outcome"), "other")] += 1
+            unmatched += encounter != assignment
+    return {"assigned": dict(sorted(assigned.items())), "bosses": dict(sorted(bosses.items())),
+            "censored": censored, "unmatched": unmatched}
+
+
+def _run_search_arm_report(arm: dict) -> dict:
+    """The raw counts behind every criterion, for one arm."""
+    rows, fights = arm["rows"], arm["fights"]
+    return {"runs": len(rows), "mean_floors": sum(row["floors_reached"] for row in rows) / len(rows),
+            "heart_victory": sum(row["heart_victory"] for row in rows),
+            "act_reached": {str(act): n for act, n in sorted(Counter(row["act_reached"] for row in rows).items())},
+            "act3_reached": sum(row["act_reached"] >= 3 for row in rows),
+            "act1_boss": act1_boss(rows, fights), "act2_bosses": act2_bosses(rows, fights),
+            "censoring": censored_count(rows)}
+
+
+def _floor_criteria(paired: dict, alpha: float | None) -> dict:
+    """Criteria 1-3 (spec §6): the mean paired floor difference (exactly, as a fraction), the signs, and the p-value
+    against ``alpha`` (None on the report-only final: reported, not judged)."""
+    n = paired["n"]
+    return {
+        "mean_floor_diff": {"value": paired["mean_floor_diff"], "sum": paired["floor_diff_sum"], "n": n,
+                            "threshold": RUN_SEARCH_MIN_MEAN,
+                            "pass": n > 0 and Fraction(paired["floor_diff_sum"], n) >= Fraction(
+                                str(RUN_SEARCH_MIN_MEAN))},
+        "signs": {"higher": paired["higher"], "lower": paired["lower"], "pass": paired["higher"] > paired["lower"]},
+        "p": {"value": paired["p"], "alpha": alpha, "pass": None if alpha is None else paired["p"] < alpha},
+    }
+
+
+def _evaluate_run_search(candidate: dict, baseline: dict | None, gate: str, pins: dict[str, str]) -> dict:
+    """RUN-SEARCH and RUN-SEARCH-FINAL (spec §6) on admitted arms: both arms play the pinned S1 checkpoint and the
+    pinned search player on elite and boss fights, at one clean learner revision on the pinned Gym, with the
+    stage-3 preconditions; only ``stage2.policy_summary_sha256`` and ``policy_round`` differ. RUN-SEARCH passes when
+    all five criteria hold (mean floor gain >= 1.0, higher > lower, p < alpha, Act 3 reached by >= 13 candidate runs,
+    candidate Act 1 boss wins / entered >= 0.53); RUN-SEARCH-FINAL is report-only (PASS unless STOP), paired or one
+    arm. A censor margin of 3 or more is a STOP either way (ruling #2b)."""
+    arms = {"a": candidate} if baseline is None else {"a": candidate, "b": baseline}
+    for name, arm in arms.items():
+        if "admitted" not in arm or "fights" not in arm:
+            raise GateInputError(f"{gate} reads only admitted arms (--a-arm/--b-arm from the canonical registry); "
+                                 f"arm {name} was not loaded from it")
+    required = GATE_PINS[gate] if baseline is not None else tuple(
+        name for name in GATE_PINS[gate] if name != "b_policy_sha")
+    extra = sorted(set(pins) - set(required))
+    if extra:
+        raise GateInputError(f"{gate}{'' if baseline is not None else ' (one arm)'} does not take "
+                             f"{', '.join(_flag(name) for name in extra)}")
+    missing = [name for name in required if name not in pins]
+    if missing:
+        raise GateInputError(f"{gate} requires {', '.join(_flag(name) for name in missing)}")
+    alpha = None
+    if gate == RUN_SEARCH:
+        if pins["alpha"] not in RUN_SEARCH_ALPHAS:
+            raise GateInputError(f"--alpha {pins['alpha']!r} is not one of the pre-registered "
+                                 f"{', '.join(RUN_SEARCH_ALPHAS)}")
+        alpha = float(pins["alpha"])
+    panel_name, seed, runs = GATE_PANEL[gate]
+    partition = "final" if gate == RUN_SEARCH_FINAL else "selection"
+    policy_pins = {"a": pins["a_policy_sha"], "b": pins.get("b_policy_sha")}
+    for name, arm in arms.items():
+        admitted = arm["admitted"]
+        if admitted["panel"] != panel_name:
+            raise GateInputError(f"{gate} reads {panel_name} arms; arm {name} is a {admitted['panel']} arm")
+        if admitted["policy_sha256"] != policy_pins[name]:
+            raise GateInputError(f"arm {name} is the admitted arm of policy {admitted['policy_sha256']}, not the "
+                                 f"pinned {policy_pins[name]}")
+        _check_stage2(name, arm, seed)
+        if arm["identity"]["combat_player"] != "student":
+            raise GateInputError(f"arm {name} must record a student combat player "
+                                 f"(got {arm['identity']['combat_player']!r})")
+        if len(arm["rows"]) != runs:
+            raise GateInputError(f"{gate} requires {runs} runs (arm {name} has {len(arm['rows'])})")
+        recorded = arm["identity"]["checkpoint"]
+        sha = recorded.get("sha256") if isinstance(recorded, dict) else None
+        if sha != pins["checkpoint"]:
+            raise GateInputError(f"arm {name} checkpoint.sha256 {sha!r} is not the pinned {pins['checkpoint']!r}")
+        recorded = arm["stage2"].get("policy_summary_sha256")
+        if recorded != policy_pins[name]:
+            raise GateInputError(f"arm {name} stage2.policy_summary_sha256 {recorded!r} is not the pinned "
+                                 f"{policy_pins[name]!r}")
+    stage2 = {name: arm["stage2"] for name, arm in arms.items()}
+    if baseline is not None:
+        for field in sorted((stage2["a"].keys() | stage2["b"].keys()) - {"policy_summary_sha256", "policy_round"}):
+            if stage2["a"].get(field) != stage2["b"].get(field):
+                raise GateInputError(f"arm b differs from a in stage2.{field}")
+    shared = check_shared(arms, seed=seed, partition=partition, panel_name=panel_name)
+    search = _check_search_both(arms, pins["search_config_sha"])
+    _check_s3_play(arms, panel_name, combat_may_differ=False)
+    censoring = {name: censored_count(arm["rows"]) for name, arm in arms.items()}
+    doc = {
+        "gate": gate, "pins": dict(sorted(pins.items())), "paired": baseline is not None,
+        "rank_key": ["floors_reached"], "heart_tiebreak": False, "censor_stop_margin": CENSOR_STOP_MARGIN,
+        "arms": {name: _run_search_arm_report(arm) for name, arm in arms.items()},
+        "censoring": censoring,
+        "provenance": {
+            **shared,
+            "search": search,
+            "stage2": stage2,
+            "identities": {name: arm["identity"] for name, arm in arms.items()},
+            "noncombat_player": {name: arm["noncombat_player"] for name, arm in arms.items()},
+            "admitted": {name: arm["admitted"] for name, arm in arms.items()},
+        },
+    }
+    if gate == RUN_SEARCH:
+        doc["wording"] = SELECTION_WORDING
+    else:
+        doc["report_only"] = True
+    if baseline is None:
+        # One arm (#4c): nothing to pair, so no censor margin either.
+        doc.update(verdict="PASS", a_minus_b_censored=None)
+        return doc
+    observed = compare_floor_signs(candidate["rows"], baseline["rows"])
+    if observed["n"] != runs:
+        raise GateInputError(f"{gate} requires {runs} paired runs (got {observed['n']})")
+    a_rows, b_rows = _by_index(candidate["rows"], "a"), _by_index(baseline["rows"], "b")
+    settled_out = {index for index in a_rows if a_rows[index]["censored"] or b_rows[index]["censored"]}
+    settled = compare_floor_signs([row for index, row in a_rows.items() if index not in settled_out],
+                                  [row for index, row in b_rows.items() if index not in settled_out])
+    margin = censoring["a"]["total"] - censoring["b"]["total"]
+    report = doc["arms"]["a"]
+    criteria = {**_floor_criteria(observed, alpha),
+                "act3": {"reached": report["act3_reached"], "runs": report["runs"], "threshold": RUN_SEARCH_MIN_ACT3,
+                         "pass": report["act3_reached"] >= RUN_SEARCH_MIN_ACT3},
+                "act1_boss": report["act1_boss"]}
+    passes = all(criterion["pass"] for criterion in criteria.values())
+    doc.update(
+        verdict=_verdict(margin, passes if gate == RUN_SEARCH else True), alpha=alpha,
+        a_minus_b_censored=margin, **observed, floors=OBSERVED_FLOORS, criteria=criteria,
+        settled_sensitivity={**settled, "excluded_censored": len(settled_out),
+                             "criteria": _floor_criteria(settled, alpha)})
+    return doc
+
+
+def _registry_seq(text: str) -> int:
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError("must be a positive registry sequence number")
+    return int(text)
+
+
+def _pair_arms(args, pins: dict) -> tuple[dict, dict | None]:
+    """``pair``'s admitted arms (``--a-arm``/``--b-arm``, the canonical registry only). The new modes require them;
+    with them any gate reads only admitted arms. RUN-SEARCH needs both; RUN-SEARCH-FINAL is paired with ``--b-arm``
+    and ``--b-policy-sha`` and one-arm with neither. Each new-mode arm is loaded under its policy pin; S2-ROUND's arm b
+    under ``--b-sha`` when given."""
+    gate = args.gate
+    if args.a is not None or args.b is not None:
+        raise GateInputError(f"{gate} reads only admitted arms here: give --a-arm and --b-arm (canonical registry "
+                             "sequence numbers), never chunk directories, and do not mix the two")
+    if args.a_arm is None:
+        raise GateInputError(f"{gate} needs --a-arm")
+    if gate in RUN_SEARCH_GATES:
+        if gate == RUN_SEARCH and args.b_arm is None:
+            raise GateInputError(f"{RUN_SEARCH} needs --b-arm")
+        if gate == RUN_SEARCH_FINAL and (args.b_arm is None) != (pins["b_policy_sha"] is None):
+            raise GateInputError(f"{RUN_SEARCH_FINAL} is paired with both --b-arm and --b-policy-sha, or one-arm with "
+                                 "neither; exactly one of them was given")
+        for name in ("a_policy_sha", *(("b_policy_sha",) if args.b_arm is not None else ())):
+            if pins[name] is None:
+                raise GateInputError(f"{gate} requires {_flag(name)}")
+        panel, _, runs = GATE_PANEL[gate]
+        a_pin, b_pin = pins["a_policy_sha"], pins["b_policy_sha"]
+    else:
+        if args.b_arm is None:
+            raise GateInputError(f"{gate} needs --b-arm with --a-arm")
+        final = gate in ("S2-FINAL", "S3-FINAL")
+        panel, runs = ("final-512", FINAL_PANEL_RUNS) if final else ("selection-256", PANEL_RUNS)
+        a_pin, b_pin = None, args.b_sha if gate == "S2-ROUND" else None
+    a = load_admitted(args.a_arm, "a", panel=panel, policy_sha=a_pin, panel_runs=runs)
+    b = None if args.b_arm is None else load_admitted(args.b_arm, "b", panel=panel, policy_sha=b_pin, panel_runs=runs)
+    return a, b
+
+
+def _round_arms(args) -> dict | None:
+    """``stage2-round``'s admitted arms (M1, spec §4): with any of ``--candidate-arm``, ``--previous-arm``,
+    ``--round0-arm``, ``--candidate-sha`` and ``--candidate-round``, all five are required and no chunk directory
+    is taken. Each arm is loaded from the canonical registry under its pin (``--candidate-sha``, ``--previous-sha``,
+    ``--round0-sha``); the candidate arm is neither the previous nor the round-0 arm, its pin is neither baseline's,
+    and its admitted ``policy_round`` is ``--candidate-round``. None: the historical directories, unchanged."""
+    flags = {"--candidate-arm": args.candidate_arm, "--previous-arm": args.previous_arm,
+             "--round0-arm": args.round0_arm, "--candidate-sha": args.candidate_sha,
+             "--candidate-round": args.candidate_round}
+    if all(value is None for value in flags.values()):
+        return None
+    missing = [flag for flag, value in flags.items() if value is None]
+    if missing:
+        raise GateInputError(f"the admitted-arm round acceptance takes all of {', '.join(flags)}, and no chunk "
+                             f"directories; missing {', '.join(missing)}")
+    if args.candidate_arm in (args.previous_arm, args.round0_arm):
+        which = "previous" if args.candidate_arm == args.previous_arm else "round-0"
+        raise GateInputError(f"the candidate arm (registry seq {args.candidate_arm}) is the {which} arm")
+    if args.candidate_sha in (args.previous_sha, args.round0_sha):
+        which = "previous" if args.candidate_sha == args.previous_sha else "round-0"
+        raise GateInputError(f"--candidate-sha {args.candidate_sha} is the {which} policy's pin; the candidate is a "
+                             "new policy")
+    arms = {}
+    for name, seq, sha in (("candidate", args.candidate_arm, args.candidate_sha),
+                           ("previous", args.previous_arm, args.previous_sha),
+                           ("round0", args.round0_arm, args.round0_sha)):
+        reuse = next((arm for arm in arms.values() if arm["admitted"]["seq"] == seq), None)
+        arms[name] = reuse if reuse is not None else load_admitted(seq, name, panel="selection-256",
+                                                                     policy_sha=sha, panel_runs=PANEL_RUNS)
+        if arms[name]["admitted"]["policy_sha256"] != sha:
+            raise GateInputError(f"--{name}-arm {seq} is the admitted arm of policy "
+                                 f"{arms[name]['admitted']['policy_sha256']}, not the pinned {sha}")
+    if arms["candidate"]["admitted"]["policy_round"] != args.candidate_round:
+        raise GateInputError(f"the candidate arm's policy round {arms['candidate']['admitted']['policy_round']} is "
+                             f"not --candidate-round {args.candidate_round}")
+    return arms
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -851,41 +1234,67 @@ def main(argv: list[str] | None = None) -> int:
     r2.add_argument("--arm", action="append", default=[], metavar="NAME=DIR,DIR")
     r2.add_argument("--out", type=Path, required=True)
     pair = sub.add_parser("pair")
-    pair.add_argument("--a", nargs="+", required=True, help="candidate chunk directories")
-    pair.add_argument("--b", nargs="+", required=True, help="baseline chunk directories")
+    side_a = pair.add_mutually_exclusive_group(required=True)
+    side_a.add_argument("--a", nargs="+", help="candidate chunk directories")
+    side_a.add_argument("--a-arm", type=_registry_seq, metavar="SEQ",
+                        help="the candidate's admitted arm (canonical registry seq)")
+    side_b = pair.add_mutually_exclusive_group()
+    side_b.add_argument("--b", nargs="+", help="baseline chunk directories")
+    side_b.add_argument("--b-arm", type=_registry_seq, metavar="SEQ",
+                        help="the baseline's admitted arm (canonical registry seq)")
     pair.add_argument("--out", type=Path, required=True)
-    pair.add_argument("--gate", choices=PAIR_GATES, default="R3")
+    pair.add_argument("--gate", choices=ALL_PAIR_GATES, default="R3")
     pair.add_argument("--b-sha", help=f"baseline policy summary SHA-256; required for {', '.join(REQUIRED_PIN_GATES)}, "
                                       f"optional for the other gates in {', '.join(PINNED_GATES)}")
     for name in PIN_NAMES:
         modes = [gate for gate, names in GATE_PINS.items() if name in names]
         pair.add_argument(_flag(name), dest=name, help=f"pin; required for {', '.join(modes)}")
     round_gate = sub.add_parser("stage2-round")
-    round_gate.add_argument("--candidate", nargs="+", required=True)
-    for name in ("previous", "round0"):
-        round_gate.add_argument(f"--{name}", nargs="+", required=True)
-        round_gate.add_argument(f"--{name}-sha", required=True, help=f"--{name} policy summary SHA-256")
+    for name in ("candidate", "previous", "round0"):
+        side = round_gate.add_mutually_exclusive_group(required=True)
+        side.add_argument(f"--{name}", nargs="+")
+        side.add_argument(f"--{name}-arm", type=_registry_seq, metavar="SEQ",
+                          help=f"the {name} policy's admitted selection arm (canonical registry seq)")
+        if name != "candidate":
+            round_gate.add_argument(f"--{name}-sha", required=True, help=f"--{name} policy summary SHA-256")
+    round_gate.add_argument("--candidate-sha", help="with the arms: the candidate policy's summary SHA-256")
+    round_gate.add_argument("--candidate-round", type=int, help="with the arms: the candidate policy's round")
     round_gate.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     try:
         if args.command == "pair":
-            panel_runs = FINAL_PANEL_RUNS if args.gate in ("S2-FINAL", "S3-FINAL") else PANEL_RUNS
-            a = load_arm(args.a, "a", pair=True, panel_runs=panel_runs)
-            b = load_arm(args.b, "b", pair=True, panel_runs=panel_runs)
-            result = evaluate_pair(a, b, gate=args.gate, b_sha=args.b_sha,
-                                   pins={name: getattr(args, name) for name in PIN_NAMES})
+            pins = {name: getattr(args, name) for name in PIN_NAMES}
+            if args.a_arm is not None or args.b_arm is not None or args.gate in RUN_SEARCH_GATES:
+                a, b = _pair_arms(args, pins)
+            else:
+                if args.b is None:
+                    raise GateInputError(f"{args.gate} needs --b (or both --a-arm and --b-arm)")
+                panel_runs = FINAL_PANEL_RUNS if args.gate in ("S2-FINAL", "S3-FINAL") else PANEL_RUNS
+                a = load_arm(args.a, "a", pair=True, panel_runs=panel_runs)
+                b = load_arm(args.b, "b", pair=True, panel_runs=panel_runs)
+            result = evaluate_pair(a, b, gate=args.gate, b_sha=args.b_sha, pins=pins)
+            if "admitted" in a and args.gate not in RUN_SEARCH_GATES:
+                result["provenance"]["admitted"] = {name: arm["admitted"] for name, arm in (("a", a), ("b", b))}
         elif args.command == "stage2-round":
-            candidate = load_arm(args.candidate, "candidate", pair=True)
+            admitted = _round_arms(args)
+            if admitted is None:
+                candidate = load_arm(args.candidate, "candidate", pair=True)
+                baselines = {"previous": lambda: load_arm(args.previous, "previous", pair=True),
+                             "round0": lambda: load_arm(args.round0, "round0", pair=True)}
+            else:
+                candidate = admitted["candidate"]
+                baselines = {name: lambda name=name: admitted[name] for name in ("previous", "round0")}
             pairs = {}
-            for name, dirs, sha in (("previous", args.previous, args.previous_sha),
-                                    ("round0", args.round0, args.round0_sha)):
+            for name, sha in (("previous", args.previous_sha), ("round0", args.round0_sha)):
                 try:
-                    pairs[name] = evaluate_pair(candidate, load_arm(dirs, name, pair=True), gate="S2-ROUND",
-                                                b_sha=sha)
+                    pairs[name] = evaluate_pair(candidate, baselines[name](), gate="S2-ROUND", b_sha=sha)
                 except GateInputError as exc:
                     raise GateInputError(f"--{name}: {exc}") from exc
             verdicts = {pair["verdict"] for pair in pairs.values()}
             result = {"accepted": verdicts == {"PASS"}, "pairs": pairs}
+            if admitted is not None:
+                result.update(candidate_round=args.candidate_round,
+                              admitted={name: arm["admitted"] for name, arm in admitted.items()})
         else:
             extra: dict[str, dict] = {}
             for spec in args.arm:
@@ -904,6 +1313,14 @@ def main(argv: list[str] | None = None) -> int:
         if "STOP" in verdicts:
             return EXIT_STOP
         return EXIT_PASS if result["accepted"] else EXIT_FAIL
+    if result["gate"] in RUN_SEARCH_GATES:
+        report = result["arms"]["a"]
+        print(f"{result['gate']} {result['verdict']}: "
+              + (f"higher={result['higher']} lower={result['lower']} ties={result['ties']} p={result['p']:.4g} "
+                 f"mean_floor_diff={result['mean_floor_diff']:+.3f} " if result["paired"] else "one arm, ")
+              + f"act3={report['act3_reached']} act1_boss={report['act1_boss']['won']}/"
+                f"{report['act1_boss']['entered']}")
+        return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "STOP": EXIT_STOP}[result["verdict"]]
     print(f"{result['gate']} {result['verdict']}: higher={result['higher']} lower={result['lower']} "
           f"ties={result['ties']} p={result['p']:.4g}"
           + (f" improves={result['improves']}" if "improves" in result else "")

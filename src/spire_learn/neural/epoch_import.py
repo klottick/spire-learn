@@ -738,8 +738,8 @@ REGISTRY_KINDS = ("batch", "run-policy", "boss-init", "arm")
 POLICY_ENTRY_KINDS = ("run-policy", "boss-init")
 _COMMON_ENTRY_FIELDS = frozenset({"seq", "prev_sha256", "kind", "scope"})
 # The exact fields of the entry kinds fixed so far (preflight ruling C3, option 1); ``native_registry.py`` documents
-# them. ``boss-init`` and ``arm`` are fixed by the tasks that add their admissions; until then only their common
-# fields (and, for ``boss-init``, the policy-entry fields the reader uses) are checked.
+# them. ``boss-init`` is fixed by the task that adds its admission; until then only its common fields and the
+# policy-entry fields the reader uses are checked.
 RUN_POLICY_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
     "job", "path", "digests", "job_record_sha256", "parent_sha256", "depth", "round", "reward", "inputs"}
 # A batch entry admitted before RUN-SEARCH Task 8 has exactly these fields; every later one also records
@@ -748,6 +748,11 @@ LEGACY_BATCH_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
     "round", "parent_sha256", "rules_epoch", "combat_checkpoint_sha256", "search_identity", "scheduled", "replaced",
     "index_set", "jobs", "digests", "job_record_sha256s"}
 BATCH_ENTRY_FIELDS = LEGACY_BATCH_ENTRY_FIELDS | {"win_counters"}
+# An admitted evaluation arm (RUN-SEARCH Task 9, ``native_registry.py admit-arm``): the panel, the policy its chunks
+# played, that policy's training round, its search identity (null or the six search provenance values) and, like a
+# batch, its jobs with each job's record digests and host record SHA-256 (preflight ruling C4).
+ARM_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
+    "panel", "policy_sha256", "policy_round", "search_identity", "jobs", "digests", "job_record_sha256s"}
 _POLICY_ENTRY_CORE = frozenset({"job", "path", "digests", "job_record_sha256", "parent_sha256", "depth"})
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 # Test-only: the repository root the registry path and the policy path rule are derived from. Production code never
@@ -825,6 +830,15 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
         need(type(entry["depth"]) is int and 1 <= entry["depth"] <= MAX_LINEAGE_DEPTH,
              f"depth must be an integer in 1..{MAX_LINEAGE_DEPTH}")
         need(isinstance(entry["job"], str) and bool(entry["job"]), "job is not a job ID")
+    if kind == "arm":
+        need(set(entry) == ARM_ENTRY_FIELDS, f"an arm entry has exactly {sorted(ARM_ENTRY_FIELDS)}")
+        need(isinstance(entry["panel"], str) and bool(entry["panel"]), "panel is not text")
+        need(_is_sha256(entry["policy_sha256"]), "policy_sha256 must be a SHA-256 value")
+        need(type(entry["policy_round"]) is int and entry["policy_round"] >= 0,
+             "policy_round is not a nonnegative integer")
+        need(entry["search_identity"] is None or isinstance(entry["search_identity"], dict),
+             "search_identity is not null or an object")
+        _check_entry_jobs(entry, need)
     if kind == "batch":
         need(set(entry) in (BATCH_ENTRY_FIELDS, LEGACY_BATCH_ENTRY_FIELDS),
              f"a batch entry has exactly {sorted(BATCH_ENTRY_FIELDS)} (a pre-Task-8 entry, without win_counters)")
@@ -845,15 +859,20 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
         need(isinstance(entry["index_set"], list) and all(
             isinstance(span, list) and len(span) == 2 and all(type(v) is int and v >= 0 for v in span)
             for span in entry["index_set"]), "index_set is not a list of [first, count]")
-        jobs = entry["jobs"]
-        need(isinstance(jobs, list) and bool(jobs) and all(isinstance(job, str) and job for job in jobs)
-             and len(set(jobs)) == len(jobs), "jobs is not a nonempty list of distinct job IDs")
-        need(isinstance(entry["digests"], dict) and set(entry["digests"]) == set(jobs) and all(
-            isinstance(files, dict) and all(isinstance(k, str) and _is_sha256(v) for k, v in files.items())
-            for files in entry["digests"].values()), "digests is not {job: {file: SHA-256}} over the jobs")
-        need(isinstance(entry["job_record_sha256s"], dict) and set(entry["job_record_sha256s"]) == set(jobs)
-             and all(_is_sha256(v) for v in entry["job_record_sha256s"].values()),
-             "job_record_sha256s is not {job: SHA-256} over the jobs")
+        _check_entry_jobs(entry, need)
+
+
+def _check_entry_jobs(entry: dict, need) -> None:
+    """A batch or arm entry's ``jobs``, ``digests`` and ``job_record_sha256s``."""
+    jobs = entry["jobs"]
+    need(isinstance(jobs, list) and bool(jobs) and all(isinstance(job, str) and job for job in jobs)
+         and len(set(jobs)) == len(jobs), "jobs is not a nonempty list of distinct job IDs")
+    need(isinstance(entry["digests"], dict) and set(entry["digests"]) == set(jobs) and all(
+        isinstance(files, dict) and all(isinstance(k, str) and _is_sha256(v) for k, v in files.items())
+        for files in entry["digests"].values()), "digests is not {job: {file: SHA-256}} over the jobs")
+    need(isinstance(entry["job_record_sha256s"], dict) and set(entry["job_record_sha256s"]) == set(jobs)
+         and all(_is_sha256(v) for v in entry["job_record_sha256s"].values()),
+         "job_record_sha256s is not {job: SHA-256} over the jobs")
 
 
 def parse_registry(data: bytes, *, what: str) -> tuple[dict, ...]:
@@ -1294,8 +1313,8 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 
 __all__ = [
-    "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LEGACY_BATCH_ENTRY_FIELDS", "LOADABLE_KINDS",
-    "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
+    "ARM_ENTRY_FIELDS", "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LEGACY_BATCH_ENTRY_FIELDS",
+    "LOADABLE_KINDS", "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
     "POLICY_ENTRY_KINDS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS", "RECEIPT_SCHEMA", "REGISTRY_DIR", "REGISTRY_EPOCHS",
     "REGISTRY_KINDS", "RULED_IMPORTS", "RULING_1", "RUN_POLICY_ENTRY_FIELDS", "SCOPES", "STUDENT_TEMPLATES",
     "ZERO_SHA256", "DirectoryDurabilityError", "EpochImportError", "NativeTrustError", "PublicationDurabilityError",

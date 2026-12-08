@@ -148,7 +148,12 @@ class RunPolicyEpochTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
+        # A gym-1.2.9 run policy is read only under the repository root (refused before any open otherwise): the
+        # fixtures' directory stands in for it, so these refusals are the epoch's.
+        patcher = patch.object(epoch_import, "_TEST_ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(stage2_player.load_stage2_policy.cache_clear)
         self.addCleanup(full._CACHE.clear)
 

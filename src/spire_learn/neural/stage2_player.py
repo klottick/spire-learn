@@ -18,7 +18,7 @@ from spire_learn.neural.run_policy import (
 from spire_learn.neural.run_record import BOSS_HIDDEN, Mechanical, Stage2Error
 
 
-def stage2_files(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str,
+def stage2_files(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
                  scope: str = "production") -> tuple[VerifiedPolicyFiles, dict]:
     """The verified snapshot of a pinned v4 policy and its parsed summary.
 
@@ -46,14 +46,14 @@ def stage2_files(policy_dir: Path, expected_summary_sha256: str, *, expected_epo
     return files, summary
 
 
-def stage2_summary(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str,
+def stage2_summary(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
                    scope: str = "production") -> dict:
     """The pinned v4 summary (``stage2_files``): the caller's pin is checked against the verified summary bytes."""
     return stage2_files(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch, scope=scope)[1]
 
 
 @lru_cache(maxsize=4)
-def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str, *, expected_epoch: str,
+def load_stage2_policy(policy_dir: str | Path, expected_summary_sha256: str, *, expected_epoch: str,
                        scope: str = "production"):
     """The scorer built from the same verified snapshot the pin was checked against (nothing reopens the directory)."""
     files, summary = stage2_files(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch, scope=scope)
@@ -63,9 +63,10 @@ def load_stage2_policy(policy_dir: Path, expected_summary_sha256: str, *, expect
 class Stage2Player:
     """Choose using a pinned v4 policy and a reader bound to the live public descriptor."""
 
-    def __init__(self, policy_dir: Path, *, expected_summary_sha256: str, sample: bool,
+    def __init__(self, policy_dir: str | Path, *, expected_summary_sha256: str, sample: bool,
                  research_seed: int, round: int, run_index: int, expected_epoch: str, scope: str = "production"):
-        self.scorer = load_stage2_policy(Path(policy_dir), expected_summary_sha256, expected_epoch=expected_epoch,
+        # The raw spelling (a str stays a str) reaches the verified reader, which refuses an aliased path.
+        self.scorer = load_stage2_policy(policy_dir, expected_summary_sha256, expected_epoch=expected_epoch,
                                          scope=scope)
         self.reader = None
         self.sample = sample

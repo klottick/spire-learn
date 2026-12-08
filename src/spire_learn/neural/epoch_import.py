@@ -577,16 +577,11 @@ def _pair(name: str, ruled: RuledImport, expected_epoch: str) -> str:
             f"expected {expected_epoch})")
 
 
-def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
+def _check_receipt_fields(receipt: Mapping, path: Path, name: str, pin: Mapping[str, str],
+                          expected_epoch: str) -> None:
+    """A receipt document's target epoch and its fields against the ruling and the pin."""
     ruled = RULED_IMPORTS[name]
     pair = _pair(name, ruled, expected_epoch)
-    path = root / RECEIPT_NAME
-    if path.is_symlink() or not path.is_file():
-        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
-    data = path.read_bytes()
-    if _sha256(data) != pin.get("receipt_sha256"):
-        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
-    receipt = _loads(data, f"receipt {path}")
     if receipt.get("target_epoch") != expected_epoch or ruled.target_epoch != expected_epoch:
         raise EpochImportError(f"Ruling-1 import {name} receipt targets rules epoch {receipt.get('target_epoch')}, "
                                f"not {expected_epoch} (ruled from {ruled.source_epoch} into {ruled.target_epoch})")
@@ -597,6 +592,19 @@ def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoc
     wrong = sorted(key for key, value in expected.items() if receipt.get(key) != value)
     if wrong:
         raise EpochImportError(f"receipt {path} disagrees with the ruling or its pin: {wrong}{pair}")
+
+
+def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
+    ruled = RULED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    path = root / RECEIPT_NAME
+    if path.is_symlink() or not path.is_file():
+        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
+    data = path.read_bytes()
+    if _sha256(data) != pin.get("receipt_sha256"):
+        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
+    receipt = _loads(data, f"receipt {path}")
+    _check_receipt_fields(receipt, path, name, pin, expected_epoch)
     files, recorded = _tree_files(root), receipt.get("target_files")
     if not isinstance(recorded, dict) or files != recorded:
         recorded = recorded if isinstance(recorded, dict) else {}
@@ -951,49 +959,80 @@ def _chosen_name(summary_bytes: bytes) -> str | None:
     return None
 
 
-def _read_policy_files(directory: Path, *, strict: bool, route: str, check_summary=None) -> VerifiedPolicyFiles:
-    """Read the summary, config, vocab and chosen checkpoint once. ``strict`` (a registry epoch) opens the directory
-    and each file without following a symlink and requires regular files; otherwise files are read as before.
-    ``check_summary(summary_bytes)`` runs on the summary before any other file is read (the epoch refusals)."""
-    if not strict:
-        def read(name: str) -> bytes | None:
-            try:
-                return (directory / name).read_bytes()
-            except FileNotFoundError:
-                return None
-    else:
+def _read_policy_files(directory: Path, *, route: str, check_summary=None) -> VerifiedPolicyFiles:
+    """Historical and receipt-only routes: read the summary, config, vocab and chosen checkpoint once, as before
+    (paths followed, a missing file recorded as None for the loader to refuse). ``check_summary(summary_bytes)`` runs
+    on the summary before any other file is read (the epoch refusals)."""
+    def read(name: str) -> bytes | None:
         try:
-            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as error:
-            raise NativeTrustError(f"run policy {directory} cannot be opened as a directory without following a "
-                                   f"symlink ({error})") from None
+            return (directory / name).read_bytes()
+        except FileNotFoundError:
+            return None
 
-        def read(name: str) -> bytes:
-            try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
-            except OSError as error:
-                reason = "is a symlink" if error.errno == errno.ELOOP else f"cannot be read ({error.strerror})"
-                raise NativeTrustError(f"run policy {directory}: {name} {reason}") from None
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise NativeTrustError(f"run policy {directory}: {name} is not a regular file")
-                chunks = []
-                while chunk := os.read(fd, 1 << 20):
-                    chunks.append(chunk)
-                return b"".join(chunks)
-            finally:
-                os.close(fd)
+    summary = (directory / SUMMARY).read_bytes()
+    if check_summary is not None:
+        check_summary(summary)
+    name = _chosen_name(summary)
+    return VerifiedPolicyFiles(path=directory, summary=summary, config=read(RUN_POLICY_CONFIG),
+                               vocab=read(RUN_POLICY_VOCAB), checkpoint=None if name is None else read(name),
+                               checkpoint_name=name, route=route)
+
+
+def _open_policy_directory(directory: Path, what: str) -> tuple[int, str]:
+    """Before any file is opened: ``directory`` must be lexically under the repository root with no ``.partial-``
+    component; then it is reached from a descriptor of the trusted root, one ``O_NOFOLLOW | O_DIRECTORY`` open per
+    component, so a symlink anywhere below the root is refused. Returns the directory's descriptor and its
+    repository-relative path."""
+    root = repository_root()
     try:
-        summary = read(SUMMARY) if strict else (directory / SUMMARY).read_bytes()
-        if check_summary is not None:
-            check_summary(summary)
-        name = _chosen_name(summary)
-        return VerifiedPolicyFiles(path=directory, summary=summary, config=read(RUN_POLICY_CONFIG),
-                                   vocab=read(RUN_POLICY_VOCAB), checkpoint=None if name is None else read(name),
-                                   checkpoint_name=name, route=route)
+        relative = Path(directory).relative_to(root)
+    except ValueError:
+        raise NativeTrustError(f"{what} is outside the repository root {root}") from None
+    if not relative.parts:
+        raise NativeTrustError(f"{what} is the repository root itself")
+    for part in relative.parts:
+        if ".partial-" in part:
+            raise NativeTrustError(f"{what}: {part} is a partial publication, never a loadable policy")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        current = root
+        for part in relative.parts:
+            current = current / part
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError as error:
+                try:
+                    link = stat.S_ISLNK(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode)
+                except OSError:
+                    link = False
+                reason = ("is a symlink (no component from the repository root may be)" if link
+                          else f"is not a directory that can be opened ({error.strerror})")
+                raise NativeTrustError(f"{what}: {current} {reason}") from None
+            os.close(fd)
+            fd = child
+        return fd, relative.as_posix()
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_leaf(directory_fd: int, name: str, what: str) -> bytes:
+    """One file of an opened policy directory: opened without following a symlink and without blocking (a FIFO
+    never stalls the reader), refused unless it is a regular file, then read once."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
+    except OSError as error:
+        reason = "is a symlink" if error.errno == errno.ELOOP else f"cannot be read ({error.strerror})"
+        raise NativeTrustError(f"{what}: {name} {reason}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NativeTrustError(f"{what}: {name} is not a regular file")
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
     finally:
-        if strict:
-            os.close(directory_fd)
+        os.close(fd)
 
 
 def _lexical_policy_path(path: object) -> tuple[Path, str]:
@@ -1046,22 +1085,60 @@ def _pinned_policy_name(summary_sha256: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _bind_to_receipt(files: VerifiedPolicyFiles, summary: Mapping, name: str, expected_epoch: str,
-                     what: str) -> VerifiedPolicyFiles:
-    """The pinned import ``name``: its receipt verifies (the tree, as today), its marker is present, and the bytes read
-    are the receipted files."""
+def _check_pinned_snapshot(files: VerifiedPolicyFiles, summary: Mapping, receipt: Mapping, name: str,
+                           expected_epoch: str, what: str) -> VerifiedPolicyFiles:
+    """The import's marker is present and the bytes read are exactly the receipted files."""
     ruled = RULED_IMPORTS[name]
     pair = _pair(name, ruled, expected_epoch)
-    receipt = _verify_receipt(files.path, name, PINNED_IMPORTS[name], expected_epoch)
     if summary.get("epoch_import") != epoch_import_block(name, ruled) or summary.get("rules_epoch") != expected_epoch:
         raise EpochImportError(f"{what} does not carry the epoch_import marker{pair}")
-    recorded = receipt["target_files"]
-    if files.checkpoint_name is None:
-        raise EpochImportError(f"{what} names no checkpoint file{pair}")
-    for file, data in files.named().items():
-        if data is None or recorded.get(file) != _sha256(data):
-            raise EpochImportError(f"{what}: the {file} read is not the receipted file{pair}")
+    recorded = receipt.get("target_files")
+    named = files.named()
+    if not isinstance(recorded, dict) or files.checkpoint_name is None or set(named) != set(recorded):
+        raise EpochImportError(f"{what}: the files read are not the receipted files{pair}")
+    differ = sorted(file for file, data in named.items() if data is None or recorded[file] != _sha256(data))
+    if differ or receipt.get("target_summary_sha256") != files.summary_sha256:
+        raise EpochImportError(f"{what} does not match its receipt: {', '.join(differ) or SUMMARY} changed{pair}")
     return dataclasses.replace(files, route="pinned-import")
+
+
+def _bind_to_receipt(files: VerifiedPolicyFiles, summary: Mapping, name: str, expected_epoch: str,
+                     what: str) -> VerifiedPolicyFiles:
+    """Receipt-only (non-registry) route: the receipt verified over the tree as today, then the bytes bound to it."""
+    receipt = _verify_receipt(files.path, name, PINNED_IMPORTS[name], expected_epoch)
+    return _check_pinned_snapshot(files, summary, receipt, name, expected_epoch, what)
+
+
+def _bind_pinned_snapshot(files: VerifiedPolicyFiles, summary: Mapping, name: str, expected_epoch: str, what: str,
+                          directory_fd: int) -> VerifiedPolicyFiles:
+    """Registry route, the pinned import: the receipt (read through the same directory descriptor) is the pinned one
+    and agrees with the ruling, the directory holds exactly the receipted run-policy files and the receipt, all
+    regular, and the four digests are checked against the bytes already read; no file is read twice."""
+    ruled = RULED_IMPORTS[name]
+    pin = PINNED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    path = files.path / RECEIPT_NAME
+    try:
+        data = _read_leaf(directory_fd, RECEIPT_NAME, what)
+    except NativeTrustError:
+        raise EpochImportError(f"{files.path} has no receipt {RECEIPT_NAME} that is a regular file{pair}") from None
+    if _sha256(data) != pin.get("receipt_sha256"):
+        raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
+    receipt = _loads(data, f"receipt {path}")
+    _check_receipt_fields(receipt, path, name, pin, expected_epoch)
+    recorded = receipt.get("target_files")
+    if not isinstance(recorded, dict) or set(recorded) != _TARGET_FILES["run-policy"]:
+        raise EpochImportError(f"receipt {path} does not list exactly the run-policy files{pair}")
+    present = set(os.listdir(directory_fd))
+    expected = set(recorded) | {RECEIPT_NAME}
+    if present != expected:
+        differ = sorted(present ^ expected)
+        raise EpochImportError(f"{files.path} does not match its receipt: {', '.join(differ)} added, removed or "
+                               f"changed{pair}")
+    for entry in sorted(present):
+        if not stat.S_ISREG(os.stat(entry, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+            raise EpochImportError(f"{files.path} does not match its receipt: {entry} is not a regular file{pair}")
+    return _check_pinned_snapshot(files, summary, receipt, name, expected_epoch, what)
 
 
 def policy_lineage(entry: Mapping, entries: Sequence[Mapping], *, what: str) -> list[Mapping]:
@@ -1131,8 +1208,10 @@ def read_verified_run_policy(path, *, expected_epoch: str | None, purpose: str,
     """The one run-policy reader: each of the summary, config, vocab and checkpoint is read once, and the returned
     bytes are what every later check and the loader use.
 
-    - **A registry epoch** (``REGISTRY_EPOCHS``): ``path`` is absolute and plain (no alias, no ``..``), resolves under
-      the repository root with no symlink and no ``.partial-`` component, and holds regular files. The summary's
+    - **A registry epoch** (``REGISTRY_EPOCHS``): before any file is opened, ``path`` (its raw spelling) is absolute
+      and plain (no alias, no ``..``) and lexically under the repository root with no ``.partial-`` component; it is
+      then reached from a root descriptor with no-follow directory opens, and each file is opened no-follow and
+      nonblocking and must be regular. The summary's
       rules epoch must be ``expected_epoch`` and ``resume`` is refused. Accepted are a pinned import (its receipt, its
       marker and the bytes read equal to the receipted files) or an admitted ``run-policy``/``boss-init`` entry of
       ``scope`` whose path and digests equal what was read, with a lineage through admitted entries to the pinned
@@ -1147,26 +1226,32 @@ def read_verified_run_policy(path, *, expected_epoch: str | None, purpose: str,
         raise ValueError("the expected rules epoch must be non-empty text or None")
     if expected_epoch in REGISTRY_EPOCHS:
         directory, what = _lexical_policy_path(path)
-
-        def check(data: bytes) -> None:
-            _mismatch(_loads(data, f"{what} {SUMMARY}").get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch,
-                      what)
+        directory_fd, relative = _open_policy_directory(directory, what)
+        try:
+            summary_bytes = _read_leaf(directory_fd, SUMMARY, what)
+            summary = _loads(summary_bytes, f"{what} {SUMMARY}")
+            _mismatch(summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch, what)
             if purpose == "resume":
                 raise NativeTrustError(f"{what}: resume is refused in rules epoch {expected_epoch}; a run policy "
                                        "loads there for evaluation and warm start only")
-
-        files = _read_policy_files(directory, strict=True, route="registry", check_summary=check)
-        summary = _loads(files.summary, f"{what} {SUMMARY}")
-        relative = policy_relative_path(directory, what)
-        name = _pinned_policy_name(files.summary_sha256)
-        if name is not None:
-            return _bind_to_receipt(files, summary, name, expected_epoch, what)
+            name = _chosen_name(summary_bytes)
+            if name is None:
+                raise NativeTrustError(f"{what}: its summary names no plain checkpoint file")
+            files = VerifiedPolicyFiles(
+                path=directory, summary=summary_bytes, config=_read_leaf(directory_fd, RUN_POLICY_CONFIG, what),
+                vocab=_read_leaf(directory_fd, RUN_POLICY_VOCAB, what),
+                checkpoint=_read_leaf(directory_fd, name, what), checkpoint_name=name, route="registry")
+            pinned = _pinned_policy_name(files.summary_sha256)
+            if pinned is not None:
+                return _bind_pinned_snapshot(files, summary, pinned, expected_epoch, what, directory_fd)
+        finally:
+            os.close(directory_fd)
         return _admitted_policy(files, summary, relative, expected_epoch, scope, what)
     directory = Path(path)
     what = f"{_NOUNS['run-policy']} {directory}"
     if expected_epoch in RECEIPT_ONLY_EPOCHS:
         _require_pinned("run-policy", directory, expected_epoch, purpose)
-        files = _read_policy_files(directory, strict=False, route="receipt-only")
+        files = _read_policy_files(directory, route="receipt-only")
         summary = _loads(files.summary, f"{what} {SUMMARY}")
         name = _pinned_policy_name(files.summary_sha256)
         if name is None:
@@ -1177,7 +1262,7 @@ def read_verified_run_policy(path, *, expected_epoch: str | None, purpose: str,
         _refuse_import_provenance(summary, what, expected_epoch)
         _mismatch(summary.get("rules_epoch", LEGACY_RUN_POLICY_EPOCH), expected_epoch, what)
 
-    return _read_policy_files(directory, strict=False, route="historical", check_summary=historical)
+    return _read_policy_files(directory, route="historical", check_summary=historical)
 
 
 def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpose: str) -> None:

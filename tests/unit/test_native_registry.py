@@ -20,6 +20,8 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+import threading
+from collections import Counter
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -36,7 +38,9 @@ REPO = Path(__file__).resolve().parents[2]
 NEW, OLD = "gym-1.2.9", "gym-1.2.4"
 G_RUN = "c" * 40
 OTHER_REVISION = "d" * 40
-CONFIG_SHA = hashlib.sha256(b"run-search pg config").hexdigest()
+CONFIG_BYTES = b"run-search pg config\n"
+CONFIG_SHA = hashlib.sha256(CONFIG_BYTES).hexdigest()
+CONFIG_PATH = Path("configs/neural/run-decisions/run-search-a1.toml")
 PSHA = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
 _real_import = builtins.__import__
 
@@ -82,6 +86,22 @@ def write_policy(directory: Path, *, parent: str = PSHA, reference: str = PSHA, 
     return sha(data)
 
 
+POLICY_FILES = ("summary.json", "config.toml", "vocab.json", "checkpoint-best.pt")
+
+
+@contextlib.contextmanager
+def counting_opens():
+    """Record the path argument of every ``os.open`` (a name relative to a directory descriptor, or a path)."""
+    opened, real = [], os.open
+
+    def counting(path, flags, *args, **kwargs):
+        opened.append(os.path.basename(os.fspath(path)))
+        return real(path, flags, *args, **kwargs)
+
+    with patch("os.open", counting):
+        yield opened
+
+
 def policy_digests(directory: Path) -> dict:
     return {path.name: sha(path.read_bytes()) for path in sorted(directory.iterdir()) if path.is_file()}
 
@@ -96,6 +116,9 @@ class _Registry(unittest.TestCase):
         self.root, self.state = base / "root", base / "state"
         self.root.mkdir()
         self.enterContext(patch.object(ei, "_TEST_ROOT", self.root))
+        self.enterContext(patch.object(nr, "_TEST_STATE_DIR", self.state))
+        (self.root / CONFIG_PATH).parent.mkdir(parents=True)
+        (self.root / CONFIG_PATH).write_bytes(CONFIG_BYTES)
         self.enterContext(patch.dict(os.environ))
         os.environ.pop(ei.RUNNER_OUTPUT_ENV, None)
         self.addCleanup(stage2_player.load_stage2_policy.cache_clear)
@@ -180,18 +203,42 @@ class _Registry(unittest.TestCase):
             "digests": {jid: record["end"]["digests"]}, "job_record_sha256s": {jid: self.record_sha(jid)}})
         return entry["seq"]
 
+    def parent_dir(self, parent: str) -> str:
+        """Where a PG job's ``--parent`` points: the pinned import for PSHA, else the admitted entry's directory."""
+        if parent == PSHA:
+            return str(self.root / nr.import_path(NEW))
+        for entry in ei.registry_entries(NEW):
+            if entry["kind"] == "run-policy" and entry["digests"]["summary.json"] == parent:
+                return str(self.root / entry["path"])
+        return str(self.root / "artifacts/development/neural-combat/unadmitted/policy")
+
+    def pg_args(self, *, parent: str, batch_seq: int, round_index: int) -> list[str]:
+        """The PG entry's arguments as Task 7 renders them (registry epoch: ``--batch-seq``, no ``--rollouts``)."""
+        return ["--parent", self.parent_dir(parent), "--reference", str(self.root / nr.import_path(NEW)),
+                "--batch-seq", str(batch_seq), "--config", str(self.root / CONFIG_PATH), "--round", str(round_index),
+                "--combat-checkpoint", fake_sha("s1"), "--output", f"{cb.JOB_DIR_TOKEN}/policy"]
+
     def pg_job(self, *, scope: str = "production", batch_seq: int = 1, parent: str = PSHA, round_index: int = 9,
-               expect: dict | None = None, **policy) -> tuple[str, dict, Path]:
+               expect: dict | None = None, args=None, revision: str = G_RUN, **policy) -> tuple[str, dict, Path]:
+        """A PG job registered as Task 7 will register it: all four ``--expect`` inputs and the bound entry flags.
+        ``args`` edits the rendered entry arguments; ``expect`` replaces the registered expectations."""
         kind = nr.PG_KINDS[scope]
         weights = f"weights {self.labels}".encode()
-        jid, record = self.job(kind, scope=scope, expect=expect, lane=f"pg-{scope[:4]}", build=lambda output: write_policy(
-            output, parent=parent, batch_seq=batch_seq, round_index=round_index, weights=weights, **policy))
+        entry_args = self.pg_args(parent=parent, batch_seq=batch_seq, round_index=round_index)
+        if args is not None:
+            entry_args = args(entry_args)
+        if expect is None:
+            expect = {"parent_sha256": parent, "batch_seq": batch_seq, "config_sha256": CONFIG_SHA,
+                      "round": round_index}
+        jid, record = self.job(kind, scope=scope, expect=expect, lane=f"pg-{scope[:4]}", entry_args=entry_args,
+                               revision=revision, build=lambda output: write_policy(
+                                   output, parent=parent, batch_seq=batch_seq, round_index=round_index,
+                                   weights=weights, **policy))
         return jid, record, Path(record["entry_output"])
 
     def admit(self, jid: str, batch_seq: int = 1, *, scope: str = "production", config_sha: str = CONFIG_SHA,
               g_run: str = G_RUN) -> dict:
-        return nr.admit_policy(job=jid, batch_seq=batch_seq, config_sha=config_sha, scope=scope, g_run=g_run,
-                               state_dir=self.state)
+        return nr.admit_policy(job=jid, batch_seq=batch_seq, config_sha=config_sha, scope=scope, g_run=g_run)
 
     def admitted(self, *, scope: str = "production", parent: str = PSHA, round_index: int = 9) -> tuple[dict, Path]:
         """A batch, a PG job on it and the policy's admission."""
@@ -262,7 +309,7 @@ class AdmissionTests(_Registry):
         seq = self.batch()
         jid, _, _ = self.pg_job(batch_seq=seq)
         argv = ["admit-policy", "--job", jid, "--batch-seq", str(seq), "--config-sha", CONFIG_SHA,
-                "--scope", "production", "--g-run", G_RUN, "--state-dir", str(self.state)]
+                "--scope", "production", "--g-run", G_RUN]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(nr.main(argv), 0)
@@ -319,8 +366,7 @@ class AdmissionTests(_Registry):
                 with self.admission_refused(pattern):
                     self.admit(jid, seq)
         # Another revision: the job ran at OTHER_REVISION, admitted at --g-run G_RUN (and the reverse).
-        jid, _ = self.job("pg-update", lane="pg-prod", revision=OTHER_REVISION,
-                          build=lambda output: write_policy(output, batch_seq=seq, weights=b"foreign"))
+        jid, _, _ = self.pg_job(batch_seq=seq, revision=OTHER_REVISION)
         with self.admission_refused(f"not clean at --g-run {G_RUN}"):
             self.admit(jid, seq)
         jid, _, _ = self.pg_job(batch_seq=seq)
@@ -454,10 +500,133 @@ class AdmissionTests(_Registry):
             self.admit(jid, seq)
 
     def test_state_directory_outside_the_repository(self):
-        with self.admission_refused("inside the repository"):
+        with patch.object(nr, "_TEST_STATE_DIR", self.root / "state"), self.admission_refused("inside the repository"):
             nr.admit_policy(job="pg-prod.u001.a1", batch_seq=1, config_sha=CONFIG_SHA, scope="production",
-                            g_run=G_RUN, state_dir=self.root / "state")
+                            g_run=G_RUN)
         self.assertEqual(ei.SCOPES, cb.SCOPES)
+
+    def test_job_records_only_from_the_supervisor_trust_root(self):
+        """Production admission reads job records only from the supervisor's host state: no command or function
+        takes another state directory, and ``state``, ``jobs`` and the record are reached without following a
+        symlink."""
+        self.assertNotIn("state_dir", inspect.signature(nr.admit_policy).parameters)
+        self.assertNotIn("--state-dir", nr.build_parser().format_help())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            nr.main(["admit-policy", "--job", "pg-prod.u001.a1", "--batch-seq", "1", "--config-sha", CONFIG_SHA,
+                     "--scope", "production", "--g-run", G_RUN, "--state-dir", str(self.state)])
+        self.assertEqual(raised.exception.code, 2)
+        with patch.object(nr, "_TEST_STATE_DIR", None):
+            self.assertEqual(nr.state_directory(), Path(os.path.expanduser(cb.DEFAULT_STATE_DIR)).absolute())
+        seq = self.batch()
+        jid, _, _ = self.pg_job(batch_seq=seq)
+        # A symlinked state/jobs descendant: the same records, reached through a link, are refused.
+        for component in (self.state / "state", self.state / "state" / "jobs"):
+            with self.subTest(component=component.name):
+                real = component.with_name(component.name + "-real")
+                component.rename(real)
+                component.symlink_to(real, target_is_directory=True)
+                with self.admission_refused("is not a plain directory of the supervisor state"):
+                    self.admit(jid, seq)
+                component.unlink()
+                real.rename(component)
+        record = self.state / cb.JOBS_SUBDIR / f"{jid}.json"
+        moved = self.state / "elsewhere.json"
+        record.rename(moved)
+        record.symlink_to(moved)
+        with self.admission_refused("cannot be opened"):
+            self.admit(jid, seq)
+        record.unlink()
+        moved.rename(record)
+        self.assertEqual(self.admit(jid, seq)["job"], jid)
+
+    def test_admit_requires_registered_pg_inputs(self):
+        seq = self.batch()
+        inputs = {"parent_sha256": PSHA, "batch_seq": seq, "config_sha256": CONFIG_SHA, "round": 9}
+        for key in inputs:  # each expectation missing
+            with self.subTest(missing=key):
+                jid, _, _ = self.pg_job(batch_seq=seq, expect={k: v for k, v in inputs.items() if k != key})
+                with self.admission_refused(f"registered without expect {key}"):
+                    self.admit(jid, seq)
+        jid, _, _ = self.pg_job(batch_seq=seq, expect={**inputs, "parent_sha256": fake_sha("other parent")})
+        with self.admission_refused("registered expecting parent_sha256"):
+            self.admit(jid, seq)
+        other_config = self.root / "configs/neural/run-decisions/other.toml"
+        other_config.write_bytes(b"another config\n")
+        linked_config = self.root / "configs/neural/run-decisions/linked.toml"
+        linked_config.symlink_to(self.root / CONFIG_PATH)
+
+        def replace(flag, value):
+            return lambda args: [value if i and args[i - 1] == flag else arg for i, arg in enumerate(args)]
+
+        cases = {
+            "batch seq": (replace("--batch-seq", str(seq + 1)), "has --batch-seq"),
+            "round": (replace("--round", "10"), "has --round 10, not 9"),
+            "config bytes": (replace("--config", str(other_config)), "does not have the admitted config"),
+            "config symlink": (replace("--config", str(linked_config)), "is a symlink"),
+            "config outside": (replace("--config", "/etc/hostname"), "not an absolute, plain path under this"),
+            "reference": (replace("--reference", str(self.root / "artifacts/other")), "--reference .* is not the "
+                                                                                    "pinned import"),
+            "parent": (replace("--parent", str(self.root / "artifacts/other")), "--parent .* is not the pinned"),
+            "missing config": (lambda args: args[:args.index("--config")] + args[args.index("--config") + 2:],
+                               "must name --config exactly once"),
+            "twice": (lambda args: [*args, "--round", "9"], "must name --round exactly once"),
+            "rollouts": (lambda args: [*args, "--rollouts", "/chunks"], "read rollouts by path"),
+            "abbreviation": (lambda args: [*args, "--refer", "/x"], "abbreviates a bound input option"),
+        }
+        for name, (edit, pattern) in cases.items():
+            with self.subTest(argv=name):
+                jid, _, _ = self.pg_job(batch_seq=seq, args=edit)
+                with self.admission_refused(pattern):
+                    self.admit(jid, seq)
+        self.assertEqual(len(ei.registry_entries(NEW)), 1)
+
+    def test_recheck_refuses_a_batch_citing_a_failed_or_foreign_job(self):
+        for kind, failed, pattern in (("check", True, "is a check job, not rollout-chunk"),
+                                      ("rollout-chunk", True, "did not succeed"),
+                                      ("rollout-chunk", False, None)):
+            with self.subTest(kind=kind, failed=failed):
+                build = ((lambda output: output.write_text("{}")) if kind == "check"
+                         else (lambda output: output.mkdir() or (output / "summary.json").write_text("{}")))
+                jid, record = self.job(kind, lane="cited", build=build)
+                if failed:
+                    record["end"].update(status="failed", runner_success=False)
+                    self.write_record(record)
+                batch = nr._append_entry(NEW, {
+                    "kind": "batch", "scope": "production", "round": 9, "parent_sha256": PSHA, "rules_epoch": NEW,
+                    "combat_checkpoint_sha256": fake_sha("s1"), "search_identity": None,
+                    "scheduled": {"first": 0, "count": 256}, "replaced": [], "index_set": [[0, 256]],
+                    "jobs": [jid], "digests": {jid: record["end"]["digests"]},
+                    "job_record_sha256s": {jid: self.record_sha(jid)}})
+                update, _, _ = self.pg_job(batch_seq=batch["seq"])
+                if pattern is None:
+                    self.assertEqual(self.admit(update, batch["seq"])["job"], update)
+                else:
+                    with self.admission_refused(pattern):
+                        self.admit(update, batch["seq"])
+
+    def test_rewritten_ancestor_parent_link_refused(self):
+        first, _ = self.admitted()
+        first_sha = first["digests"]["summary.json"]
+        second, _ = self.admitted(parent=first_sha, round_index=10)
+        second_sha = second["digests"]["summary.json"]
+        seq = self.batch(round_index=11, parent=second_sha)
+        jid, _, _ = self.pg_job(batch_seq=seq, parent=second_sha, round_index=11)
+        # The second entry's parent link rewritten to the import (depth 1), its path and digests kept, the chain
+        # rebuilt: the lineage verifies, but its attested summary names the first policy.
+        path = ei.registry_path(NEW)
+        entries = [dict(entry) for entry in ei.registry_entries(NEW)]
+        entries[second["seq"] - 1].update(parent_sha256=PSHA, depth=1)
+        data, previous = b"", ei.ZERO_SHA256
+        for entry in entries:
+            entry["prev_sha256"] = previous
+            line = ei.canonical_entry_line(entry)
+            data += line + b"\n"
+            previous = sha(line)
+        os.chmod(path, 0o644)
+        path.write_bytes(data)
+        self.assertEqual(len(ei.registry_entries(NEW)), len(entries))
+        with self.admission_refused(f"its parent {PSHA} is not the parent its attested summary records"):
+            self.admit(jid, seq)
 
 
 class GuardTests(_Registry):
@@ -599,13 +768,13 @@ class GuardTests(_Registry):
         with self.refused("admitted with scope smoke"):
             self.read(policy)
         with self.admission_refused("has scope production"):
-            nr.recheck_entry(edited, self.state)
+            nr.recheck_entry(edited)
         edited = {**json.loads(lines[1]), "digests": {**json.loads(lines[1])["digests"], "vocab.json": "0" * 64}}
         path.write_bytes(lines[0] + b"\n" + ei.canonical_entry_line(edited) + b"\n")
         with self.refused("vocab.json read does not match the admitted digest"):
             self.read(policy)
         with self.admission_refused("digests are not job"):
-            nr.recheck_entry(edited, self.state)
+            nr.recheck_entry(edited)
         path.write_bytes(original)
         self.assertEqual(self.read(policy).route, "admitted")
 
@@ -790,6 +959,95 @@ class GuardTests(_Registry):
             with self.refused("not the requested scope qualification"):
                 stage2_player.stage2_summary(policy, policy_sha, expected_epoch=NEW, scope="qualification")
 
+    def test_outside_path_refused_before_any_open(self):
+        outside = self.root.parent / "outside/policy"
+        write_policy(outside)
+        partial = self.root / f"artifacts/development/neural-combat/run.partial-{os.getpid()}/policy"
+        write_policy(partial)
+        for path, pattern in ((outside, "outside the repository root"), (partial, "partial publication")):
+            with self.subTest(path=path.name), counting_opens() as opened:
+                with self.refused(pattern):
+                    self.read(path)
+            self.assertEqual(opened, [])
+
+    def test_intermediate_symlink_refused_before_any_file_read(self):
+        _, policy = self.admitted()
+        lane_dir = policy.parent.parent
+        alias = lane_dir.with_name("alias-lane")
+        alias.symlink_to(lane_dir, target_is_directory=True)
+        with counting_opens() as opened, self.refused(f"{alias} is a symlink"):
+            self.read(alias / policy.parent.name / policy.name)
+        self.assertFalse(set(opened) & set(POLICY_FILES), opened)
+
+    def test_fifo_leaf_refused_without_blocking(self):
+        _, policy = self.admitted()
+        (policy / "vocab.json").unlink()
+        os.mkfifo(policy / "vocab.json")
+        outcome = []
+
+        def read() -> None:
+            try:
+                self.read(policy)
+            except BaseException as error:  # reported to the test thread
+                outcome.append(error)
+            else:
+                outcome.append(None)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(timeout=10)
+        if reader.is_alive():  # the reader blocked on the FIFO: release it, then fail
+            os.close(os.open(policy / "vocab.json", os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(timeout=10)
+            self.fail("the reader blocked opening a FIFO leaf")
+        self.assertIsInstance(outcome[0], ei.NativeTrustError)
+        self.assertIn("vocab.json is not a regular file", str(outcome[0]))
+
+    def test_gameplay_keeps_the_raw_path_spelling(self):
+        entry, policy = self.admitted()
+        policy_sha = entry["digests"]["summary.json"]
+        for alias in (f"{policy}/", f"{policy.parent}/./{policy.name}"):
+            spec = full.parse_noncombat_player(f"stage2:{alias},sha={policy_sha}")
+            self.assertEqual(spec.policy, alias)
+            context = SimpleNamespace(noncombat=spec, round_index=9, rules_epoch=NEW)
+            env = SimpleNamespace(observation_spec=lambda: {})
+            with self.subTest(alias=alias), patch.object(builtins, "__import__", _refuse_torch):
+                with self.refused("aliased path"):
+                    full._stage2_provenance(spec, 9, 1, expected_epoch=NEW)
+                with self.refused("aliased path"):
+                    full.noncombat_player(context, None, env=env, research_seed=1, run_index=0)
+                with self.refused("aliased path"):
+                    run_policy.load_run_policy(alias, expected_epoch=NEW)
+        # The plain spelling passes the guard (the worker's load then reaches torch).
+        spec = full.parse_noncombat_player(f"stage2:{policy},sha={policy_sha}")
+        self.assertEqual(full._stage2_provenance(spec, 9, 1, expected_epoch=NEW)["policy_summary_sha256"], policy_sha)
+        with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
+            full.noncombat_player(SimpleNamespace(noncombat=spec, round_index=9, rules_epoch=NEW), None,
+                                  env=SimpleNamespace(observation_spec=lambda: {}), research_seed=1, run_index=0)
+
+    def test_registry_directory_created_concurrently(self):
+        """Two first admissions: the directory appears between this writer's look and its mkdir. A plain directory
+        is accepted; a symlink planted in its place is refused before the lock."""
+        real_mkdir = Path.mkdir
+
+        def racing(target):
+            def mkdir(path, *args, **kwargs):
+                if path.name == "run-search-registry" and not os.path.lexists(path):
+                    target(path)
+                    raise FileExistsError(17, "created concurrently", str(path))
+                return real_mkdir(path, *args, **kwargs)
+            return mkdir
+
+        with patch.object(Path, "mkdir", racing(lambda path: real_mkdir(path))):
+            self.assertEqual(self.batch(), 1)
+        shutil.rmtree(self.root / ei.REGISTRY_DIR)
+        elsewhere = self.root.parent / "planted"
+        elsewhere.mkdir()
+        with patch.object(Path, "mkdir", racing(lambda path: path.symlink_to(elsewhere, target_is_directory=True))), \
+                self.admission_refused("is not a plain directory"):
+            nr._append_entry(NEW, {"kind": "arm", "scope": "production"})
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_resume_refused(self):
         _, policy = self.admitted()
         for purpose in ("evaluate", "warm_start"):
@@ -809,8 +1067,28 @@ class GuardTests(_Registry):
             pin = {"receipt_sha256": receipt.sha256,
                    "target_summary_sha256": receipt.document["target_summary_sha256"]}
             with patch.object(ei, "PINNED_IMPORTS", MappingProxyType({**ei.PINNED_IMPORTS, "stage2-policy": pin})):
+                # One read: each receipted file and the receipt are opened once; nothing rehashes the tree.
+                with patch.object(ei, "_tree_files", side_effect=AssertionError("tree rehashed")), \
+                        patch.object(ei, "file_sha256", side_effect=AssertionError("file rehashed")), \
+                        counting_opens() as opened:
+                    files = self.read(dest)
+                self.assertEqual(files.route, "pinned-import")
+                counts = Counter(opened)
+                self.assertEqual({name: counts[name] for name in (*POLICY_FILES, ei.RECEIPT_NAME)},
+                                 dict.fromkeys((*POLICY_FILES, ei.RECEIPT_NAME), 1))
+                self.assertEqual(files.config, (source / "config.toml").read_bytes())
                 for scope in ei.SCOPES:  # a base role, for every scope
                     self.assertEqual(self.read(dest, scope=scope).route, "pinned-import")
+                # The tree is still exactly the receipt's: an extra file, or a changed file, is refused.
+                (dest / "extra.json").write_text("{}")
+                with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt: extra.json"):
+                    self.read(dest)
+                (dest / "extra.json").unlink()
+                original = (dest / "vocab.json").read_bytes()
+                (dest / "vocab.json").write_bytes(b"other vocab")
+                with self.assertRaisesRegex(ei.EpochImportError, "does not match its receipt: vocab.json changed"):
+                    self.read(dest)
+                (dest / "vocab.json").write_bytes(original)
                 with self.refused("resume is refused"):
                     self.read(dest, purpose="resume")
                 # The import reads its bytes once: a receipted tree read through a symlinked path is refused.

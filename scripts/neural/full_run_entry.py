@@ -399,7 +399,8 @@ def noncombat_player(context, heuristic, *, env=None, combat_player=None, ordina
         from spire_learn.neural.run_record import RunObservationReader
         from spire_learn.neural.stage2_player import Stage2Player
 
-        player = Stage2Player(Path(spec.policy), expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
+        # spec.policy keeps the argument's raw spelling: the verified reader refuses an alias, never normalises it.
+        player = Stage2Player(spec.policy, expected_summary_sha256=spec.summary_sha256, sample=spec.sample,
                               research_seed=research_seed, round=context.round_index or 0, run_index=run_index,
                               expected_epoch=context.rules_epoch, scope=spec.scope)
         player.reader = RunObservationReader(env.observation_spec())
@@ -592,7 +593,7 @@ def _stage1_resources(context: PlayContext, env):
         from spire_learn.neural.run_policy import load_run_policy
         from spire_learn.neural.run_record import RunObservationReader
 
-        scorer = load_run_policy(Path(spec.policy), expected_epoch=context.rules_epoch)
+        scorer = load_run_policy(spec.policy, expected_epoch=context.rules_epoch)
         act_elites, burning_types = load_act_elites(_ROOT / ACT_ELITES_PATH)
         rules = (PathRules.load(_ROOT / PATH_RULES_PATH, smoke=context.panel == "smoke")
                  if spec.arm == "full" else None)
@@ -1231,7 +1232,7 @@ def _stage2_provenance(spec: NoncombatSpec, round_index: int | None, research_se
     from spire_learn.neural.run_record import MECHANICAL, Stage2Error
     from spire_learn.neural.stage2_player import stage2_summary
 
-    summary = stage2_summary(Path(spec.policy), spec.summary_sha256, expected_epoch=expected_epoch, scope=scope)
+    summary = stage2_summary(spec.policy, spec.summary_sha256, expected_epoch=expected_epoch, scope=scope)
     policy_round = (summary.get("provenance") or {}).get("round")
     if type(policy_round) is not int or policy_round < 0:
         raise Stage2Error("stage2 policy summary must record a nonnegative integer provenance.round")

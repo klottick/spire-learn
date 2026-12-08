@@ -527,7 +527,7 @@ def _load_run_policy(directory: Path, summary: dict, *, expected_epoch: str,
     In a receipt-only or registry epoch ``summary`` must be the directory's own ``summary.json`` (the verified one)."""
     from spire_learn.neural.epoch_import import RECEIPT_ONLY_EPOCHS, REGISTRY_EPOCHS, read_verified_run_policy
 
-    directory = Path(directory)
+    # The raw spelling reaches the reader: in a registry epoch an aliased path is refused, never normalised.
     require_run_policy_epoch(summary, expected_epoch, what=f"run policy {directory}")
     files = read_verified_run_policy(directory, expected_epoch=expected_epoch, purpose="evaluate", scope=scope)
     if (expected_epoch in RECEIPT_ONLY_EPOCHS | REGISTRY_EPOCHS) and json.loads(files.summary) != summary:

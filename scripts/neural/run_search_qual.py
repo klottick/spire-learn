@@ -16,7 +16,10 @@ launch path) with real host admissions between them, all of scope ``qualificatio
 6. ``play-post`` (``qual-play``): the same play after admission, which must succeed and record the admitted policy's
    summary SHA-256 as its ``provenance.stage2.policy_summary_sha256``.
 
-Each step's outcome is checked; a failure at any step is a STOP (exit 1) and nothing after it runs. The report is
+Each step's outcome is checked, and every job's record must show the learner at ``G_Q`` and clean at registration,
+start and finish (the declared refusal included). A failure at any step, including any ordinary evidence, I/O or
+refusal error once the first step has started, is a STOP (exit 1, the report written) and nothing after it runs. The
+report is
 written once, exclusively, to ``$A/run-search-qual/report.json`` (``report-a<N>.json`` for ``--attempt N > 1``,
 whose job IDs are ``native-qual.<label>.a<N>``). Exit 0 on PASS, 1 on STOP, 2 when a precondition fails before any
 job (``--g-q`` is not the checkout's clean head, the ledger's root is not this checkout, or the report exists).
@@ -142,9 +145,12 @@ class _Run:
     def __init__(self, g_q: str, attempt: int, supervisor: cb.Supervisor, root: Path):
         self.g_q, self.attempt, self.supervisor, self.root = g_q, attempt, supervisor, root
         self.steps: list[dict] = []
+        self.current: str | None = None  # the step under way: an ordinary error inside it is that step's STOP
 
     def job(self, spec: cb.JobSpec, expected: str) -> dict:
-        """Run one booked job; its outcome must be ``expected`` and the lane result clean."""
+        """Run one booked job; its outcome must be ``expected``, the lane result clean, and its record's learner
+        ``G_Q`` and clean at registration, start and finish (``_require_revision``)."""
+        self.current = spec.label
         result = self.supervisor.run_lane(LANE, [spec])
         entries = result.get("jobs") or [{}]
         outcome = entries[0].get("outcome")
@@ -155,9 +161,11 @@ class _Run:
             raise QualificationStop(spec.label, f"outcome {outcome}, lane exit {result.get('exit')}, not {expected} "
                                                 f"(stop: {result.get('stop')})")
         record, _ = nr.load_job(step["job_id"])
+        _require_revision(record, self.g_q, spec.label)
         return record
 
     def admit(self, step: str, call) -> dict:
+        self.current = step
         try:
             entry = call()
         except nr.AdmissionRefused as error:
@@ -165,6 +173,18 @@ class _Run:
             raise QualificationStop(step, str(error)) from None
         self.steps.append({"step": step, "seq": entry["seq"]})
         return entry
+
+
+def _require_revision(record: dict, g_q: str, step: str) -> None:
+    """Every qualification job, the declared refusal included, ran at ``G_Q``: its learner is ``G_Q`` and clean at
+    registration, at start, at finish and in the end record (the supervisor's own check is only relative to each job's
+    registration revision, so a clean checkout change between jobs would otherwise mix evidence of two revisions)."""
+    end = record.get("end") if isinstance(record.get("end"), dict) else {}
+    for label, state in (("registration", record.get("revision")), ("start", end.get("learner_start")),
+                         ("finish", end.get("learner_end")), ("end", end.get("revision"))):
+        if not isinstance(state, dict) or state.get("head") != g_q or state.get("dirty") != []:
+            raise QualificationStop(step, f"job {record.get('job_id')}: its learner at {label} is {state!r}, not "
+                                          f"clean at G_Q {g_q}")
 
 
 def _attested_play(record: dict, policy_sha: str) -> None:
@@ -185,7 +205,14 @@ def _attested_play(record: dict, policy_sha: str) -> None:
         raise QualificationStop("play-post", str(error)) from None
     if _sha256(data) != digest:
         raise QualificationStop("play-post", "its chunk summary is not the one the supervisor digested")
-    stage2 = (json.loads(data).get("provenance") or {}).get("stage2") or {}
+    try:
+        summary = json.loads(data)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise QualificationStop("play-post", f"its chunk summary is not JSON ({error})") from None
+    provenance = summary.get("provenance") if isinstance(summary, dict) else None
+    stage2 = provenance.get("stage2") if isinstance(provenance, dict) else None
+    if not isinstance(stage2, dict):
+        raise QualificationStop("play-post", "its chunk summary is not an object with a provenance.stage2 object")
     if stage2.get("policy_summary_sha256") != policy_sha:
         raise QualificationStop("play-post", f"its provenance records policy {stage2.get('policy_summary_sha256')!r}, "
                                              f"not the admitted {policy_sha}")
@@ -218,6 +245,7 @@ def run_qualification(g_q: str, *, attempt: int = 1) -> dict:
             scope=SCOPE, round_index=QUAL_ROUND, parent_sha=_imports(root)[2], scheduled=(0, QUAL_RUNS),
             search_identity=None, jobs=[rollout], replaces=[], g_run=g_q))
         outcome["batch_seq"] = batch["seq"]
+        run.current = "pg"
         config_sha = _sha256((root / QUAL_CONFIG).read_bytes())
         pg_record = run.job(pg_spec(root, batch_seq=batch["seq"], config_sha=config_sha, attempt=attempt), "success")
         policy_dir = Path(pg_record["entry_output"])
@@ -235,6 +263,11 @@ def run_qualification(g_q: str, *, attempt: int = 1) -> dict:
         _attested_play(post, policy_sha)
     except QualificationStop as stop:
         outcome.update(status="STOP", stop={"step": stop.step, "reason": stop.reason})
+    except Exception as error:  # noqa: BLE001 -- once a step has started, any ordinary error is that step's STOP
+        step = run.current or "rollout"
+        reason = f"{type(error).__name__}: {error}"
+        run.steps.append({"step": step, "error": reason})
+        outcome.update(status="STOP", stop={"step": step, "reason": reason})
     document = {"schema": REPORT_SCHEMA, "g_q": g_q, "attempt": attempt, "lane": LANE, "scope": SCOPE,
                 "round": QUAL_ROUND, **outcome, "steps": run.steps}
     _write_exclusive(report, document)

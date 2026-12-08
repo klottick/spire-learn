@@ -4,19 +4,21 @@ The chunk-list loader ``load_rollout_rows`` is the legacy route (gym-1.2.4): its
 refuses a registry epoch. A gym-1.2.9 update reads only an admitted batch (``load_admitted_batch``; its admission
 fixtures are ``test_native_registry``'s)."""
 
+import dataclasses
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import run_policy_pg
 from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, EpochMismatchError
-from spire_learn.neural.run_policy import RunPolicyError
+from spire_learn.neural.run_policy import RunPolicyError, TrainingHoldError
 from spire_learn.neural.run_policy_pg import (
-    RolloutChunk, load_pg_config, load_rollout_rows, parse_rollout_chunks,
+    RolloutChunk, RolloutRows, load_pg_config, load_rollout_rows, parse_rollout_chunks,
 )
 from spire_learn.neural.run_record import Option, RunStateRecord
 from tests.support import lift_training_holds
@@ -470,3 +472,63 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
         with self.assertRaisesRegex(RunPolicyError, "index set"):
             self.load(seq)
 
+    def test_pg_update_requires_issued_rows(self):
+        """Fix round 1 (I1): in a registry epoch ``pg_update`` takes only rows ``load_admitted_batch`` issued, and the
+        qualification lift follows the verified entry's scope, never a caller-set field; legacy rows are unchanged.
+        Each refusal comes before torch is imported."""
+        NEW = registry_tests.NEW
+
+        def update(rows, **options):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+
+        def hand_built(epoch=NEW, **fields):
+            return RolloutRows((), 9, 0, 0, 0, "0" * 64, (), registry_tests.S1CK, epoch, (), {}, **fields)
+
+        forged = hand_built(batch_seq=1, scope="qualification")
+        # Hand-built qualification rows: refused with the lift, with the hold in force or lifted.
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged, hold_override="qualification")
+        with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged, hold_override="qualification")
+        # Without the lift: the hold first; once it is lifted, hand-built registry rows are still refused.
+        with self.assertRaisesRegex(TrainingHoldError, "held"):
+            update(forged)
+        with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged)
+        # Issued rows: a production batch's never take the lift, nor does a copy or an edit relabelled qualification.
+        production = self.load(self.admit_batch(self.chunk_jobs(8, 4))["seq"])
+        relabelled = dataclasses.replace(production, scope="qualification")
+        with self.assertRaisesRegex(RunPolicyError, "scope 'production'"):
+            update(production, hold_override="qualification")
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(relabelled, hold_override="qualification")
+        edited = self.load(1)
+        object.__setattr__(edited, "scope", "qualification")
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(edited, hold_override="qualification")
+        with lift_training_holds("pg"), self.assertRaises(registry_tests.TorchReached):
+            update(production)  # issued rows past the lifted hold reach the update
+        # Issued qualification rows take the lift with the hold in force.
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        seq = self.admit_batch(jobs, scope="qualification")["seq"]
+        qualification = run_policy_pg.load_admitted_batch(
+            seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None, expected_epoch=NEW,
+            combat_checkpoint_sha256=registry_tests.S1CK, scope="qualification", hold_override="qualification")
+        with self.assertRaises(registry_tests.TorchReached):
+            update(qualification, hold_override="qualification")
+        with self.assertRaisesRegex(TrainingHoldError, "held"):
+            update(qualification)
+        # Legacy rows stay hand-buildable (the gym-1.2.4 route never had a registry).
+        with self.assertRaises(registry_tests.TorchReached):
+            update(hand_built(LEGACY_RUN_POLICY_EPOCH))
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(hand_built(LEGACY_RUN_POLICY_EPOCH, scope="qualification"), hold_override="qualification")
+
+    def test_loader_compares_search_provenance_with_summary(self):
+        """Fix round 1 (I3): the loader compares each chunk summary's search provenance (the bytes it already
+        reads) with the entry's identity, so an entry claiming a search identity its chunks lack is refused."""
+        seq = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
+        self.rewrite_entry(seq, lambda entry: entry.update(search_identity=registry_tests.IDENTITY))
+        with self.assertRaisesRegex(RunPolicyError, "search provenance None is not batch"):
+            self.load(seq, identity=registry_tests.IDENTITY)

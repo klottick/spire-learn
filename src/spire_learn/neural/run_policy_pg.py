@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import tomllib
 from types import MappingProxyType
+import weakref
 
 from spire_learn.neural import rollout_batch
 from spire_learn.neural.censor import CAP_CENSOR_REASONS, FAULT_CENSOR_REASONS, detail_key
@@ -476,6 +477,36 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
 
 HOLD_OVERRIDES = ("qualification",)
 
+# The rows ``load_admitted_batch`` issued (fix round 1, I1): ``id(rows) -> (weak reference, batch seq, scope, rules
+# epoch)``, recorded from the verified registry entry when the rows are built. ``RolloutRows`` is public and frozen,
+# but anyone can construct one (or ``dataclasses.replace`` one) with any ``scope`` or ``batch_seq``; only this
+# module's loader adds to the table, and an entry vanishes with its rows, so a registry-epoch update (and the
+# qualification lift) accepts only rows the verified loader returned, with the scope of the entry it verified.
+_ISSUED_BATCHES: dict[int, tuple] = {}
+
+
+def _issue_batch_rows(rows: "RolloutRows", entry: Mapping) -> "RolloutRows":
+    key = id(rows)
+
+    def forget(_reference, key=key) -> None:
+        _ISSUED_BATCHES.pop(key, None)
+
+    _ISSUED_BATCHES[key] = (weakref.ref(rows, forget), entry["seq"], entry["scope"], entry["rules_epoch"])
+    return rows
+
+
+def _issued_batch(rows: object) -> tuple[int, str, str] | None:
+    """``(batch seq, scope, rules epoch)`` of the verified entry ``rows`` were loaded from, or None if
+    ``load_admitted_batch`` did not issue these very rows (or their fields no longer say what it recorded)."""
+    issued = _ISSUED_BATCHES.get(id(rows))
+    if issued is None or issued[0]() is not rows:
+        return None
+    _, seq, scope, epoch = issued
+    if (getattr(rows, "batch_seq", None), getattr(rows, "scope", None), getattr(rows, "rules_epoch", None)) != (
+            seq, scope, epoch):
+        return None
+    return seq, scope, epoch
+
 
 def _check_pg_hold(epoch: str, *, scope: str, hold_override: str | None) -> None:
     """The PG hold, or its one explicit lift (C19): ``hold_override="qualification"`` is accepted only for a
@@ -579,6 +610,13 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
                 os.close(fd)
             provenance, count = _check_chunk_summary(output, data[SUMMARY], round, parent_sha256,
                                                      combat_checkpoint_sha256, expected_epoch)
+            try:
+                played = rollout_batch.chunk_search_identity(provenance)
+            except ValueError as error:
+                raise RunPolicyError(f"{what}: {error}") from None
+            if played != entry["search_identity"]:
+                raise RunPolicyError(f"{what}: its summary's search provenance {played!r} is not batch {batch}'s "
+                                     f"search identity {entry['search_identity']!r}")
             recorded = provenance.get("runs")
             if (not isinstance(recorded, list) or len(recorded) != 2 or any(type(v) is not int for v in recorded)
                     or recorded[1] != count):
@@ -598,10 +636,10 @@ def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_id
                              f"{entry['index_set']}")
     for chunk, censored in zip(chunks, parsed.chunk_censored, strict=True):
         chunk["censored_runs"] = censored
-    return RolloutRows(parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows,
-                       parsed.dataset_sha256, tuple(chunks), combat_checkpoint_sha256, expected_epoch,
-                       parsed.truncations, parsed.censor_rates, batch_seq=batch,
-                       search_identity=entry["search_identity"], scope=scope)
+    return _issue_batch_rows(RolloutRows(
+        parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows, parsed.dataset_sha256,
+        tuple(chunks), combat_checkpoint_sha256, expected_epoch, parsed.truncations, parsed.censor_rates,
+        batch_seq=batch, search_identity=entry["search_identity"], scope=entry["scope"]), entry)
 
 
 @dataclass(frozen=True)
@@ -649,10 +687,24 @@ def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
     """Update the parent scorer in place, holding the rollout advantages and reference fixed.
 
     Refused, before torch or either model is touched, when ``pg`` is held in the rows' epoch or the rows record no
-    registered epoch. ``hold_override="qualification"`` (C19) lifts the hold for the rows of a qualification-scope
-    admitted batch only."""
-    _check_pg_hold(rows.rules_epoch, scope=rows.scope, hold_override=hold_override)
+    registered epoch. In a registry epoch the rows must be ones ``load_admitted_batch`` issued (a hand-built
+    ``RolloutRows`` is refused whatever its fields say). ``hold_override="qualification"`` (C19) lifts the hold only
+    for rows that loader issued from a qualification-scope batch entry: the scope is the verified entry's, never a
+    caller-set field."""
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS
+
+    issued = _issued_batch(rows)
+    if hold_override is not None:
+        if issued is None:
+            raise RunPolicyError("the qualification hold lift applies only to rows load_admitted_batch issued from "
+                                 "an admitted qualification batch, not to hand-built rollout rows")
+        _check_pg_hold(issued[2], scope=issued[1], hold_override=hold_override)
+    else:
+        _check_pg_hold(rows.rules_epoch, scope=rows.scope, hold_override=None)
     _require_rules_epoch(rows.rules_epoch)
+    if rows.rules_epoch in REGISTRY_EPOCHS and issued is None:
+        raise RunPolicyError(f"rules epoch {rows.rules_epoch} is a registry epoch: PG updates only from rows "
+                             "load_admitted_batch issued, not hand-built rollout rows")
     import torch
     import torch.nn.functional as F
 

@@ -221,4 +221,3 @@ class RegistryRoutePgTests(registry_tests._Batches):
                                                g_run=registry_tests.G_RUN)
         self.assertEqual((entry["parent_sha256"], entry["depth"], entry["round"]), (psha, 1, 9))
         self.assertEqual(load_run_policy(policy, expected_epoch="gym-1.2.9").model.value_outputs, 3)
-

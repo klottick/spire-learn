@@ -265,6 +265,78 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual((report["status"], report["stop"]["step"]), ("STOP", "admit-policy"))
         self.assertIn("batch_seq", report["stop"]["reason"])
 
+    def change_head_before(self, label: str, head: str = "e" * 40) -> None:
+        """A clean checkout change to ``head`` just before play ``label`` is booked: the job registers, starts and
+        finishes clean at ``head``, so the supervisor (whose check is relative to the registration) accepts it."""
+        real = qual.play_spec
+        self.io.scenarios[label] = {**self.io.scenarios[label], "learner": {"head": head, "dirty": []}}
+
+        def spec(root, name, **kwargs):
+            if name == label:
+                self.io.head = head
+            return real(root, name, **kwargs)
+
+        self.enterContext(patch.object(qual, "play_spec", side_effect=spec))
+
+    def assert_stop(self, step: str, pattern: str) -> dict:
+        code, report, errors = self.run_qual()
+        self.assertEqual(code, 1, errors)
+        self.assertIsNotNone(report, "a STOP after a step has started always writes the report")
+        self.assertEqual((report["status"], report["stop"]["step"]), ("STOP", step), report)
+        self.assertRegex(report["stop"]["reason"], pattern)
+        return report
+
+    def test_qual_play_pre_at_another_revision_is_a_stop(self):
+        """Fix round 1 (I4): the declared refusal must also run at G_Q; a clean checkout change before it is a STOP."""
+        self.change_head_before("play-pre")
+        report = self.assert_stop("play-pre", f"not clean at G_Q {G_Q}")
+        self.assertEqual(self.calls, ["admit_batch"])
+        self.assertNotIn("admit-policy", [step["step"] for step in report["steps"]])
+
+    def test_qual_play_post_at_another_revision_is_a_stop(self):
+        """Fix round 1 (I4): the positive play must run at G_Q too, or the evidence mixes two revisions."""
+        self.change_head_before("play-post")
+        self.assert_stop("play-post", f"not clean at G_Q {G_Q}")
+        self.assertEqual(self.calls, ["admit_batch", "admit_policy"])
+
+    def test_qual_job_evidence_error_is_a_stop(self):
+        """Fix round 1 (I5): a refusal reading a completed job's record is the step's STOP, with the report."""
+        pg = cb.job_id(qual.LANE, "pg", 1)
+        real = nr.load_job
+
+        def load_job(jid):
+            if jid == pg:
+                raise nr.AdmissionRefused(f"job {pg}: its host record is damaged")
+            return real(jid)
+
+        self.enterContext(patch.object(nr, "load_job", side_effect=load_job))
+        self.assert_stop("pg", "AdmissionRefused: .*host record is damaged")
+        self.assertEqual(self.calls, ["admit_batch"])
+
+    def test_qual_config_read_error_is_a_stop(self):
+        """Fix round 1 (I5): the qualification config unreadable after the batch is admitted: a STOP at pg."""
+        real = nr.admit_batch
+
+        def admit_batch(**kwargs):
+            entry = real(**kwargs)  # the recording admission
+            (self.root / qual.QUAL_CONFIG).unlink()
+            return entry
+
+        self.enterContext(patch.object(nr, "admit_batch", side_effect=admit_batch))
+        report = self.assert_stop("pg", "FileNotFoundError")
+        self.assertEqual(report["batch_seq"], 1)
+        self.assertEqual(self.calls, ["admit_batch"])
+
+    def test_qual_unreadable_post_play_summary_is_a_stop(self):
+        """Fix round 1 (I5): a post-admission play summary that is not JSON is a STOP at play-post."""
+        self.io.scenarios["play-post"] = {"outputs": {"run/summary.json": "not json {"}}
+        self.assert_stop("play-post", "not JSON")
+
+    def test_qual_non_object_post_play_summary_is_a_stop(self):
+        """Fix round 1 (I5): a post-admission play summary that is not an object is a STOP at play-post."""
+        self.io.scenarios["play-post"] = {"outputs": {"run/summary.json": "[1, 2]"}}
+        self.assert_stop("play-post", "not an object")
+
     def test_preflight_refusals(self):
         code, report, errors = self.run_qual_with(["--g-q", "b" * 40])
         self.assertEqual(code, 2)

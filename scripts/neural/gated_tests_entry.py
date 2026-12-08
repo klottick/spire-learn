@@ -176,70 +176,75 @@ def _claim_evidence_directory(evidence_dir: Path, run_id: str) -> None:
             raise FileExistsError(f"refusing pre-existing evidence file {filename}")
 
 
+# The sole-argument native selectors (``--<name>`` alone, with SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1). The run-search
+# supervisor (cpu_budget.py) renders gated-selector jobs against this map.
+NATIVE_SUITES = {
+    "--standard-turncap": "tests.integration.test_standard_turncap",
+    "--search-one-move": "tests.integration.test_search_one_move_native",
+    "--native-playouts": "tests.integration.test_native_playouts_native",
+    "--live-reader-check": "tests.integration.test_live_reader_native",
+    "--search-value-native": "tests.integration.test_search_value_native",
+    "--search-teacher": "tests.integration.test_search_teacher_native",
+    "--search-teacher-entry": "tests.integration.test_search_teacher_entry_native",
+    "--standard-boss-panel": (
+        "tests.unit.test_standard_boss_panel.PinnedSelectionPanelTests.test_selection_panel_identity_unchanged"
+    ),
+    "--padding-trim": "tests.integration.test_padding_trim_native",
+    "--sampled-validation": "tests.integration.test_sampled_validation_native",
+    "--distill-data": "tests.neural.test_distill_data",
+    "--distill-native": "tests.integration.test_distill_label_native",
+    "--policy-player": "tests.neural.test_policy_player",
+    "--compact-bridge": "tests.neural.test_compact_bridge",
+    "--stage2-native": "tests.integration.test_stage2_native",
+    "--full-run-native": "tests.integration.test_full_run_native",
+    "--elite-probe": "tests.integration.test_elite_probe_native",
+    "--distill-train": "tests.neural.test_distill_train",
+    "--run-policy": "tests.neural.test_run_policy",
+    "--run-policy-v4": "tests.neural.test_run_policy_v4",
+    "--run-policy-pg": "tests.neural.test_run_policy_pg",
+    "--run-policy-repair": "tests.neural.test_run_policy_repair",
+    # Only the distillation value-head class: the module's other tests stay in the tensor suite.
+    "--model": "tests.neural.test_model.DistillValueHeadTests",
+    # The student evaluation seam's torch tests (registry build, reflex argmax, timing); no skips.
+    "--student-eval": "tests.neural.test_model.StudentEvalTests",
+    # The entity transformer (S2): build, tokens, references, scoring, checkpoints, the runtime path.
+    "--transformer": "tests.neural.test_transformer",
+    # The card-metadata transformer (S3): features, the S2 equivalence, checkpoints, trainer, the runtime path.
+    "--transformer-cardmeta": "tests.neural.test_transformer_cardmeta",
+    # The committed card-metadata snapshot against the pinned Gym's live descriptor, and S3 on the real snapshot.
+    "--card-metadata-live": "tests.integration.test_card_metadata_live",
+    # The S1 -> PPO export and the critic scale (numpy and torch); the module's refusal class is stdlib.
+    "--distill-export": "tests.neural.test_distill_export.DistillExportTests",
+    # Stage 3: label run-sourced recipe shards (records, a whole Task 4 shard, current-v2, the S1 mixed player).
+    "--distill-runcases": "tests.neural.test_distill_label_runcases",
+    # Stage 3: the RS-256 recipe evaluator on a recorded selection-256 panel with S1.
+    "--recipe-eval": "tests.neural.test_recipe_eval",
+    # The Gym v1.2.9 re-pin: the v1.2.9 no-checkpoint stream smoke and the two compact gated tests
+    # (GYM_V1_2_9_CONTRACT.standard_stream_smoke_tests).
+    "--repin-129-gym": (
+        "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_9",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
+        "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
+    ),
+    # Task 4 (Ruling 2): the fault censor on the probe's capacity fixture: standalone, vector, fights and a panel.
+    "--repin-129-censor": (
+        "tests.integration.test_capacity_censor_native.ScalarCensorTests",
+        "tests.integration.test_capacity_censor_native.VectorCensorTests",
+        "tests.integration.test_capacity_censor_native.FightCensorTests",
+        "tests.integration.test_capacity_censor_native.PanelCensorTests",
+    ),
+    # Task 4, conditional on probe (d)'s fixture: probe (e) first, then the dense Run censor shapes.
+    "--repin-129-dense-run": (
+        "tests.integration.test_capacity_censor_native.DenseRunTests.test_harness_accepts_capacities",
+        "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_capacity_censored",
+        "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_entering_combat_censored",
+    ),
+}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    native_suites = {
-        "--standard-turncap": "tests.integration.test_standard_turncap",
-        "--search-one-move": "tests.integration.test_search_one_move_native",
-        "--native-playouts": "tests.integration.test_native_playouts_native",
-        "--live-reader-check": "tests.integration.test_live_reader_native",
-        "--search-value-native": "tests.integration.test_search_value_native",
-        "--search-teacher": "tests.integration.test_search_teacher_native",
-        "--search-teacher-entry": "tests.integration.test_search_teacher_entry_native",
-        "--standard-boss-panel": (
-            "tests.unit.test_standard_boss_panel.PinnedSelectionPanelTests.test_selection_panel_identity_unchanged"
-        ),
-        "--padding-trim": "tests.integration.test_padding_trim_native",
-        "--sampled-validation": "tests.integration.test_sampled_validation_native",
-        "--distill-data": "tests.neural.test_distill_data",
-        "--distill-native": "tests.integration.test_distill_label_native",
-        "--policy-player": "tests.neural.test_policy_player",
-        "--compact-bridge": "tests.neural.test_compact_bridge",
-        "--stage2-native": "tests.integration.test_stage2_native",
-        "--full-run-native": "tests.integration.test_full_run_native",
-        "--elite-probe": "tests.integration.test_elite_probe_native",
-        "--distill-train": "tests.neural.test_distill_train",
-        "--run-policy": "tests.neural.test_run_policy",
-        "--run-policy-v4": "tests.neural.test_run_policy_v4",
-        "--run-policy-pg": "tests.neural.test_run_policy_pg",
-        "--run-policy-repair": "tests.neural.test_run_policy_repair",
-        # Only the distillation value-head class: the module's other tests stay in the tensor suite.
-        "--model": "tests.neural.test_model.DistillValueHeadTests",
-        # The student evaluation seam's torch tests (registry build, reflex argmax, timing); no skips.
-        "--student-eval": "tests.neural.test_model.StudentEvalTests",
-        # The entity transformer (S2): build, tokens, references, scoring, checkpoints, the runtime path.
-        "--transformer": "tests.neural.test_transformer",
-        # The card-metadata transformer (S3): features, the S2 equivalence, checkpoints, trainer, the runtime path.
-        "--transformer-cardmeta": "tests.neural.test_transformer_cardmeta",
-        # The committed card-metadata snapshot against the pinned Gym's live descriptor, and S3 on the real snapshot.
-        "--card-metadata-live": "tests.integration.test_card_metadata_live",
-        # The S1 -> PPO export and the critic scale (numpy and torch); the module's refusal class is stdlib.
-        "--distill-export": "tests.neural.test_distill_export.DistillExportTests",
-        # Stage 3: label run-sourced recipe shards (records, a whole Task 4 shard, current-v2, the S1 mixed player).
-        "--distill-runcases": "tests.neural.test_distill_label_runcases",
-        # Stage 3: the RS-256 recipe evaluator on a recorded selection-256 panel with S1.
-        "--recipe-eval": "tests.neural.test_recipe_eval",
-        # The Gym v1.2.9 re-pin: the v1.2.9 no-checkpoint stream smoke and the two compact gated tests
-        # (GYM_V1_2_9_CONTRACT.standard_stream_smoke_tests).
-        "--repin-129-gym": (
-            "tests.unit.test_neural_standard_stream_runtime.StandardStreamSmokeTest.test_standard_stream_smoke_gym_1_2_9",
-            "tests.unit.test_neural_standard_compact.GatedCompactTests.test_compact_and_dense_give_identical_policy_outputs",
-            "tests.unit.test_neural_standard_compact.GatedCompactTests.test_capacity_overflow_is_a_driver_fault",
-        ),
-        # Task 4 (Ruling 2): the fault censor on the probe's capacity fixture: standalone, vector, fights and a panel.
-        "--repin-129-censor": (
-            "tests.integration.test_capacity_censor_native.ScalarCensorTests",
-            "tests.integration.test_capacity_censor_native.VectorCensorTests",
-            "tests.integration.test_capacity_censor_native.FightCensorTests",
-            "tests.integration.test_capacity_censor_native.PanelCensorTests",
-        ),
-        # Task 4, conditional on probe (d)'s fixture: probe (e) first, then the dense Run censor shapes.
-        "--repin-129-dense-run": (
-            "tests.integration.test_capacity_censor_native.DenseRunTests.test_harness_accepts_capacities",
-            "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_capacity_censored",
-            "tests.integration.test_capacity_censor_native.DenseRunTests.test_run_entering_combat_censored",
-        ),
-    }
+    native_suites = NATIVE_SUITES
     if len(argv) == 1 and argv[0] in native_suites:
         if os.environ.get("SPIRE_LEARN_RUN_NATIVE_INTEGRATION") != "1":
             print(f"{argv[0]} requires SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1", file=sys.stderr)

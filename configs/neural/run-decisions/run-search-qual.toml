@@ -1,0 +1,17 @@
+# RUN-SEARCH M1 native qualification only (spec §1, "Lifting the hold"): the stage-2 PG values of
+# run-policy-ironclad-s2-pg.toml with rollout_runs = 8, the qualification's 8-run rollout. Read only by
+# run_search_qual_entry.py, which refuses any other config.
+lr = 1e-4
+weight_decay = 1e-4
+epochs = 3
+minibatch = 2048
+clip = 0.2
+value_coef = 0.5
+entropy_coef = 0
+kl_coef = 0.05
+grad_clip = 1.0
+seed_base = 20261202
+rollout_runs = 8
+max_censored_share = 0.02
+threads = 8
+device = "cpu"

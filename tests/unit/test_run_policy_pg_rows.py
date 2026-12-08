@@ -1,22 +1,33 @@
-"""Synthetic rollout contract checks without Torch."""
+"""Synthetic rollout contract checks without Torch.
 
+The chunk-list loader ``load_rollout_rows`` is the legacy route (gym-1.2.4): its fixtures are gym-1.2.4 chunks, and it
+refuses a registry epoch. A gym-1.2.9 update reads only an admitted batch (``load_admitted_batch``; its admission
+fixtures are ``test_native_registry``'s)."""
+
+import contextlib
+import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from spire_learn.neural.gym_contracts import PINNED_CONTRACT
-from spire_learn.neural.run_policy import RunPolicyError
+from spire_learn.neural import epoch_import as ei
+from spire_learn.neural import run_policy_pg
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, EpochMismatchError
+from spire_learn.neural.run_policy import RunPolicyError, TrainingHoldError
 from spire_learn.neural.run_policy_pg import (
-    RolloutChunk, load_pg_config, load_rollout_rows, parse_rollout_chunks,
+    RolloutChunk, RolloutRows, load_pg_config, load_rollout_rows, parse_rollout_chunks,
 )
 from spire_learn.neural.run_record import Option, RunStateRecord
 from tests.support import lift_training_holds
+from tests.unit import test_native_registry as registry_tests
 
 
 PARENT = "a" * 64
-EPOCH = PINNED_CONTRACT.rules_epoch  # the chunks' recorded rules epoch, and the loads' expected one
+EPOCH = LEGACY_RUN_POLICY_EPOCH  # gym-1.2.4: the legacy chunks' recorded rules epoch, and the loads' expected one
 COMBAT = "c0" * 32
 DECISIONS = 600  # a run row's committed decision count (every fixture decision row is below it)
 CAPACITY_DETAIL = {"group": "combat_cards", "required": 1025, "capacity": 1024}
@@ -155,6 +166,20 @@ class RolloutRowsTests(unittest.TestCase):
         with self.assertRaisesRegex(RunPolicyError, "duplicate"):
             self.load([virtual, virtual])
 
+    def test_legacy_loader_refuses_gym_129_chunks(self):
+        """The legacy loader keeps its epoch check and refuses every registry epoch: gym-1.2.9 chunks load only as an
+        admitted batch."""
+        new = PINNED_CONTRACT.rules_epoch
+        self.assertIn(new, ei.REGISTRY_EPOCHS)
+        write_chunk(self.root, [decision()], rules_epoch=new)
+        with self.assertRaisesRegex(RunPolicyError, "gym-1.2.9 is a registry epoch.*admitted batch"):
+            load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                              expected_epoch=new)
+        with self.assertRaisesRegex(EpochMismatchError, f"{new}, not {EPOCH}"):
+            load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                              expected_epoch=EPOCH)
+        self.assertEqual(len(self.load([decision()])), 1)  # its gym-1.2.4 chunks load as before
+
     def test_pinned_config_and_unknown_key(self):
         config = load_pg_config(Path(__file__).resolve().parents[2] /
                                 "configs/neural/run-decisions/run-policy-ironclad-s2-pg.toml")
@@ -164,6 +189,10 @@ class RolloutRowsTests(unittest.TestCase):
         path.write_text("mystery = 1\n")
         with self.assertRaisesRegex(RunPolicyError, "unknown"):
             load_pg_config(path)
+        # The qualification config: the stage-2 values with 8 rollout runs.
+        qual = load_pg_config(Path(__file__).resolve().parents[2] / "configs/neural/run-decisions/run-search-qual.toml")
+        self.assertEqual(qual, run_policy_pg.PgConfig(**{**config.__dict__, "rollout_runs": 8}))
+        self.assertEqual(run_policy_pg.parse_pg_config(b"threads = 1\n"), run_policy_pg.PgConfig(threads=1))
 
 
 def population(count, censors=None, *, prefix="r"):
@@ -364,3 +393,366 @@ class TruncationContractTests(unittest.TestCase):
         self.assertEqual((loaded.total_runs, loaded.censored_runs, loaded.censored_rows), (200, 3, 3))
         self.assertEqual(loaded.chunks[0]["censored_runs"], 3)
         self.assertEqual(loaded.rows, parsed.rows)
+
+
+class AdmittedBatchLoaderTests(registry_tests._Batches):
+    """``load_admitted_batch``: the batch entry binds before any chunk file is read, and every file is read once and
+    must have its admitted digest."""
+
+    CHUNK_FILES = ("summary.json", "runs.jsonl", "fights.jsonl", "policy_decisions.jsonl")
+
+    def opened_chunk_files(self, opened):
+        return [name for name in opened if name in self.CHUNK_FILES]
+
+    def test_load_binds_batch_before_reading(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        requests = {
+            "round": dict(round_index=10),
+            "parent": dict(parent=registry_tests.fake_sha("other parent")),
+            "search identity": dict(identity=registry_tests.IDENTITY),
+            "checkpoint": dict(checkpoint=registry_tests.fake_sha("other s1")),
+            "scope": dict(scope="smoke"),
+        }
+        for name, request in requests.items():
+            with self.subTest(name), registry_tests.counting_opens() as opened, \
+                    self.assertRaisesRegex(RunPolicyError, f"batch {seq}"):
+                self.load(seq, **request)
+            self.assertEqual(self.opened_chunk_files(opened), [])
+        # A coherent entry recording another rules epoch (the chain rebuilt around it) is refused the same way.
+        self.rewrite_entry(seq, lambda entry: entry.update(rules_epoch=LEGACY_RUN_POLICY_EPOCH))
+        with registry_tests.counting_opens() as opened, self.assertRaisesRegex(RunPolicyError, "rules epoch"):
+            self.load(seq)
+        self.assertEqual(self.opened_chunk_files(opened), [])
+        # Not a batch, not in the registry, not a registry epoch.
+        for batch, pattern in ((99, "no entry 99"), (0, "positive"), ("1", "positive")):
+            with self.subTest(batch=batch), self.assertRaisesRegex(RunPolicyError, pattern):
+                self.load(batch)
+        with self.assertRaisesRegex(RunPolicyError, "registry epoch"):
+            self.load(seq, epoch=LEGACY_RUN_POLICY_EPOCH)
+
+    def test_loader_reads_each_file_once(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        with registry_tests.counting_opens() as opened:
+            rows = self.load(seq)
+        self.assertEqual(sorted(self.opened_chunk_files(opened)),
+                         sorted(["summary.json", "runs.jsonl", "policy_decisions.jsonl"] * 2))
+        self.assertEqual([chunk["job"] for chunk in rows.chunks], jobs)
+        self.assertEqual(rows.censor_rates["scheduled"], 8)
+
+    def test_loader_refuses_digest_change(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        output = Path(registry_tests.nr.load_job(jobs[1])[0]["entry_output"])
+        for name in ("runs.jsonl", "policy_decisions.jsonl", "summary.json"):
+            original = (output / name).read_bytes()
+            with self.subTest(name):
+                (output / name).write_bytes(original.replace(b"5.0", b"6.0").replace(b"-0.5", b"-0.25") + b"\n")
+                with self.assertRaisesRegex(RunPolicyError, f"{name} does not match the admitted digest"):
+                    self.load(seq)
+                (output / name).write_bytes(original)
+        # A symlinked chunk file, or a missing one, is refused (never followed).
+        original = output / "runs.jsonl"
+        moved = output.parent / "runs-elsewhere.jsonl"
+        os.replace(original, moved)
+        original.symlink_to(moved)
+        with self.assertRaisesRegex(ei.NativeTrustError, "symlink"):
+            self.load(seq)
+        original.unlink()
+        with self.assertRaisesRegex(ei.NativeTrustError, "cannot be read"):
+            self.load(seq)
+        os.replace(moved, original)
+        self.assertEqual(self.load(seq).total_runs, 8)
+
+    def test_loader_checks_membership(self):
+        """The admitted index set, not only its count: a coherent entry naming another index set is refused."""
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        self.rewrite_entry(seq, lambda entry: entry.update(index_set=[[4, 8]]))
+        with self.assertRaisesRegex(RunPolicyError, "index set"):
+            self.load(seq)
+
+    def test_pg_update_requires_issued_rows(self):
+        """Fix round 1 (I1): in a registry epoch ``pg_update`` takes only rows ``load_admitted_batch`` issued, and the
+        qualification lift follows the verified entry's scope, never a caller-set field; legacy rows are unchanged.
+        Each refusal comes before torch is imported."""
+        NEW = registry_tests.NEW
+
+        def update(rows, **options):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+
+        def hand_built(epoch=NEW, **fields):
+            return RolloutRows((), 9, 0, 0, 0, "0" * 64, (), registry_tests.S1CK, epoch, (), {}, **fields)
+
+        forged = hand_built(batch_seq=1, scope="qualification")
+        # Hand-built qualification rows: refused with the lift, with the hold in force or lifted.
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged, hold_override="qualification")
+        with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged, hold_override="qualification")
+        # Without the lift: the hold first; once it is lifted, hand-built registry rows are still refused.
+        with self.assertRaisesRegex(TrainingHoldError, "held"):
+            update(forged)
+        with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(forged)
+        # Issued rows: a production batch's never take the lift, nor does a copy or an edit relabelled qualification.
+        production = self.load(self.admit_batch(self.chunk_jobs(8, 4))["seq"])
+        relabelled = dataclasses.replace(production, scope="qualification")
+        with self.assertRaisesRegex(RunPolicyError, "scope 'production'"):
+            update(production, hold_override="qualification")
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(relabelled, hold_override="qualification")
+        edited = self.load(1)
+        object.__setattr__(edited, "scope", "qualification")
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: scope is 'qualification'"):
+            update(edited, hold_override="qualification")
+        with lift_training_holds("pg"), self.assertRaises(registry_tests.TorchReached):
+            update(production)  # issued rows past the lifted hold reach the update
+        # Issued qualification rows take the lift with the hold in force.
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        seq = self.admit_batch(jobs, scope="qualification")["seq"]
+        qualification = run_policy_pg.load_admitted_batch(
+            seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None, expected_epoch=NEW,
+            combat_checkpoint_sha256=registry_tests.S1CK, scope="qualification", hold_override="qualification")
+        with self.assertRaises(registry_tests.TorchReached):
+            update(qualification, hold_override="qualification")
+        with self.assertRaisesRegex(TrainingHoldError, "held"):
+            update(qualification)
+        # Legacy rows stay hand-buildable (the gym-1.2.4 route never had a registry).
+        with self.assertRaises(registry_tests.TorchReached):
+            update(hand_built(LEGACY_RUN_POLICY_EPOCH))
+        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+            update(hand_built(LEGACY_RUN_POLICY_EPOCH, scope="qualification"), hold_override="qualification")
+
+    def test_pg_update_trains_only_the_issued_payload(self):
+        """Fix round 2 (I1): issued rows are found by identity and held to what the loader recorded. Editing the
+        training payload after issue (a return-to-go, a row, a count) is refused, and flipping the epoch to gym-1.2.4
+        never sends issued rows down the historical route; each refusal comes before torch is imported."""
+        NEW = registry_tests.NEW
+
+        def update(rows, **options):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+
+        production = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        qualification = self.admit_batch(jobs, scope="qualification")["seq"]
+
+        def load_qualification():
+            return run_policy_pg.load_admitted_batch(
+                qualification, round=9, parent_sha256=registry_tests.PSHA, search_identity=None, expected_epoch=NEW,
+                combat_checkpoint_sha256=registry_tests.S1CK, scope="qualification", hold_override="qualification")
+
+        edits = {
+            "return-to-go": lambda rows: object.__setattr__(rows.rows[0], "return_to_go", 1e6),
+            "chosen option": lambda rows: object.__setattr__(rows.rows[1], "chosen", 1),
+            "dropped row": lambda rows: object.__setattr__(rows, "rows", rows.rows[1:]),
+            "run count": lambda rows: object.__setattr__(rows, "total_runs", 7),
+            "round": lambda rows: object.__setattr__(rows, "round", 10),
+            "chunk provenance": lambda rows: rows.chunks[0].update(job="forged"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                rows = load_qualification()
+                with self.assertRaises(registry_tests.TorchReached):
+                    update(rows, hold_override="qualification")  # unchanged, it reaches the update
+                edit(rows)
+                with self.assertRaisesRegex(RunPolicyError, "training payload is not the one the loader verified"):
+                    update(rows, hold_override="qualification")
+        # The epoch flipped to gym-1.2.4 (where pg is not held): refused, with or without the hold, never historical.
+        for hold in (False, True):
+            rows = self.load(production)
+            object.__setattr__(rows, "rules_epoch", LEGACY_RUN_POLICY_EPOCH)
+            with self.subTest(hold_in_force=hold), contextlib.ExitStack() as stack:
+                if not hold:
+                    stack.enter_context(lift_training_holds("pg"))
+                with self.assertRaisesRegex(RunPolicyError, "changed after issue: rules_epoch is 'gym-1.2.4'"):
+                    update(rows)
+        flipped = load_qualification()
+        object.__setattr__(flipped, "rules_epoch", LEGACY_RUN_POLICY_EPOCH)
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: rules_epoch"):
+            update(flipped, hold_override="qualification")
+
+    def test_pg_update_digest_reads_actual_values(self):
+        """Fix round 3 (I1): the payload digest is built from the actual field values with exact types checked
+        recursively, so a nested substitute that keeps the original text (its ``repr``) but gives ``encode`` other
+        values or attributes is refused before torch is imported."""
+
+        def update(rows):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        seq = self.admit_batch(jobs, scope="qualification")["seq"]
+
+        def load():
+            return run_policy_pg.load_admitted_batch(
+                seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None,
+                expected_epoch=registry_tests.NEW, combat_checkpoint_sha256=registry_tests.S1CK,
+                scope="qualification", hold_override="qualification")
+
+        def same_text(value, text):
+            """A ``type(value)`` subclass instance equal to ``value`` whose ``repr`` is ``text``."""
+            masked = type(f"Masked{type(value).__name__}", (type(value),), {"__repr__": lambda self: text})
+            return masked(value)
+
+        class RecordLike(RunStateRecord):
+            """A record whose repr is the original's while encode reads another hp and deck."""
+
+        class OptionLike:
+            def __init__(self, original, ident):
+                self.kind, self.ident, self.upgrades = original.kind, ident, original.upgrades
+                self.extra, self.extra2, self.action, self._text = original.extra, original.extra2, None, repr(original)
+
+            def __repr__(self):
+                return self._text
+
+        def masked_ident(rows):
+            option = rows.rows[0].options[0]
+            object.__setattr__(option, "ident", same_text("Forged Card", repr(option.ident)))
+
+        def masked_record(rows):
+            original = rows.rows[0].record
+            text = repr(original)
+            substitute = RecordLike(**{**{f.name: getattr(original, f.name) for f in dataclasses.fields(original)},
+                                       "hp": 1, "deck": (("Forged", 0, 0),)})
+            RecordLike.__repr__ = lambda self: text
+            object.__setattr__(rows.rows[0], "record", substitute)
+
+        def option_lookalike(rows):
+            options = rows.rows[0].options
+            object.__setattr__(rows.rows[0], "options", (OptionLike(options[0], "Forged Card"), *options[1:]))
+
+        def masked_return(rows):
+            value = rows.rows[0].return_to_go
+            object.__setattr__(rows.rows[0], "return_to_go", same_text(value + 100.0, repr(value)))
+
+        substitutions = {"option ident": masked_ident, "record": masked_record, "option": option_lookalike,
+                         "return-to-go": masked_return}
+        for name, substitute in substitutions.items():
+            with self.subTest(name):
+                rows = load()
+                before = repr(rows.rows[0])
+                substitute(rows)
+                self.assertEqual(repr(rows.rows[0]), before)  # the text is unchanged
+                with self.assertRaisesRegex(RunPolicyError, "not plain data|not RunStateRecord|not Option"):
+                    update(rows)
+
+    def _issued_qualification_rows(self):
+        """A loader for one admitted qualification batch, and an update that fails the test if torch is reached."""
+        seq = self.admit_batch(self.chunk_jobs(8, 4, scope="qualification", lane="native-qual"),
+                               scope="qualification")["seq"]
+
+        def load():
+            return run_policy_pg.load_admitted_batch(
+                seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None,
+                expected_epoch=registry_tests.NEW, combat_checkpoint_sha256=registry_tests.S1CK,
+                scope="qualification", hold_override="qualification")
+
+        def update(rows):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+
+        return load, update
+
+    def test_pg_update_digest_compares_primitive_types_by_identity(self):
+        """Fix round 4: a primitive subclass whose metaclass makes it compare equal to the built-in type (so
+        ``kind in (str, int, float, bool)`` admits it) and whose canonical JSON is the original's is refused before
+        torch, wherever it is substituted: a record field (where it changes the scalar feature ``encode`` reads), an
+        option field and a header field."""
+        from spire_learn.neural.rollout_batch import canonical_json
+        from spire_learn.neural.run_policy_features import _scalars
+
+        load, update = self._issued_qualification_rows()
+
+        def lying(base, **methods):
+            """A ``base`` subclass whose type compares equal to ``base``."""
+            class Meta(type):
+                def __eq__(cls, other):
+                    return other is base or cls is other
+
+                __hash__ = type.__hash__
+
+            return Meta(f"Lying{base.__name__}", (base,), methods)
+
+        LyingInt = lying(int, __truediv__=lambda self, other: 1.0)
+        LyingStr = lying(str)
+        for kind in (LyingInt, LyingStr):
+            self.assertIn(kind, run_policy_pg._DIGEST_PRIMITIVES)  # membership calls the metaclass's __eq__
+
+        def substitute(owner, name, kind):
+            value = getattr(owner, name)
+            object.__setattr__(owner, name, kind(value))
+            self.assertEqual(canonical_json(getattr(owner, name)), canonical_json(value))  # the same bytes
+
+        def record_hp(rows):
+            record = rows.rows[0].record
+            before = _scalars(record)
+            substitute(record, "hp", LyingInt)
+            self.assertNotEqual(_scalars(record), before)  # encode reads another hp fraction
+
+        cases = {"record hp": record_hp,
+                 "option ident": lambda rows: substitute(rows.rows[0].options[0], "ident", LyingStr),
+                 "header total_runs": lambda rows: substitute(rows, "total_runs", LyingInt)}
+        for name, case in cases.items():
+            with self.subTest(name):
+                rows = load()
+                case(rows)
+                with self.assertRaisesRegex(RunPolicyError, "not plain data"):
+                    update(rows)
+
+    def test_pg_update_refuses_issued_rows_of_another_class(self):
+        """Fix round 4: issued rows are found by identity, so reassigning the object's ``__class__`` to a
+        ``RolloutRows`` subclass keeps the issue record. A property on that subclass could serve the issued rows to
+        the digest and other rows to training; the update refuses any type but exactly ``RolloutRows`` before
+        torch, and before the property is read."""
+        load, update = self._issued_qualification_rows()
+        rows = load()
+        forged = (dataclasses.replace(rows.rows[0], return_to_go=rows.rows[0].return_to_go + 100.0),
+                  *rows.rows[1:])
+        reads = []
+
+        class Shifting(RolloutRows):
+            @property
+            def rows(self):
+                reads.append(None)
+                return self.__dict__["rows"] if len(reads) == 1 else forged
+
+        object.__setattr__(rows, "__class__", Shifting)
+        self.assertIsNotNone(run_policy_pg._issued_batch(rows))  # still the issued object
+        with self.assertRaisesRegex(RunPolicyError, "not RolloutRows"):
+            update(rows)
+        self.assertEqual(reads, [])
+
+    def test_issued_field_check_runs_no_substitute_code(self):
+        """Fix round 4: the issued-field check compares each field's type by identity before its value, so a
+        substituted field is refused without its comparison methods being called."""
+        load, update = self._issued_qualification_rows()
+        calls = []
+
+        class Watched(str):
+            def __eq__(self, other):
+                calls.append("eq")
+                return str.__eq__(self, other)
+
+            def __ne__(self, other):
+                calls.append("ne")
+                return str.__ne__(self, other)
+
+            __hash__ = str.__hash__
+
+        rows = load()
+        object.__setattr__(rows, "scope", Watched(rows.scope))
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: scope"):
+            update(rows)
+        self.assertEqual(calls, [])
+
+    def test_loader_compares_search_provenance_with_summary(self):
+        """Fix round 1 (I3): the loader compares each chunk summary's search provenance (the bytes it already
+        reads) with the entry's identity, so an entry claiming a search identity its chunks lack is refused."""
+        seq = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
+        self.rewrite_entry(seq, lambda entry: entry.update(search_identity=registry_tests.IDENTITY))
+        with self.assertRaisesRegex(RunPolicyError, "search provenance None is not batch"):
+            self.load(seq, identity=registry_tests.IDENTITY)

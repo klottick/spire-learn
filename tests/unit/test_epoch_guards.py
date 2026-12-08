@@ -337,7 +337,9 @@ class PolicyGradientEpochTests(unittest.TestCase):
         return status, errors.getvalue()
 
     def test_pg_refuses_legacy_reference_and_mixed_chunks(self):
-        # The hold refuses every gym-1.2.9 update; clear it so these inputs reach the mixed-epoch check.
+        # The chunk-list route (--rollouts) is the legacy one (N1): pinned to gym-1.2.4, its epoch checks refuse a
+        # gym-1.2.9 parent beside a legacy reference and mixed chunks. (In gym-1.2.9 an update names an admitted batch;
+        # its parent and reference go through the verified reader and check_lineage, test_run_policy_pg_entry.)
         cases = {
             "imported parent, legacy s2-round0 reference": dict(parent_epoch=NEW, reference_epoch=None,
                                                                 chunk_epochs=(NEW,)),
@@ -345,7 +347,7 @@ class PolicyGradientEpochTests(unittest.TestCase):
             "gym-1.2.4 parent, gym-1.2.9 chunks": dict(parent_epoch=OLD, reference_epoch=OLD, chunk_epochs=(NEW,)),
         }
         for case, inputs in cases.items():
-            with self.subTest(case), patch.object(pg_entry, "PG_HOLD_EPOCHS", frozenset()):
+            with self.subTest(case), patch.object(pg_entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT):
                 for child in self.root.iterdir():
                     if child.is_dir():
                         shutil.rmtree(child)
@@ -356,9 +358,9 @@ class PolicyGradientEpochTests(unittest.TestCase):
                 self.assertNotIn("held", errors)
 
     def test_pg_consistent_epoch_passes_the_epoch_checks(self):
-        """With the hold cleared, inputs all from the pinned epoch get past every epoch check (to the rollout load)."""
-        argv = self.inputs(parent_epoch=NEW, reference_epoch=NEW, chunk_epochs=(NEW, NEW))
-        with patch.object(pg_entry, "PG_HOLD_EPOCHS", frozenset()):
+        """On the legacy route, inputs all from the pinned epoch get past every epoch check (to the rollout load)."""
+        argv = self.inputs(parent_epoch=OLD, reference_epoch=OLD, chunk_epochs=(OLD, OLD))
+        with patch.object(pg_entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT):
             status, errors = self.run_pg(argv)
         self.assertEqual(status, 1)
         self.assertIn("load_rollout_rows was called", errors)
@@ -367,28 +369,35 @@ class PolicyGradientEpochTests(unittest.TestCase):
     def test_pg_hold(self):
         self.assertEqual(pg_entry.PG_HOLD_EPOCHS, frozenset({NEW}))
         self.assertIn(PINNED_CONTRACT.rules_epoch, pg_entry.PG_HOLD_EPOCHS)
-        argv = self.inputs(parent_epoch=NEW, reference_epoch=NEW, chunk_epochs=(NEW, NEW))
-        with patch.object(pg_entry, "load_pg_config", side_effect=_fail("load_pg_config")):
+        argv = self.inputs(parent_epoch=NEW, reference_epoch=NEW, chunk_epochs=(NEW,))
+        # The registry route (an admitted batch), refused by the hold before the config or anything else is read.
+        argv = [*argv[:argv.index("--rollouts")], *argv[argv.index("--config"):], "--batch-seq", "1",
+                "--search-identity", "none"]
+        with patch.object(pg_entry, "parse_pg_config", side_effect=_fail("parse_pg_config")):
             status, errors = self.run_pg(argv)
         self.assertEqual(status, 1)
         self.assertIn("PG updates are held in gym-1.2.9 until the training plan defines a reference", errors)
         self.assertNotIn("EpochMismatchError", errors)
 
     def test_rollout_rows_check_each_chunk(self):
-        self.enterContext(lift_training_holds("pg"))  # PG is held in gym-1.2.9; lift it to reach the epoch checks
+        # The chunk-list loader is the legacy route (gym-1.2.4); a registry epoch's rollouts load only as an admitted
+        # batch, so it refuses gym-1.2.9 outright.
         parent = "a" * 64
         old = write_rollout_chunk(self.root / "old", OLD, parent=parent, prefix="o")
         new = write_rollout_chunk(self.root / "new", NEW, parent=parent, prefix="n")
         unrecorded = write_rollout_chunk(self.root / "unrecorded", None, parent=parent, prefix="u")
-        rows = run_policy_pg.load_rollout_rows([new], round=1, parent_sha256=parent, combat_checkpoint_sha256=COMBAT,
-                                               expected_epoch=NEW)
+        rows = run_policy_pg.load_rollout_rows([old], round=1, parent_sha256=parent, combat_checkpoint_sha256=COMBAT,
+                                               expected_epoch=OLD)
         self.assertEqual(len(rows.rows), 1)
-        with self.assertRaisesRegex(EpochMismatchError, BOTH):
-            run_policy_pg.load_rollout_rows([new, old], round=1, parent_sha256=parent,
-                                            combat_checkpoint_sha256=COMBAT, expected_epoch=NEW)
+        with self.assertRaisesRegex(EpochMismatchError, REVERSED):
+            run_policy_pg.load_rollout_rows([old, new], round=1, parent_sha256=parent,
+                                            combat_checkpoint_sha256=COMBAT, expected_epoch=OLD)
         with self.assertRaisesRegex(EpochMismatchError, "unrecorded"):
             run_policy_pg.load_rollout_rows([unrecorded], round=1, parent_sha256=parent,
-                                            combat_checkpoint_sha256=COMBAT, expected_epoch=NEW)
+                                            combat_checkpoint_sha256=COMBAT, expected_epoch=OLD)
+        with lift_training_holds("pg"), self.assertRaisesRegex(run_policy.RunPolicyError, "registry epoch"):
+            run_policy_pg.load_rollout_rows([new], round=1, parent_sha256=parent, combat_checkpoint_sha256=COMBAT,
+                                            expected_epoch=NEW)
 
 
 class RunCasesEpochTests(unittest.TestCase):

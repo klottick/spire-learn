@@ -829,7 +829,8 @@ def run(profile_path: Path, *, entry: str, args: Sequence[str], output: Path,
     return status
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The runner's argument parser (importable on the host: the supervisor's rehearsals parse renderings with it)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--entry", required=True)
@@ -843,6 +844,11 @@ def main(argv=None) -> int:
     parser.add_argument("--memory", default="16g")
     parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("entry_args", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
     values = parser.parse_args(argv)
     for name, path in (("--root", values.root), ("--output", Path(values.output))):
         if not path.is_absolute():

@@ -25,6 +25,7 @@ from spire_learn.neural.run_policy_pg import (
 from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES
 from tests.neural.test_run_policy import _torch
 from tests.support import lift_training_holds
+from tests.unit import test_native_registry as registry_tests
 from tests.unit.test_run_policy_pg_rows import (
     COMBAT, EPOCH, OPTIONS, PARENT, RECORD, decision, fault, write_chunk,
 )
@@ -169,3 +170,54 @@ class PolicyGradientTests(unittest.TestCase):
             self.assertEqual(saved["provenance"]["censor_rates"], {"scheduled": 1, "censored": 0, "fault": 0,
                                                                    "cap": 0, "rows_masked_share": 0.0})
             self.assertEqual(load_run_policy(output, expected_epoch=LEGACY).model.value_outputs, 3)
+
+
+class RegistryRoutePgTests(registry_tests._Batches):
+    """The registry route end to end with torch (gym-1.2.9): a receipted stand-in for the pinned import, an admitted
+    batch, the PG entry's update on it, the output's admission (``admit-policy``) and its load. Temporary roots only;
+    the runner output variable is cleared by the fixture, so the temporary registry is writable here."""
+
+    def setUp(self):
+        self.torch = _torch()
+        super().setUp()
+
+    def test_registry_route_update_is_admitted_and_loads(self):
+        torch = self.torch
+        torch.manual_seed(7)
+        vocab = extend_vocab(V3FeatureVocab(("skip", "emerald_key"), ("slime_boss",)), (), OPTION_KINDS,
+                             STAGE2_TYPES)
+        source = self.root.parent / "source"
+        save_run_policy_v4(RunPolicy(vocab.sizes, embed=8, hidden=16, layers=1, value_outputs=3), vocab, {}, source,
+                           rules_epoch=LEGACY, provenance={"round": 8}, parents={})
+        dest, psha = self.pinned_import(source)
+        jobs = self.chunk_jobs(8, 4, parent=psha, lane="a1-r9")
+        seq = self.admit_batch(jobs, parent=psha)["seq"]
+        config = self.root / "configs/neural/run-decisions/pg-test.toml"
+        config.write_bytes(b"threads = 1\nminibatch = 4\nrollout_runs = 8\n")
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        args = ["--parent", str(dest), "--reference", str(dest), "--batch-seq", str(seq), "--search-identity", "none",
+                "--config", str(config), "--round", "9", "--combat-checkpoint", registry_tests.S1CK,
+                "--output", "{job_dir}/policy"]
+
+        def update(output: Path) -> None:
+            from scripts.neural import cpu_budget
+
+            with lift_training_holds("pg"):
+                self.assertEqual(main(cpu_budget._substitute(args, output.parent)), 0)
+
+        jid, _ = self.job("pg-update", lane="pg-prod", entry_args=args, build=update,
+                          expect={"parent_sha256": psha, "batch_seq": seq, "config_sha256": config_sha, "round": 9,
+                                  "search_identity": "none"})
+        policy = Path(registry_tests.nr.load_job(jid)[0]["entry_output"])
+        saved = json.loads((policy / "summary.json").read_text())
+        self.assertEqual((saved["rules_epoch"], saved["native"]["batch_seq"], saved["provenance"]["batch_seq"],
+                          saved["provenance"]["input_config_sha256"], saved["provenance"]["rollout_runs"]),
+                         ("gym-1.2.9", seq, seq, config_sha, 8))
+        self.assertEqual(saved["parents"], {"parent_summary_sha256": psha, "reference_summary_sha256": psha})
+        # Unadmitted, it does not load; admitted, it does (from the bytes the guard read).
+        with self.refused("not a pinned Ruling-1 import and not admitted"):
+            load_run_policy(policy, expected_epoch="gym-1.2.9")
+        entry = registry_tests.nr.admit_policy(job=jid, batch_seq=seq, config_sha=config_sha, scope="production",
+                                               g_run=registry_tests.G_RUN)
+        self.assertEqual((entry["parent_sha256"], entry["depth"], entry["round"]), (psha, 1, 9))
+        self.assertEqual(load_run_policy(policy, expected_epoch="gym-1.2.9").model.value_outputs, 3)

@@ -26,7 +26,7 @@ becomes an empty comparison):
   (mechanical routes write none), with strictly increasing ``decision`` below ``decisions``. A virtual row (an Emerald
   skip) shares its live decision's number, at most one per decision, written just before that decision's scored row;
   at most ``mechanical`` virtual rows stand alone. The rows' ``policy:*`` rules must equal the run's
-  ``heuristic_rules`` counts, which include every virtual skip (``_check_policy_rows``).
+  ``heuristic_rules`` counts, which include every virtual skip (``check_policy_rows``).
 
 The comparison joins on ``(run index, seed)`` against the scheduled panel: the production command fixes it to the
 full ``selection-256`` panel (indices 0-255 and ``full_run_entry.run_seed``); only tests pass a smaller schedule to
@@ -149,7 +149,7 @@ def _check_run(label: str, run: Mapping, fights: Sequence[Mapping], decisions: S
     expected = [f"{run['run_id']}/fight-{k:03d}" for k in range(run["fights"])]
     if [row.get("case_id") for row in fights] != expected:
         raise DeterminismError(f"{where} has {len(fights)} fight rows, not its {run['fights']} fights in order")
-    _check_policy_rows(where, run, decisions)
+    check_policy_rows(where, run, decisions)
 
 
 def _virtual_skip(row: Mapping) -> bool:
@@ -160,8 +160,12 @@ def _virtual_skip(row: Mapping) -> bool:
             and options[chosen].get("kind") == "skip")
 
 
-def _check_policy_rows(where: str, run: Mapping, decisions: Sequence[Mapping]) -> None:
+def check_policy_rows(where: str, run: Mapping, decisions: Sequence[Mapping]) -> None:
     """The policy rows are exactly the run's recorded policy choices (``full_run_entry.play_run``'s format).
+
+    The one implementation of the scored and virtual decision rules, shared by every completeness check that reads
+    ``full_run_entry`` chunks (``load_arm``: this re-pin comparison, ``boss_rows_check.py`` and
+    ``native_registry.py admit-batch``).
 
     ``decision`` numbers every decision, combat included, so scored numbers are strictly increasing within
     ``[0, decisions)`` but not contiguous: the run row does not record which numbers were combat or mechanical. What
@@ -205,6 +209,9 @@ def _check_policy_rows(where: str, run: Mapping, decisions: Sequence[Mapping]) -
             or sum(rules.values()) != run["noncombat_decisions"] + virtual):
         raise DeterminismError(f"{where}'s policy rows are not the policy choices its heuristic_rules record "
                                f"({dict(recorded)}, {virtual} virtual)")
+
+
+_check_policy_rows = check_policy_rows  # the historical private name
 
 
 def load_arm(label: str, directories: Sequence[Path], *, seeds: bool = True,

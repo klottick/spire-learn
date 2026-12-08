@@ -1459,7 +1459,8 @@ def _write_record(staging: Path, result: dict, records: dict, sizes: list) -> No
     sizes.append(len(record))
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
+    """The entry's argument parser (importable on the host: the supervisor's rehearsals parse renderings with it)."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--combat-player", type=parse_player, required=True,
                         help="teacher:<name> (from --teachers), checkpoint:<directory> or student:<absolute distill_train output directory>")
@@ -1490,6 +1491,11 @@ def main(argv=None):
     parser.add_argument("--record-replay", action="store_true",
                         help="record every run (records/<run_id>.record, privileged) and classify each fight start as "
                              f"a Gym reachable recipe (fight_starts.jsonl); only on {' and '.join(RECORD_REPLAY_PANELS)}")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     given = _ROOT / args.output

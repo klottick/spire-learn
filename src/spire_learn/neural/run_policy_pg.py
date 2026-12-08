@@ -1,17 +1,33 @@
-"""Stage-2 sampled rollout validation and CPU policy-gradient updates."""
+"""Stage-2 sampled rollout validation and CPU policy-gradient updates.
+
+Two batch routes (RUN-SEARCH M1 spec §1, N1):
+
+- **A registry epoch** (``epoch_import.REGISTRY_EPOCHS``, gym-1.2.9): an update reads only an admitted batch,
+  ``load_admitted_batch``, which binds the registry's batch entry (round, parent, search identity, rules epoch, combat
+  checkpoint, scope) before reading any chunk, then reads each chunk file once and checks its admitted digest. The
+  lineage is ``check_lineage``'s ``PG_REFERENCES`` rule.
+- **Any other epoch** (gym-1.2.4): the chunk-list loader ``load_rollout_rows`` and the round-0 lineage, unchanged; the
+  loader refuses a registry epoch.
+
+Both go through ``parse_rollout_chunks``, the one truncation parser.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, fields as dataclass_fields
 from fractions import Fraction
 import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import tomllib
+from types import MappingProxyType
+import weakref
 
+from spire_learn.neural import rollout_batch
 from spire_learn.neural.censor import CAP_CENSOR_REASONS, FAULT_CENSOR_REASONS, detail_key
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
@@ -63,13 +79,74 @@ class PgConfig:
             raise RunPolicyError("PG requires device = 'cpu'")
 
 
-def load_pg_config(path: Path) -> PgConfig:
-    with Path(path).open("rb") as handle:
-        data = tomllib.load(handle)
-    unknown = sorted(set(data) - PgConfig.__dataclass_fields__.keys())
+def parse_pg_config(data: bytes) -> PgConfig:
+    """A PG config from its bytes (the entry parses and hashes one snapshot)."""
+    parsed = tomllib.loads(data.decode("utf-8"))
+    unknown = sorted(set(parsed) - PgConfig.__dataclass_fields__.keys())
     if unknown:
         raise RunPolicyError(f"unknown PG config keys: {unknown}")
-    return PgConfig(**data)
+    return PgConfig(**parsed)
+
+
+def load_pg_config(path: Path) -> PgConfig:
+    return parse_pg_config(Path(path).read_bytes())
+
+
+# The PG reference of each epoch that has one (spec §1 "PG reference"): gym-1.2.9's is the imported emerald-repaired
+# policy ``PSHA`` (``epoch_import.PINNED_IMPORTS["stage2-policy"]``), whatever its recorded round. An epoch without an
+# entry keeps the historical round-0 rule.
+PG_REFERENCES: Mapping[str, str] = MappingProxyType({
+    "gym-1.2.9": "fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39",
+})
+
+
+def pg_base_roles(epoch: str, entries: Sequence[Mapping]) -> frozenset[str]:
+    """The base roles a first parent may be in ``epoch`` (spec §1): its PG reference and every production
+    ``boss-init`` entry of the registry ``entries`` (by summary SHA-256)."""
+    if epoch not in PG_REFERENCES:
+        raise RunPolicyError(f"rules epoch {epoch} has no PG reference")
+    roles = {PG_REFERENCES[epoch]}
+    roles.update(entry["digests"][SUMMARY] for entry in entries
+                 if entry.get("kind") == "boss-init" and entry.get("scope") == "production")
+    return frozenset(roles)
+
+
+def check_lineage(*, epoch: str, round: int, parent_summary: Mapping, parent_sha: str, parent_round: int,
+                  ref_sha: str, ref_round: int, base_roles) -> None:
+    """The update's parent and reference (``RunPolicyError`` on a refusal).
+
+    - An epoch with a ``PG_REFERENCES`` entry (gym-1.2.9): the reference is that policy, whatever its recorded round;
+      the parent is from an earlier round; a parent among ``base_roles`` (the reference, an admitted ``boss-init``) is
+      a first parent, and any other parent records the reference as its ``parents.reference_summary_sha256``. That a
+      parent is admitted is the verified reader's to decide.
+    - Any other epoch: the historical round-0 rule, unchanged (a round-0 reference; a round-0 parent is the reference;
+      a later parent records it)."""
+    if epoch in PG_REFERENCES:
+        reference = PG_REFERENCES[epoch]
+        if ref_sha != reference:
+            raise RunPolicyError(f"the PG reference must be {reference} in {epoch}, not {ref_sha}")
+        if reference not in base_roles:
+            raise RunPolicyError(f"the base roles {sorted(base_roles)} do not include the PG reference {reference}")
+        if type(parent_round) is not int or type(round) is not int or parent_round >= round:
+            raise RunPolicyError(f"PG requires a parent from an earlier round (parent round {parent_round}, "
+                                 f"round {round})")
+        if parent_sha in base_roles:
+            return
+        parents = parent_summary.get("parents") if isinstance(parent_summary, Mapping) else None
+        recorded = parents.get("reference_summary_sha256") if isinstance(parents, Mapping) else None
+        if recorded != reference:
+            raise RunPolicyError(f"a parent that is not a base role records reference {reference}; parent "
+                                 f"{parent_sha} records {recorded!r}")
+        return
+    if ref_round != 0:
+        raise RunPolicyError("PG requires a round-0 reference and a parent from an earlier round")
+    if parent_round >= round:
+        raise RunPolicyError("PG requires a round-0 reference and a parent from an earlier round")
+    if parent_round == 0 and parent_sha != ref_sha:
+        raise RunPolicyError("round-0 parent and reference must be the same policy")
+    parents = parent_summary.get("parents") if isinstance(parent_summary, Mapping) else None
+    if parent_round > 0 and (parents or {}).get("reference_summary_sha256") != ref_sha:
+        raise RunPolicyError("reference must match the parent's round-0 reference")
 
 
 @dataclass(frozen=True)
@@ -101,6 +178,11 @@ class RolloutRows(Sequence[RolloutRow]):
     # ``{scheduled, censored, fault, cap, rows_masked_share}``: run counts over the scheduled denominator, and the
     # share of the batch's policy rows that the censored runs masked.
     censor_rates: dict
+    # An admitted batch's registry seq, search identity (None: played without search) and scope; None on the legacy
+    # chunk-list route.
+    batch_seq: int | None = None
+    search_identity: dict | None = None
+    scope: str | None = None
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -147,6 +229,15 @@ def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
     if not path.is_file():
         raise RunPolicyError(f"{directory}: missing summary.json for completed rollout chunk")
     raw = path.read_bytes()
+    provenance, count = _check_chunk_summary(directory, raw, round_index, parent_sha256, combat_checkpoint_sha256,
+                                             expected_epoch)
+    return raw, provenance, count
+
+
+def _check_chunk_summary(directory, raw: bytes, round_index: int, parent_sha256: str, combat_checkpoint_sha256: str,
+                         expected_epoch: str) -> tuple[dict, int]:
+    """A completed sampled ``stage2-train`` chunk summary (its bytes) of ``round_index``, played by the parent and the
+    pinned combat checkpoint in ``expected_epoch``; returns its provenance and completed run count."""
     summary = json.loads(raw)
     provenance = summary.get("provenance") or {}
     require_epoch(provenance.get("rules_epoch"), expected_epoch, what=f"rollout chunk {directory}")
@@ -167,7 +258,7 @@ def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
     count = (summary.get("aggregates") or {}).get("runs")
     if type(count) is not int or count < 1:
         raise RunPolicyError(f"{directory}: expected a positive completed run count")
-    return raw, provenance, count
+    return provenance, count
 
 
 def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str, *,
@@ -343,8 +434,16 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``, in the rules epoch
     ``expected_epoch`` (its ``provenance.rules_epoch``), which the rows carry. Refused in an epoch where ``pg`` is held.
     The rows go through ``parse_rollout_chunks``, with the chunk summaries' run counts as the scheduled denominator.
+
+    The legacy route only: a registry epoch (``epoch_import.REGISTRY_EPOCHS``) is refused, so gym-1.2.9 chunks load
+    only as an admitted batch (``load_admitted_batch``).
     """
     check_training_hold(expected_epoch, trainer="pg")
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS
+
+    if expected_epoch in REGISTRY_EPOCHS:
+        raise RunPolicyError(f"rules epoch {expected_epoch} is a registry epoch: its rollouts load only as an admitted "
+                             "batch (load_admitted_batch), never as a list of chunk directories")
     if type(round) is not int or not 0 <= round < 64:
         raise RunPolicyError("rollout round must be an integer in [0, 64)")
     if not isinstance(parent_sha256, str) or not _SHA256.fullmatch(parent_sha256):
@@ -374,6 +473,290 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     return RolloutRows(parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows,
                        parsed.dataset_sha256, tuple(chunks), combat_checkpoint_sha256, expected_epoch,
                        parsed.truncations, parsed.censor_rates)
+
+
+HOLD_OVERRIDES = ("qualification",)
+
+# The rows ``load_admitted_batch`` issued (fix rounds 1 and 2, I1): ``id(rows) -> _Issued``, recorded from the
+# verified registry entry and the rows themselves when the loader builds them. ``RolloutRows`` is public, and its
+# frozen fields (and its rows') can still be changed with ``object.__setattr__``; anyone can also construct one, or
+# ``dataclasses.replace`` one. Only this module's loader adds to the table, an entry vanishes with its rows (a weak
+# reference, so a recycled ``id`` never inherits it), and rows are looked up by identity alone: an issued object is
+# held to the epoch, scope and batch recorded at issue (any changed field is refused, never re-read) and to the
+# digest of its complete training payload, rechecked before torch is imported.
+_ISSUED_BATCHES: dict[int, "_Issued"] = {}
+# The fields whose values pg_update (or its caller's provenance) reads, besides the rows themselves.
+_PAYLOAD_FIELDS = ("round", "total_runs", "censored_runs", "censored_rows", "dataset_sha256", "chunks",
+                   "combat_checkpoint_sha256", "rules_epoch", "truncations", "censor_rates", "batch_seq",
+                   "search_identity", "scope")
+
+
+@dataclass(frozen=True)
+class _Issued:
+    reference: object  # weakref.ref to the issued rows
+    batch_seq: int
+    scope: str
+    rules_epoch: str
+    payload_sha256: str
+
+
+_DIGEST_PRIMITIVES = (str, int, float, bool)
+
+
+def _digest_value(value, what: str):
+    """``value`` as plain JSON data, checking exact types all the way down: exactly ``str``, ``int``, ``float``
+    (finite), ``bool`` or ``None``; exactly a ``tuple`` or ``list`` of such values; exactly a ``dict`` with exactly
+    ``str`` keys. Anything else (a subclass, a substitute with the same text, another container) is refused, so what
+    is hashed is what the update reads. Every type test is by identity: ``kind in (...)`` or ``kind == t`` would let a
+    metaclass's ``__eq__`` admit a subclass as a built-in type (fix round 4)."""
+    kind = type(value)
+    if value is None or any(kind is primitive for primitive in _DIGEST_PRIMITIVES):
+        if kind is float and not math.isfinite(value):
+            raise RunPolicyError(f"the rollout rows' {what} is not finite")
+        return value
+    if kind is tuple or kind is list:
+        return [_digest_value(item, f"{what}[{index}]") for index, item in enumerate(value)]
+    if kind is dict:
+        out = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise RunPolicyError(f"the rollout rows' {what} has a {type(key).__name__} key, not str")
+            out[key] = _digest_value(item, f"{what}.{key}")
+        return out
+    raise RunPolicyError(f"the rollout rows' {what} is a {kind.__module__}.{kind.__qualname__}, not plain data")
+
+
+def _digest_dataclass(value, expected: type, what: str) -> dict:
+    """An exact ``expected`` dataclass instance as ``{field: value}``, read field by field (each value as
+    ``_digest_value`` checks it)."""
+    if type(value) is not expected:
+        raise RunPolicyError(f"the rollout rows' {what} is a {type(value).__module__}.{type(value).__qualname__}, not "
+                             f"{expected.__qualname__}")
+    return {item.name: _digest_value(getattr(value, item.name), f"{what}.{item.name}")
+            for item in dataclass_fields(expected)}
+
+
+def _digest_row(row, index: int) -> dict:
+    """One row's training values as plain data: the exact ``RolloutRow``'s fields, its record an exact
+    ``RunStateRecord`` and its options an exact tuple of exact ``Option`` values, each field read and checked."""
+    what = f"row {index}"
+    if type(row) is not RolloutRow:
+        raise RunPolicyError(f"the rollout rows hold a {type(row).__name__}, not a RolloutRow")
+    out = {}
+    for item in dataclass_fields(RolloutRow):
+        value = getattr(row, item.name)
+        if item.name == "record":
+            out["record"] = _digest_dataclass(value, RunStateRecord, f"{what}.record")
+        elif item.name == "options":
+            if type(value) is not tuple:
+                raise RunPolicyError(f"the rollout rows' {what}.options is a {type(value).__name__}, not a tuple")
+            out["options"] = [_digest_dataclass(option, Option, f"{what}.options[{number}]")
+                              for number, option in enumerate(value)]
+        else:
+            out[item.name] = _digest_value(value, f"{what}.{item.name}")
+    return out
+
+
+def _payload_sha256(rows: object) -> str:
+    """The SHA-256 of everything an update trains on or records, streamed row by row: every ``_PAYLOAD_FIELDS`` value
+    and every row in order (its run, decision, type, record, options, chosen option, behaviour log-probability and
+    return-to-go), each built from the actual field values with exact types checked recursively (``_digest_row``,
+    ``_digest_value``) and hashed as canonical JSON. ``rows`` must be exactly a ``RolloutRows``: a subclass (or an
+    issued object whose ``__class__`` was reassigned) could serve one value to the digest and another to training
+    through a property or ``__getattribute__`` (fix round 4)."""
+    if type(rows) is not RolloutRows:
+        raise RunPolicyError(f"the rollout rows are a {type(rows).__module__}.{type(rows).__qualname__}, not "
+                             "RolloutRows")
+    try:
+        header = {name: getattr(rows, name) for name in _PAYLOAD_FIELDS}
+        payload = getattr(rows, "rows")
+    except AttributeError as error:
+        raise RunPolicyError(f"the rollout rows' training payload cannot be digested ({error})") from None
+    if type(payload) is not tuple:
+        raise RunPolicyError(f"the rollout rows' rows is a {type(payload).__name__}, not a tuple")
+    digest = hashlib.sha256(rollout_batch.canonical_json(_digest_value(header, "header")))
+    digest.update(len(payload).to_bytes(8, "big"))
+    for index, row in enumerate(payload):
+        digest.update(b"\n" + rollout_batch.canonical_json(_digest_row(row, index)))
+    return digest.hexdigest()
+
+
+def _issue_batch_rows(rows: "RolloutRows", entry: Mapping) -> "RolloutRows":
+    key = id(rows)
+
+    def forget(_reference, key=key) -> None:
+        _ISSUED_BATCHES.pop(key, None)
+
+    _ISSUED_BATCHES[key] = _Issued(weakref.ref(rows, forget), entry["seq"], entry["scope"], entry["rules_epoch"],
+                                   _payload_sha256(rows))
+    return rows
+
+
+def _issued_batch(rows: object) -> _Issued | None:
+    """What ``load_admitted_batch`` recorded when it issued these very rows (looked up by identity alone), or None
+    if it did not issue them. The caller must hold issued rows to the record, never to their current fields."""
+    issued = _ISSUED_BATCHES.get(id(rows))
+    if issued is None or issued.reference() is not rows:
+        return None
+    return issued
+
+
+def _check_issued_fields(rows: object, issued: _Issued) -> None:
+    """Issued rows still carry the epoch, scope and batch recorded at issue (a changed field is refused, never
+    followed: an issued object never takes the historical route). Its type must still be exactly ``RolloutRows``,
+    and each field's type is compared by identity before its value, so no substitute's code runs here (fix round
+    4)."""
+    if type(rows) is not RolloutRows:
+        raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
+                             f"after issue: they are a {type(rows).__module__}.{type(rows).__qualname__}, not "
+                             "RolloutRows")
+    recorded = {"batch_seq": issued.batch_seq, "scope": issued.scope, "rules_epoch": issued.rules_epoch}
+    for name, value in recorded.items():
+        current = getattr(rows, name, None)
+        if type(current) is not type(value) or current != value:
+            raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
+                                 f"after issue: {name} is {current!r}, not the issued {value!r}")
+
+
+def _check_issued_payload(rows: object, issued: _Issued) -> None:
+    """Issued rows' complete training payload still has the digest recorded at issue."""
+    if _payload_sha256(rows) != issued.payload_sha256:
+        raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
+                             "after issue: their training payload is not the one the loader verified")
+
+
+def _check_pg_hold(epoch: str, *, scope: str, hold_override: str | None) -> None:
+    """The PG hold, or its one explicit lift (C19): ``hold_override="qualification"`` is accepted only for a
+    qualification-scope batch, which then skips the hold; anything else checks the hold as usual."""
+    if hold_override is None:
+        check_training_hold(epoch, trainer="pg")
+        return
+    if hold_override not in HOLD_OVERRIDES:
+        raise RunPolicyError(f"unknown PG hold override {hold_override!r}; the only lift is 'qualification'")
+    if scope != "qualification":
+        raise RunPolicyError(f"the qualification hold lift applies only to a qualification-scope batch, not "
+                             f"scope {scope!r}")
+
+
+def _admitted_batch_entry(batch: int, *, round: int, parent_sha256: str, search_identity, expected_epoch: str,
+                          combat_checkpoint_sha256: str, scope: str) -> dict:
+    """The registry's batch entry ``batch``, required to be exactly the requested batch: nothing is read beyond the
+    registry until this holds."""
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS, registry_entries
+
+    if type(batch) is not int or batch < 1:
+        raise RunPolicyError(f"the batch must be a positive registry sequence number, not {batch!r}")
+    if expected_epoch not in REGISTRY_EPOCHS:
+        raise RunPolicyError(f"rules epoch {expected_epoch} is not a registry epoch; its rollouts load as a chunk "
+                             "list (load_rollout_rows)")
+    entries = registry_entries(expected_epoch)
+    if batch > len(entries):
+        raise RunPolicyError(f"the {expected_epoch} native registry has no entry {batch}")
+    entry = entries[batch - 1]
+    if entry["kind"] != "batch":
+        raise RunPolicyError(f"registry entry {batch} is a {entry['kind']} entry, not a batch")
+    requested = {"scope": scope, "round": round, "parent": parent_sha256, "rules epoch": expected_epoch,
+                 "combat checkpoint": combat_checkpoint_sha256,
+                 "search identity": None if search_identity is None else dict(search_identity)}
+    recorded = {"scope": entry["scope"], "round": entry["round"], "parent": entry["parent_sha256"],
+                "rules epoch": entry["rules_epoch"], "combat checkpoint": entry["combat_checkpoint_sha256"],
+                "search identity": entry["search_identity"]}
+    for name, value in requested.items():
+        if recorded[name] != value or type(recorded[name]) is not type(value):
+            raise RunPolicyError(f"batch {batch} has {name} {recorded[name]!r}, not the requested {name} {value!r}; "
+                                 f"an update reads only the batch it was asked for (e.g. scope {entry['scope']}, "
+                                 f"round {entry['round']})")
+    return entry
+
+
+def load_admitted_batch(batch: int, *, round: int, parent_sha256: str, search_identity, expected_epoch: str,
+                        combat_checkpoint_sha256: str, scope: str = "production",
+                        hold_override: str | None = None) -> RolloutRows:
+    """The rows of admitted batch ``batch`` (its registry seq) of ``expected_epoch``'s native registry (spec §3).
+
+    The batch entry's round, parent, search identity (None: no search), recorded rules epoch, recorded combat
+    checkpoint and scope must equal the requested values before any chunk file is opened. Each job's chunk is then
+    found under this checkout's root from its job ID (``rollout_batch.rollout_job_directory``) and reached with
+    no-follow opens; ``summary.json``, ``runs.jsonl`` and ``policy_decisions.jsonl`` are each read once, their bytes
+    must have the digests the batch admitted, and those same bytes are parsed. The chunks' recorded ranges must tile
+    the admitted index set, and each chunk's run rows must be exactly its range; the rows then go through
+    ``parse_rollout_chunks`` with the index set's cardinality (spares included, replaced chunks excluded) as the
+    scheduled denominator. Refused, before anything is read, where ``pg`` is held, unless the one explicit lift
+    (``hold_override="qualification"``, a qualification batch) applies."""
+    from spire_learn.neural import epoch_import as ei
+
+    if not isinstance(scope, str) or scope not in ei.SCOPES:
+        raise RunPolicyError(f"scope must be one of {ei.SCOPES}, not {scope!r}")
+    _check_pg_hold(expected_epoch, scope=scope, hold_override=hold_override)
+    if type(round) is not int or not 0 <= round < 64:
+        raise RunPolicyError("rollout round must be an integer in [0, 64)")
+    for name, value in (("parent policy", parent_sha256), ("combat checkpoint", combat_checkpoint_sha256)):
+        if not isinstance(value, str) or not _SHA256.fullmatch(value):
+            raise RunPolicyError(f"{name} SHA-256 must be 64 lowercase hex characters")
+    if search_identity is not None:
+        try:
+            search_identity = rollout_batch.parse_search_identity(rollout_batch.canonical_json(dict(search_identity)),
+                                                                  "the requested search identity")
+        except (TypeError, ValueError) as error:
+            raise RunPolicyError(str(error)) from None
+    entry = _admitted_batch_entry(batch, round=round, parent_sha256=parent_sha256, search_identity=search_identity,
+                                  expected_epoch=expected_epoch, combat_checkpoint_sha256=combat_checkpoint_sha256,
+                                  scope=scope)
+    root = ei.repository_root()
+    scheduled = rollout_batch.span_cardinality(entry["index_set"])
+    chunks, ranges = [], []
+
+    def read() -> Iterator[RolloutChunk]:
+        for job in entry["jobs"]:
+            job_dir = rollout_batch.rollout_job_directory(root, job, scope)
+            output = job_dir / rollout_batch.CHUNK_OUTPUT
+            what = f"batch {batch} job {job} chunk {output}"
+            admitted = entry["digests"][job]
+            fd, relative = ei._open_policy_directory(output, what)
+            data, digests = {}, {}
+            try:
+                for name in (SUMMARY, "runs.jsonl", "policy_decisions.jsonl"):
+                    key = f"{rollout_batch.CHUNK_OUTPUT}/{name}"
+                    if key not in admitted:
+                        raise RunPolicyError(f"{what}: the batch admitted no {key}")
+                    data[name] = ei._read_leaf(fd, name, what)
+                    digests[name] = hashlib.sha256(data[name]).hexdigest()
+                    if digests[name] != admitted[key]:
+                        raise RunPolicyError(f"{what}: {name} does not match the admitted digest (batch {batch})")
+            finally:
+                os.close(fd)
+            provenance, count = _check_chunk_summary(output, data[SUMMARY], round, parent_sha256,
+                                                     combat_checkpoint_sha256, expected_epoch)
+            try:
+                played = rollout_batch.chunk_search_identity(provenance)
+            except ValueError as error:
+                raise RunPolicyError(f"{what}: {error}") from None
+            if played != entry["search_identity"]:
+                raise RunPolicyError(f"{what}: its summary's search provenance {played!r} is not batch {batch}'s "
+                                     f"search identity {entry['search_identity']!r}")
+            recorded = provenance.get("runs")
+            if (not isinstance(recorded, list) or len(recorded) != 2 or any(type(v) is not int for v in recorded)
+                    or recorded[1] != count):
+                raise RunPolicyError(f"{what}: its summary does not record its runs range")
+            indices = [row.get("index") for _, row in _jsonl_records(io.BytesIO(data["runs.jsonl"]), what)]
+            if indices != list(range(recorded[0], recorded[0] + recorded[1])):
+                raise RunPolicyError(f"{what}: its run rows are not exactly its recorded runs {recorded}")
+            ranges.append(tuple(recorded))
+            chunks.append({"job": job, "path": relative, "summary_sha256": digests[SUMMARY],
+                           "runs_sha256": digests["runs.jsonl"], "decisions_sha256": digests["policy_decisions.jsonl"],
+                           "provenance": provenance, "runs": count})
+            yield RolloutChunk(what, data["runs.jsonl"], data["policy_decisions.jsonl"], count)
+
+    parsed = parse_rollout_chunks(read(), scheduled=scheduled, round=round, parent_sha256=parent_sha256)
+    if not rollout_batch.tiles(ranges, entry["index_set"]):
+        raise RunPolicyError(f"batch {batch}: its chunks' ranges {sorted(ranges)} do not tile its admitted index set "
+                             f"{entry['index_set']}")
+    for chunk, censored in zip(chunks, parsed.chunk_censored, strict=True):
+        chunk["censored_runs"] = censored
+    return _issue_batch_rows(RolloutRows(
+        parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows, parsed.dataset_sha256,
+        tuple(chunks), combat_checkpoint_sha256, expected_epoch, parsed.truncations, parsed.censor_rates,
+        batch_seq=batch, search_identity=entry["search_identity"], scope=entry["scope"]), entry)
 
 
 @dataclass(frozen=True)
@@ -417,13 +800,34 @@ def exact_kl(logp, reference_logp, mask):
 
 
 def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
-              rows: RolloutRows, config: PgConfig) -> PgReport:
+              rows: RolloutRows, config: PgConfig, *, hold_override: str | None = None) -> PgReport:
     """Update the parent scorer in place, holding the rollout advantages and reference fixed.
 
     Refused, before torch or either model is touched, when ``pg`` is held in the rows' epoch or the rows record no
-    registered epoch."""
-    check_training_hold(rows.rules_epoch, trainer="pg")
-    _require_rules_epoch(rows.rules_epoch)
+    registered epoch. In a registry epoch the rows must be ones ``load_admitted_batch`` issued (a hand-built
+    ``RolloutRows`` is refused whatever its fields say). Issued rows are found by identity and held to what the loader
+    recorded: the hold, the lift and the epoch check use the recorded epoch and scope, any changed epoch, scope or
+    batch field is refused (an issued object never takes the historical route), and the complete training payload
+    must still have the digest recorded at issue. ``hold_override="qualification"`` (C19) lifts the hold only for
+    rows that loader issued from a qualification-scope batch entry."""
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS
+
+    issued = _issued_batch(rows)
+    if issued is not None:
+        # Issued rows: the epoch, scope and batch recorded at issue, a refusal for any change, and the payload digest.
+        _check_issued_fields(rows, issued)
+        _check_pg_hold(issued.rules_epoch, scope=issued.scope, hold_override=hold_override)
+        _require_rules_epoch(issued.rules_epoch)
+        _check_issued_payload(rows, issued)
+    else:
+        if hold_override is not None:
+            raise RunPolicyError("the qualification hold lift applies only to rows load_admitted_batch issued from "
+                                 "an admitted qualification batch, not to hand-built rollout rows")
+        _check_pg_hold(rows.rules_epoch, scope=rows.scope, hold_override=None)
+        _require_rules_epoch(rows.rules_epoch)
+        if rows.rules_epoch in REGISTRY_EPOCHS:
+            raise RunPolicyError(f"rules epoch {rows.rules_epoch} is a registry epoch: PG updates only from rows "
+                                 "load_admitted_batch issued, not hand-built rollout rows")
     import torch
     import torch.nn.functional as F
 

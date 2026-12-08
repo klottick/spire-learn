@@ -12,8 +12,8 @@ import tomllib
 
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, refuse_fault_censored_run,
-    require_run_policy_epoch, to_tensors,
+    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, check_training_hold,
+    refuse_fault_censored_run, require_run_policy_epoch, to_tensors,
 )
 from spire_learn.neural.run_policy_features import FeatureVocab, UNKNOWN_ID, collate, encode
 from spire_learn.neural.run_policy_pg import _jsonl_bytes
@@ -89,7 +89,11 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
 
     Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
     same bytes that admit the chunk), and its ``runs.jsonl`` must hold no fault-censored run (user Ruling 2: a
-    training truncation, which no trainer implements yet)."""
+    training truncation, which no trainer implements yet). As the PG reader does, decisions are admitted only from
+    complete, matching run evidence: ``runs.jsonl`` must hold exactly the summary's completed run count of distinct
+    run IDs, and every emerald decision must join to one of them. Any shortfall is refused, never skipped. Refused in
+    an epoch where ``emerald_repair`` is held."""
+    check_training_hold(expected_epoch, trainer="emerald_repair")
     train, holdout = [], []
     digest = hashlib.sha256()
     directories = sorted(map(Path, chunks))
@@ -109,11 +113,24 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
                 or panel.get("name") != "stage2-train" or panel.get("partition", "train") != "train"
                 or stage2.get("sample") is not True):
             raise RunPolicyError(f"{directory}: expected a completed sampled stage2-train chunk")
+        expected_count = (summary.get("aggregates") or {}).get("runs")
+        if type(expected_count) is not int or expected_count < 1:
+            raise RunPolicyError(f"{directory}: expected a positive completed run count")
         runs = directory / "runs.jsonl"
         if not runs.is_file():
             raise RunPolicyError(f"{directory}: missing runs.jsonl for completed rollout chunk")
+        run_ids: set[str] = set()
         for _, run in _jsonl_bytes(runs):
-            refuse_fault_censored_run(run, f"{directory}: rollout run {run.get('run_id')!r}")
+            run_id = run.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                raise RunPolicyError(f"{directory}: invalid rollout run ID {run_id!r}")
+            if run_id in run_ids:
+                raise RunPolicyError(f"{directory}: duplicate rollout run ID {run_id!r}")
+            run_ids.add(run_id)
+            refuse_fault_censored_run(run, f"{directory}: rollout run {run_id!r}")
+        if len(run_ids) != expected_count:
+            raise RunPolicyError(f"{directory}: completed run count disagrees with runs.jsonl "
+                                 f"({expected_count} in the summary, {len(run_ids)} rows)")
         resolved = directory.resolve()
         train_root = next((parent for parent in resolved.parents if parent.name == "train"), None)
         chunk_id = resolved.relative_to(train_root).as_posix() if train_root is not None else resolved.as_posix()
@@ -123,6 +140,8 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
             run = data.get("run")
             if not isinstance(run, str) or not run or data.get("partition", "train") != "train":
                 raise RunPolicyError(f"{directory}: expected an emerald decision with a train run ID")
+            if run not in run_ids:
+                raise RunPolicyError(f"{directory}: emerald decision for {run!r} has no matching run in runs.jsonl")
             try:
                 record = RunStateRecord.from_json(data["record"])
                 options = tuple(Option.from_json(option) for option in data["options"])
@@ -164,7 +183,9 @@ def repair_emerald(parent_dir: Path, parent_sha256: str, rows: EmeraldRows, conf
                    expected_epoch: str):
     """Train only newly appended embedding rows and return a policy only after passing holdout.
 
-    The parent must be from ``expected_epoch``; that is checked before torch loads."""
+    The parent must be from ``expected_epoch``; that is checked before torch loads. Refused first, before the rows or
+    parent are read, in an epoch where ``emerald_repair`` is held."""
+    check_training_hold(expected_epoch, trainer="emerald_repair")
     if not rows.train or not rows.holdout:
         raise RunPolicyError("emerald repair needs both train and holdout rows")
     parent = _load_run_policy(parent_dir, read_repair_parent(parent_dir, parent_sha256, expected_epoch=expected_epoch),

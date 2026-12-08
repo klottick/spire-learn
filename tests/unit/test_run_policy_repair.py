@@ -8,6 +8,7 @@ import unittest
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.run_policy_repair import load_emerald_rows
+from tests.support import lift_training_holds
 from tests.unit.test_run_policy_clone import clone_row, write_rows
 
 EPOCH = PINNED_CONTRACT.rules_epoch  # the rollouts' recorded epoch and the loads' expected one
@@ -21,12 +22,16 @@ def write_runs(chunk: Path, runs, **censors) -> None:
 
 
 class EmeraldRowsTests(unittest.TestCase):
+    def setUp(self):
+        # Emerald repair is held in gym-1.2.9 (test_training_holds); lift only its hold to reach the reader's checks.
+        self.enterContext(lift_training_holds("emerald_repair"))
+
     def test_load_emerald_rows_relabels_and_splits(self):
         with tempfile.TemporaryDirectory() as directory:
             chunk = Path(directory) / "train" / "round1" / "chunk-10" / "runs"
             chunk.mkdir(parents=True)
             summary = chunk / "summary.json"
-            summary.write_text(json.dumps({"provenance": {
+            summary.write_text(json.dumps({"aggregates": {"runs": 100}, "provenance": {
                 "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
                 "rules_epoch": EPOCH,
             }}))
@@ -57,7 +62,7 @@ class EmeraldRowsTests(unittest.TestCase):
             for partition, panel, sample in (("selection", "stage2-train", True),
                                               ("train", "selection", True), ("train", "stage2-train", False)):
                 with self.subTest(partition=partition, panel=panel, sample=sample):
-                    summary.write_text(json.dumps({"provenance": {
+                    summary.write_text(json.dumps({"aggregates": {"runs": 100}, "provenance": {
                         "partition": partition, "panel": {"name": panel}, "stage2": {"sample": sample},
                         "rules_epoch": EPOCH,
                     }}))
@@ -73,7 +78,7 @@ class EmeraldRowsTests(unittest.TestCase):
             chunks = [Path(directory) / "train" / f"round{index}" / "chunk-10" / "runs" for index in (1, 2)]
             for chunk in chunks:
                 chunk.mkdir(parents=True)
-                (chunk / "summary.json").write_text(json.dumps({"provenance": {
+                (chunk / "summary.json").write_text(json.dumps({"aggregates": {"runs": 100}, "provenance": {
                     "partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True},
                     "rules_epoch": EPOCH,
                 }}))

@@ -24,6 +24,7 @@ from spire_learn.neural.run_policy_pg import (
 )
 from spire_learn.neural.run_record import OPTION_KINDS, STAGE2_TYPES
 from tests.neural.test_run_policy import _torch
+from tests.support import lift_training_holds
 from tests.unit.test_run_policy_pg_rows import COMBAT, OPTIONS, RECORD, decision, write_chunk
 
 
@@ -71,7 +72,7 @@ class PolicyGradientTests(unittest.TestCase):
         before = torch.tensor(logits).log_softmax(-1)
         positive = RolloutRow("r0", 5, "emerald_reward", RECORD, OPTIONS, 0, before[0].item(), 10.)
         negative = replace(positive, run="r1", chosen=1, logp=before[1].item(), return_to_go=0.)
-        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, (), COMBAT)
+        rows = RolloutRows((positive, negative), 1, 2, 0, 0, "0" * 64, (), COMBAT, LEGACY)
         weight = model.value[-1].weight[:2].detach().clone()
         bias = model.value[-1].bias[:2].detach().clone()
         report = pg_update(actor, reference, rows, PgConfig(threads=1, value_coef=0))
@@ -99,8 +100,9 @@ class PolicyGradientTests(unittest.TestCase):
         (chunk / "policy_decisions.jsonl").write_bytes(raw)
         config = root / "pg.toml"
         config.write_text("threads = 1\nrollout_runs = 1\n")
-        # PG is held in gym-1.2.9 (test_epoch_guards); the update itself is exercised in its historical epoch.
-        with patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), \
+        # PG is held in gym-1.2.9 (test_training_holds); the update itself is exercised in its historical epoch,
+        # with PG's hold lifted in the entry's preflight and in the library as well.
+        with patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), lift_training_holds("pg"), \
                 patch.object(run_policy_pg_entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT):
             self.assertEqual(main(["--parent", str(parent), "--reference", str(parent), "--rollouts", str(chunk),
                                    "--config", str(config), "--round", "1", "--combat-checkpoint", COMBAT,

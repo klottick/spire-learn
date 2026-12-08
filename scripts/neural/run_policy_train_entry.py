@@ -7,8 +7,8 @@
 ``OUTPUT`` must be absolute and fresh or empty (inside ``SPIRE_LEARN_RUNNER_OUTPUT`` when it is set). It
 receives ``summary.json`` (selection agreement and NLL per type, hashes, and the pinned contract's
 ``rules_epoch``), ``vocab.json``, ``config.toml`` and ``checkpoint-best.pt``. A CUDA device in the config is
-refused. Training is held in a held rules epoch (``run_policy.TRAINING_HOLD_EPOCHS``; gym-1.2.9 until the
-training plan). Faults exit 1; nothing is retried.
+refused. Training is held in a held rules epoch (``run_policy.TRAINING_HOLDS["v3_imitation"]``; gym-1.2.9 until
+the training plan), here and again in ``train_run_policy``. Faults exit 1; nothing is retried.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def main(argv=None) -> int:
 
         # A host tool: training runs in the pinned contract's rules epoch, unless that epoch is held.
         epoch = PINNED_CONTRACT.rules_epoch
-        check_training_hold(epoch, what="run-policy imitation training")
+        check_training_hold(epoch, trainer="v3_imitation")
         load_run_policy_config(args.config)  # refuses CUDA before anything is read
         _check_output(args.output)
         import torch

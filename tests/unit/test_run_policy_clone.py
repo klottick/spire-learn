@@ -216,6 +216,7 @@ class CloneTests(unittest.TestCase):
         from io import StringIO
 
         from scripts.neural import run_policy_clone_entry, run_policy_pg_entry
+        from tests.support import lift_training_holds
 
         for entry, extra in (
             (run_policy_clone_entry, ["--clone-runs", "chunk", "--expert", "expert", "--adopted", "adopted",
@@ -223,10 +224,11 @@ class CloneTests(unittest.TestCase):
             (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
                                    "--round", "1", "--combat-checkpoint", "0" * 64]),
         ):
-            # The training holds (test_epoch_guards) would refuse first; clear them to reach the missing config.
+            # The training holds (test_training_holds) would refuse first; lift these two trainers' holds (and the
+            # PG entry's preflight alias) to reach the missing config.
             with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr, \
                     patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), \
-                    patch("spire_learn.neural.run_policy.TRAINING_HOLD_EPOCHS", frozenset()):
+                    lift_training_holds("pg", "round0_clone"):
                 code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])
                 self.assertEqual(code, 1)
                 self.assertIn("Traceback (most recent call last):", stderr.getvalue())
@@ -255,7 +257,7 @@ class Round0CoverageTests(unittest.TestCase):
             root = Path(directory)
             config = root / "round0.toml"
             config.write_text("waive_zero_types = " + json.dumps(list(CLONE_TYPES) if waive else []))
-            rows = CloneRows()
+            rows = CloneRows(rules_epoch="gym-1.2.4")
             rows.parent_shas.add(ADOPTED_V3_SHA)
             train_round0(config, rows, root, root, root / "output", expected_epoch="gym-1.2.4")
 

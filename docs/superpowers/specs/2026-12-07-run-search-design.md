@@ -1,11 +1,11 @@
-# RUN-SEARCH M1: run-policy PG arms, design (2026-12-07, revision 3)
+# RUN-SEARCH M1: run-policy PG arms, design (2026-12-07, revision 4)
 
 ## Authority
 
 - **The decision.** `~/scratch/spire-learn/decisions/2026-12-07-next-steps-fable.md`, with Addendum 1 and Addendum 2. The user delegated the decision to Fable and approved the 700 core-h cap. Addendum 2 overrides Addendum 1, which overrides the original decision.
 - **Fixed requirements.** The following are taken as written: the arms, numbers, gate thresholds, budget, abandon rules, both "decisions made on your behalf" tables, and Addendum 2's rulings. Items Addendum 2 decides are marked **Ruled (Fable, Addendum 2, #n)**.
 - **Controller calls.** Choices the decision leaves open are marked **Proposed (controller call)**, with the cost if wrong. Both kinds are collected at the end.
-- **Review.** Revision 2 answered the Codex review `~/scratch/spire-learn/reviews/run-search-plan-codex.md` (C1–C2, I1–I8, M1–M2). Revision 3 answers the re-review `run-search-plan-codex-r1.md` (C1, C2, I1, I3, I5–I8, N1) under the controller rulings RS-C1 and RS-C2 in `~/scratch/spire-learn/run-search/rulings.md`.
+- **Review.** Revision 2 answered the Codex review `~/scratch/spire-learn/reviews/run-search-plan-codex.md` (C1–C2, I1–I8, M1–M2). Revision 3 answered the re-review `run-search-plan-codex-r1.md` (C1, C2, I1, I3, I5–I8, N1) under the controller rulings RS-C1 and RS-C2 in `~/scratch/spire-learn/run-search/rulings.md`. Revision 4 answers `run-search-plan-codex-r2.md` (C2, I3, I5–I8, N1, scope, job IDs).
 - **Vocabulary.** STOP means the run halts for the user. FAIL is a gate result. The two are never merged.
 - **Beads.** Epic `spire_learn-xxc`, tasks .2–.7. Prerequisites `spire_learn-1wl`, `spire_learn-5hx` and `spire_learn-mcl`. `spire_learn-dj9` (the RS-256 re-pin) is not used by M1 and stays open.
 
@@ -95,11 +95,13 @@
   - In such an epoch the PG entry requires `--batch-seq` and refuses `--rollouts`.
   - In any other epoch (`gym-1.2.4`), the entry keeps `--rollouts`, the chunk-list loader `load_rollout_rows` and the round-0 lineage rule unchanged, and refuses `--batch-seq`.
   - The legacy loader keeps its epoch check, so it cannot read gym-1.2.9 chunks.
-- **Host job records** (the trust root for admission). The supervisor (§8) creates `jobs/<job_id>.json` in its host-only state directory (`~/scratch/spire-learn/run-search/state/`, never mounted) *before* it spawns the runner. It holds:
-  - `job_id`, `lane`, `kind` (one of `rollout-chunk`, `pg-update`, `boss-init`, `selection-chunk`, `final-chunk`, `gated-selector`, `check`, `qual-*`);
+  - The shared policy reader keeps an explicit historical branch (below), so a gym-1.2.4 run policy loads with no registry, under today's purpose rules.
+- **Host job records** (the trust root for admission). The supervisor (§8) creates `jobs/<job_id>.json` in its host-only state directory (`~/scratch/spire-learn/run-search/state/`, never mounted) *before* it spawns the runner, by exclusive create. It holds:
+  - `job_id`, globally unique as `<lane>.<label>.a<attempt>` (for example `a1-r10.c-012.a1`); the short chunk label is for display only. An existing record is never overwritten or reused;
+  - `lane`, `kind` (one of `rollout-chunk`, `pg-update`, `boss-init`, `selection-chunk`, `final-chunk`, `gated-selector`, `check`, `qual-*`);
   - the entry, and the fully rendered runner and entry argv;
   - the designated output directory and entry output path;
-  - the expected inputs (parent SHA, batch seq, config SHA, round);
+  - the expected inputs (parent SHA, batch seq, config SHA, round) and the `scope` (below);
   - the revision `G_RUN` (or the qualification revision `G_Q`).
 
   At the end, once the container's absence is proven (§8), the supervisor appends:
@@ -110,10 +112,11 @@
   - a digest of every file under the entry output path, read from the job's own directory.
 - **Runner success** is the runner's full contract: process exit 0, `manifest-final.json` `exit_status` 0, and no `manifest-post.json`. On top of that, the learner must be clean at start and end, with `learner_changed: false`.
 - **The registry.**
-  - **Where.** `$G/artifacts/development/run-search-registry/gym-1.2.9.jsonl`, with the lock `gym-1.2.9.lock`. It is hash-chained JSON lines `{seq, prev_sha256, kind, purpose, ...}`.
+  - **Where.** `$G/artifacts/development/run-search-registry/gym-1.2.9.jsonl`, with the lock `gym-1.2.9.lock`. It is hash-chained JSON lines `{seq, prev_sha256, kind, scope, ...}`.
   - **Never writable.** It sits outside `artifacts/development/neural-combat`, the only tree the runner will mount writable (`_output_path`). It is also not the fixed `--ledger-bind` file. So neither the registry nor any of its ancestors is ever inside a writable mount.
   - **Who writes it.** Only `native_registry.py`, on the host, by atomic replace (temporary file, fsync, `os.replace`, directory fsync) under the lock. A concurrent reader in a container therefore sees a whole chain, old or new.
   - **Guard checks.** The guard refuses a symlink at any component from the repository root to the registry file. Inside a runner, it also refuses a registry file that is writable.
+  - **Canonical only (I3).** Every production consumer (the guard, the PG loader, every admission and every gate) derives the registry path from its own trusted repository root; no production CLI takes a registry path. A test-only module override exists for unit tests. The host consumers (admissions and gates) also recheck each entry they use against its host job records (`job_record_sha256`), so a self-consistent chain that the host never wrote is refused even at the canonical path.
 - **Admission** (host, under the registry lock). Every admission names a job ID, never a directory.
   - `admit-batch` and `admit-policy` load the job records and require:
     - the expected `kind` and entry;
@@ -122,15 +125,23 @@
     - a learner equal to the stated revision and clean;
     - the artifact path equal to the job's designated output;
     - current bytes equal to the digests in the job record;
-    - inputs that match the requested parent, reference `PSHA`, batch and config.
+    - inputs that match the requested parent, reference `PSHA`, batch and config;
+    - the requested `--scope` equal to the job record's `expect.scope`, which the supervisor fixed at registration from the lane spec (`qual-*` kinds are always `qualification`; smoke lanes are `smoke`);
+    - no output of the job already in another admitted entry.
 
-    The entry is appended with those digests and the job's record SHA.
+    The entry is appended with those digests, its scope and the job's record SHA.
   - `admit-init` admits `boss-init` (§2), and `admit-arm` admits gate and acceptance arms (§6).
-  - **Purposes.** Every entry records `purpose`: `production`, `smoke` or `qualification` (the last at revision `G_Q`). Only `production` entries, and the base roles, are accepted as a production parent, batch or arm. Smoke and qualification entries are loadable for their own smoke play only.
+  - **Scopes.** Every entry records `scope`: `production`, `smoke` or `qualification` (the last at revision `G_Q`). Scope is separate from the guard's load `purpose` (`evaluate`, warm start, `resume`).
+    - Every consumer takes `scope`, default `production`: the policy reader, `load_admitted_batch`, `load_admitted_arm`, and the CLIs that feed them (`full_run_entry.py --policy-scope`, the PG entry's `--batch-scope`).
+    - A consumer accepts an entry only if its scope equals the requested scope. Ancestors in a parent chain may be production entries or base roles. A production consumer refuses any nonproduction entry anywhere in the chain.
+    - Smoke and qualification scopes are requested only by their dedicated jobs (the smoke update and smoke play, and the four qualification jobs), whose rendered argv the job record fixes.
 - **The shared guard.**
-  - **The reader.** `read_verified_run_policy(path, *, expected_epoch, purpose) -> VerifiedPolicyFiles`. It keeps `require_loadable`'s `purpose` semantics: `resume` is refused.
+  - **The reader.** `read_verified_run_policy(path, *, expected_epoch, purpose, scope="production") -> VerifiedPolicyFiles`. It has three branches (N1):
+    - an epoch in `REGISTRY_EPOCHS`: a pinned import or an admitted entry, as below; `resume` is refused;
+    - any other receipt-only epoch: today's `_require_pinned`, unchanged;
+    - any other epoch, including gym-1.2.4 and pre-epoch artifacts: today's `_require_historical` with today's purpose handling, and no registry read.
   - **What it reads.** Each file (summary, config, vocab, checkpoint) is read once. The path is resolved repository-relative, with no `..`, no symlink component and no `.partial-` component, to a regular file.
-  - **What it accepts.** A pinned import (the receipt rules, as today), or an admitted `run-policy` or `boss-init` entry whose recorded path and digests match the bytes read. Its parent chain must resolve through admitted entries to `PINNED_IMPORTS["stage2-policy"]`, at depth ≤ 32, with no cycle.
+  - **What it accepts in a registry epoch.** A pinned import (the receipt rules, as today), or an admitted `run-policy` or `boss-init` entry of the requested scope whose recorded path and digests match the bytes read. Its parent chain must resolve through admitted entries to `PINNED_IMPORTS["stage2-policy"]`, at depth ≤ 32, with no cycle.
   - `require_loadable` delegates to it.
 - **One snapshot for the caller pin and for torch.**
   - `stage2_summary` checks the caller's `sha=` pin against `VerifiedPolicyFiles.summary`.
@@ -140,15 +151,15 @@
 - **Combat checkpoints stay receipt-only** (P2).
 
 **Lifting the hold.**
-- **The qualification first (I7).** At the Task 7 merge (`G_Q`), the host orchestrates four separate supervised jobs (lane `native-qual`), with real host admissions between them, all with `purpose: "qualification"`:
-  1. job 1: a sampled `stage2-train` rollout of 8 runs from `PSHA` (round 62);
+- **The qualification first (I7).** At the Task 7 merge (`G_Q`), the host orchestrates four separate supervised jobs (lane `native-qual`), with real host admissions between them, all with scope `qualification`:
+  1. job 1: a sampled `stage2-train` rollout of 8 runs from `PSHA` (round 62), output under `$A/full-run/gym-1.2.9/run-search-qual/` (the gameplay entry requires `full-run`);
   2. `admit-batch`;
-  3. job 2: a PG update through the narrowly scoped entry `run_search_qual_entry.py`, which lifts the `pg` hold in-process only for qualification batches and for outputs under `$A/run-search-qual/`;
+  3. job 2: a PG update through the narrowly scoped entry `run_search_qual_entry.py`, which lifts the `pg` hold in-process only for qualification batches and for outputs under `$A/run-search-qual/`. Its config is the qualification-only `run-search-qual.toml` (the stage-2 values with `rollout_runs = 8`), pinned in Task 7;
   4. job 3: a `--panel smoke` play of the new policy *before* admission, which must be refused by the guard (a nonzero exit, with the refusal in its log);
   5. `admit-policy`;
   6. job 4: the same play after admission, which must exit 0 with the policy's SHA in its provenance.
 
-  A failure at any step is a STOP before Task 10.
+  A failure at any step is a STOP before Task 10. Before the jobs run, a host rehearsal renders the four real commands and parses them with the real runner, gameplay and PG parsers, and checks each output path against its entry's root rule.
 - **Then the lift.** `TRAINING_HOLDS["pg"]` becomes empty in Task 10. The other three keys stay held.
 
 ### 2. Champ and Collector act-boss rows (I5; Ruled, #5a)
@@ -163,7 +174,7 @@
 - The rows were therefore imitation-trained in stage 1 and round 0. They received no PG gradient in rounds 1–8, and AdamW's decoupled weight decay shrank them slightly, so they are not exactly their round-0 values.
 - **Expected verdict: TRAINED.**
 
-**The check (`boss_rows_check.py`).** Outcomes are TRAINED, UNTRAINED and STOP.
+**The check (`boss_rows_check.py`).** Outcomes are TRAINED, UNTRAINED and STOP. Both completed verdicts exit 0 and are written to `check.json`; the controller and `admit-init` branch on that attested file, never on the exit code. A STOP exits 6, an input error 2.
 - **(a) Provenance.**
   - The round-0 summary file's SHA must be `dbb87369…`.
   - The expert file must hash to the recorded `expert_dataset_sha256`.
@@ -180,9 +191,9 @@
 **On UNTRAINED (Ruled, #5a; I5).** Only a confirmed-untrained, correctly mapped row is changed, and only after `G_RUN`, which includes the initializer code.
 1. **`r0-sel`.** Play `r0-sel`, the import with S1 on `selection-256`, and admit it as an arm.
 2. **Write `boss-init`.** Lane `boss-init`, job kind `boss-init`, entry `boss_row_init_entry.py`. Each failing row becomes a copy of the `bronze_automaton` row, and every other tensor is bit-identical. The parent and reference are `PSHA`, and `round` is 8.
-3. **Admit it.** `admit-init --job J --boss-check-job C`. It binds the boss-check job record and its `check.json` digest (verdict UNTRAINED, naming the rows) and `PSHA`. It needs no PG batch.
+3. **Admit it.** `admit-init --job J --boss-check-job C`. It binds the boss-check job record (runner success at its recorded revision, the exact checker entry and argv) and its attested `check.json` digest (verdict UNTRAINED, naming the rows), plus `PSHA`. It needs no PG batch.
 4. **Its selection.** Play the paid S1 `selection-256` arm of `boss-init` and admit it.
-5. **Its check.** Run `pair --gate S2-ROUND --registry R --a-arm <boss-init selection> --b-arm <r0-sel> --b-sha PSHA` (S1 and the import only; the arms are admitted, §6).
+5. **Its check.** Run `pair --gate S2-ROUND --a-arm <boss-init selection> --b-arm <r0-sel> --b-sha PSHA` (S1 and the import only; the arms are admitted, §6).
    - PASS: `P0` becomes `boss-init`, and the initial `PREV_SEL` is its own selection arm.
    - Anything else is a STOP (P16).
 
@@ -210,12 +221,12 @@ The KL anchor and the gate baseline stay `PSHA`.
 - **Lineage.** The variant is recorded in provenance. A parent's recorded variant must equal the config's. Only the base roles, `PSHA` and the admitted `boss-init`, carry none.
 - **Shared round 9 (Ruled, #5b).** A1 and A2 update from one immutable round-9 batch.
 
-**Rollout batches (admission; I6).** `native_registry.py admit-batch --purpose P --round K --parent-sha S --scheduled FIRST:COUNT --search-identity FILE|none --jobs J... [--replaces J_OLD=J_NEW]` admits the batch from the job records (C1). It verifies, on the host:
-- **The jobs.** The explicit chunk jobs cover the scheduled index ranges, plus any replacement job, with the replaced job named and excluded. Every job succeeded, at one revision.
+**Rollout batches (admission; I6).** `native_registry.py admit-batch --scope S --round K --parent-sha S --scheduled FIRST:COUNT --search-identity FILE|none --jobs J... [--replaces J_OLD=J_NEW]` admits the batch from the job records (C1). It verifies, on the host:
+- **The jobs.** The expected index set is the schedule `FIRST:COUNT`, minus `J_OLD`'s range, plus `J_NEW`'s range. `J_NEW` is the spare, with fresh indices outside the schedule (A `16384:256`, B `8192:256`), so a replacement that keeps any of the failed range is refused. The jobs' ranges are disjoint and tile the expected set exactly, with the same cardinality as the schedule. Every job succeeded, at one revision.
 - **Each chunk.**
   - the Gym revision is pinned, and the summary is complete;
   - panel `stage2-train`, round `K`, replica 200;
-  - `run_seeds` equal `stage2_train_seed("ironclad", K, i)` for exactly the job's indices;
+  - `run_seeds` equal `stage2_train_seed("ironclad", K, i)` for exactly the job's indices, the spare's included;
   - `stage2.policy_summary_sha256 == S`, and `sample` is true;
   - `checkpoint.sha256 == S1CK`;
   - the search provenance is absent (`none`), or all six keys equal the identity file.
@@ -225,9 +236,9 @@ The KL anchor and the gate baseline stay `PSHA`.
   - each run's policy-row count equals the sum of its `policy:*` rule counts (`heuristic_rules`, virtual rows included);
   - every fight and decision row is owned by a run of its chunk;
   - the counter checks above hold.
-- **Recorded.** The digests from the job records.
+- **Recorded.** The digests from the job records, the scope, the expected index set, and the validated `rules_epoch` and S1 checkpoint SHA, which the loader compares before reading.
 
-**The update binds the batch before reading any rows.** `load_admitted_batch(batch, *, round, parent_sha256, search_identity, expected_epoch, combat_checkpoint_sha256)` compares the batch entry's round, parent, search identity, epoch and checkpoint with the requested values. Only then does it read each file once, hash those bytes, refuse any mismatch with the admitted digest, and parse the same bytes.
+**The update binds the batch before reading any rows.** `load_admitted_batch(batch, *, round, parent_sha256, search_identity, expected_epoch, combat_checkpoint_sha256, scope="production")` compares the batch entry's round, parent, search identity, recorded `rules_epoch`, recorded checkpoint and scope with the requested values. Only then does it read each file once, hash those bytes, refuse any mismatch with the admitted digest, and parse the same bytes.
 
 ### 4. Stage A
 
@@ -250,22 +261,22 @@ The KL anchor and the gate baseline stay `PSHA`.
   3. admit the smoke policy;
   4. play 8 runs on `--panel smoke`.
 
-  **Proposed (controller call, P14):** the smoke STOPs if its reconciled CPU-s per run exceed 4.4. The 23 core-h round reservation is sized to that rate plus one replacement chunk and one job bound (§8). The smoke also STOPs at 6 of 256 censored runs (Ruled, #5c).
+  **Proposed (controller call, P14):** the smoke STOPs if its reconciled CPU-s per run exceed 4.4. The 24 core-h round reservation is sized to that rate with a failed job at its bound plus the next job's bound (§8). The smoke also STOPs at 6 of 256 censored runs (Ruled, #5c).
 - **Round acceptance.** This is the existing `stage2-round` rule: refuse on a significant loss (p < 0.05) against the last accepted policy or against the import, and STOP on a censor margin of 3 or more. For M1:
   - the candidate is pinned too, with `--candidate-sha` and `--candidate-round`;
-  - all three arms are admitted arms, passed with `--registry`, `--candidate-arm`, `--previous-arm` and `--round0-arm` (I3, I7);
+  - all three arms are admitted arms, passed with `--candidate-arm`, `--previous-arm` and `--round0-arm` from the canonical registry (I3, I7);
   - all 4 rounds are played (#1a), with transitions as in §6b.
 
   Historical calls without these flags are unchanged.
-- **Faults.** A chunk that faults with a non-censor fault, or times out, is replaced once, by chunk 64 of that round. A second such fault in a round is a STOP. Failed and replaced work is charged.
+- **Faults.** A chunk that faults with a non-censor fault, or times out, is replaced once, by the spare chunk of that round, which has fresh indices (A chunk 64, `16384:256`; B chunk 32, `8192:256`). A second such fault in a round is a STOP. A failed job in any other lane (selection, gate, final, update, smoke, check) is a STOP. Failed and replaced work is charged.
 
 ### 5. Stage B
 
 - **Entry.** Only after both A arms FAIL (#1d). The return follows #1e. The config is pre-committed in both variants, so the choice does not change the revision.
 - **Smoke.** One 256-run chunk at round 61, with the search flags, from `P0`. It measures `c_B` (reconciled CPU-s per run) and `w_B` (chunk wall time), and fixes the B chunk timeout `T_B = ceil(2 × w_B / 300) × 300`.
 - **Abandon.** `c_B` > 90 abandons B, as does a cumulative reconciled CPU-s per completed run > 90 at any later chunk boundary. The smoke stops at 6 censored runs, and a round at its 164th.
-- **Round reservation.** `R_B(c) = max(1.1 × 8192 × c, (8192 + 256) × c + 3600 × bound_B) / 3600` core-h. The second term covers one charged replacement chunk and one job bound, where `bound_B = 8 × (T_B + 300) / 3600`.
-- **Funded-path check** (Ruled, #4a, with RS-C1's figures). The per-round non-rollout reserve is `U = 2.5 + 1.5` (the update and the diagnostic selection). The ring-fenced reserve is `F = 7.5 + 12.5` (the gate arm and the `final-512` candidate).
+- **Round reservation.** `R_B(c) = max(1.1 × 8192 × c / 3600, 31 × 256 × c / 3600 + 2 × bound_B)` core-h, where `bound_B = 8 × (T_B + 300) / 3600`. The second term is the last launch after a failure: 31 successful chunks, the failed job at its bound, and the next job's bound. At `c` = 69 and `T_B` = 4,500 it is 173.4.
+- **Funded-path check** (Ruled, #4a, with RS-C1's figures). The per-round non-rollout reserve is `U = 2.5 + 1.5` (the update and the diagnostic selection). The ring-fenced reserve is `F = 7.5 + 12.5` (the gate arm and the `final-512` candidate). Once the round-1 check passes, `F` is protected by admitting the `b-gate` and `final-cand` lanes before any B rollout lane, so the ledger's admission invariant keeps it from B work.
   - **Before round 1:** `reconciled + 3 × (R_B(c_B) + U) + F ≤ 700`, which equals reconciled + 3 R_B + 19.5 + 12.5. If it fails: STOP before B (a budget STOP, so no `final-512`), report stage A, and ask the user.
   - **Before round j ∈ {2, 3}:** `reconciled + (4 − j) × (R_B(c_meas) + U) + F ≤ 700`, where `c_meas` is the reconciled B rollout CPU ÷ completed B rollout runs. `reconciled` already includes every finished lane and the reconciled exposure of open ones. If it fails, B ends: the gate plays round j − 1, labelled "short B", from the ring-fenced `F`.
 - **Rounds.** These chain with no rejection (#1b): each round's parent is the previous round's admitted policy. Each round's S1 `selection-256` arm is played, admitted and reported as a flagged diagnostic. The candidate is round 3, or the short-B round.
@@ -273,7 +284,7 @@ The KL anchor and the gate baseline stay `PSHA`.
 
 ### 6. Gate RUN-SEARCH
 
-**Mode.** `run_gates.py pair --gate RUN-SEARCH --registry R --a-arm SEQ --b-arm SEQ`, with pins:
+**Mode.** `run_gates.py pair --gate RUN-SEARCH --a-arm SEQ --b-arm SEQ` (from the canonical registry), with pins:
 - `--checkpoint`;
 - `--a-policy-sha`;
 - `--b-policy-sha`;
@@ -287,11 +298,11 @@ The KL anchor and the gate baseline stay `PSHA`.
 **Dispatch (I7).** `_refuse_search` is skipped for BOSS-SEARCH, as today, and for the two new modes. BOSS-SEARCH's own path, `_check_search` and every historical gate are unchanged, and a test pins that. The new modes use `_check_search_both` and a panel map `GATE_PANEL` that only they consult.
 
 **Inputs: admitted arms (I3).** `native_registry.py admit-arm --panel P --policy-sha S --search-identity FILE|none --jobs J...` admits an arm from the host job records (C1):
-- every job is a `selection-chunk` or `final-chunk` that succeeded at `G_RUN`;
+- every job is a `selection-chunk` or `final-chunk` that succeeded at `G_RUN`, with production scope;
 - the outputs are the designated ones, and their bytes match the job-record digests;
 - the jobs cover exactly the panel's scheduled indices.
 
-The gate verifies the registry chain, rereads each chunk's `summary.json`, `runs.jsonl` and `fights.jsonl` once, and refuses any digest mismatch with the arm entry before computing anything. It then applies the completeness rules:
+The gate verifies the canonical registry chain, requires production arms, rechecks each arm entry against its host job records, rereads each chunk's `summary.json`, `runs.jsonl` and `fights.jsonl` once, and refuses any digest mismatch with the arm entry before computing anything. It then applies the completeness rules:
 - **Runs.** `aggregates.runs` equals the `runs.jsonl` count. Run IDs are unique. Indices and seeds are exactly the schedule. `act_reached` is an int from 1 to 4.
 - **Fights.** Every `case_id` is unique and matches `<run_id>/fight-NNN`. Every fight row's `run_id` and `run` index are owned by its chunk. Each run's fight count and outcome histogram equal its `fights` and `fight_outcomes`. Outcomes are in {`victory`, `death`, `escaped`, `censored`}.
 - **Identity.** The stage-3 preconditions hold. Only `stage2.policy_summary_sha256` and `policy_round` may differ. Both arms carry identical search provenance with `SCFG`, kinds `["elite", "boss"]`, and `search_fights` on every run row.
@@ -370,12 +381,14 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 **The supervisor** (`scripts/neural/cpu_budget.py`). It is the only launch path, from the first run (Task 3) onward.
 
 - **Registration.** Under the ledger lock, the supervisor writes the host job record (§1) and books the job (`running`, exposure = `bound`) before spawning the runner.
-  - It renders the full wrapper argv: `runtime_container.py --profile $G/configs/neural/gym-1.2.9/runtime.json --root $G --authority <authority text> --entry E --output <job dir> --cpus C --memory M --timeout T [--env ...] -- <entry args>`. The profile path, root and authority text are fixed in the ledger header. `M` is 24g for gameplay and updates and 8g for gated selectors. Gated selectors also get their required `--run-id`, `--ledger` and `--evidence <job dir>/evidence` and `--env SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1`.
-  - Each job has a fresh directory under its lane; an existing directory is refused.
-- **Ownership.** The supervisor reads `container_name` from the job's `manifest.json`, resolves it to a container ID, and persists the ID with a deadline of `start + timeout + 300 s`.
+  - It renders the full wrapper argv: `runtime_container.py --profile $G/configs/neural/gym-1.2.9/runtime.json --root $G --authority <authority text> --entry E --output <job dir> --cpus C --memory M --timeout T [--env ...] -- <entry args>`. The profile path, root and authority text are fixed in the ledger header. `M` is 24g for gameplay and updates and 8g for gated selectors. A gated selector is rendered with the selector as its sole entry argument and `--env SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1`, which is what `gated_tests_entry.py` dispatches on. Its sampled-evidence flags (`--run-id`, `--ledger`, `--evidence`) belong to the separate tensor command and are never added.
+  - Gameplay job directories sit under `$A/full-run/` and PG job directories under `$A/run-decisions/` (or `$A/run-search-qual/`), so each entry's own output-root rule holds.
+  - Each job has a fresh directory under its lane; an existing directory or job record is refused.
+  - **Spawn.** The supervisor writes `spawn_intent` before spawning, then the runner PID and its process start time.
+- **Ownership.** The supervisor reads `container_name` from the job's `manifest.json`, resolves it to a container ID, and persists the ID with a deadline of `start + timeout + 300 s`. If the name never resolves, the only clean finish is: the runner process has exited, `manifest-final.json` says `container_removed: true`, and `docker inspect <name>` reports absence. Anything else HALTs and holds the slot.
 - **The deadline.** Past it, the supervisor runs `docker kill <id>` and then `docker rm -f <id>`.
 - **Absence.** The job's exposure and slot are released only once `docker inspect <id>` reports the container absent. Until then the job is an orphan that keeps its slot and its full exposure. A runner process that died, a `manifest-final.json` with `container_removed` false or "uncertain", or a cleanup that timed out all stay unreconciled. They never close at a fixed charge.
-- **Charges.** When absence is proven, the job is charged as measured: the last persisted cgroup poll plus the unobserved tail × cpus, or elapsed × cpus from the runner manifests. With neither available, it is charged `bound`. The charge is never clamped.
+- **Charges.** When absence is proven, the job is charged as measured: the last persisted cgroup poll plus the unobserved tail × cpus, or elapsed × cpus. The end of elapsed is `ended_at` only when the runner proved removal (`container_removed: true`); otherwise it is the supervisor's confirmed-absence time. With neither a poll nor a start time, it is charged `bound`. The charge is the larger of these measures, never clamped, so a measured overrun is kept.
 - **Launch invariants** (under the lock, at every start and admission):
   - `Σ reconciled + Σ running exposures + new bound ≤ 700`;
   - at most 2 running jobs, orphans included;
@@ -392,11 +405,13 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 - **Recovery.** `cpu_budget.py recover` handles four cases:
   - running owned containers are re-adopted, with their deadlines;
   - finished ones are reconciled once their absence is proven;
-  - a job registered but never spawned (no manifest, and no unowned runtime container) closes at 0;
+  - a job closes at 0 only with positive proof that no launch occurred: no `spawn_intent`; or the recorded runner PID (matched by its start time) is gone and no `manifest.json` exists, since the runner writes it before creating any container;
+  - a runner that is alive, with or without a manifest, is re-adopted and keeps its slot;
+  - a `spawn_intent` without a recorded PID HALTs and keeps the slot and bound until the controller proves no process names the job directory and no container names it;
   - anything ambiguous HALTs.
 - **State.** `budget.json` and the host job records are replaced atomically (temporary file, fsync, `os.replace`, directory fsync), only while holding `flock` on the stable `budget.lock`.
 
-**Every launch is booked.** That covers the boss check, the gated runs of Tasks 3b, 5, 6 and 7, the qualification jobs, every selector, smoke, rollout, update, selection, gate and final job, and every replacement or failed job.
+**Every launch is booked.** Lanes with several serial gated jobs size for expected spend; if an earlier job's reconciled charge leaves no room, the lane HALTs and a fresh lane is admitted against the cap. That covers the boss check, the gated runs of Tasks 3b, 5, 6 and 7, the qualification jobs, every selector, smoke, rollout, update, selection, gate and final job, and every replacement or failed job.
 
 **Job timeouts** (Proposed, controller call, P17). They are set from the re-baseline's measured chunk walls; `T_B` comes from the B smoke (§5).
 
@@ -414,7 +429,8 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 **Reservations** (core-h). Every reservation lets the lane's last job start after the expected spend before it.
 - **"Expected"** uses the decision's bases: 3.75 s per S1 rollout run, 69 s per search run and ≤ 6.9 s per S1 selection run. The measured gym-1.2.9 rate is 2.2 s per S1 rollout run.
 - **"Max"** is the reservation: the most the ledger lets the lane charge before HALT, apart from an RS-C2 overrun.
-- **Stage-A rounds** are sized to P14's 4.4 s smoke threshold: `(16,384 + 256) × 4.4 / 3600 + 2.0 = 22.3`, giving 23.
+- **Last launch.** In a lane with a replacement (the rollout rounds), the last launch must fit after the successful chunks, the failed job at its bound and the next job's bound. Other lanes have no replacement (a failure is a STOP), so they need only the expected spend before the last job plus its bound.
+- **Stage-A rounds** are sized to P14's 4.4 s smoke threshold: `63 × 256 × 4.4 / 3600 + 2 × 2.00 = 23.71`, giving 24.
 
 | Lane | Expected | Max |
 |---|---:|---:|
@@ -423,30 +439,31 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 | `checks` at `G_RUN`: 5 selectors, serial | 1.5 | 6 |
 | `r0-sel`; `base-search`; `smoke-a` | 0.4; 5.1; 0.6 | 1.5; 7.5; 4 |
 | `boss-init`: write and selection (conditional) | 0.6 | 2.5 |
-| Stage-A rollout rounds (7: shared round 9, then 3 per arm) | 7 × 17.1 = 119.7 | 7 × 23 = 161 |
+| Stage-A rollout rounds (7: shared round 9, then 3 per arm) | 7 × 17.1 = 119.7 | 7 × 24 = 168 |
 | Stage-A updates (8); selections (8) | 4; 4 | 8 × 4 = 32; 8 × 1.5 = 12 |
 | Stage-A gate arms (2) | 10.2 | 15 |
-| **Stage A (without conditional lanes)** | **≈ 147** | **251.5** |
-| Continuation: 4 rounds, 4 updates, 4 selections, 1 gate arm | 77.5 | 92 + 16 + 6 + 7.5 = 121.5 |
+| **Stage A (without conditional lanes)** | **≈ 147** | **258.5** |
+| Continuation: 4 rounds, 4 updates, 4 selections, 1 gate arm | 77.5 | 96 + 16 + 6 + 7.5 = 125.5 |
 | `final-512` candidate; baseline if admitted | 9.8; 9.8 | 12.5; 12.5 |
 | B smoke | 4.9 | 11 |
-| B round (3) | 157 at `c_B` = 69 | `R_B(c_B)` = 172.7 at 69 |
+| B round (3) | 157 at `c_B` = 69 | `R_B(c_B)` = 173.4 at 69, `T_B` 4,500 |
 | B per-round update and diagnostic (3); gate arm | 3 × 0.8; 5.1 | 3 × 4 = 12; 7.5 (RS-C1: 19.5 in all) |
 
 **Every branch** (core-h; "max" is the sum of the admitted reservations, plus 7.5 if the conditional lanes run).
 
 | Branch | Expected | Max admitted |
 |---|---:|---:|
-| An A pass, continuation, paired `final-512` | 147 + 77.5 + 19.6 = **244** | 251.5 + 121.5 + 25 = **398** |
-| An A pass, `final-512` candidate only | 234 | 385.5 |
+| An A pass, continuation, paired `final-512` | 147 + 77.5 + 19.6 = **244** | 258.5 + 125.5 + 25 = **409** |
+| An A pass, `final-512` candidate only | 234 | 396.5 |
 | Two A FAILs, B fully funded, paired `final-512` | 147 + 4.9 + 471 + 2.4 + 5.1 + 19.6 = **650** | ≤ 700, enforced by the funded-path checks and the ledger |
-| Two A FAILs, B unfunded (a budget STOP, no `final-512`) | 152 | 262.5 |
+| Two A FAILs, B unfunded (a budget STOP, no `final-512`) | 152 | 269.5 |
 | Two A FAILs, short B after round 1 or 2, gate and `final-512` (paired if admitted) | ≈ 335 or ≈ 493 | ≤ 700 |
 | Any STOP | spend to the STOP | ≤ 700, or the measured overrun under RS-C2 |
 
 **Stage-B threshold.** With RS-C1's figures, the round-1 check passes for `R_B ≤ (700 − reconciled − 3 × 4 − 20) / 3`.
-- At the decision-basis reconciled spend of about 152, that is `R_B ≤ 172`, so `c_B ≤ 68.7 s` per run.
-- At the measured gym-1.2.9 stage-A rate (reconciled about 102), `c_B ≤ 75.4`.
+These cutoffs assume the smoke gives `T_B` = 4,500 s; a longer `T_B` lowers them.
+- At the decision-basis reconciled spend of about 152, that is `R_B ≤ 172`. The last-launch term binds, so `c_B ≤ 68.3 s` per run.
+- At the measured gym-1.2.9 stage-A rate (reconciled about 102), `R_B ≤ 188.7`. The 10% term binds, so `c_B ≤ 75.4`.
 
 The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticipates. The 90 s abandon rule is separate from the cap.
 
@@ -487,11 +504,13 @@ The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticip
 10. **The runner manifests no outputs, and its final manifest alone does not prove success.** Its own success contract adds process exit 0 and no `manifest-post.json`. Both are recorded host-side, and outputs are digested from the job's own directory (§1).
 11. **The runner's timeout is not an upper bound on spend.** It applies to `docker wait`, and cleanup can add about 120 s more, or fail and leave an orphan. Ruled, RS-C2: a conditional accounting bound (§8).
 12. **A registry under `artifacts/development/neural-combat` could be mounted writable.** An output equal to the tree's root is allowed by `_output_path`. The registry therefore lives in `artifacts/development/run-search-registry/` (§1).
-13. **The legacy PG route.** Gym-1.2.4 callers and the existing gated PG test use `--rollouts`. That route is kept outside registry epochs (N1).
+13. **The legacy PG route.** Gym-1.2.4 callers and the existing gated PG test use `--rollouts`. That route, and the historical policy-load branch, are kept outside registry epochs (N1).
+14. **Gated selectors dispatch only as a sole argument.** `gated_tests_entry.py` runs a native selector only when it is the one argument. The supervisor renders selectors that way (§8, I7).
+15. **The stage-2 PG config pins 16,384 runs.** The 8-run qualification needs its own pinned config (§1, I7).
 
 ## Risks
 
-- **Stage B may not be funded.** At the decision-basis stage-A spend it needs `c_B` ≤ 68.7 s per run; 69 s was measured in the re-baseline. This is a real possibility (#4a). Stage A's measured rate makes it likelier to fit.
+- **Stage B may not be funded.** At the decision-basis stage-A spend it needs `c_B` ≤ 68.3 s per run (at `T_B` 4,500); 69 s was measured in the re-baseline. This is a real possibility (#4a). Stage A's measured rate makes it likelier to fit.
 - **A2 may chase elites that S1 then loses.** The Act 1 boss and floors criteria catch that.
 - **Stage-B round acceptance is only a diagnostic** (#1b). A bad round carries forward, bounded by the KL term.
 - **A timed-out chunk is charged its full bound.** If timeouts are too tight, a deterministic replay times out again and STOPs.
@@ -536,12 +555,12 @@ The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticip
 |---|---|---|
 | P1 | Truncation masks the whole fault-censored run, with a validated boundary record and no bootstrap (§1) | A slight bias against runs that hit Gym capacity limits; the run share is bounded by 2%, though the row share can be larger |
 | P2 | Combat checkpoints stay receipt-only (§1) | A later combat plan adds native acceptance (a new bead) |
-| P3 | Native trust: admission only of a host-recorded job's designated output bytes under the runner's full success contract, a registry outside every writable mount, and one verified byte snapshot for the caller pin and torch (§1) | One admission step per batch, policy and arm; a lost registry or job record fails closed |
+| P3 | Native trust: admission only of a host-recorded job's designated output bytes under the runner's full success contract, with globally unique job IDs; one canonical registry outside every writable mount, rechecked against host job records at the gates; a separate `scope` (default production) bound to the job's kind and expected inputs and enforced at every consumer; one verified byte snapshot for the caller pin and torch (§1) | One admission step per batch, policy and arm; a lost registry or job record fails closed |
 | P7 | The ordinal rounds (§4) | None found |
 | P11 | The determinism replay: an S1 floor or outcome difference is a STOP (§6) | A spurious stop |
-| P13 | The repository supervisor is the only launch path, from the first run, with the RS-C2 semantics (§8) | Two small PRs |
-| P14 | The stage-A smoke STOPs above 4.4 s per run; stage-A round lanes reserve 23 core-h to match (§4, §8) | Up to 28 more core-h of reserved exposure in stage A; it does not change the stage-B funding, which uses reconciled spend |
+| P13 | The repository supervisor is the only launch path, from the first run, with the RS-C2 semantics: close at 0 only on positive proof of no launch, re-adopt live pre-manifest runners, and charge unproven removals up to confirmed absence (§8) | Two small PRs; an ambiguous restart waits on the controller |
+| P14 | The stage-A smoke STOPs above 4.4 s per run; stage-A round lanes reserve 24 core-h to cover it with a failed job and the next job at their bounds (§4, §8) | Up to 35 more core-h of reserved exposure in stage A (55 with the continuation); it does not change the stage-B funding, which uses reconciled spend |
 | P15 | Stage A also STOPs at the 328th censored run in admitted chunks and their chosen replacements (§1) | It only brings the loader's refusal forward |
 | P16 | `boss-init` failing its S1 selection pair is a STOP (§2) | It waits on the user |
-| P17 | The job timeouts in §8, with bounds of `cpus × (timeout + 300 s)` | A too-tight timeout STOPs a deterministic replay |
+| P17 | The job timeouts in §8, with bounds of `cpus × (timeout + 300 s)`; lane reservations sized by the last-launch rule; the rendered commands rehearsed against the real parsers (§1, §8) | A too-tight timeout STOPs a deterministic replay |
 | P18 | If every gate fails and the two A candidates tie on gate mean floors, the `final-512` candidate is A1 | Negligible |

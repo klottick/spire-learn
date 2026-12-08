@@ -153,6 +153,29 @@ class ChargeEvidenceTests(LedgerCase):
         self.assertEqual(charge, 3500.0)  # elapsed would be 3,200, below the verified 3,500
         self.assertTrue(self.reconcile(charge))
 
+    def test_no_start_time_charges_max_of_bound_and_verified_sample(self):
+        polls = [(490.0, 3500.0), (499.0, 10.0)]
+        self.assertIsNone(measured_charge(8, None, 500.0, polls, True, False))
+        self.assertEqual(cpu_budget.verified_peak(polls, True), 3500.0)
+        self.assertIsNone(cpu_budget.verified_peak(polls, False))
+        self.assertIsNone(cpu_budget.verified_peak([], True))
+        self.init()
+        with self.open() as ledger:
+            ledger.admit_lane("lane", 24.0)
+            ledger.start_job("lane", "lane.c-000.a1", 8, 120)  # bound 3,360
+            ledger.start_job("lane", "lane.c-001.a1", 8, 120)
+            self.assertRefused(
+                "invalid", ledger.end_job, "lane", "lane.c-000.a1", 1.0, "failed", verified_peak_cpu_s=3500.0
+            )
+            # No verified sample above the bound: the bound is charged and nothing trips.
+            ledger.end_job("lane", "lane.c-001.a1", None, "failed", verified_peak_cpu_s=cpu_budget.verified_peak(polls, False))
+            self.assertEqual(ledger.snapshot()["jobs"]["lane.c-001.a1"]["charge_cpu_s"], 3360.0)
+            self.assertFalse(ledger.cap_reached)
+            # A verified sample above the bound with no start time is charged as the sample.
+            ledger.end_job("lane", "lane.c-000.a1", None, "failed", verified_peak_cpu_s=cpu_budget.verified_peak(polls, True))
+            self.assertEqual(ledger.snapshot()["jobs"]["lane.c-000.a1"]["charge_cpu_s"], 3500.0)
+            self.assertTrue(ledger.cap_reached)
+
     def test_unresolved_ownership_keeps_elapsed_fallback(self):
         polls = [(490.0, 3500.0)]
         self.assertEqual(measured_charge(8, 100.0, 500.0, polls, False, False), 3200.0)
@@ -451,7 +474,7 @@ class LedgerTests(LedgerCase):
             ledger.start_job("x", "x.c-000.a1", 8, 600)
             self.assertRefused("unknown_job", ledger.end_job, "x", "x.c-999.a1", 1.0, "succeeded")
             self.assertRefused("invalid", ledger.end_job, "y", "x.c-000.a1", 1.0, "succeeded")
-            for bad in (-1.0, math.nan, math.inf, None, True):
+            for bad in (-1.0, math.nan, math.inf, "1", True):
                 with self.subTest(charge=bad):
                     self.assertRefused("invalid", ledger.end_job, "x", "x.c-000.a1", bad, "succeeded")
             self.assertRefused("invalid", ledger.end_job, "x", "x.c-000.a1", 1.0, "")

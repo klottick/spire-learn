@@ -145,6 +145,22 @@ def measured_charge(
     return max(elapsed_charge, verified_floor)
 
 
+def verified_peak(polls: Sequence[tuple[float, float]], id_confirmed: bool) -> float | None:
+    """The largest CPU-s sample verified on a confirmed container, or ``None`` (unconfirmed ownership or
+    no polls). ``Ledger.end_job`` uses it as the floor of a no-start-time charge (ruling T1-C5)."""
+    if not isinstance(id_confirmed, bool):
+        raise ValueError("id_confirmed must be a bool")
+    samples = []
+    for poll in polls:
+        _, cpu = poll
+        if not _is_number(cpu) or not math.isfinite(cpu) or cpu < 0:
+            raise ValueError(f"bad poll {poll!r}")
+        samples.append(float(cpu))
+    if not id_confirmed or not samples:
+        return None
+    return max(samples)
+
+
 def job_id(lane: str, label: str, attempt: int = 1) -> str:
     """The global job ID ``<lane>.<label>.a<attempt>`` (preflight C27: the one place IDs are made)."""
     for name, value in (("lane", lane), ("label", label)):
@@ -579,17 +595,41 @@ class Ledger:
 
         self._apply(mutate)
 
-    def end_job(self, lane: str, job_id: str, charge_cpu_s: float, status: str) -> None:
+    def end_job(
+        self,
+        lane: str,
+        job_id: str,
+        charge_cpu_s: float | None,
+        status: str,
+        *,
+        verified_peak_cpu_s: float | None = None,
+    ) -> None:
         """Reconcile a live job at ``charge_cpu_s`` once its absence is proven. Allowed under HALT and
-        cap_reached. A charge above the job's bound is kept as is and sets ``cap_reached``."""
+        cap_reached. A charge above the job's bound is kept as is and sets ``cap_reached``.
+
+        ``charge_cpu_s=None`` is the no-start-time case (``measured_charge`` returned ``None``): the job
+        is charged ``max(bound, verified_peak_cpu_s)`` (ruling T1-C5), where ``verified_peak_cpu_s`` is
+        ``verified_peak(polls, id_confirmed)``. The bound alone is never charged over a larger measured
+        sample, because RS-C2 never clamps a measured overrun.
+        """
         try:
-            if not _is_number(charge_cpu_s) or not math.isfinite(charge_cpu_s) or charge_cpu_s < 0:
-                raise ValueError(f"charge_cpu_s must be a finite number >= 0, got {charge_cpu_s!r}")
+            if charge_cpu_s is not None and (
+                not _is_number(charge_cpu_s) or not math.isfinite(charge_cpu_s) or charge_cpu_s < 0
+            ):
+                raise ValueError(f"charge_cpu_s must be None or a finite number >= 0, got {charge_cpu_s!r}")
+            if verified_peak_cpu_s is not None:
+                if charge_cpu_s is not None:
+                    raise ValueError("verified_peak_cpu_s applies only to the no-start-time charge (charge_cpu_s=None)")
+                if not _is_number(verified_peak_cpu_s) or not math.isfinite(verified_peak_cpu_s) or verified_peak_cpu_s < 0:
+                    raise ValueError(f"verified_peak_cpu_s must be a finite number >= 0, got {verified_peak_cpu_s!r}")
             _text("status", status)
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         job = self._live_job(lane, job_id)
-        charge = float(charge_cpu_s)
+        if charge_cpu_s is None:
+            charge = max(job["bound_cpu_s"], float(verified_peak_cpu_s or 0.0))
+        else:
+            charge = float(charge_cpu_s)
         overrun = charge > job["bound_cpu_s"]
 
         def mutate(new, at):

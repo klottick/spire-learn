@@ -170,7 +170,10 @@ def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
     return raw, provenance, count
 
 
-def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str) -> RolloutRow:
+def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str, *,
+                masked: bool = False) -> RolloutRow | None:
+    """A validated policy decision row with its return-to-go; for a ``masked`` row (a censored run), every field is
+    validated but no target is built (its run's return is partial), and None is returned."""
     run = data.get("run")
     if not isinstance(run, str) or run not in returns:
         raise RunPolicyError(f"{run!r}: policy decision has no matching run in this chunk")
@@ -194,9 +197,12 @@ def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str)
     virtual = data.get("virtual", False)
     if type(virtual) is not bool or (virtual and (kind != "emerald_reward" or options[chosen].kind != "skip")):
         raise RunPolicyError(f"{run}: invalid virtual policy decision")
-    target = _number(returns[run] - _number(data.get("return_before"), f"{run}: return_before"),
-                     f"{run}: return-to-go")
-    return RolloutRow(run, index, kind, RunStateRecord.from_json(data["record"]), options, chosen, logp, target)
+    before = _number(data.get("return_before"), f"{run}: return_before")
+    record = RunStateRecord.from_json(data["record"])
+    if masked:
+        return None
+    target = _number(returns[run] - before, f"{run}: return-to-go")
+    return RolloutRow(run, index, kind, record, options, chosen, logp, target)
 
 
 @dataclass(frozen=True)
@@ -287,19 +293,26 @@ def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, roun
             rule = data.get("rule")
             if not isinstance(rule, str):
                 raise RunPolicyError(f"{chunk.label}: decision rule must be a string")
+            # Every decision row of a censored run, whatever its rule, lies inside the run's boundary.
+            run = data.get("run")
+            boundary = boundaries.get(run) if isinstance(run, str) else None
+            if boundary is not None:
+                index = data.get("decision")
+                if type(index) is not int or index < 0:
+                    raise RunPolicyError(f"{run}: censored run's {rule} row has an invalid decision index")
+                if index >= boundary["committed_decisions"]:
+                    raise RunPolicyError(f"{run}: decision row {index} ({rule}) is past the censored run's "
+                                         f"boundary ({boundary['committed_decisions']} committed decisions)")
             if not rule.startswith("policy:"):
                 continue
-            row = _policy_row(data, returns, round, parent_sha256)
-            key = (row.run, row.decision, data.get("virtual", False))
+            row = _policy_row(data, returns, round, parent_sha256, masked=boundary is not None)
+            key = (run, data["decision"], data.get("virtual", False))
             if key in seen:
                 raise RunPolicyError(f"{chunk.label}: duplicate policy decision {key!r}")
             seen.add(key)
             policy_rows += 1
-            boundary = boundaries.get(row.run)
             if boundary is not None:
-                if row.decision >= boundary["committed_decisions"]:
-                    raise RunPolicyError(f"{row.run}: policy decision {row.decision} is past the censored run's "
-                                         f"boundary ({boundary['committed_decisions']} committed decisions)")
+                # Masked: its fields are validated, its target never built (the run's return is partial).
                 boundary["rows_masked"] += 1
                 censored_rows += 1
                 continue

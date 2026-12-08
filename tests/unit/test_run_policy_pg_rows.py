@@ -243,8 +243,49 @@ class TruncationContractTests(unittest.TestCase):
                 "censored": True, "reason": reason, "decisions": 7}
             for index in (7, 8):
                 with self.subTest(reason=reason, decision=index), \
-                        self.assertRaisesRegex(RunPolicyError, "r0: policy decision 7|r0: policy decision 8"):
+                        self.assertRaisesRegex(RunPolicyError, f"r0: decision row {index} .*past the censored run"):
                     self.parse(population(100, {0: changes}), [decision("r0", decision=index), decision("r1")])
+
+    def test_non_policy_row_past_boundary_refused(self):
+        """Every decision row of a censored run is inside its boundary, not only the policy rows (review r1)."""
+        caps = {"censored": True, "reason": "turn_cap", "decisions": 7}
+        for label, changes in (("capacity", fault()), ("issued", fault("issued_combat_cards")), ("turn_cap", caps)):
+            for index in (7, 8):
+                rows = [{"run": "r0", "decision": index, "rule": "key:emerald-reward"}, decision("r1")]
+                with self.subTest(label, decision=index), \
+                        self.assertRaisesRegex(RunPolicyError, f"r0: decision row {index} .*past the censored run"):
+                    self.parse(population(100, {0: changes}), rows)
+            for index in (-1, "6", None, True):
+                rows = [{"run": "r0", "decision": index, "rule": "mechanical:proceed"}, decision("r1")]
+                with self.subTest(label, invalid=index), self.assertRaisesRegex(RunPolicyError, "decision index"):
+                    self.parse(population(100, {0: changes}), rows)
+            # Inside the boundary, a non-policy row is read and never counted in the mask statistics.
+            parsed = self.parse(population(100, {0: changes}),
+                                [{"run": "r0", "decision": 6, "rule": "key:emerald-reward"},
+                                 decision("r0", decision=6), decision("r1")])
+            self.assertEqual(parsed.truncations[0]["rows_masked"], 1)
+            self.assertEqual(parsed.censor_rates["rows_masked_share"], 0.5)
+
+    def test_masked_rows_build_no_target(self):
+        """A masked row's structure is checked, but no return-to-go is built: extreme finite rewards on a censored run
+        cannot veto the batch (review r1)."""
+        complete = [decision("r1", decision=2, return_before=1.0), decision("r1", decision=5, return_before=4.0)]
+        for changes in (fault(episode_return=1e308), {"censored": True, "decisions": 7, "episode_return": 1e308}):
+            masked = [decision("r0", decision=3, return_before=-1e308), decision("r0", decision=6, return_before=1e308)]
+            with self.subTest(reason=changes.get("reason")):
+                parsed = self.parse(population(100, {0: changes}), [masked[0], *complete, masked[1]])
+                without = self.parse(population(100)[1:], complete)
+                self.assertEqual(parsed.rows, without.rows)
+                self.assertEqual(parsed.dataset_sha256, without.dataset_sha256)
+                self.assertEqual(parsed.dataset_sha256, hashlib.sha256(b"".join(map(row_bytes, complete))).hexdigest())
+                self.assertEqual(parsed.truncations[0]["rows_masked"], 2)
+        # The masked row's own fields are still checked.
+        for bad in ({"return_before": "x"}, {"logp": 0.5}, {"chosen": 9}, {"round": 2}):
+            with self.subTest(bad=bad), self.assertRaises(RunPolicyError):
+                self.parse(population(100, {0: fault()}), [decision("r0", decision=3, **bad), *complete])
+        with self.assertRaisesRegex(RunPolicyError, "duplicate"):
+            self.parse(population(100, {0: fault()}), [decision("r0", decision=3), decision("r0", decision=3),
+                                                        *complete])
 
     def test_malformed_detail_refused(self):
         malformed = {

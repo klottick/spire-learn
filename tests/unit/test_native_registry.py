@@ -31,8 +31,11 @@ from scripts.neural import full_run_entry as full
 from scripts.neural import native_registry as nr
 from scripts.neural import runtime_container as rc
 from spire_learn.neural import epoch_import as ei
-from spire_learn.neural import run_policy, stage2_player
-from spire_learn.neural.gym_contracts import EpochMismatchError
+from spire_learn.neural import rollout_batch as rb
+from spire_learn.neural import run_policy, run_policy_pg, stage2_player
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT, EpochMismatchError
+from spire_learn.neural.run_record import Option, RunStateRecord
+from tests.support import lift_training_holds
 
 REPO = Path(__file__).resolve().parents[2]
 NEW, OLD = "gym-1.2.9", "gym-1.2.4"
@@ -113,6 +116,68 @@ def chunk_summary(*, round_index: int = 9, parent: str = PSHA, epoch: str = NEW,
                            "panel": {"name": "stage2-train", "round": round_index, "replica": 200},
                            "stage2": {"architecture": "run-policy-arch-v4", "policy_summary_sha256": parent,
                                       "round": round_index, "sample": True, "policy_round": 8}}}
+
+
+# -- realistic stage2-train chunks (Task 7: admit-batch and load_admitted_batch) ------------------------------------
+
+S1CK = ei.PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+ROLLOUT_SEED = 2026120201
+IDENTITY = {"search_player": "teacher:onemove-10x-v2", "search_kinds": ["elite", "boss"],
+            "search_config_sha256": rb.SCFG, "search_teacher_config": {"name": "onemove-10x-v2", "playouts": 10},
+            "search_teachers_sha256": fake_sha("teachers"), "search_calibrated": False}
+CAPACITY_DETAIL = {"group": "combat_cards", "required": 1025, "capacity": 1024}
+_RECORD = RunStateRecord("ironclad", 20, 1, 5, 50, 80, 100, (), (), (), (False,) * 3, boss="slime_boss").to_json()
+_OPTIONS = [Option("key", "emerald_key").to_json(), Option("skip", "skip").to_json()]
+
+
+def chunk_files(first: int, count: int, *, round_index: int = 9, parent: str = PSHA, identity: dict | None = None,
+                censored=()) -> dict[str, bytes]:
+    """A complete ``stage2-train`` chunk in ``full_run_entry``'s shape: its summary (the scheduled seeds, the pinned
+    Gym, S1 and the sampled parent), and one run row, one fight row and one scored policy row per run. A run index in
+    ``censored`` is fault-censored (a Capacity fault after 7 committed decisions)."""
+    indices = range(first, first + count)
+    seeds = [full.stage2_train_seed("ironclad", round_index, index) for index in indices]
+    provenance = {"schema": nr.CHUNK_SUMMARY_SCHEMA, "gym_revision": PINNED_CONTRACT.source_revision,
+                  "rules_epoch": NEW, "checkpoint": {"sha256": S1CK, "files": {"model.pt": fake_sha("model")}},
+                  "panel": {"name": "stage2-train", "partition": "train", "round": round_index, "replica": 200},
+                  "stage2": {"architecture": "run-policy-arch-v4", "policy_summary_sha256": parent,
+                             "round": round_index, "policy_round": 8, "sample": True, "research_seed": ROLLOUT_SEED},
+                  "partition": "train", "character": "ironclad", "runs": [first, count], "run_seeds": seeds,
+                  "seed": ROLLOUT_SEED, "smoke": False}
+    if identity is not None:
+        provenance.update(identity, branch_refusal_fallback="combat_player")
+    runs, fights, decisions = [], [], []
+    for index, seed in zip(indices, seeds):
+        run_id = full.run_id(index, panel="stage2-train")
+        run = {"index": index, "seed": seed, "run_id": run_id, "censored": False, "censor_reason": None,
+               "decisions": 10, "fights": 1, "noncombat_decisions": 1, "mechanical": 0,
+               "heuristic_rules": {"policy:potion_reward": 1}, "episode_return": 5.0}
+        if index in censored:
+            run.update(censored=True, censor_reason="capacity", censor_detail=CAPACITY_DETAIL,
+                       censor_fight=f"{run_id}/fight-000", decisions=7)
+        runs.append(run)
+        fights.append({"run": index, "run_id": run_id, "case_id": f"{run_id}/fight-000", "kind": "hallway",
+                       "outcome": "victory"})
+        decisions.append({"run": run_id, "decision": 2, "type": "potion_reward", "rule": "policy:potion_reward",
+                          "record": _RECORD, "options": _OPTIONS, "scores": [0.0, 0.0], "chosen": 0,
+                          "virtual": False, "return_before": 1.0, "partition": "train", "round": round_index,
+                          "policy_summary_sha256": parent, "sampled": True, "logp": -0.5})
+    summary = {"schema": nr.CHUNK_SUMMARY_SCHEMA, "aggregates": {"runs": count}, "provenance": provenance}
+
+    def lines(rows):
+        return "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode()
+
+    return {"summary.json": json.dumps(summary).encode(), "runs.jsonl": lines(runs), "fights.jsonl": lines(fights),
+            "policy_decisions.jsonl": lines(decisions)}
+
+
+def gameplay_args(first: int, count: int, *, round_index: int = 9, parent: str = PSHA, root: Path = REPO) -> list:
+    """A rollout job's entry arguments, as the plan renders them."""
+    stage2 = root / ei.IMPORT_ROOT / NEW / "stage2-policy"
+    return ["--panel", "stage2-train", "--round", str(round_index), "--runs", f"{first}:{count}", "--seed",
+            str(ROLLOUT_SEED), "--combat-player", f"student:{root / ei.IMPORT_ROOT / NEW / 's1'}",
+            "--noncombat-player", f"stage2:{stage2},sha={parent},sample=on", "--parallel", "8",
+            "--output", f"{cb.JOB_DIR_TOKEN}/run"]
 
 
 def policy_digests(directory: Path) -> dict:
@@ -237,11 +302,14 @@ class _Registry(unittest.TestCase):
                 return str(self.root / entry["path"])
         return str(self.root / "artifacts/development/neural-combat/unadmitted/policy")
 
-    def pg_args(self, *, parent: str, batch_seq: int, round_index: int) -> list[str]:
-        """The PG entry's arguments as Task 7 renders them (registry epoch: ``--batch-seq``, no ``--rollouts``)."""
+    def pg_args(self, *, parent: str, batch_seq: int, round_index: int, scope: str = "production") -> list[str]:
+        """The PG entry's arguments as Task 7 renders them (registry epoch: ``--batch-seq``, no ``--rollouts``; a
+        nonproduction scope names its ``--batch-scope``)."""
         return ["--parent", self.parent_dir(parent), "--reference", str(self.root / nr.import_path(NEW)),
                 "--batch-seq", str(batch_seq), "--config", str(self.root / CONFIG_PATH), "--round", str(round_index),
-                "--combat-checkpoint", fake_sha("s1"), "--output", f"{cb.JOB_DIR_TOKEN}/policy"]
+                "--search-identity", "none", "--combat-checkpoint", fake_sha("s1"),
+                *(["--batch-scope", scope] if scope != "production" else []),
+                "--output", f"{cb.JOB_DIR_TOKEN}/policy"]
 
     def pg_job(self, *, scope: str = "production", batch_seq: int = 1, parent: str = PSHA, round_index: int = 9,
                expect: dict | None = None, args=None, revision: str = G_RUN, **policy) -> tuple[str, dict, Path]:
@@ -249,12 +317,12 @@ class _Registry(unittest.TestCase):
         ``args`` edits the rendered entry arguments; ``expect`` replaces the registered expectations."""
         kind = nr.PG_KINDS[scope]
         weights = f"weights {self.labels}".encode()
-        entry_args = self.pg_args(parent=parent, batch_seq=batch_seq, round_index=round_index)
+        entry_args = self.pg_args(parent=parent, batch_seq=batch_seq, round_index=round_index, scope=scope)
         if args is not None:
             entry_args = args(entry_args)
         if expect is None:
             expect = {"parent_sha256": parent, "batch_seq": batch_seq, "config_sha256": CONFIG_SHA,
-                      "round": round_index}
+                      "round": round_index, "search_identity": "none"}
         jid, record = self.job(kind, scope=scope, expect=expect, lane=f"pg-{scope[:4]}", entry_args=entry_args,
                                revision=revision, build=lambda output: write_policy(
                                    output, parent=parent, batch_seq=batch_seq, round_index=round_index,
@@ -334,7 +402,8 @@ class AdmissionTests(_Registry):
     def test_admit_policy_round_trip(self):
         seq = self.batch()
         jid, record, policy = self.pg_job(batch_seq=seq, expect={"batch_seq": seq, "config_sha256": CONFIG_SHA,
-                                                                 "parent_sha256": PSHA, "round": 9})
+                                                                 "parent_sha256": PSHA, "round": 9,
+                                                                 "search_identity": "none"})
         # Before admission the policy is refused, with the default scope and every other.
         for scope in ei.SCOPES:
             with self.subTest(scope=scope), self.refused("not a pinned Ruling-1 import and not admitted"):
@@ -695,7 +764,8 @@ class AdmissionTests(_Registry):
 
     def test_admit_requires_registered_pg_inputs(self):
         seq = self.batch()
-        inputs = {"parent_sha256": PSHA, "batch_seq": seq, "config_sha256": CONFIG_SHA, "round": 9}
+        inputs = {"parent_sha256": PSHA, "batch_seq": seq, "config_sha256": CONFIG_SHA, "round": 9,
+                  "search_identity": "none"}
         for key in inputs:  # each expectation missing
             with self.subTest(missing=key):
                 jid, _, _ = self.pg_job(batch_seq=seq, expect={k: v for k, v in inputs.items() if k != key})
@@ -704,6 +774,11 @@ class AdmissionTests(_Registry):
         jid, _, _ = self.pg_job(batch_seq=seq, expect={**inputs, "parent_sha256": fake_sha("other parent")})
         with self.admission_refused("registered expecting parent_sha256"):
             self.admit(jid, seq)
+        jid, _, _ = self.pg_job(batch_seq=seq, expect={**inputs, "search_identity": fake_sha("identity")})
+        with self.admission_refused("registered expecting search_identity"):
+            self.admit(jid, seq)
+        identity_file = self.root / "configs/neural/run-decisions/search-identity.json"
+        identity_file.write_text(json.dumps(IDENTITY))
         other_config = self.root / "configs/neural/run-decisions/other.toml"
         other_config.write_bytes(b"another config\n")
         linked_config = self.root / "configs/neural/run-decisions/linked.toml"
@@ -725,6 +800,11 @@ class AdmissionTests(_Registry):
                                "must name --config exactly once"),
             "twice": (lambda args: [*args, "--round", "9"], "must name --round exactly once"),
             "rollouts": (lambda args: [*args, "--rollouts", "/chunks"], "read rollouts by path"),
+            "search identity": (replace("--search-identity", str(identity_file)), "is not the batch's search identity"),
+            "no search identity": (lambda args: [arg for i, arg in enumerate(args) if "--search-identity" not in
+                                                 (arg, args[i - 1] if i else None)],
+                                   "must name --search-identity exactly once"),
+            "batch scope": (lambda args: [*args, "--batch-scope", "smoke"], "--batch-scope"),
             "abbreviation": (lambda args: [*args, "--refer", "/x"], "abbreviates a bound input option"),
         }
         for name, (edit, pattern) in cases.items():
@@ -1280,6 +1360,355 @@ class GuardTests(_Registry):
                     self.read(link)
                 with self.assertRaisesRegex(EpochMismatchError, f"{OLD}, not {NEW}"):
                     self.read(self.root / "sources/policy-source")
+
+
+class _Batches(_Registry):
+    """Rollout jobs with realistic chunks, admitted through ``admit-batch``."""
+
+    def chunk_job(self, first: int, count: int, *, scope: str = "production", round_index: int = 9,
+                  parent: str = PSHA, lane: str = "a1-r9", identity: dict | None = None, censored=(), edit=None,
+                  revision: str = G_RUN, failed: bool = False) -> tuple[str, dict]:
+        """A rollout job of ``scope`` that played ``first:count``; ``edit(files)`` changes the chunk's bytes before
+        the supervisor digests them, and a ``failed`` job's record ends in a runner failure."""
+        files = chunk_files(first, count, round_index=round_index, parent=parent, identity=identity,
+                            censored=censored)
+        if edit is not None:
+            edit(files)
+
+        def build(output: Path) -> None:
+            output.mkdir()
+            for name, data in files.items():
+                if data is not None:
+                    (output / name).write_bytes(data)
+
+        kind = rb.ROLLOUT_KINDS[scope]
+        jid, record = self.job(kind, scope=scope, lane=lane, build=build, revision=revision,
+                               entry_args=gameplay_args(first, count, round_index=round_index, parent=parent,
+                                                        root=self.root),
+                               expect={"round": round_index, "parent_sha256": parent})
+        if failed:
+            record["end"].update(status="failed", runner_success=False, process_exit=1, final_exit_status=1)
+            self.write_record(record)
+        return jid, record
+
+    def pinned_import(self, source: Path | None = None) -> tuple[Path, str]:
+        """A receipted stand-in for the stage-2 import at its canonical path, pinned for this test (with
+        ``run_policy_pg.PG_REFERENCES``); ``source`` is a gym-1.2.4 policy directory (default: fake bytes, round 8).
+        Returns the import's directory and its summary SHA-256 (this test's ``PSHA``)."""
+        from tests.unit.test_epoch_import import ruled_for, write_policy_source
+
+        if source is None:
+            source = write_policy_source(self.root.parent / "sources")
+        dest = self.root / ei.IMPORT_ROOT / NEW / "stage2-policy"
+        self.enterContext(patch.object(ei, "RULED_IMPORTS", ruled_for("stage2-policy", source)))
+        receipt = ei.import_run_policy("stage2-policy", source, dest, NEW)
+        psha = receipt.document["target_summary_sha256"]
+        pin = {"receipt_sha256": receipt.sha256, "target_summary_sha256": psha}
+        self.enterContext(patch.object(ei, "PINNED_IMPORTS", MappingProxyType({**ei.PINNED_IMPORTS,
+                                                                               "stage2-policy": pin})))
+        self.enterContext(patch.object(run_policy_pg, "PG_REFERENCES", MappingProxyType({NEW: psha})))
+        return dest, psha
+
+    def chunk_jobs(self, scheduled: int, size: int, **options) -> list[str]:
+        return [self.chunk_job(first, size, **options)[0] for first in range(0, scheduled, size)]
+
+    def admit_batch(self, jobs, *, scope: str = "production", round_index: int = 9, parent: str = PSHA,
+                    scheduled=None, identity: dict | None = None, replaces=(), g_run: str = G_RUN) -> dict:
+        if scheduled is None:
+            scheduled = (0, 8)
+        return nr.admit_batch(scope=scope, round_index=round_index, parent_sha=parent, scheduled=scheduled,
+                              search_identity=identity, jobs=list(jobs), replaces=list(replaces), g_run=g_run)
+
+    def load(self, seq: int, *, scope: str = "production", round_index: int = 9, parent: str = PSHA,
+             identity: dict | None = None, epoch: str = NEW, checkpoint: str = S1CK):
+        with lift_training_holds("pg"):
+            return run_policy_pg.load_admitted_batch(seq, round=round_index, parent_sha256=parent,
+                                                     search_identity=identity, expected_epoch=epoch,
+                                                     combat_checkpoint_sha256=checkpoint, scope=scope)
+
+
+class BatchAdmissionTests(_Batches):
+    def test_admit_batch_round_trip(self):
+        jobs = self.chunk_jobs(8, 4)
+        entry = self.admit_batch(jobs)
+        self.assertEqual(set(entry), ei.BATCH_ENTRY_FIELDS)
+        self.assertEqual({key: entry[key] for key in ("seq", "kind", "scope", "round", "parent_sha256", "rules_epoch",
+                                                      "combat_checkpoint_sha256", "search_identity", "scheduled",
+                                                      "replaced", "index_set", "jobs")},
+                         {"seq": 1, "kind": "batch", "scope": "production", "round": 9, "parent_sha256": PSHA,
+                          "rules_epoch": NEW, "combat_checkpoint_sha256": S1CK, "search_identity": None,
+                          "scheduled": {"first": 0, "count": 8}, "replaced": [], "index_set": [[0, 8]],
+                          "jobs": jobs})
+        self.assertEqual(entry["job_record_sha256s"], {jid: self.record_sha(jid) for jid in jobs})
+        for jid in jobs:
+            self.assertEqual(entry["digests"][jid], nr.load_job(jid)[0]["end"]["digests"])
+        rows = self.load(1)
+        self.assertEqual((rows.batch_seq, rows.search_identity, rows.scope, rows.total_runs, len(rows)),
+                         (1, None, "production", 8, 8))
+        self.assertEqual([chunk["job"] for chunk in rows.chunks], jobs)
+        # Each job is admitted once, and the CLI refuses with exit 2.
+        with self.admission_refused("already admitted"):
+            self.admit_batch(jobs)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(nr.main(["admit-batch", "--scope", "production", "--round", "9", "--parent-sha", PSHA,
+                                      "--scheduled", "0:8", "--search-identity", "none", "--jobs", *jobs,
+                                      "--g-run", G_RUN]), 2)
+        self.assertIn("already admitted", err.getvalue())
+
+    def test_cli_admit_batch(self):
+        jobs = self.chunk_jobs(8, 4, identity=IDENTITY)
+        identity = self.root.parent / "identity.json"
+        identity.write_text(json.dumps(IDENTITY, indent=2))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(nr.main(["admit-batch", "--scope", "production", "--round", "9", "--parent-sha", PSHA,
+                                      "--scheduled", "0:8", "--search-identity", str(identity), "--jobs", *jobs,
+                                      "--g-run", G_RUN]), 0)
+        self.assertEqual(json.loads(out.getvalue())["search_identity"], IDENTITY)
+        self.assertEqual(self.load(1, identity=IDENTITY).search_identity, IDENTITY)
+
+    def test_batch_refuses_mixed_revision(self):
+        jobs = [self.chunk_job(0, 4)[0], self.chunk_job(4, 4, revision=OTHER_REVISION)[0]]
+        with self.admission_refused(f"not clean at --g-run {G_RUN}"):
+            self.admit_batch(jobs)
+        with self.admission_refused(f"not clean at --g-run {OTHER_REVISION}"):
+            self.admit_batch(jobs, g_run=OTHER_REVISION)
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_batch_refuses_failed_runner_or_manifest_post(self):
+        good = self.chunk_job(0, 4)[0]
+        failed = self.chunk_job(4, 4, failed=True)[0]
+        with self.admission_refused("did not succeed"):
+            self.admit_batch([good, failed])
+        posted, record = self.chunk_job(4, 4)
+        (Path(record["job_dir"]) / "manifest-post.json").write_text("{}")
+        with self.admission_refused("manifest-post.json exists"):
+            self.admit_batch([good, posted])
+        (Path(record["job_dir"]) / "manifest-post.json").unlink()
+        record["end"]["manifest_post_present"] = True
+        self.write_record(record)
+        with self.admission_refused("manifest-post.json was present"):
+            self.admit_batch([good, posted])
+        # A job that is not a rollout of the batch's scope, or whose argv is not its rendering.
+        smoke = self.chunk_job(4, 4, scope="smoke", lane="smoke-a")[0]
+        with self.admission_refused("scope smoke"):
+            self.admit_batch([good, smoke])
+        edited, record = self.chunk_job(4, 4)
+        record["entry_argv"] = [*record["entry_argv"], "--runs", "4:4"]
+        self.write_record(record)
+        with self.admission_refused("entry argv is not the rendering"):
+            self.admit_batch([good, edited])
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_batch_refuses_unscheduled_seed_or_gap_or_overlap(self):
+        def reseed(files):  # another seed for run 1, in the summary and the run row alike
+            summary = json.loads(files["summary.json"])
+            summary["provenance"]["run_seeds"][1] += 1
+            files["summary.json"] = json.dumps(summary).encode()
+            rows = [json.loads(line) for line in files["runs.jsonl"].splitlines()]
+            rows[1]["seed"] += 1
+            files["runs.jsonl"] = "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+        cases = {
+            "unscheduled seed": ([(0, 4, reseed), (4, 4, None)], (0, 8), "seeds"),
+            "gap": ([(0, 4, None), (6, 2, None)], (0, 8), "do not tile"),
+            "overlap": ([(0, 4, None), (2, 4, None), (6, 2, None)], (0, 8), "do not tile"),
+            "outside the schedule": ([(0, 4, None), (4, 4, None), (8, 4, None)], (0, 8), "do not tile"),
+            "short of the schedule": ([(0, 4, None)], (0, 8), "do not tile"),
+        }
+        for name, (chunks, scheduled, pattern) in cases.items():
+            with self.subTest(name):
+                jobs = [self.chunk_job(first, count, edit=edit, lane=f"r-{len(name)}")[0]
+                        for first, count, edit in chunks]
+                with self.admission_refused(pattern):
+                    self.admit_batch(jobs, scheduled=scheduled)
+        # A chunk whose summary attests another range than its rendered --runs.
+        def shift(files):
+            summary = json.loads(files["summary.json"])
+            summary["provenance"]["runs"] = [8, 4]
+            files["summary.json"] = json.dumps(summary).encode()
+
+        jobs = [self.chunk_job(0, 4, edit=shift)[0], self.chunk_job(4, 4)[0]]
+        with self.admission_refused("attests runs"):
+            self.admit_batch(jobs)
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_batch_refuses_missing_or_swapped_rows(self):
+        def drop(name, keep=lambda number: number != 1):
+            def edit(files):
+                lines = files[name].splitlines(keepends=True)
+                files[name] = b"".join(line for number, line in enumerate(lines) if keep(number))
+            return edit
+
+        def missing_file(files):
+            files["fights.jsonl"] = None
+
+        cases = {
+            "missing run row": (drop("runs.jsonl"), "not exactly its recorded runs"),
+            "missing policy row": (drop("policy_decisions.jsonl"), "scored policy rows"),
+            "missing fight row": (drop("fights.jsonl"), "fight rows"),
+            "missing fights file": (missing_file, "digests no|fights.jsonl"),
+        }
+        for name, (edit, pattern) in cases.items():
+            with self.subTest(name):
+                jobs = [self.chunk_job(0, 4, edit=edit, lane=f"m-{len(name)}")[0],
+                        self.chunk_job(4, 4, lane=f"m-{len(name)}")[0]]
+                with self.admission_refused(pattern):
+                    self.admit_batch(jobs)
+        # Swapped: a policy row of chunk 0's run sits in chunk 1 (an orphan there), and chunk 0 lacks it.
+        moved = chunk_files(0, 4)["policy_decisions.jsonl"].splitlines(keepends=True)[0]
+
+        def take(files):
+            files["policy_decisions.jsonl"] = b"".join(files["policy_decisions.jsonl"].splitlines(keepends=True)[1:])
+
+        def give(files):
+            files["policy_decisions.jsonl"] += moved
+
+        jobs = [self.chunk_job(0, 4, edit=take, lane="swap")[0], self.chunk_job(4, 4, edit=give, lane="swap")[0]]
+        with self.admission_refused("policy row of another chunk's run"):
+            self.admit_batch(jobs)
+        # The chunk bytes changed after the job ended.
+        jid, record = self.chunk_job(0, 4, lane="late")
+        other = self.chunk_job(4, 4, lane="late")[0]
+        (Path(record["entry_output"]) / "runs.jsonl").write_bytes(b"{}\n")
+        with self.admission_refused("changed after the job ended"):
+            self.admit_batch([jid, other])
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_batch_refuses_teacher_mismatch(self):
+        jobs = self.chunk_jobs(8, 4, identity=IDENTITY)
+        for name, identity, pattern in (
+                ("teacher config", {**IDENTITY, "search_teacher_config": {"name": "other"}}, "search_teacher_config"),
+                ("kinds", {**IDENTITY, "search_kinds": ["boss"]}, "search_kinds"),
+                ("teacher", {**IDENTITY, "search_config_sha256": fake_sha("other teacher")}, "SCFG"),
+                ("missing key", {k: v for k, v in IDENTITY.items() if k != "search_calibrated"}, "exactly"),
+                ("no identity", None, "search provenance")):
+            with self.subTest(name), self.admission_refused(pattern):
+                self.admit_batch(jobs, identity=identity)
+        # The CLI reads the identity file once and checks it the same way.
+        bad = self.root.parent / "bad-identity.json"
+        bad.write_text(json.dumps({**IDENTITY, "search_config_sha256": fake_sha("other teacher")}))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(nr.main(["admit-batch", "--scope", "production", "--round", "9", "--parent-sha", PSHA,
+                                      "--scheduled", "0:8", "--search-identity", str(bad), "--jobs", *jobs,
+                                      "--g-run", G_RUN]), 2)
+        self.assertIn("SCFG", err.getvalue())
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_batch_refuses_search_in_stage_a(self):
+        searched = self.chunk_job(0, 4, identity=IDENTITY)[0]
+        plain = self.chunk_job(4, 4)[0]
+        with self.admission_refused("search provenance"):
+            self.admit_batch([searched, plain])
+        with self.admission_refused("search provenance"):
+            self.admit_batch([searched, plain], identity=IDENTITY)
+
+    def test_batch_replacement_accounting(self):
+        first = self.chunk_job(0, 4)[0]
+        failed = self.chunk_job(4, 4, failed=True)[0]
+        spare = self.chunk_job(8, 4)[0]
+        # Refused: the failed job still cited, the spare not cited, a successful job replaced, an unknown old job,
+        # an old job outside the schedule, a spare of another size, a replacement repeated.
+        short_spare = self.chunk_job(8, 2, lane="short")[0]
+        refusals = {
+            "old job cited": ([first, failed, spare], [(failed, spare)], "is both replaced and cited"),
+            "spare not cited": ([first], [(failed, spare)], "is not one of --jobs"),
+            "successful job replaced": ([failed, spare], [(first, spare)], "succeeded"),
+            "unknown old job": ([first, spare], [("a1-r9.u999.a1", spare)], "has no host job record"),
+            "other size": ([first, short_spare], [(failed, short_spare)], "plays 2 runs, not the 4"),
+            "repeated": ([first, spare], [(failed, spare), (failed, spare)], "more than once"),
+        }
+        for name, (jobs, replaces, pattern) in refusals.items():
+            with self.subTest(name), self.admission_refused(pattern):
+                self.admit_batch(jobs, replaces=replaces)
+        entry = self.admit_batch([first, spare], replaces=[(failed, spare)])
+        self.assertEqual((entry["scheduled"], entry["replaced"], entry["index_set"], entry["jobs"]),
+                         ({"first": 0, "count": 8}, [{"old": failed, "new": spare}], [[0, 4], [8, 4]],
+                          [first, spare]))
+        self.assertNotIn(failed, entry["digests"])
+        rows = self.load(entry["seq"])
+        self.assertEqual((rows.total_runs, rows.censor_rates["scheduled"]), (8, 8))
+        self.assertEqual(sorted(row.run for row in rows), [full.run_id(i, panel="stage2-train")
+                                                           for i in (0, 1, 2, 3, 8, 9, 10, 11)])
+        # The failed job's record is the old job's: never admitted later as a member.
+        with self.admission_refused("already admitted|did not succeed"):
+            self.admit_batch([failed], scheduled=(4, 4))
+
+    def test_replacement_keeping_failed_range_refused(self):
+        first = self.chunk_job(0, 4)[0]
+        failed = self.chunk_job(4, 4, failed=True)[0]
+        same = self.chunk_job(4, 4, lane="same")[0]
+        overlapping = self.chunk_job(6, 4, lane="overlap")[0]
+        inside = self.chunk_job(0, 4, lane="inside")[0]
+        for name, spare in (("the failed range", same), ("overlapping the schedule", overlapping),
+                            ("inside the schedule", inside)):
+            with self.subTest(name), self.admission_refused("outside the schedule"):
+                self.admit_batch([first, spare], replaces=[(failed, spare)])
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_spare_end_to_end(self):
+        """Chunk 7 fails and the spare succeeds: the batch admits the scheduled count with the spare's seeds, and
+        load_admitted_batch and the PG row loader accept it (stage A: 16,384 runs; stage B: 8,192)."""
+        for stage, scheduled in (("A", 16_384), ("B", 8_192)):
+            with self.subTest(stage=stage):
+                lane = f"{stage.lower()}-r9"
+                jobs = []
+                for chunk, first in enumerate(range(0, scheduled, 256)):
+                    jobs.append(self.chunk_job(first, 256, lane=lane, failed=chunk == 7)[0])
+                failed = jobs.pop(7)
+                spare = self.chunk_job(scheduled, 256, lane=lane)[0]
+                jobs.append(spare)
+                entry = self.admit_batch(jobs, scheduled=(0, scheduled), replaces=[(failed, spare)])
+                # The spare's fresh range follows the schedule, so its span merges with the last one.
+                self.assertEqual(entry["index_set"], [[0, 7 * 256], [8 * 256, scheduled + 256 - 8 * 256]])
+                self.assertEqual(entry["replaced"], [{"old": failed, "new": spare}])
+                spare_summary = json.loads((Path(nr.load_job(spare)[0]["entry_output"]) / "summary.json")
+                                           .read_bytes())
+                self.assertEqual(spare_summary["provenance"]["run_seeds"],
+                                 [full.stage2_train_seed("ironclad", 9, i) for i in range(scheduled, scheduled + 256)])
+                rows = self.load(entry["seq"])
+                self.assertEqual((rows.batch_seq, rows.total_runs, rows.censor_rates["scheduled"], len(rows)),
+                                 (entry["seq"], scheduled, scheduled, scheduled))
+                runs = {row.run for row in rows}
+                self.assertIn(full.run_id(scheduled, panel="stage2-train"), runs)
+                self.assertNotIn(full.run_id(7 * 256, panel="stage2-train"), runs)
+
+    def test_fault_censored_run_masked_and_counted(self):
+        """Ruling 2 in an admitted batch: a fault-censored run is admitted, then masked whole and counted."""
+        jobs = [self.chunk_job(0, 4, censored=(1,))[0], *self.chunk_jobs(52, 4, lane="rest")[1:]]
+        entry = self.admit_batch(jobs, scheduled=(0, 52))
+        rows = self.load(entry["seq"])
+        self.assertEqual((rows.total_runs, rows.censored_runs, rows.censored_rows, len(rows)), (52, 1, 1, 51))
+        self.assertEqual(rows.truncations, ({"run": "run-001", "reason": "capacity",
+                                             "detail_key": "capacity:combat_cards", "committed_decisions": 7,
+                                             "rows_masked": 1},))
+        self.assertEqual(rows.chunks[0]["censored_runs"], 1)
+        self.assertNotIn("run-001", {row.run for row in rows})
+
+    def test_production_pg_refuses_qualification_batch(self):
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        seq = self.admit_batch(jobs, scope="qualification")["seq"]
+        with self.assertRaisesRegex(run_policy.RunPolicyError, "scope qualification"):
+            self.load(seq)
+        self.assertEqual(self.load(seq, scope="qualification").scope, "qualification")
+        # The qualification hold lift is accepted only with a qualification batch.
+        with self.assertRaisesRegex(run_policy.RunPolicyError, "qualification"):
+            run_policy_pg.load_admitted_batch(seq, round=9, parent_sha256=PSHA, search_identity=None,
+                                              expected_epoch=NEW, combat_checkpoint_sha256=S1CK,
+                                              hold_override="qualification")
+        rows = run_policy_pg.load_admitted_batch(seq, round=9, parent_sha256=PSHA, search_identity=None,
+                                                 expected_epoch=NEW, combat_checkpoint_sha256=S1CK,
+                                                 scope="qualification", hold_override="qualification")
+        self.assertEqual(rows.scope, "qualification")
+        with self.assertRaisesRegex(run_policy.TrainingHoldError, "held"):
+            run_policy_pg.load_admitted_batch(seq, round=9, parent_sha256=PSHA, search_identity=None,
+                                              expected_epoch=NEW, combat_checkpoint_sha256=S1CK,
+                                              scope="qualification")
+        # A qualification batch may not be admitted with rollout-chunk jobs, nor a production one with qual-rollouts.
+        with self.admission_refused("is a rollout-chunk job, not qual-rollout"):
+            self.admit_batch(self.chunk_jobs(8, 4, lane="prod"), scope="qualification")
 
 
 if __name__ == "__main__":

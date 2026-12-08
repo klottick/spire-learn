@@ -216,6 +216,7 @@ class CloneTests(unittest.TestCase):
         from io import StringIO
 
         from scripts.neural import run_policy_clone_entry, run_policy_pg_entry
+        from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT
         from tests.support import lift_training_holds
 
         for entry, extra in (
@@ -224,10 +225,10 @@ class CloneTests(unittest.TestCase):
             (run_policy_pg_entry, ["--rollouts", "chunk", "--parent", "parent", "--reference", "reference",
                                    "--round", "1", "--combat-checkpoint", "0" * 64]),
         ):
-            # The training holds (test_training_holds) would refuse first; lift these two trainers' holds (and the
-            # PG entry's preflight alias) to reach the missing config.
+            # The training holds (test_training_holds) would refuse first; lift these two trainers' holds to reach
+            # the missing config. The PG entry's --rollouts route is the legacy (gym-1.2.4) one.
             with self.subTest(entry=entry.__name__), redirect_stderr(StringIO()) as stderr, \
-                    patch.object(run_policy_pg_entry, "PG_HOLD_EPOCHS", frozenset()), \
+                    patch.object(run_policy_pg_entry, "PINNED_CONTRACT", GYM_V1_2_8_CONTRACT), \
                     lift_training_holds("pg", "round0_clone"):
                 code = entry.main(["--config", str(self.path / "missing.toml"), "--output", "output", *extra])
                 self.assertEqual(code, 1)

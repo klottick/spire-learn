@@ -1,22 +1,30 @@
-"""Synthetic rollout contract checks without Torch."""
+"""Synthetic rollout contract checks without Torch.
+
+The chunk-list loader ``load_rollout_rows`` is the legacy route (gym-1.2.4): its fixtures are gym-1.2.4 chunks, and it
+refuses a registry epoch. A gym-1.2.9 update reads only an admitted batch (``load_admitted_batch``; its admission
+fixtures are ``test_native_registry``'s)."""
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
-from spire_learn.neural.gym_contracts import PINNED_CONTRACT
+from spire_learn.neural import epoch_import as ei
+from spire_learn.neural import run_policy_pg
+from spire_learn.neural.gym_contracts import LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, EpochMismatchError
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.run_policy_pg import (
     RolloutChunk, load_pg_config, load_rollout_rows, parse_rollout_chunks,
 )
 from spire_learn.neural.run_record import Option, RunStateRecord
 from tests.support import lift_training_holds
+from tests.unit import test_native_registry as registry_tests
 
 
 PARENT = "a" * 64
-EPOCH = PINNED_CONTRACT.rules_epoch  # the chunks' recorded rules epoch, and the loads' expected one
+EPOCH = LEGACY_RUN_POLICY_EPOCH  # gym-1.2.4: the legacy chunks' recorded rules epoch, and the loads' expected one
 COMBAT = "c0" * 32
 DECISIONS = 600  # a run row's committed decision count (every fixture decision row is below it)
 CAPACITY_DETAIL = {"group": "combat_cards", "required": 1025, "capacity": 1024}
@@ -155,6 +163,20 @@ class RolloutRowsTests(unittest.TestCase):
         with self.assertRaisesRegex(RunPolicyError, "duplicate"):
             self.load([virtual, virtual])
 
+    def test_legacy_loader_refuses_gym_129_chunks(self):
+        """The legacy loader keeps its epoch check and refuses every registry epoch: gym-1.2.9 chunks load only as an
+        admitted batch."""
+        new = PINNED_CONTRACT.rules_epoch
+        self.assertIn(new, ei.REGISTRY_EPOCHS)
+        write_chunk(self.root, [decision()], rules_epoch=new)
+        with self.assertRaisesRegex(RunPolicyError, "gym-1.2.9 is a registry epoch.*admitted batch"):
+            load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                              expected_epoch=new)
+        with self.assertRaisesRegex(EpochMismatchError, f"{new}, not {EPOCH}"):
+            load_rollout_rows([self.root], round=1, parent_sha256=PARENT, combat_checkpoint_sha256=COMBAT,
+                              expected_epoch=EPOCH)
+        self.assertEqual(len(self.load([decision()])), 1)  # its gym-1.2.4 chunks load as before
+
     def test_pinned_config_and_unknown_key(self):
         config = load_pg_config(Path(__file__).resolve().parents[2] /
                                 "configs/neural/run-decisions/run-policy-ironclad-s2-pg.toml")
@@ -164,6 +186,10 @@ class RolloutRowsTests(unittest.TestCase):
         path.write_text("mystery = 1\n")
         with self.assertRaisesRegex(RunPolicyError, "unknown"):
             load_pg_config(path)
+        # The qualification config: the stage-2 values with 8 rollout runs.
+        qual = load_pg_config(Path(__file__).resolve().parents[2] / "configs/neural/run-decisions/run-search-qual.toml")
+        self.assertEqual(qual, run_policy_pg.PgConfig(**{**config.__dict__, "rollout_runs": 8}))
+        self.assertEqual(run_policy_pg.parse_pg_config(b"threads = 1\n"), run_policy_pg.PgConfig(threads=1))
 
 
 def population(count, censors=None, *, prefix="r"):
@@ -364,3 +390,83 @@ class TruncationContractTests(unittest.TestCase):
         self.assertEqual((loaded.total_runs, loaded.censored_runs, loaded.censored_rows), (200, 3, 3))
         self.assertEqual(loaded.chunks[0]["censored_runs"], 3)
         self.assertEqual(loaded.rows, parsed.rows)
+
+
+class AdmittedBatchLoaderTests(registry_tests._Batches):
+    """``load_admitted_batch``: the batch entry binds before any chunk file is read, and every file is read once and
+    must have its admitted digest."""
+
+    CHUNK_FILES = ("summary.json", "runs.jsonl", "fights.jsonl", "policy_decisions.jsonl")
+
+    def opened_chunk_files(self, opened):
+        return [name for name in opened if name in self.CHUNK_FILES]
+
+    def test_load_binds_batch_before_reading(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        requests = {
+            "round": dict(round_index=10),
+            "parent": dict(parent=registry_tests.fake_sha("other parent")),
+            "search identity": dict(identity=registry_tests.IDENTITY),
+            "checkpoint": dict(checkpoint=registry_tests.fake_sha("other s1")),
+            "scope": dict(scope="smoke"),
+        }
+        for name, request in requests.items():
+            with self.subTest(name), registry_tests.counting_opens() as opened, \
+                    self.assertRaisesRegex(RunPolicyError, f"batch {seq}"):
+                self.load(seq, **request)
+            self.assertEqual(self.opened_chunk_files(opened), [])
+        # A coherent entry recording another rules epoch (the chain rebuilt around it) is refused the same way.
+        self.rewrite_entry(seq, lambda entry: entry.update(rules_epoch=LEGACY_RUN_POLICY_EPOCH))
+        with registry_tests.counting_opens() as opened, self.assertRaisesRegex(RunPolicyError, "rules epoch"):
+            self.load(seq)
+        self.assertEqual(self.opened_chunk_files(opened), [])
+        # Not a batch, not in the registry, not a registry epoch.
+        for batch, pattern in ((99, "no entry 99"), (0, "positive"), ("1", "positive")):
+            with self.subTest(batch=batch), self.assertRaisesRegex(RunPolicyError, pattern):
+                self.load(batch)
+        with self.assertRaisesRegex(RunPolicyError, "registry epoch"):
+            self.load(seq, epoch=LEGACY_RUN_POLICY_EPOCH)
+
+    def test_loader_reads_each_file_once(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        with registry_tests.counting_opens() as opened:
+            rows = self.load(seq)
+        self.assertEqual(sorted(self.opened_chunk_files(opened)),
+                         sorted(["summary.json", "runs.jsonl", "policy_decisions.jsonl"] * 2))
+        self.assertEqual([chunk["job"] for chunk in rows.chunks], jobs)
+        self.assertEqual(rows.censor_rates["scheduled"], 8)
+
+    def test_loader_refuses_digest_change(self):
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        output = Path(registry_tests.nr.load_job(jobs[1])[0]["entry_output"])
+        for name in ("runs.jsonl", "policy_decisions.jsonl", "summary.json"):
+            original = (output / name).read_bytes()
+            with self.subTest(name):
+                (output / name).write_bytes(original.replace(b"5.0", b"6.0").replace(b"-0.5", b"-0.25") + b"\n")
+                with self.assertRaisesRegex(RunPolicyError, f"{name} does not match the admitted digest"):
+                    self.load(seq)
+                (output / name).write_bytes(original)
+        # A symlinked chunk file, or a missing one, is refused (never followed).
+        original = output / "runs.jsonl"
+        moved = output.parent / "runs-elsewhere.jsonl"
+        os.replace(original, moved)
+        original.symlink_to(moved)
+        with self.assertRaisesRegex(ei.NativeTrustError, "symlink"):
+            self.load(seq)
+        original.unlink()
+        with self.assertRaisesRegex(ei.NativeTrustError, "cannot be read"):
+            self.load(seq)
+        os.replace(moved, original)
+        self.assertEqual(self.load(seq).total_runs, 8)
+
+    def test_loader_checks_membership(self):
+        """The admitted index set, not only its count: a coherent entry naming another index set is refused."""
+        jobs = self.chunk_jobs(8, 4)
+        seq = self.admit_batch(jobs)["seq"]
+        self.rewrite_entry(seq, lambda entry: entry.update(index_set=[[4, 8]]))
+        with self.assertRaisesRegex(RunPolicyError, "index set"):
+            self.load(seq)
+

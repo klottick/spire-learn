@@ -458,7 +458,7 @@ class RegistrationTests(SupervisorCase):
         self.assertEqual((rec["job_id"], rec["lane"], rec["label"], rec["kind"], rec["entry"]),
                          ("lane-a.c-000.a1", "lane-a", "c-000", "rollout-chunk", "full_run_entry.py"))
         self.assertEqual(rec["expect"], {"parent_sha256": SHA, "batch_seq": 4, "config_sha256": SHA, "round": 10,
-                                         "scope": "production"})
+                                         "search_identity": None, "scope": "production"})
         self.assertEqual(rec["job_dir"], str(self.job_dir("lane-a.c-000.a1")))
         self.assertEqual(rec["entry_output"], str(self.job_dir("lane-a.c-000.a1") / "run"))
         self.assertEqual(rec["entry_argv"], rec["runner_argv"][rec["runner_argv"].index("--") + 1:])

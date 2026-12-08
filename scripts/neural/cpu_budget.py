@@ -873,7 +873,11 @@ _CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
 _CONTAINER_NAME = re.compile(re.escape(RUNTIME_PREFIX) + r"[0-9a-f]{20}\Z")
 _NO_SUCH = re.compile(r"no such (?:object|container)", re.I)
 _NOT_RUNNING = re.compile(r"is not running", re.I)
-EXPECT_KEYS = ("parent_sha256", "batch_seq", "config_sha256", "round")
+EXPECT_KEYS = ("parent_sha256", "batch_seq", "config_sha256", "round", "search_identity")
+# Records registered before ``search_identity`` joined the expectations (Task 7, preflight ruling C6) lack the key; they
+# stay valid, and the key reads as null there.
+_LEGACY_EXPECT_KEYS = frozenset(EXPECT_KEYS) - {"search_identity"}
+_SEARCH_IDENTITY = re.compile(r"(?:none|[0-9a-f]{64})\Z")
 
 
 class KindSpec:
@@ -1126,8 +1130,9 @@ def render_argv(header: dict, kind: str, lane: str, job_id: str, cpus: float, ti
 
 
 def normalize_expect(expect, scope: str) -> dict:
-    """The record's ``expect`` block: parent SHA, batch seq, config SHA and round (each optional), plus the
-    scope fixed at registration."""
+    """The record's ``expect`` block: parent SHA, batch seq, config SHA, round and search identity (each optional),
+    plus the scope fixed at registration. A search identity is ``none`` (a batch played without search) or the SHA-256
+    of the identity's canonical JSON (``rollout_batch.search_identity_digest``)."""
     if not isinstance(expect, dict):
         raise ValueError("expect must be a mapping")
     unknown = set(expect) - set(EXPECT_KEYS)
@@ -1142,6 +1147,9 @@ def normalize_expect(expect, scope: str) -> dict:
                 value = int(value)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"expect {key} must be a non-negative int, got {value!r}")
+        elif key == "search_identity":
+            if not isinstance(value, str) or _SEARCH_IDENTITY.fullmatch(value) is None:
+                raise ValueError(f"expect search_identity must be none or a lowercase SHA-256, got {value!r}")
         elif not isinstance(value, str) or _SHA256.fullmatch(value) is None:
             raise ValueError(f"expect {key} must be a lowercase SHA-256, got {value!r}")
         out[key] = value
@@ -1610,8 +1618,11 @@ def _check_record(rec, jid, booking, logs_dir) -> None:
           "events is not a list of {t, event: kill|rm, returncode}")
     # ``normalize_expect``'s output: every key present, counts as nonnegative ints, digests as SHA-256 text.
     expect = rec["expect"]
-    _need(isinstance(expect, dict) and set(expect) == {*EXPECT_KEYS, "scope"} and expect["scope"] == rec["scope"],
-          "expect is not the normalized expectation of this job's scope")
+    _need(isinstance(expect, dict) and set(expect) in ({*EXPECT_KEYS, "scope"}, {*_LEGACY_EXPECT_KEYS, "scope"})
+          and expect["scope"] == rec["scope"], "expect is not the normalized expectation of this job's scope")
+    _need(expect.get("search_identity") is None or (isinstance(expect["search_identity"], str)
+                                                    and _SEARCH_IDENTITY.fullmatch(expect["search_identity"])),
+          "expect.search_identity must be null, none or a SHA-256 value")
     _need(all(expect[key] is None or (type(expect[key]) is int and expect[key] >= 0) for key in ("batch_seq", "round")),
           "expect.batch_seq and expect.round must be null or nonnegative integers")
     _need(all(expect[key] is None or (isinstance(expect[key], str) and _SHA256.fullmatch(expect[key]) is not None)

@@ -102,6 +102,19 @@ def counting_opens():
         yield opened
 
 
+S1_CHECKPOINT = fake_sha("s1")
+
+
+def chunk_summary(*, round_index: int = 9, parent: str = PSHA, epoch: str = NEW, checkpoint: str = S1_CHECKPOINT,
+                  first: int = 0, count: int = 256) -> dict:
+    """A rollout chunk summary in the real producer's shape (``full_run_entry``; e.g. stage2-r40 chunk 0)."""
+    return {"schema": nr.CHUNK_SUMMARY_SCHEMA, "aggregates": {"runs": count, "deaths": count},
+            "provenance": {"rules_epoch": epoch, "runs": [first, count], "checkpoint": {"sha256": checkpoint},
+                           "panel": {"name": "stage2-train", "round": round_index, "replica": 200},
+                           "stage2": {"architecture": "run-policy-arch-v4", "policy_summary_sha256": parent,
+                                      "round": round_index, "sample": True, "policy_round": 8}}}
+
+
 def policy_digests(directory: Path) -> dict:
     return {path.name: sha(path.read_bytes()) for path in sorted(directory.iterdir()) if path.is_file()}
 
@@ -188,17 +201,29 @@ class _Registry(unittest.TestCase):
 
     # -- batches and policies -----------------------------------------------------------------------------
 
-    def batch(self, *, scope: str = "production", round_index: int = 9, parent: str = PSHA) -> int:
-        """A rollout job and a batch entry citing it (Task 7's ``admit-batch`` writes these; here the private helper)."""
+    def rollout_job(self, *, scope: str = "production", lane: str = "rollouts", **chunk) -> tuple[str, dict]:
+        """A rollout-chunk job whose output holds a realistic chunk summary (``chunk_summary(**chunk)``, or the raw
+        ``summary`` given)."""
+        document = chunk.pop("summary", None)
+        document = chunk_summary(**chunk) if document is None else document
+
         def build(output: Path) -> None:
             output.mkdir()
-            (output / "summary.json").write_text(json.dumps({"round": round_index}))
+            (output / "summary.json").write_text(json.dumps(document))
+            (output / "runs.jsonl").write_text("{}\n")
 
         kind = "qual-rollout" if scope == "qualification" else "rollout-chunk"
-        jid, record = self.job(kind, scope=scope, lane=f"{scope[:4]}-r{round_index}", build=build)
+        return self.job(kind, scope=scope, lane=lane, build=build)
+
+    def batch(self, *, scope: str = "production", round_index: int = 9, parent: str = PSHA,
+              claim: dict | None = None, **chunk) -> int:
+        """A rollout job and a batch entry citing it (Task 7's ``admit-batch`` writes these; here the private helper).
+        ``chunk`` shapes the attested chunk summary; ``claim`` overrides the batch entry's claims."""
+        jid, record = self.rollout_job(scope=scope, lane=f"{scope[:4]}-r{round_index}",
+                                       **{"round_index": round_index, "parent": parent, **chunk})
         entry = nr._append_entry(NEW, {
             "kind": "batch", "scope": scope, "round": round_index, "parent_sha256": parent, "rules_epoch": NEW,
-            "combat_checkpoint_sha256": fake_sha("s1"), "search_identity": None,
+            "combat_checkpoint_sha256": S1_CHECKPOINT, "search_identity": None, **(claim or {}),
             "scheduled": {"first": 0, "count": 256}, "replaced": [], "index_set": [[0, 256]], "jobs": [jid],
             "digests": {jid: record["end"]["digests"]}, "job_record_sha256s": {jid: self.record_sha(jid)}})
         return entry["seq"]
@@ -255,6 +280,44 @@ class _Registry(unittest.TestCase):
             "digests": digests if digests is not None else policy_digests(directory),
             "job_record_sha256": fake_sha(f"record {directory}"), "parent_sha256": parent, "depth": depth,
             "round": 9, "reward": None, "inputs": {"batch_seq": 1, "config_sha256": CONFIG_SHA, "g_run": G_RUN}})
+
+    def rewrite_entry(self, seq: int, mutate) -> None:
+        """Rewrite one registry entry in place and rebuild a self-consistent chain (what a forger would write)."""
+        path = ei.registry_path(NEW)
+        entries = [dict(entry) for entry in ei.registry_entries(NEW)]
+        mutate(entries[seq - 1])
+        data, previous = b"", ei.ZERO_SHA256
+        for entry in entries:
+            entry["prev_sha256"] = previous
+            line = ei.canonical_entry_line(entry)
+            data += line + b"\n"
+            previous = sha(line)
+        os.chmod(path, 0o644)
+        path.write_bytes(data)
+        self.assertEqual(len(ei.registry_entries(NEW)), len(entries))
+
+    def assert_refused_without_hanging(self, call, pattern: str, fifo: Path) -> None:
+        """``call()`` must raise ``AdmissionRefused`` matching ``pattern`` promptly; a reader stuck on ``fifo`` is
+        released and the test fails."""
+        outcome = []
+
+        def run() -> None:
+            try:
+                call()
+            except BaseException as error:
+                outcome.append(error)
+            else:
+                outcome.append(None)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        if worker.is_alive():
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(timeout=10)
+            self.fail(f"blocked opening {fifo}")
+        self.assertIsInstance(outcome[0], nr.AdmissionRefused, outcome[0])
+        self.assertRegex(str(outcome[0]), pattern)
 
     def read(self, path, **kwargs):
         return ei.read_verified_run_policy(path, expected_epoch=NEW, purpose=kwargs.pop("purpose", "evaluate"),
@@ -499,6 +562,97 @@ class AdmissionTests(_Registry):
         with self.admission_refused("has no host job record"):
             self.admit(jid, seq)
 
+    def test_batch_claims_checked_against_attested_chunks(self):
+        """The batch's claimed round, parent, rules epoch and checkpoint are what its jobs' attested chunk summaries
+        (the bytes their recorded digests cover) record; an empty summary attests nothing."""
+        cases = {
+            "round": ({"claim": {"round": 10}}, 10, PSHA, "attested chunk round is 9, not the batch's 10"),
+            "parent": ({"claim": {"parent_sha256": fake_sha("claimed")}}, 9, fake_sha("claimed"),
+                       "attested chunk parent"),
+            "rules epoch": ({"epoch": OLD}, 9, PSHA, "attested chunk rules epoch is 'gym-1.2.4'"),
+            "checkpoint": ({"checkpoint": fake_sha("other s1")}, 9, PSHA, "attested chunk combat checkpoint"),
+            "empty summary": ({"summary": {}}, 9, PSHA, "is not a spire-learn-full-run-v1 stage-2 chunk summary"),
+            "flat summary": ({"summary": {"schema": nr.CHUNK_SUMMARY_SCHEMA, "round": 9}}, 9, PSHA,
+                             "stage-2 chunk summary"),
+        }
+        for name, (shape, round_index, parent, pattern) in cases.items():
+            with self.subTest(name):
+                seq = self.batch(**shape)
+                jid, _, _ = self.pg_job(batch_seq=seq, parent=parent, round_index=round_index)
+                with self.admission_refused(pattern):
+                    self.admit(jid, seq)
+        # A rollout job registered for another round than the batch claims.
+        rollout, record = self.rollout_job(lane="expect")
+        record["expect"]["round"] = 7
+        self.write_record(record)
+        batch = nr._append_entry(NEW, {
+            "kind": "batch", "scope": "production", "round": 9, "parent_sha256": PSHA, "rules_epoch": NEW,
+            "combat_checkpoint_sha256": S1_CHECKPOINT, "search_identity": None,
+            "scheduled": {"first": 0, "count": 256}, "replaced": [], "index_set": [[0, 256]], "jobs": [rollout],
+            "digests": {rollout: record["end"]["digests"]}, "job_record_sha256s": {rollout: self.record_sha(rollout)}})
+        jid, _, _ = self.pg_job(batch_seq=batch["seq"])
+        with self.admission_refused("registered expecting round 7, not the batch's 9"):
+            self.admit(jid, batch["seq"])
+        # The shared helper accepts the real producer's shape.
+        good, good_record = self.rollout_job(lane="good")
+        self.assertEqual(nr.attested_chunk_summary(good_record, round_index=9, parent_sha256=PSHA, rules_epoch=NEW,
+                                                   combat_checkpoint_sha256=S1_CHECKPOINT)["provenance"]["runs"],
+                         [0, 256])
+
+    def test_ancestor_claims_checked_against_attested_summary(self):
+        for name, mutate, pattern in (
+                ("batch seq", lambda entry: entry["inputs"].update(batch_seq=entry["inputs"]["batch_seq"] + 40),
+                 "its batch seq .* is not what its attested summary records"),
+                ("config", lambda entry: entry["inputs"].update(config_sha256=fake_sha("other config")),
+                 "its input config SHA-256 .* is not what its attested summary records")):
+            with self.subTest(name):
+                parent, _ = self.admitted()
+                parent_sha = parent["digests"]["summary.json"]
+                seq = self.batch(round_index=10, parent=parent_sha)
+                jid, _, _ = self.pg_job(batch_seq=seq, parent=parent_sha, round_index=10)
+                self.rewrite_entry(parent["seq"], mutate)
+                with self.admission_refused(pattern):
+                    self.admit(jid, seq)
+        # The reference: an entry citing a real, successful job whose attested summary names another reference.
+        seq = self.batch()
+        jid, record, policy = self.pg_job(batch_seq=seq, reference=fake_sha("other reference"))
+        prefix = "policy/"
+        forged = nr._append_entry(NEW, {
+            "kind": "run-policy", "scope": "production", "job": jid, "path": policy.relative_to(self.root).as_posix(),
+            "digests": {name[len(prefix):]: digest for name, digest in record["end"]["digests"].items()},
+            "job_record_sha256": self.record_sha(jid), "parent_sha256": PSHA, "depth": 1, "round": 9, "reward": None,
+            "inputs": {"batch_seq": seq, "config_sha256": CONFIG_SHA, "g_run": G_RUN}})
+        with self.admission_refused("its reference .* is not what its attested summary records"):
+            nr.recheck_entry(forged, ei.registry_entries(NEW))
+
+    def test_damaged_final_manifest_refused_without_blocking(self):
+        """A cited job's final manifest replaced by a FIFO (or a symlink) is a refusal, never a hang under the lock."""
+        # On a batch's rollout job.
+        seq = self.batch()
+        rollout = ei.registry_entries(NEW)[seq - 1]["jobs"][0]
+        rollout_dir = Path(json.loads((self.state / cb.JOBS_SUBDIR / f"{rollout}.json").read_text())["job_dir"])
+        jid, _, _ = self.pg_job(batch_seq=seq)
+        manifest = rollout_dir / "manifest-final.json"
+        manifest.unlink()
+        os.mkfifo(manifest)
+        self.assert_refused_without_hanging(lambda: self.admit(jid, seq),
+                                            "final manifest cannot be read.*not a regular file", manifest)
+        manifest.unlink()
+        manifest.symlink_to(rollout_dir / "elsewhere.json")
+        with self.admission_refused("final manifest cannot be read.*symlink"):
+            self.admit(jid, seq)
+        # On an ancestor policy's job.
+        parent, _ = self.admitted()
+        parent_sha = parent["digests"]["summary.json"]
+        child_seq = self.batch(round_index=10, parent=parent_sha)
+        child, _, _ = self.pg_job(batch_seq=child_seq, parent=parent_sha, round_index=10)
+        parent_dir = Path(json.loads((self.state / cb.JOBS_SUBDIR / f"{parent['job']}.json").read_text())["job_dir"])
+        manifest = parent_dir / "manifest-final.json"
+        manifest.unlink()
+        os.mkfifo(manifest)
+        self.assert_refused_without_hanging(lambda: self.admit(child, child_seq),
+                                            f"job {parent['job']}: its final manifest cannot be read", manifest)
+
     def test_state_directory_outside_the_repository(self):
         with patch.object(nr, "_TEST_STATE_DIR", self.root / "state"), self.admission_refused("inside the repository"):
             nr.admit_policy(job="pg-prod.u001.a1", batch_seq=1, config_sha=CONFIG_SHA, scope="production",
@@ -585,9 +739,10 @@ class AdmissionTests(_Registry):
                                       ("rollout-chunk", True, "did not succeed"),
                                       ("rollout-chunk", False, None)):
             with self.subTest(kind=kind, failed=failed):
-                build = ((lambda output: output.write_text("{}")) if kind == "check"
-                         else (lambda output: output.mkdir() or (output / "summary.json").write_text("{}")))
-                jid, record = self.job(kind, lane="cited", build=build)
+                if kind == "check":
+                    jid, record = self.job(kind, lane="cited", build=lambda output: output.write_text("{}"))
+                else:
+                    jid, record = self.rollout_job(lane="cited")
                 if failed:
                     record["end"].update(status="failed", runner_success=False)
                     self.write_record(record)
@@ -613,18 +768,7 @@ class AdmissionTests(_Registry):
         jid, _, _ = self.pg_job(batch_seq=seq, parent=second_sha, round_index=11)
         # The second entry's parent link rewritten to the import (depth 1), its path and digests kept, the chain
         # rebuilt: the lineage verifies, but its attested summary names the first policy.
-        path = ei.registry_path(NEW)
-        entries = [dict(entry) for entry in ei.registry_entries(NEW)]
-        entries[second["seq"] - 1].update(parent_sha256=PSHA, depth=1)
-        data, previous = b"", ei.ZERO_SHA256
-        for entry in entries:
-            entry["prev_sha256"] = previous
-            line = ei.canonical_entry_line(entry)
-            data += line + b"\n"
-            previous = sha(line)
-        os.chmod(path, 0o644)
-        path.write_bytes(data)
-        self.assertEqual(len(ei.registry_entries(NEW)), len(entries))
+        self.rewrite_entry(second["seq"], lambda entry: entry.update(parent_sha256=PSHA, depth=1))
         with self.admission_refused(f"its parent {PSHA} is not the parent its attested summary records"):
             self.admit(jid, seq)
 
@@ -1024,6 +1168,44 @@ class GuardTests(_Registry):
         with patch.object(builtins, "__import__", _refuse_torch), self.assertRaises(TorchReached):
             full.noncombat_player(SimpleNamespace(noncombat=spec, round_index=9, rules_epoch=NEW), None,
                                   env=SimpleNamespace(observation_spec=lambda: {}), research_seed=1, run_index=0)
+
+    def test_require_loadable_keeps_the_raw_path_spelling(self):
+        _, policy = self.admitted()
+        ei.require_loadable("run-policy", str(policy), expected_epoch=NEW, purpose="evaluate")
+        for alias in (f"{policy}/", f"{policy.parent}/./{policy.name}"):
+            with self.subTest(alias=alias), counting_opens() as opened, self.refused("aliased path"):
+                ei.require_loadable("run-policy", alias, expected_epoch=NEW, purpose="evaluate")
+            self.assertEqual(opened, [])
+
+    def test_stage1_provenance_reads_through_the_guard(self):
+        """Stage-1 provenance in a registry epoch reads the policy only through the verified reader: an alias of the
+        pinned import is refused before any open, and the plain path records the verified summary."""
+        from tests.unit.test_epoch_import import ruled_for, write_policy_source
+
+        source = write_policy_source(self.root / "sources")
+        dest = self.root / ei.IMPORT_ROOT / NEW / "stage2-policy"
+        with patch.object(ei, "RULED_IMPORTS", ruled_for("stage2-policy", source)):
+            receipt = ei.import_run_policy("stage2-policy", source, dest, NEW)
+            pin = {"receipt_sha256": receipt.sha256,
+                   "target_summary_sha256": receipt.document["target_summary_sha256"]}
+            with patch.object(ei, "PINNED_IMPORTS", MappingProxyType({**ei.PINNED_IMPORTS, "stage2-policy": pin})):
+                for alias in (f"{dest}/", f"{dest.parent}/./{dest.name}"):
+                    spec = full.parse_noncombat_player(f"stage1:{alias},arm=card-only")
+                    self.assertEqual(spec.policy, alias)
+                    with self.subTest(alias=alias), counting_opens() as opened, self.refused("aliased path"):
+                        full._stage1_provenance(spec, "selection-256", expected_epoch=NEW)
+                    self.assertEqual(opened, [])
+                spec = full.parse_noncombat_player(f"stage1:{dest},arm=card-only")
+                with counting_opens() as opened:
+                    provenance = full._stage1_provenance(spec, "selection-256", expected_epoch=NEW)
+                self.assertEqual(provenance["policy_summary_sha256"], pin["target_summary_sha256"])
+                self.assertEqual(Counter(opened)["summary.json"], 1)
+                # A policy that is neither the import nor admitted is refused there too.
+                stray = self.root / "artifacts/development/neural-combat/stage1-stray"
+                write_policy(stray)
+                with self.refused("not a pinned Ruling-1 import and not admitted"):
+                    full._stage1_provenance(full.parse_noncombat_player(f"stage1:{stray},arm=card-only"),
+                                            "selection-256", expected_epoch=NEW)
 
     def test_registry_directory_created_concurrently(self):
         """Two first admissions: the directory appears between this writer's look and its mkdir. A plain directory

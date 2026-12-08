@@ -304,29 +304,45 @@ def _require_success(rec: dict, *, g_run: str) -> None:
         _need(isinstance(state, dict) and state.get("head") == g_run and state.get("dirty") == [],
               f"job {jid}: the learner at {label} is {state!r}, not clean at --g-run {g_run}")
     _need(not end["digest_errors"], f"job {jid}: its output digests had errors {end['digest_errors']}")
-    job_dir = Path(rec["job_dir"])
-    _need(not os.path.lexists(job_dir / "manifest-post.json"), f"job {jid}: {job_dir / 'manifest-post.json'} exists")
+    # The job directory, reached from the root descriptor without following a symlink; the final manifest opened
+    # no-follow and nonblocking and required to be a regular file (a damaged one is a refusal, never a hang under
+    # the registry lock).
+    job_dir = _job_directory(rec)
     final = job_dir / "manifest-final.json"
     try:
-        fd = os.open(final, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as error:
-        raise AdmissionRefused(f"job {jid}: {final} cannot be read ({error.strerror})") from None
-    try:
-        data = b""
-        while chunk := os.read(fd, 1 << 20):
-            data += chunk
-    finally:
-        os.close(fd)
+        fd, _ = ei._open_policy_directory(job_dir, f"job {jid} directory {job_dir}")
+        try:
+            try:
+                os.stat("manifest-post.json", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise AdmissionRefused(f"job {jid}: {job_dir / 'manifest-post.json'} exists")
+            data = ei._read_leaf(fd, "manifest-final.json", f"job {jid} directory {job_dir}")
+        finally:
+            os.close(fd)
+    except ei.NativeTrustError as error:
+        raise AdmissionRefused(f"job {jid}: its final manifest cannot be read: {error}") from None
     _need(_sha256(data) == end["manifest_final_sha256"],
           f"job {jid}: {final} is not the final manifest the supervisor recorded")
+
+
+def _job_directory(rec: dict) -> Path:
+    """The job's directory, which must be under this repository root (the record's header root)."""
+    jid, root = rec["job_id"], ei.repository_root()
+    _need(Path(rec["header"]["root"]).resolve() == root,
+          f"job {jid} ran under root {rec['header']['root']}, not this repository {root}")
+    job_dir = Path(rec["job_dir"])
+    _need(job_dir == cb.job_directory(rec["header"], rec["kind"], rec["lane"], jid),
+          f"job {jid}: its directory {job_dir} is not the job's directory")
+    return job_dir
 
 
 def require_designated_output(rec: dict) -> tuple[Path, str]:
     """The job's designated output under this repository root (the record's header root), named once in its entry
     argv with the kind's flag, with no symlink or partial component. Returns it and its repository-relative path."""
-    jid, root = rec["job_id"], ei.repository_root()
-    _need(Path(rec["header"]["root"]).resolve() == root,
-          f"job {jid} ran under root {rec['header']['root']}, not this repository {root}")
+    jid = rec["job_id"]
+    _job_directory(rec)
     designated = cb.entry_output_path(rec["header"], rec["kind"], rec["lane"], jid)
     _need(designated is not None and rec["entry_output"] == str(designated),
           f"job {jid}: its output {rec['entry_output']} is not the job's designated output {designated}")
@@ -465,6 +481,55 @@ def read_output_summary(designated: Path, digests: dict, jid: str) -> tuple[byte
     return data, summary
 
 
+# The full-run chunk summary schema (``full_run_entry.SCHEMA``, kept literal: importing the gameplay entry here is
+# not needed to check its output).
+CHUNK_SUMMARY_SCHEMA = "spire-learn-full-run-v1"
+
+
+def attested_chunk_summary(rec: dict, *, round_index: int, parent_sha256: str, rules_epoch: str,
+                           combat_checkpoint_sha256: str) -> dict:
+    """A rollout job's chunk summary as attested by its host record, checked against a batch's claims; returns it.
+
+    The summary (``<entry output>/summary.json``) is read once through the trusted root descriptor (no-follow,
+    nonblocking, regular) and its bytes must have the record's end digest. It must be a full-run chunk summary of
+    ``rules_epoch`` (``provenance.rules_epoch``) played by the policy ``parent_sha256``
+    (``provenance.stage2.policy_summary_sha256``) on round ``round_index`` (``provenance.stage2.round``) with the
+    combat checkpoint ``combat_checkpoint_sha256`` (``provenance.checkpoint.sha256``). The job's registered
+    expectations, where set, must agree. Shared by the host recheck and Task 7's ``admit-batch``, which adds the
+    schedule, seed and completeness checks on the same parsed summary."""
+    jid = rec["job_id"]
+    output = Path(rec["entry_output"])
+    rel = f"{output.relative_to(Path(rec['job_dir'])).as_posix()}/{ei.SUMMARY}"
+    _need(rel in rec["end"]["digests"], f"job {jid}: its record digests no chunk summary {rel}")
+    try:
+        fd, _ = ei._open_policy_directory(output, f"job {jid} output {output}")
+        try:
+            data = ei._read_leaf(fd, ei.SUMMARY, f"job {jid} output {output}")
+        finally:
+            os.close(fd)
+        summary = ei._loads(data, f"job {jid} chunk summary")
+    except ValueError as error:
+        raise AdmissionRefused(str(error)) from None
+    _need(_sha256(data) == rec["end"]["digests"][rel], f"job {jid}: its chunk summary is not the one the supervisor "
+                                                       "digested")
+    provenance = summary.get("provenance")
+    stage2 = provenance.get("stage2") if isinstance(provenance, dict) else None
+    checkpoint = provenance.get("checkpoint") if isinstance(provenance, dict) else None
+    _need(summary.get("schema") == CHUNK_SUMMARY_SCHEMA and isinstance(stage2, dict) and isinstance(checkpoint, dict),
+          f"job {jid}: its chunk summary is not a {CHUNK_SUMMARY_SCHEMA} stage-2 chunk summary")
+    attested = {"rules epoch": (provenance.get("rules_epoch"), rules_epoch),
+                "round": (stage2.get("round"), round_index),
+                "parent": (stage2.get("policy_summary_sha256"), parent_sha256),
+                "combat checkpoint": (checkpoint.get("sha256"), combat_checkpoint_sha256)}
+    for name, (found, claimed) in attested.items():
+        _need(found == claimed and (name != "round" or type(found) is int),
+              f"job {jid}: its attested chunk {name} is {found!r}, not the batch's {claimed!r}")
+    for key, claimed in (("round", round_index), ("parent_sha256", parent_sha256)):
+        _need(rec["expect"][key] is None or rec["expect"][key] == claimed,
+              f"job {jid} was registered expecting {key} {rec['expect'][key]!r}, not the batch's {claimed!r}")
+    return summary
+
+
 def recheck_entry(entry: dict, entries=()) -> None:
     """A host consumer's recheck of an entry it uses, against the host job records it cites (spec §1, I3): each
     cited job is reloaded from the trusted state and must be the right role (kind, entry and scope), have the
@@ -492,6 +557,9 @@ def recheck_entry(entry: dict, entries=()) -> None:
             require_designated_output(rec)
             _need(rec["end"]["digests"] == entry["digests"][jid],
                   f"registry entry seq {seq}: its digests are not job {jid}'s recorded digests")
+            attested_chunk_summary(rec, round_index=entry["round"], parent_sha256=entry["parent_sha256"],
+                                   rules_epoch=entry["rules_epoch"],
+                                   combat_checkpoint_sha256=entry["combat_checkpoint_sha256"])
             heads.add(head)
         _need(len(heads) == 1, f"registry entry seq {seq}: its jobs ran at several revisions {sorted(heads)}")
         return
@@ -514,8 +582,16 @@ def recheck_entry(entry: dict, entries=()) -> None:
           f"records ({parents.get('parent_summary_sha256')!r})")
     if kind == "run-policy":
         provenance = summary.get("provenance") if isinstance(summary.get("provenance"), dict) else {}
-        _need(provenance.get("round") == entry["round"],
-              f"registry entry seq {seq}: its round is not the round its attested summary records")
+        psha = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
+        for name, found, claimed in (
+                ("round", provenance.get("round"), entry["round"]),
+                ("batch seq", provenance.get("batch_seq"), inputs["batch_seq"]),
+                ("input config SHA-256", provenance.get("input_config_sha256"), inputs["config_sha256"]),
+                ("reference", parents.get("reference_summary_sha256"), psha),
+                ("rules epoch", summary.get("rules_epoch"), registry_epoch())):
+            _need(found == claimed and type(found) is type(claimed),
+                  f"registry entry seq {seq}: its {name} {claimed!r} is not what its attested summary records "
+                  f"({found!r})")
         require_pg_inputs(rec, parent=entry["parent_sha256"], batch_seq=inputs["batch_seq"],
                           config_sha=inputs["config_sha256"], round_index=entry["round"],
                           epoch=registry_epoch(), entries=entries)

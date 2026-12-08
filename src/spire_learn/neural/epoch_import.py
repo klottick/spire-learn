@@ -1278,10 +1278,11 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
         raise ValueError(f"purpose must be one of {_PURPOSES}")
     if expected_epoch is not None and (not isinstance(expected_epoch, str) or not expected_epoch):
         raise ValueError("the expected rules epoch must be non-empty text or None")
-    path = Path(path)
-    if kind == "run-policy":
+    if kind == "run-policy":  # the raw spelling: a registry epoch refuses an aliased path, never normalises it
         read_verified_run_policy(path, expected_epoch=expected_epoch, purpose=purpose)
-    elif expected_epoch in RECEIPT_ONLY_EPOCHS:
+        return
+    path = Path(path)
+    if expected_epoch in RECEIPT_ONLY_EPOCHS:
         _require_pinned(kind, path, expected_epoch, purpose)
     else:
         _require_historical(kind, path, expected_epoch)

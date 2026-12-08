@@ -1203,12 +1203,17 @@ def _stage1_provenance(spec: NoncombatSpec, panel: str, *, expected_epoch: str) 
     """The stage-1 inputs a result depends on: the policy summary, the path rules, the act elites, the probe.
 
     The policy summary is read once: its rules epoch must be ``expected_epoch`` (the live contract's) and its bytes
-    are the recorded SHA."""
+    are the recorded SHA. In a registry epoch it is read by the verified reader (the raw path spelling; the pinned
+    import or an admitted production entry) before anything else opens the policy, and its summary bytes are used."""
     from spire_learn.neural.elite_probe import PROBE_PARTITION
+    from spire_learn.neural.epoch_import import REGISTRY_EPOCHS, read_verified_run_policy
     from spire_learn.neural.run_policy import require_run_policy_epoch
 
-    path = Path(spec.policy) / "summary.json"
-    data = path.read_bytes()
+    if expected_epoch in REGISTRY_EPOCHS:
+        data = read_verified_run_policy(spec.policy, expected_epoch=expected_epoch, purpose="evaluate",
+                                        scope=spec.scope).summary
+    else:
+        data = (Path(spec.policy) / "summary.json").read_bytes()
     require_run_policy_epoch(json.loads(data), expected_epoch, what=f"stage1 policy {spec.policy}")
     full_arm = spec.arm == "full"
     return {

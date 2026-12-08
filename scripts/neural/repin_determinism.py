@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import json
 from pathlib import Path
 import sys
@@ -108,10 +108,23 @@ class DeterminismError(ValueError):
 
 # --- loading ---------------------------------------------------------------------------------------------------------
 
-def _jsonl(path: Path) -> list[dict]:
+def _read_file(path: Path) -> bytes:
     if not path.is_file():
         raise DeterminismError(f"{path} is missing")
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return path.read_bytes()
+
+
+def _jsonl(path: Path, read: Callable[[Path], bytes] = _read_file) -> list[dict]:
+    """The JSON objects of one JSONL file, parsed from the one byte string ``read`` returns."""
+    rows = []
+    for number, line in enumerate(read(path).decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise DeterminismError(f"{path}:{number} is not a JSON object")
+        rows.append(row)
+    return rows
 
 
 def panel_schedule() -> dict[int, int]:
@@ -194,9 +207,14 @@ def _check_policy_rows(where: str, run: Mapping, decisions: Sequence[Mapping]) -
                                f"({dict(recorded)}, {virtual} virtual)")
 
 
-def load_arm(label: str, directories: Sequence[Path]) -> dict:
+def load_arm(label: str, directories: Sequence[Path], *, seeds: bool = True,
+             read: Callable[[Path], bytes] = _read_file) -> dict:
     """Every chunk's summary, run rows, fight rows (by run index) and policy rows (by run id), in file order, after
-    the ownership, uniqueness and completeness checks (``DeterminismError`` on any defect)."""
+    the ownership, uniqueness and completeness checks (``DeterminismError`` on any defect).
+
+    ``seeds=False`` (the act-boss row check, which reads public fields only) never reads ``provenance.run_seeds`` or a
+    run row's ``seed``: run rows are then matched to the recorded ``runs`` range by index and run id alone. ``read``
+    returns a file's bytes; each file is read through it exactly once, so a caller can hash the bytes it parses."""
     if not directories:
         raise DeterminismError(f"the {label} arm names no chunk directory")
     if len(set(map(str, directories))) != len(directories):
@@ -207,32 +225,40 @@ def load_arm(label: str, directories: Sequence[Path]) -> dict:
     for directory in map(Path, directories):
         if not directory.is_dir() or not (directory / "summary.json").is_file():
             raise DeterminismError(f"{label} chunk {directory} is missing or has no summary.json")
-        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        summary = json.loads(read(directory / "summary.json").decode("utf-8"))
+        provenance = summary.get("provenance") if isinstance(summary, dict) else None
+        if not isinstance(provenance, dict):
+            raise DeterminismError(f"{label} chunk {directory}: summary.json is not an object with a provenance "
+                                   "object")
         summaries.append((str(directory), summary))
-        provenance = summary.get("provenance") or {}
-        recorded, seeds = provenance.get("runs"), provenance.get("run_seeds")
-        if not (isinstance(recorded, list) and len(recorded) == 2 and all(map(_int, recorded))
-                and isinstance(seeds, list) and len(seeds) == recorded[1]):
-            raise DeterminismError(f"{label} chunk {directory} does not record its runs and run seeds")
-        rows = _jsonl(directory / "runs.jsonl")
+        recorded = provenance.get("runs")
+        if not (isinstance(recorded, list) and len(recorded) == 2 and all(map(_int, recorded))):
+            raise DeterminismError(f"{label} chunk {directory} does not record its runs")
+        if seeds:
+            run_seeds = provenance.get("run_seeds")
+            if not (isinstance(run_seeds, list) and len(run_seeds) == recorded[1]):
+                raise DeterminismError(f"{label} chunk {directory} does not record its runs and run seeds")
+        rows = _jsonl(directory / "runs.jsonl", read)
         if ([row.get("index") for row in rows] != list(range(recorded[0], recorded[0] + recorded[1]))
-                or [row.get("seed") for row in rows] != seeds):
+                or (seeds and [row.get("seed") for row in rows] != run_seeds)):
             raise DeterminismError(f"{label} chunk {directory}: its run rows are not exactly its recorded runs "
-                                   f"{recorded} and seeds")
+                                   f"{recorded}{' and seeds' if seeds else ''}")
         owned = {}
         for row in rows:
-            if row["index"] in indices or row.get("run_id") in run_ids or not isinstance(row.get("run_id"), str):
-                raise DeterminismError(f"{label} arm: run index {row['index']} or id {row.get('run_id')!r} appears "
+            run_id = row.get("run_id")
+            if not isinstance(run_id, str) or row["index"] in indices or run_id in run_ids:
+                raise DeterminismError(f"{label} arm: run index {row['index']} or id {run_id!r} appears "
                                        "twice (or has no id)")
             indices.add(row["index"])
-            run_ids.add(row["run_id"])
-            owned[row["index"]] = row["run_id"]
-        for row in _jsonl(directory / "fights.jsonl"):
-            if owned.get(row.get("run")) is None or owned[row["run"]] != row.get("run_id"):
+            run_ids.add(run_id)
+            owned[row["index"]] = run_id
+        for row in _jsonl(directory / "fights.jsonl", read):
+            run = row.get("run")
+            if not _int(run) or owned.get(run) is None or owned[run] != row.get("run_id"):
                 raise DeterminismError(f"{label} chunk {directory} holds a fight row of another chunk's run "
                                        f"({row.get('run')!r}, {row.get('run_id')!r})")
-            fights[row["run"]].append(row)
-        for row in _jsonl(directory / "policy_decisions.jsonl"):
+            fights[run].append(row)
+        for row in _jsonl(directory / "policy_decisions.jsonl", read):
             if row.get("run") not in owned.values():
                 raise DeterminismError(f"{label} chunk {directory} holds a policy row of another chunk's run "
                                        f"{row.get('run')!r}")

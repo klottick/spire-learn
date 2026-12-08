@@ -742,9 +742,12 @@ _COMMON_ENTRY_FIELDS = frozenset({"seq", "prev_sha256", "kind", "scope"})
 # fields (and, for ``boss-init``, the policy-entry fields the reader uses) are checked.
 RUN_POLICY_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
     "job", "path", "digests", "job_record_sha256", "parent_sha256", "depth", "round", "reward", "inputs"}
-BATCH_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
+# A batch entry admitted before RUN-SEARCH Task 8 has exactly these fields; every later one also records
+# ``win_counters`` (``"reconciled"``: admit-batch reconciled every run's public win counters; fix round 1).
+LEGACY_BATCH_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
     "round", "parent_sha256", "rules_epoch", "combat_checkpoint_sha256", "search_identity", "scheduled", "replaced",
     "index_set", "jobs", "digests", "job_record_sha256s"}
+BATCH_ENTRY_FIELDS = LEGACY_BATCH_ENTRY_FIELDS | {"win_counters"}
 _POLICY_ENTRY_CORE = frozenset({"job", "path", "digests", "job_record_sha256", "parent_sha256", "depth"})
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 # Test-only: the repository root the registry path and the policy path rule are derived from. Production code never
@@ -823,7 +826,9 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
              f"depth must be an integer in 1..{MAX_LINEAGE_DEPTH}")
         need(isinstance(entry["job"], str) and bool(entry["job"]), "job is not a job ID")
     if kind == "batch":
-        need(set(entry) == BATCH_ENTRY_FIELDS, f"a batch entry has exactly {sorted(BATCH_ENTRY_FIELDS)}")
+        need(set(entry) in (BATCH_ENTRY_FIELDS, LEGACY_BATCH_ENTRY_FIELDS),
+             f"a batch entry has exactly {sorted(BATCH_ENTRY_FIELDS)} (a pre-Task-8 entry, without win_counters)")
+        need(entry.get("win_counters", "reconciled") == "reconciled", "win_counters is not 'reconciled'")
         need(type(entry["round"]) is int and entry["round"] >= 0, "round is not a nonnegative integer")
         need(_is_sha256(entry["parent_sha256"]) and _is_sha256(entry["combat_checkpoint_sha256"]),
              "parent_sha256 and combat_checkpoint_sha256 must be SHA-256 values")
@@ -1289,7 +1294,8 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 
 __all__ = [
-    "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LOADABLE_KINDS", "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
+    "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LEGACY_BATCH_ENTRY_FIELDS", "LOADABLE_KINDS",
+    "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
     "POLICY_ENTRY_KINDS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS", "RECEIPT_SCHEMA", "REGISTRY_DIR", "REGISTRY_EPOCHS",
     "REGISTRY_KINDS", "RULED_IMPORTS", "RULING_1", "RUN_POLICY_ENTRY_FIELDS", "SCOPES", "STUDENT_TEMPLATES",
     "ZERO_SHA256", "DirectoryDurabilityError", "EpochImportError", "NativeTrustError", "PublicationDurabilityError",

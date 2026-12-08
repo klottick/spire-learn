@@ -1028,8 +1028,9 @@ class WinsBatchLoaderTests(registry_tests._Batches):
             update(bumped, run_policy_pg.PgConfig(reward=WINS))
 
     def test_admitted_batch_without_counters_refused_under_wins(self):
-        seq = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
-        self.assertEqual(targets(self.load(seq)), [4.0] * 8)
+        """A pre-Task-8 batch (no counters; only a legacy entry can be one) loads under floors only."""
+        seq = self.legacy_batch()
+        self.assertEqual(targets(self.load(seq)), [4.0] * 4)
         with self.assertRaisesRegex(RunPolicyError, "bonus_fights|elites_won"):
             self.load(seq, reward=WINS)
         with registry_tests.counting_opens() as opened, self.assertRaisesRegex(RunPolicyError, "reward"):

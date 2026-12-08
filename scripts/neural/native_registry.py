@@ -44,7 +44,12 @@ the file atomically (temporary file, fsync, ``os.replace``, directory fsync), so
      index_set,                 # [[first, count], ...]: the expected index set as sorted, merged half-open spans
      jobs,                      # [job ID, ...], the admitted rollout jobs in index order
      digests,                   # {job ID: {path relative to the job directory: SHA-256}}, from each job record
-     job_record_sha256s}        # {job ID: SHA-256 of its host job record file}
+     job_record_sha256s,        # {job ID: SHA-256 of its host job record file}
+     win_counters}              # "reconciled": every run's public win counters reconciled at admission (Task 8)
+
+An entry admitted before Task 8 has no ``win_counters`` (``epoch_import.LEGACY_BATCH_ENTRY_FIELDS``). Its recheck
+accepts counterless chunks only when its jobs ran at ``PRE_COUNTER_REVISION`` or an ancestor (Git ancestry), and such
+a batch is not counter-reconciled: only a ``floors`` policy may cite it.
 
 **PG output provenance that binds a policy to its batch and config** (C3): the PG summary records
 ``provenance.batch_seq`` (int, the batch entry's ``seq``) and ``provenance.input_config_sha256`` (the SHA-256 of the
@@ -62,10 +67,18 @@ config file the update read). ``admit-policy`` requires them to equal ``--batch-
   identity), each exactly once, unabbreviated, and no ``--rollouts``; ``--batch-scope S`` once for a nonproduction
   scope (absent or ``production`` otherwise).
 
+**The reward** (Task 8, fix round 1; ``require_reward_binding``): the config bytes whose SHA-256 is checked are parsed
+by the PG entry's own loader (``run_policy_pg.parse_pg_config``); their effective ``reward`` must equal the summary's
+``provenance.reward`` and the registry entry's ``reward``, at admission and on every recheck. A counted reward (any but
+``floors``) must cite a batch whose entry records ``win_counters: "reconciled"``. A run-policy parent was trained under
+the same reward. A run-policy entry admitted before Task 8 (no reward anywhere) rechecks only when its job ran at
+``PRE_COUNTER_REVISION`` or an ancestor and its config trains ``floors``.
+
 **Host rechecks** (``recheck_entry``): every entry an admission relies on (its batch, each ancestor policy) is
 re-derived from the host job records it cites: the role (kind, entry, scope), the rendering, runner success at the
 authorized revision (a policy's ``inputs.g_run``; a batch's single registration revision), the designated output, the
-recorded digests, and for a policy the parent and round its attested summary records.
+recorded digests, and for a policy the parent, round and reward its attested summary records (the reward bound
+to its config, as above).
 
 **``admit-batch``** (spec §3 "Rollout batches", Task 7) admits a rollout batch from its jobs' host records: each job is
 a ``rollout-chunk`` (``qual-rollout`` for qualification) of the requested scope, rendered, successful at ``--g-run``,
@@ -82,10 +95,11 @@ schedule's cardinality. A batch is one round's booking: all its jobs, and a repl
 scope). Each cited record is read and parsed once. The
 chunks are then checked complete (``repin_determinism.load_arm``: ownership, uniqueness, and the scored and virtual
 decision rules of ``check_policy_rows``), every file read through the trusted root and checked against the job
-record's digest. Whenever the rows carry them, the public win counters are reconciled (``check_win_counters``,
-which delegates each run to ``win_counters.check_win_counters``, the PG loader's own check). A host recheck of a batch
-entry reruns all of these checks from the records it cites, with its recorded schedule and replacement as the inputs,
-and requires the entry's index set, job order and replacement to be what they derive.
+record's digest. Every run's public win counters must be present and reconcile (``check_win_counters``, which
+delegates each run to ``win_counters.check_win_counters``, the PG loader's own check); the entry records
+``win_counters: "reconciled"``. A host recheck of a batch entry reruns all of these checks from the records it cites,
+with its recorded schedule and replacement as the inputs, and requires the entry's index set, job order, replacement
+and ``win_counters`` to be what they derive (a pre-Task-8 entry: see the ``batch`` entry above).
 
 Commands (exit 0 on success, 2 on a refusal or a usage error):
 
@@ -110,6 +124,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 from types import MappingProxyType
 
@@ -125,6 +140,7 @@ from spire_learn.neural import win_counters  # noqa: E402
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT  # noqa: E402
 
 EXIT_OK, EXIT_REFUSED = 0, 2
+_CHECKOUT = Path(__file__).resolve().parents[2]  # this learner checkout (its Git history dates legacy evidence)
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 # The PG job kind of each scope: qualification updates run the qualification entry, the others the PG entry.
 PG_KINDS = {"production": "pg-update", "smoke": "pg-update", "qualification": "qual-pg"}
@@ -447,9 +463,21 @@ def _read_repo_file(value: str, what: str) -> bytes:
         raise AdmissionRefused(str(error)) from None
 
 
+def _config_reward(data: bytes, jid: str, named: str) -> str:
+    """The effective ``reward`` of PG config bytes, parsed by the PG entry's own loader (``parse_pg_config``)."""
+    from spire_learn.neural.run_policy import RunPolicyError
+    from spire_learn.neural.run_policy_pg import parse_pg_config
+
+    try:
+        return parse_pg_config(data).reward
+    except (RunPolicyError, ValueError, TypeError) as error:
+        raise AdmissionRefused(f"job {jid}: its --config {named} is not a valid PG config ({error})") from None
+
+
 def require_pg_inputs(rec: dict, *, parent: str, batch_seq: int, config_sha: str, round_index: int, epoch: str,
-                      entries, search_identity=None, scope: str = "production") -> None:
-    """A PG job's registered inputs are the admitted ones.
+                      entries, search_identity=None, scope: str = "production") -> str:
+    """A PG job's registered inputs are the admitted ones; returns the effective reward of its config (fix round 1:
+    the same bytes whose SHA-256 is checked, parsed by ``run_policy_pg.parse_pg_config``).
 
     - ``expect``: ``parent_sha256``, ``batch_seq``, ``config_sha256``, ``round`` and ``search_identity`` are all
       recorded (none null) and equal the admitted values (the batch's ``search_identity`` by its digest).
@@ -485,8 +513,10 @@ def require_pg_inputs(rec: dict, *, parent: str, batch_seq: int, config_sha: str
         values[flag] = found[0][1]
     for flag, value in (("--batch-seq", batch_seq), ("--round", round_index)):
         _need(values[flag] == str(value), f"job {jid}: its entry argv has {flag} {values[flag]}, not {value}")
-    _need(_sha256(_read_repo_file(values["--config"], f"job {jid} --config")) == config_sha,
+    config_bytes = _read_repo_file(values["--config"], f"job {jid} --config")
+    _need(_sha256(config_bytes) == config_sha,
           f"job {jid}: its --config {values['--config']} does not have the admitted config SHA-256 {config_sha}")
+    effective = _config_reward(config_bytes, jid, values["--config"])
     home = import_path(epoch)
     _need(_repo_relative(values["--reference"], f"job {jid} --reference") == home,
           f"job {jid}: its --reference {values['--reference']} is not the pinned import {home}")
@@ -513,6 +543,19 @@ def require_pg_inputs(rec: dict, *, parent: str, batch_seq: int, config_sha: str
         _need(scopes in ([], ["production"]), f"job {jid}: a production update names --batch-scope {scopes}")
     else:
         _need(scopes == [scope], f"job {jid}: its entry argv must name --batch-scope {scope} once, not {scopes}")
+    return effective
+
+
+def require_reward_binding(where: str, *, effective: str, claimed, batch: dict, batch_seq: int) -> None:
+    """The reward a PG output claims (its summary's ``provenance.reward``, and the registry entry's ``reward``) is its
+    config's effective reward, and a counted reward (any but ``floors``) trained on a batch whose win counters were
+    reconciled at admission (its entry's ``win_counters``)."""
+    _need(claimed == effective and type(claimed) is str,
+          f"{where}: its reward {claimed!r} is not its --config's effective reward {effective!r}")
+    if effective != win_counters.FLOORS:
+        _need(batch.get("win_counters") == WIN_COUNTERS_RECONCILED,
+              f"{where}: a {effective} policy trains only on a counter-reconciled batch; batch {batch_seq} records "
+              f"win_counters {batch.get('win_counters')!r} (a pre-Task-8 batch carries no counters)")
 
 
 def read_output_summary(designated: Path, digests: dict, jid: str) -> tuple[bytes, dict]:
@@ -628,10 +671,19 @@ def recheck_entry(entry: dict, entries=()) -> None:
                   f"registry entry seq {seq}: its {name} {claimed!r} is not what its attested summary records "
                   f"({found!r})")
         batch = _batch_entry(entries, inputs["batch_seq"], seq)
-        require_pg_inputs(rec, parent=entry["parent_sha256"], batch_seq=inputs["batch_seq"],
-                          config_sha=inputs["config_sha256"], round_index=entry["round"],
-                          epoch=registry_epoch(), entries=entries, search_identity=batch["search_identity"],
-                          scope=entry["scope"])
+        effective = require_pg_inputs(rec, parent=entry["parent_sha256"], batch_seq=inputs["batch_seq"],
+                                      config_sha=inputs["config_sha256"], round_index=entry["round"],
+                                      epoch=registry_epoch(), entries=entries,
+                                      search_identity=batch["search_identity"], scope=entry["scope"])
+        if entry["reward"] is None and provenance.get("reward") is None:
+            # An entry admitted before Task 8 (no reward recorded anywhere): its job predates the counters, and its
+            # config trained floors.
+            _need(predates_counters(rec["revision"].get("head")) and effective == win_counters.FLOORS,
+                  f"registry entry seq {seq} records no reward, but its job ran at {rec['revision'].get('head')!r} "
+                  f"(not {PRE_COUNTER_REVISION} or an ancestor) or its config trains {effective!r}")
+        else:
+            require_reward_binding(f"registry entry seq {seq}", effective=effective, claimed=entry["reward"],
+                                   batch=batch, batch_seq=inputs["batch_seq"])
 
 
 def _recheck_batch(entry: dict, entries) -> None:
@@ -666,12 +718,21 @@ def _recheck_batch(entry: dict, entries) -> None:
         _need(isinstance(rec["end"], dict) and rec["end"].get("digests") == entry["digests"][jid],
               f"registry entry seq {seq}: its digests are not job {jid}'s recorded digests")
     _need(len(heads) == 1, f"registry entry seq {seq}: its jobs ran at several revisions {sorted(map(str, heads))}")
+    g_run = heads.pop()
+    # An entry admitted before Task 8 records no win_counters; its counterless evidence is accepted only when its jobs
+    # ran at a revision that predates the counters (``_batch_evidence``; fix round 1), never on the absence of the
+    # fields alone.
+    legacy = "win_counters" not in entry
     scheduled = entry["scheduled"]
     evidence = _batch_evidence(scope=scope, round_index=entry["round"], parent_sha=entry["parent_sha256"],
                                scheduled=(scheduled["first"], scheduled["count"]), identity=identity, jobs=jobs,
-                               replaces=replaces, g_run=heads.pop(), epoch=entry["rules_epoch"],
+                               replaces=replaces, g_run=g_run, epoch=entry["rules_epoch"],
                                combat_checkpoint_sha256=entry["combat_checkpoint_sha256"], entries=entries,
-                               loaded=loaded, seq=seq)
+                               loaded=loaded, seq=seq, legacy=legacy)
+    if not legacy:
+        _need(evidence["win_counters"] == entry["win_counters"],
+              f"registry entry seq {seq}: its win_counters {entry['win_counters']!r} is not what its host evidence "
+              f"derives ({evidence['win_counters']!r})")
     for name, derived, recorded in (
             ("index set", evidence["index_set"], entry["index_set"]),
             ("job order", evidence["ordered"], jobs),
@@ -797,21 +858,51 @@ def check_rollout_chunk(rec: dict, summary: dict, span: tuple[int, int], round_i
               f"job {jid}: its chunk's {key} {played[key]!r} is not the search identity's {identity[key]!r}")
 
 
-def check_win_counters(arm: dict) -> None:
+# The last learner revision whose gameplay wrote no win counters (the Task 7 merge, the qualification's G_Q). Only
+# batch evidence played at it or at one of its ancestors may lack the counters, and only on the recheck of an entry
+# admitted before Task 8 (fix round 1): every new batch carries them.
+PRE_COUNTER_REVISION = "0125d7595575639b59945e6246be791361b873a5"
+WIN_COUNTERS_RECONCILED = "reconciled"
+
+
+def predates_counters(revision: object) -> bool:
+    """Whether learner ``revision`` is ``PRE_COUNTER_REVISION`` or one of its ancestors in this checkout's Git history
+    (``git merge-base --is-ancestor``). Anything else (a later or unrelated commit, an unknown object, a malformed
+    revision, no Git history) is False: the legacy path fails closed."""
+    if not isinstance(revision, str) or _REVISION.match(revision) is None:
+        return False
+    try:
+        done = subprocess.run(["git", "-C", str(_CHECKOUT), "merge-base", "--is-ancestor", revision,
+                               PRE_COUNTER_REVISION], capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def check_win_counters(arm: dict, *, legacy: bool = False) -> str | None:
     """The win-counter reconciliation (spec §3 "Counters"; Task 8) of the completeness-checked ``arm``
-    (``repin_determinism.load_arm``'s result), whenever the counters are present: each run goes through the one shared
-    check, ``win_counters.check_win_counters`` (C19; the PG loader runs the same one under ``floors+wins-v1``). A batch
-    whose rows carry no counter field at all is admitted without them (only ``floors`` can train on it); one where any
-    run or row carries a counter must carry them on every run and row, and every run must reconcile."""
+    (``repin_determinism.load_arm``'s result): each run goes through the one shared check,
+    ``win_counters.check_win_counters`` (C19; the PG loader runs the same one under ``floors+wins-v1``). Returns
+    ``WIN_COUNTERS_RECONCILED`` once every run reconciles.
+
+    A new batch must carry complete counter evidence whatever reward will train on it (A1 and A2 share a batch): a
+    missing counter field anywhere is refused. Only ``legacy`` evidence (the recheck of a batch entry admitted before
+    Task 8, whose jobs ran at a revision that predates the counters; ``_recheck_batch`` checks that) may carry none at
+    all, which returns None: such a batch is not counter-reconciled, and only ``floors`` trains on it."""
     runs = arm["runs"]
     decisions = [arm["decisions"].get(run["run_id"], []) for run in runs]
     if not any(win_counters.counters_present(run, rows) for run, rows in zip(runs, decisions)):
-        return
+        if legacy:
+            return None
+        raise AdmissionRefused("batch win counters: its rows carry no win counters; a new batch must carry complete "
+                               "counter evidence (elites_won, bosses_won, bonus_fights on every run row, "
+                               "elites_won_before and bosses_won_before on every decision row)")
     for run, rows in zip(runs, decisions):
         try:
             win_counters.check_win_counters(run, rows, arm["fights"].get(run["index"], []))
         except win_counters.WinCounterError as error:
             raise AdmissionRefused(f"batch win counters: {error}") from None
+    return WIN_COUNTERS_RECONCILED
 
 
 def _verified_reader(records: dict[str, dict]):
@@ -922,7 +1013,7 @@ def _replacement_ranges(replaces, *, scope: str, schedule: range, round_index: i
 
 def _batch_evidence(*, scope: str, round_index: int, parent_sha: str, scheduled: tuple[int, int], identity, jobs,
                     replaces, g_run: str, epoch: str, combat_checkpoint_sha256: str, entries, loaded,
-                    seq=None) -> dict:
+                    seq=None, legacy: bool = False) -> dict:
     """Every check a batch's host evidence must pass (spec §3), shared by ``admit-batch`` and the host recheck of an
     admitted batch, so a recheck re-derives the entry rather than trusting its claims. ``loaded`` is each cited
     record's one parsed snapshot (``_load_once``: every job and the replaced job); nothing here reopens a record.
@@ -966,6 +1057,11 @@ def _batch_evidence(*, scope: str, round_index: int, parent_sha: str, scheduled:
     _need(len(expected) == count, f"the expected index set holds {len(expected)} runs, not the {count} scheduled")
     _need(rb.tiles(spans.values(), index_set),
           f"the jobs' --runs ranges {sorted(spans.values())} do not tile the expected index set {index_set}")
+    if legacy:
+        _need(predates_counters(g_run),
+              f"registry entry seq {seq} records no win_counters (a pre-Task-8 batch entry), but its jobs ran at "
+              f"{g_run!r}, which is not {PRE_COUNTER_REVISION} or one of its ancestors: only pre-Task-8 evidence "
+              "may lack the counters")
     # Completeness, on bytes read through the trusted root and checked against each record's digests.
     ordered = sorted(jobs, key=lambda jid: spans[jid])
     outputs = {rec["entry_output"]: rec for rec in records.values()}
@@ -974,8 +1070,9 @@ def _batch_evidence(*, scope: str, round_index: int, parent_sha: str, scheduled:
                                     read=_verified_reader(outputs))
     except completeness.DeterminismError as error:
         raise AdmissionRefused(str(error)) from None
-    check_win_counters(arm)
+    counters = check_win_counters(arm, legacy=legacy)
     return {"records": records, "record_shas": record_shas, "spans": spans, "ordered": ordered,
+            "win_counters": counters,
             "replaced": replaced, "index_set": index_set}
 
 
@@ -1033,7 +1130,8 @@ def admit_batch(*, scope: str, round_index: int, parent_sha: str, scheduled: tup
             "replaced": [{"old": old, "new": new} for old, new, _, _ in evidence["replaced"]],
             "index_set": evidence["index_set"], "jobs": ordered,
             "digests": {jid: records[jid]["end"]["digests"] for jid in ordered},
-            "job_record_sha256s": {jid: evidence["record_shas"][jid] for jid in ordered}})
+            "job_record_sha256s": {jid: evidence["record_shas"][jid] for jid in ordered},
+            "win_counters": evidence["win_counters"]})
 
 
 # -- admit-policy ------------------------------------------------------------------------------------------------
@@ -1135,8 +1233,10 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
             depth = found[0]["depth"] + 1
             _need(depth <= ei.MAX_LINEAGE_DEPTH, f"job {job}: its lineage would be deeper than "
                                                  f"{ei.MAX_LINEAGE_DEPTH}")
-        require_pg_inputs(rec, parent=parent, batch_seq=batch_seq, config_sha=config_sha, round_index=round_index,
-                          epoch=epoch, entries=entries, search_identity=batch["search_identity"], scope=scope)
+        effective = require_pg_inputs(rec, parent=parent, batch_seq=batch_seq, config_sha=config_sha,
+                                      round_index=round_index, epoch=epoch, entries=entries,
+                                      search_identity=batch["search_identity"], scope=scope)
+        require_reward_binding(f"job {job}", effective=effective, claimed=reward, batch=batch, batch_seq=batch_seq)
         require_unadmitted(entries, job, record_sha, relative, summary_sha)
         return _append_locked(epoch, {
             "kind": "run-policy", "scope": scope, "job": job, "path": relative, "digests": digests,

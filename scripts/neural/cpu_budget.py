@@ -1584,6 +1584,7 @@ class Supervisor:
                 raise ValueError(f"job record {jid} exists; job IDs are never reused")
             if prepared.job_dir.exists() or prepared.job_dir.is_symlink():
                 raise ValueError(f"job directory {prepared.job_dir} exists; every job gets a fresh one")
+            self._settle_ended(ledger)  # a trip left pending by a crash closes the gate first (fix round 4 I1)
             ledger.check_start(spec.lane, jid, spec.cpus, spec.timeout)
             record = {
                 "schema": JOB_SCHEMA, "job_id": jid, "lane": spec.lane, "label": spec.label, "attempt": spec.attempt,
@@ -1620,6 +1621,11 @@ class Supervisor:
             job = _Job(record)
             if record.get("monitor") != self.token:
                 raise OwnershipLost(f"job {jid} is monitored by {record.get('monitor')}")
+            try:  # before authorizing the spawn: publish any pending trip (fix round 4 I1)
+                self._settle_ended(ledger)
+            except BudgetRefused as exc:  # unusable evidence: no spawn, and the booking stays for recover
+                job.done, job.refused = True, str(exc)
+                return job
             booking = ledger.snapshot()["jobs"].get(jid)
             registered = (record["phase"] == "registered" and record["spawn_intent"] is None
                           and record["runner"] is None and record["end"] is None)
@@ -2143,6 +2149,37 @@ class Supervisor:
                        halt_reason=trip)
         if trip:
             self._halt_reasons.add(trip)
+
+    def _settle_ended(self, ledger: Ledger) -> list[str]:
+        """Under the ledger lock, before a job is admitted or a spawn is authorized (fix round 4 I1): reconcile
+        every live booking whose record already has a durable end block. Such a job was left by a supervisor
+        that died between persisting the end block and committing the release (``_finalize`` and
+        ``_close_not_launched`` hold this lock across both writes, so no live supervisor can be seen in
+        between). Its C11 trip, if any, is published with the release by ``_reconcile``, so the start checks
+        that follow see HALT. A live booking whose record cannot be read refuses the start."""
+        ledger._require_open()
+        settled = []
+        for jid, booking in sorted(ledger.snapshot()["jobs"].items()):
+            if booking["status"] not in LIVE_STATES:
+                continue
+            try:
+                rec = self.read_record(jid)
+            except FileNotFoundError:
+                continue  # no record, so no end block; recover HALTs on a booking without a record
+            except (OSError, ValueError) as exc:
+                raise _refuse("pending_end", f"the record of live job {jid} cannot be read ({exc}); recover "
+                                             "first") from None
+            end = rec.get("end") if isinstance(rec, dict) else None
+            if end is None:
+                continue
+            try:
+                self._reconcile(ledger, booking["lane"], jid, end.get("charge_cpu_s"), end["status"],
+                                end.get("verified_peak_cpu_s"))
+            except (AttributeError, KeyError, TypeError) as exc:
+                raise _refuse("pending_end", f"the end block of live job {jid} cannot be used ({exc!r}); "
+                                             "recover first") from None
+            settled.append(jid)
+        return settled
 
     def _publish_trip(self, lane: str, ledger: Ledger) -> str | None:
         """A trip already standing on a reconciled lane (one left by older code or a lost write): HALT."""
@@ -2730,6 +2767,8 @@ def main(argv=None, *, io: HostIO | None = None, poll_s: float = POLL_S,
         if args.command in ("admit-lane", "close-lane", "set-stage-b-routed", "set-cap", "clear-halt"):
             with Ledger.open(ledger_path, cap_core_h=args.cap) as ledger:
                 if args.command == "admit-lane":
+                    # HALT blocks admission too: publish a trip left pending by a crash first (fix round 4).
+                    Supervisor(state_dir, cap_core_h=args.cap, io=io)._settle_ended(ledger)
                     ledger.admit_lane(args.name, args.reservation, stop_censored_at=args.stop_censored_at,
                                       abandon_cpu_s_per_run=args.abandon_cpu_s_per_run)
                 elif args.command == "close-lane":

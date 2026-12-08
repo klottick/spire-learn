@@ -2190,8 +2190,10 @@ class FixRound3Tests(SupervisorCase):
         self.assertIn("abandon", (self.state / "HALT").read_text())
         self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")  # the slot is still booked
         self._other_lane_is_refused()  # a different lane, before any recovery
+        # Fix round 4: that start attempt settled the pending end block under the same HALT.
+        self.assertEqual(self.snapshot()["jobs"][jid]["status"], "reconciled")
         out = self.supervisor().recover()
-        self.assertEqual(out["jobs"], [{"job_id": jid, "action": "reconciled from its end block"}])
+        self.assertEqual(out["jobs"], [])
         self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
 
     def test_crash_after_the_release_commit_leaves_halt(self):
@@ -2254,6 +2256,151 @@ class FixRound3Tests(SupervisorCase):
         self.assertEqual(job["charge_cpu_s"], (500 - 1) * 8)  # 3,992 CPU-s, not 8 from the claimed end
         self.assertGreater(job["charge_cpu_s"], job_bound(8, 120))
         self.assertTrue(self.snapshot()["cap_reached"])
+
+
+class FixRound4Tests(SupervisorCase):
+    """Fix round 4 (I1): a crash after a job's end block is durable but before HALT is published. The
+    booking is still live, HALT is absent and one slot is spare; no lane may start or spawn before the
+    pending end block is reconciled and its trip published."""
+
+    def setUp(self):
+        super().setUp()
+        self.admit("lane-b", 24)
+
+    def _crash_once(self, owner, name):
+        fired = []
+        orig = getattr(owner, name)
+
+        def crashing(*args, **kwargs):
+            if not fired:
+                fired.append(True)
+                raise Crash()
+            return orig(*args, **kwargs)
+
+        return patch.object(owner, name, crashing)
+
+    def _censored_lane_crashes(self, owner, name, lane="a1-r40"):
+        """Lane ``lane`` reaches its censored STOP in its only job; the supervisor dies at ``owner.name``."""
+        jid = f"{lane}.c-000.a1"
+        self.admit(lane, 24, stop_censored_at=328)
+        self.io.scenarios[jid] = {"outputs": {"run/summary.json": summary(400, 328)}}
+        with self._crash_once(owner, name), self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000", lane=lane))
+        self._assert_window(jid)
+        return jid
+
+    def _assert_window(self, jid):
+        # The uncovered window: the end is durable, the booking live, HALT absent, one slot spare.
+        self.assertIsNotNone(self.record(jid)["end"])
+        snap = self.snapshot()
+        self.assertEqual(snap["jobs"][jid]["status"], "running")
+        self.assertEqual(sum(j["status"] in ("running", "orphaned") for j in snap["jobs"].values()), 1)
+        self.assertFalse(self.halted())
+
+    def _other_lane_is_refused(self, jid, text):
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_REFUSED, result)
+        self.assertNotIn("lane-b.c-000.a1", [s["job"] for s in self.io.spawned])
+        snap = self.snapshot()
+        self.assertNotIn("lane-b.c-000.a1", snap["jobs"])
+        self.assertFalse((self.state / "state/jobs/lane-b.c-000.a1.json").exists())
+        self.assertEqual(snap["jobs"][jid]["status"], "reconciled")  # the trip was reconciled first
+        self.assertIn(text, (self.state / "HALT").read_text())
+        self.assertEqual([e["event"] for e in snap["log"][-2:]], ["halt", "end_job"])  # one commit
+
+    def test_crash_at_entry_to_the_halt_write_blocks_the_other_lane(self):
+        jid = self._censored_lane_crashes(Ledger, "_write_halt_file")
+        self._other_lane_is_refused(jid, "328 censored runs")
+        out = self.supervisor().recover()
+        self.assertEqual((out["jobs"], out["exit"]), ([], cpu_budget.EXIT_LIMIT_TRIP), out)
+
+    def test_crash_between_the_end_block_and_reconcile_blocks_the_other_lane(self):
+        # The cost rule: the trip needs the pending job's prospective charge, recomputed from its end block.
+        lane, jid = "b-r40", "b-r40.c-000.a1"
+        self.admit(lane, 24, abandon_cpu_s_per_run=90.0)
+        self.io.scenarios[jid] = {"outputs": {"run/summary.json": summary(8, 0)}, "run_s": 100.0, "cpu_rate": 8.0}
+        with self._crash_once(Supervisor, "_reconcile"), self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000", lane=lane, args=gameplay_args("0:8")))
+        self._assert_window(jid)
+        self._other_lane_is_refused(jid, "abandon")
+        self.assertEqual(self.snapshot()["jobs"][jid]["charge_cpu_s"], self.record(jid)["end"]["charged_cpu_s"])
+
+    def test_crash_before_halt_blocks_an_already_registered_spawn(self):
+        # The other lane booked the second slot before the crash; its spawn transition must not be authorized.
+        other = self.supervisor()
+        with other.lease():
+            other.register(other.prepare(self.spec("c-000", lane="lane-b")))
+            lane, jid = "a1-r41", "a1-r41.c-000.a1"
+            self.admit(lane, 24, stop_censored_at=328)
+            self.io.scenarios[jid] = {"outputs": {"run/summary.json": summary(400, 328)}}
+            with self._crash_once(Ledger, "_write_halt_file"), self.assertRaises(Crash):
+                self.sup.run_job(self.spec("c-000", lane=lane))
+            self.assertIsNotNone(self.record(jid)["end"])
+            self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")
+            self.assertFalse(self.halted())
+            job = other.launch("lane-b.c-000.a1")
+        self.assertEqual(job.refused, "HALT was written after registration")
+        self.assertEqual([s["job"] for s in self.io.spawned], [jid])
+        self.assertIsNone(self.record("lane-b.c-000.a1")["spawn_intent"])
+        self.assertEqual(self.record("lane-b.c-000.a1")["end"]["status"], "not_launched")
+        snap = self.snapshot()
+        self.assertEqual((snap["jobs"][jid]["status"], snap["jobs"]["lane-b.c-000.a1"]["charge_cpu_s"]),
+                         ("reconciled", 0.0))
+        self.assertIn("328 censored runs", (self.state / "HALT").read_text())
+
+    def test_crash_before_halt_blocks_lane_admission(self):
+        jid = self._censored_lane_crashes(Supervisor, "_reconcile", lane="a1-r42")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = cpu_budget.main(["admit-lane", "--state-dir", str(self.state), "--name", "lane-c",
+                                    "--reservation", "1"], io=self.io)
+        self.assertEqual(code, cpu_budget.EXIT_REFUSED, err.getvalue())
+        self.assertIn("halt", err.getvalue())
+        self.assertNotIn("lane-c", self.snapshot()["lanes"])
+        self.assertEqual(self.snapshot()["jobs"][jid]["status"], "reconciled")
+        self.assertIn("328 censored runs", (self.state / "HALT").read_text())
+
+    def test_pending_end_without_a_trip_is_reconciled_before_the_next_start(self):
+        # No C11 limits: the pending end block is still settled first, then the other lane runs normally.
+        self.admit("lane-a", 24)
+        jid = "lane-a.c-000.a1"
+        with self._crash_once(Supervisor, "_reconcile"), self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000"))
+        self._assert_window(jid)
+        seen = {}
+        self.io.spawn_hook = lambda argv: seen.setdefault("status", self.snapshot()["jobs"][jid]["status"])
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_OK, result)
+        self.assertEqual(seen["status"], "reconciled")  # before the other lane's spawn
+        self.assertFalse(self.halted())
+        job = self.snapshot()["jobs"][jid]
+        self.assertEqual(job["charge_cpu_s"], self.record(jid)["end"]["charged_cpu_s"])
+        self.assertTrue(self.supervisor().status()["consistent"])
+
+    def test_unreadable_record_of_a_live_job_refuses_the_next_start(self):
+        self.admit("lane-a", 24)
+        with self.sup.lease():
+            self.sup.register(self.sup.prepare(self.spec("c-000")))
+        (self.state / "state/jobs/lane-a.c-000.a1.json").write_text("{")
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_REFUSED, result)
+        self.assertIn("pending_end", result["stop"])
+        self.assertEqual(self.io.spawned, [])
+        self.assertNotIn("lane-b.c-000.a1", self.snapshot()["jobs"])
+
+    def test_unreadable_record_of_a_live_job_refuses_a_registered_spawn(self):
+        self.admit("lane-a", 24)
+        with self.sup.lease():
+            self.sup.register(self.sup.prepare(self.spec("c-000", lane="lane-b")))
+            self.sup.register(self.sup.prepare(self.spec("c-000")))
+            (self.state / "state/jobs/lane-a.c-000.a1.json").write_text("{")
+            before = (self.state / "state/jobs/lane-b.c-000.a1.json").read_bytes()
+            job = self.sup.launch("lane-b.c-000.a1")
+        self.assertTrue(job.done)
+        self.assertIn("pending_end", job.refused)
+        self.assertEqual(self.io.spawned, [])
+        self.assertEqual((self.state / "state/jobs/lane-b.c-000.a1.json").read_bytes(), before)
+        self.assertEqual(self.snapshot()["jobs"]["lane-b.c-000.a1"]["status"], "running")  # held for recover
 
 
 if __name__ == "__main__":

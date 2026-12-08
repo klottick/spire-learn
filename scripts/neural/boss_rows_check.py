@@ -10,15 +10,20 @@ and each run's public ``act_bosses`` assignment); no seed or hidden state is rea
   names (``provenance.expert``, an absolute path) must hash to its ``hashes.expert_dataset_sha256``, before and after
   it is read. Its rows are read by the trainer's own reader (``run_policy_features.read_rows``), and the rows with
   ``split == "train"`` and ``state.act == 2`` are counted by ``state.boss``.
-- **(b) Live mapping** (``live_mapping``). The rollout chunks are read by the shared chunk reader
-  (``repin_determinism.load_arm``: ownership, uniqueness and completeness of run and policy rows). Every Act 2
-  ``policy_decisions`` row's ``record.boss`` must equal its run's public assignment (``act_boss_report.assignment``,
-  ``act_bosses["2"]``), and its ``boss_id`` is taken from the real encoder, ``encode(vocab, record, options, type)``.
-  In the CLI every chunk must be from the pinned rules epoch and every row played by ``--policy-sha``.
-- **(c) Verdict** (``verdict``). Each named boss (Champ, Collector) needs at least one live row, and every live Act 2
-  row's encoded id must be its boss's own vocab id: never another id, ``UNKNOWN_ID`` or the ``boss_unknown`` id. Then
-  TRAINED when each named boss has at least ``min_rows`` (100) Act 2 train rows in (a), otherwise UNTRAINED, naming
-  the rows below it (``rows``: the rows a ``boss-init`` may change).
+- **(b) Live mapping** (``live_mapping``). The rollout chunks are read by the shared chunk reader in its seedless
+  mode (``repin_determinism.load_arm(seeds=False)``: ownership, uniqueness and completeness of run and policy rows by
+  index and run id; ``provenance.run_seeds`` and a run's ``seed`` are never read). Each file is read once, and its
+  SHA-256 is taken from the same bytes that are parsed. A run with a recorded Gym fault censor (``capacity`` or
+  ``issued_combat_cards``, user Ruling 2) is a STOP; ordinary cap censors and virtual Emerald rows still count. Every
+  Act 2 ``policy_decisions`` row's ``record.boss`` must equal its run's public assignment
+  (``act_boss_report.assignment``, ``act_bosses["2"]``), and its ``boss_id`` is taken from the real encoder,
+  ``encode(vocab, record, options, type)``. In the CLI every chunk must be from the pinned rules epoch and every row
+  played by ``--policy-sha``. Malformed evidence (a wrong container or scalar shape) is a STOP, never a crash.
+- **(c) Verdict** (``verdict``). Every Act 2 boss of the roster (``act_boss_report.ACT2_BOSSES``: Champ, Bronze
+  Automaton, Collector) needs at least one live row, an Act 2 assignment outside the roster is a STOP, and every live
+  Act 2 row's encoded id must be its boss's own vocab id: never another id, ``UNKNOWN_ID`` or the ``boss_unknown`` id.
+  Then TRAINED when each named boss (Champ, Collector) has at least ``min_rows`` (100) Act 2 train rows in (a),
+  otherwise UNTRAINED, naming the rows below it (``rows``: the rows a ``boss-init`` may change).
 - **(d) Diagnostic only** (``boss_distances``). The L2 distance of each named row of ``bosses.weight`` to the
   ``UNKNOWN_ID``, ``boss_unknown`` and ``bronze_automaton`` rows. It never changes the verdict.
 
@@ -28,15 +33,16 @@ the summary's hashes. That load is the only torch use (to read ``bosses.weight``
 torch nor numpy.
 
 Exit status: 0 with a completed verdict (TRAINED or UNTRAINED) written to ``--out`` (``check.json``, created
-exclusively); 6 on a STOP (any missing or unverifiable input, a mapping defect or a boss without live rows), with
-nothing written; 2 on an input error (malformed arguments, an existing ``--out`` or a missing parent directory).
+exclusively); 6 on a STOP (any missing, malformed or unverifiable input, a recorded Gym fault, a mapping defect or a
+roster boss without live rows), with nothing written; 2 on an input error (malformed arguments, or an ``--out`` that
+exists, has no parent directory or cannot be created).
 Callers branch on the attested ``check.json``, never on the exit status alone.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
 import math
@@ -48,8 +54,10 @@ _ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
     sys.path[:0] = [str(_ROOT / "src"), str(_ROOT)]
 
-from scripts.neural.act_boss_report import assignment  # noqa: E402
+from scripts.neural.act_boss_report import ACT2_BOSSES, assignment  # noqa: E402
+from scripts.neural.full_run_entry import CENSOR_REASONS  # noqa: E402
 from scripts.neural.repin_determinism import load_arm  # noqa: E402
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS  # noqa: E402
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, require_epoch  # noqa: E402
 from spire_learn.neural.run_policy import _write_json_new, sha256_file  # noqa: E402
 from spire_learn.neural.run_policy_features import UNKNOWN_ID, FeatureVocab, encode, read_rows  # noqa: E402
@@ -70,7 +78,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class CheckStop(Exception):
-    """A STOP: ``reason`` is ``provenance``, ``policy``, ``rollouts``, ``mapping`` or ``coverage``."""
+    """A STOP: ``reason`` is ``provenance``, ``policy``, ``rollouts``, ``fault``, ``mapping`` or ``coverage``."""
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -131,59 +139,127 @@ def expert_rows(round0_summary: Path, expected_summary_sha256: str = R0SHA) -> d
 
 # --- (b) live mapping ------------------------------------------------------------------------------------------------
 
+class Snapshot:
+    """Reads each rollout file once and keeps the SHA-256 of exactly the bytes handed to the parser."""
+
+    def __init__(self):
+        self.sha256: dict[str, str] = {}
+
+    def __call__(self, path: Path) -> bytes:
+        path = Path(path)
+        if str(path) in self.sha256:
+            raise CheckStop("rollouts", f"{path} would be read twice")
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise CheckStop("rollouts", f"{path} is unreadable ({error})") from error
+        self.sha256[str(path)] = hashlib.sha256(data).hexdigest()
+        return data
+
+    def chunk(self, directory: Path) -> dict:
+        directory = Path(directory)
+        return {"path": str(directory), **{f"{name.split('.')[0]}_sha256": self.sha256.get(str(directory / name))
+                                           for name in ROLLOUT_FILES}}
+
+
+ROLLOUT_FILES = ("summary.json", "runs.jsonl", "fights.jsonl", "policy_decisions.jsonl")
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _run_assignment(run: Mapping, where: str) -> str | None:
+    """The run's public Act 2 assignment (``act_boss_report.assignment``) after its fields' shapes are checked; a
+    recorded Gym fault censor is a STOP."""
+    censored, reason = run.get("censored"), run.get("censor_reason")
+    if (type(censored) is not bool or (censored and reason not in CENSOR_REASONS)
+            or (not censored and reason is not None)):
+        raise CheckStop("rollouts", f"{where} has a malformed censor record ({censored!r}, {reason!r})")
+    if censored and reason in FAULT_CENSOR_REASONS:
+        raise CheckStop("fault", f"{where} was censored by a recorded Gym fault ({reason}, user Ruling 2)")
+    act_reached, act_bosses = run.get("act_reached"), run.get("act_bosses")
+    if not _is_int(act_reached) or not isinstance(act_bosses, dict) or not all(
+            isinstance(act, str) and isinstance(boss, str) for act, boss in act_bosses.items()):
+        raise CheckStop("rollouts", f"{where} has a malformed act_reached or act_bosses")
+    return assignment(run, ACT)
+
+
+def _row(row: Mapping, where: str) -> tuple[RunStateRecord, tuple[Option, ...], str]:
+    """A policy row's public record, options and type, with their shapes checked."""
+    record, options, kind = row.get("record"), row.get("options"), row.get("type")
+    if (not isinstance(record, dict) or not _is_int(record.get("act")) or not isinstance(record.get("boss"), str)
+            or not isinstance(options, list) or not isinstance(kind, str)
+            or not all(isinstance(option, dict) and isinstance(option.get("kind"), str)
+                       and isinstance(option.get("ident"), str) for option in options)):
+        raise CheckStop("rollouts", f"{where} has a malformed record, options or type")
+    try:
+        return RunStateRecord.from_json(record), tuple(Option.from_json(option) for option in options), kind
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise CheckStop("rollouts", f"{where} has an unreadable record or options ({error})") from error
+
+
 def live_mapping(chunk_dirs: Sequence[Path], vocab: FeatureVocab, *, policy_sha256: str | None = None,
-                 expected_epoch: str | None = None) -> dict[str, dict]:
+                 expected_epoch: str | None = None, snapshot: Snapshot | None = None) -> dict[str, dict]:
     """Per Act 2 boss: ``{"rows": n, "ids": {encoded boss_id, ...}}`` over every Act 2 policy row of the chunks.
 
     A row's ``record.boss`` must equal its run's public ``act_bosses["2"]`` (``CheckStop("mapping")``). With
-    ``policy_sha256``, every chunk and row must be that policy's; with ``expected_epoch``, every chunk that epoch's."""
+    ``policy_sha256``, every chunk and row must be that policy's; with ``expected_epoch``, every chunk that epoch's.
+    ``snapshot`` (a ``Snapshot``) reads the files and keeps their hashes; a fresh one is used by default."""
+    snapshot = Snapshot() if snapshot is None else snapshot
     try:
-        arm = load_arm("rollout", [Path(directory) for directory in chunk_dirs])
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        arm = load_arm("rollout", [Path(directory) for directory in chunk_dirs], seeds=False, read=snapshot)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise CheckStop("rollouts", f"the rollout chunks are unreadable or incomplete ({error})") from error
     for directory, summary in arm["summaries"]:
-        provenance = summary.get("provenance") if isinstance(summary, dict) else None
-        provenance = provenance if isinstance(provenance, dict) else {}
+        provenance = summary["provenance"]
         if expected_epoch is not None:
             try:
                 require_epoch(provenance.get("rules_epoch"), expected_epoch, what=f"rollout chunk {directory}")
             except ValueError as error:
                 raise CheckStop("rollouts", str(error)) from error
-        if policy_sha256 is not None and (provenance.get("stage2") or {}).get("policy_summary_sha256") != policy_sha256:
-            raise CheckStop("rollouts", f"rollout chunk {directory} was not played by policy {policy_sha256}")
+        if policy_sha256 is not None:
+            stage2 = provenance.get("stage2")
+            if not isinstance(stage2, dict) or stage2.get("policy_summary_sha256") != policy_sha256:
+                raise CheckStop("rollouts", f"rollout chunk {directory} was not played by policy {policy_sha256}")
     live: dict[str, dict] = {}
     for run in arm["runs"]:
         run_id = run["run_id"]
+        public = _run_assignment(run, f"run {run_id}")
         for row in arm["decisions"].get(run_id, ()):
             where = f"run {run_id} decision {row.get('decision')}"
             if policy_sha256 is not None and row.get("policy_summary_sha256") != policy_sha256:
                 raise CheckStop("rollouts", f"{where} was not played by policy {policy_sha256}")
-            try:
-                record = RunStateRecord.from_json(row["record"])
-                if record.act != ACT:
-                    continue
-                options = tuple(Option.from_json(option) for option in row["options"])
-                kind = row["type"]
-            except (KeyError, TypeError, ValueError) as error:
-                raise CheckStop("rollouts", f"{where} has no readable record, options or type ({error})") from error
-            act_bosses = run.get("act_bosses")
-            public = assignment(run, ACT) if isinstance(act_bosses, dict) else None
+            record, options, kind = _row(row, where)
+            if record.act != ACT:
+                continue
             if public != record.boss:
                 raise CheckStop("mapping", f"{where}: record.boss {record.boss!r} is not the run's public Act 2 "
                                            f"assignment {public!r}")
+            try:
+                encoded = encode(vocab, record, options, kind)["boss_id"]
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                raise CheckStop("rollouts", f"{where} cannot be encoded ({error})") from error
             unit = live.setdefault(record.boss, {"rows": 0, "ids": set()})
             unit["rows"] += 1
-            unit["ids"].add(encode(vocab, record, options, kind)["boss_id"])
+            unit["ids"].add(encoded)
     return live
 
 
 # --- (c) verdict -----------------------------------------------------------------------------------------------------
 
 def verdict(expert: Mapping[str, int], live: Mapping[str, Mapping], vocab: FeatureVocab,
-            bosses: Sequence[str] = BOSSES, min_rows: int = MIN_ROWS) -> dict:
-    """TRAINED or UNTRAINED (``rows`` names the untrained ones); a ``CheckStop`` on a mapping defect or no coverage."""
+            bosses: Sequence[str] = BOSSES, min_rows: int = MIN_ROWS, *,
+            roster: Sequence[str] = ACT2_BOSSES) -> dict:
+    """TRAINED or UNTRAINED (``rows`` names the untrained ones among ``bosses``); a ``CheckStop`` on a mapping defect
+    (an assignment outside ``roster``, a wrong encoded id) or a ``roster`` boss without live rows."""
     if type(min_rows) is not int or min_rows < 1:
         raise ValueError("min_rows must be a positive integer")
+    if not set(bosses) <= set(roster):
+        raise ValueError("the checked bosses must be Act 2 roster bosses")
+    foreign = sorted(set(live) - set(roster))
+    if foreign:
+        raise CheckStop("mapping", f"Act 2 assignments outside the roster {list(roster)}: {foreign}")
     unknown = vocab.boss_id(BOSS_UNKNOWN)
     for boss, unit in live.items():
         own = vocab.boss_id(boss)
@@ -191,20 +267,24 @@ def verdict(expert: Mapping[str, int], live: Mapping[str, Mapping], vocab: Featu
             if encoded in (UNKNOWN_ID, unknown) or encoded != own:
                 raise CheckStop("mapping", f"Act 2 rows of {boss!r} encode to boss id {encoded} (its own vocab id "
                                            f"is {own}; UNKNOWN_ID is {UNKNOWN_ID}, boss_unknown is {unknown})")
-    checked, rows = {}, []
-    for boss in bosses:
+    coverage = {}
+    for boss in roster:
         unit = live.get(boss)
         if not unit or unit["rows"] < 1:
             raise CheckStop("coverage", f"no live Act 2 policy row has boss {boss!r}")
         own = vocab.boss_id(boss)
         if own in (UNKNOWN_ID, unknown):
             raise CheckStop("mapping", f"{boss!r} has no vocab row of its own")
+        coverage[boss] = {"id": own, "live_rows": unit["rows"]}
+    checked, rows = {}, []
+    for boss in bosses:
         count = int(expert.get(boss, 0))
-        checked[boss] = {"id": own, "expert_train_rows": count, "live_rows": unit["rows"]}
+        checked[boss] = {"id": coverage[boss]["id"], "expert_train_rows": count,
+                         "live_rows": coverage[boss]["live_rows"]}
         if count < min_rows:
-            rows.append({"boss": boss, "id": own})
+            rows.append({"boss": boss, "id": coverage[boss]["id"]})
     return {"verdict": UNTRAINED if rows else TRAINED, "rows": rows, "min_rows": min_rows, "bosses": list(bosses),
-            "checked": checked}
+            "checked": checked, "roster": list(roster), "coverage": coverage}
 
 
 # --- (d) diagnostic --------------------------------------------------------------------------------------------------
@@ -269,18 +349,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _rollout_hashes(chunk_dirs: Iterable[Path]) -> list[dict]:
-    hashes = []
-    for directory in chunk_dirs:
-        try:
-            hashes.append({"path": str(directory), **{f"{name}_sha256": sha256_file(Path(directory) / f"{name}{ext}")
-                                                      for name, ext in (("summary", ".json"), ("runs", ".jsonl"),
-                                                                        ("policy_decisions", ".jsonl"))}})
-        except OSError as error:
-            raise CheckStop("rollouts", f"rollout chunk {directory} is unreadable ({error})") from error
-    return hashes
-
-
 def run_check(args: argparse.Namespace, *, policy_reader: PolicyReader, round0_sha256: str) -> dict:
     """Every step of the check; returns the ``check.json`` document or raises ``CheckStop``."""
     epoch = PINNED_CONTRACT.rules_epoch
@@ -289,8 +357,9 @@ def run_check(args: argparse.Namespace, *, policy_reader: PolicyReader, round0_s
         vocab, table = policy_reader(args.policy, args.policy_sha, expected_epoch=epoch)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         raise CheckStop("policy", f"policy {args.policy} is refused ({type(error).__name__}: {error})") from error
-    rollouts = _rollout_hashes(args.rollouts)
-    live = live_mapping(args.rollouts, vocab, policy_sha256=args.policy_sha, expected_epoch=epoch)
+    snapshot = Snapshot()
+    live = live_mapping(args.rollouts, vocab, policy_sha256=args.policy_sha, expected_epoch=epoch, snapshot=snapshot)
+    rollouts = [snapshot.chunk(directory) for directory in args.rollouts]
     result = verdict(expert, live, vocab)
     distances = boss_distances(table, vocab)
     return {
@@ -320,7 +389,11 @@ def main(argv: Sequence[str] | None = None, *, policy_reader: PolicyReader = rea
     except CheckStop as stop:
         print(f"boss_rows_check: STOP ({stop})", file=sys.stderr)
         return EXIT_STOP
-    _write_json_new(args.out, document)
+    try:
+        _write_json_new(args.out, document)  # exclusive creation
+    except OSError as error:
+        print(f"boss_rows_check: --out {args.out} cannot be created ({error})", file=sys.stderr)
+        return EXIT_INPUT
     rows = ", ".join(row["boss"] for row in document["rows"]) or "none"
     print(f"boss_rows_check: {document['verdict']} (untrained rows: {rows})")
     return 0

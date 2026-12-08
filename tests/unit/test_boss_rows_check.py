@@ -11,14 +11,17 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
 from scripts.neural import boss_rows_check as check
+from scripts.neural import repin_determinism as det
 from spire_learn.neural.run_policy_features import UNKNOWN_ID, FeatureVocab
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,10 +69,12 @@ def write_round0(directory: Path, expert: Path, *, expert_sha: str | None = None
     return path, sha(path)
 
 
-def run_spec(act_bosses: dict, decisions, *, act_reached: int | None = None) -> dict:
-    """One run: its public ``act_bosses`` and its policy rows as ``(act, record boss)`` pairs."""
+def run_spec(act_bosses: dict, decisions, *, act_reached: int | None = None, censor: str | None = None,
+             virtual: int = 0) -> dict:
+    """One run: its public ``act_bosses``, its policy rows as ``(act, record boss)`` pairs, an optional censor reason
+    and how many of its last rows are virtual Emerald skips (each written just before a scored row of its number)."""
     acts = [act for act, _ in decisions]
-    return {"act_bosses": act_bosses, "decisions": list(decisions),
+    return {"act_bosses": act_bosses, "decisions": list(decisions), "censor": censor, "virtual": virtual,
             "act_reached": act_reached if act_reached is not None else max(acts, default=1)}
 
 
@@ -80,16 +85,26 @@ def write_chunk(directory: Path, first: int, runs, *, policy_sha: str = POLICY_S
     for offset, spec in enumerate(runs):
         index = first + offset
         run_id = f"run-{index:03d}"
-        decisions = spec["decisions"]
+        decisions, virtual = spec["decisions"], spec["virtual"]
+        scored = len(decisions) - virtual
+        rules = {"policy:map": scored, "policy:emerald_reward": virtual}
         run_rows.append({"index": index, "seed": 1000 + index, "run_id": run_id, "fights": 0,
-                         "decisions": len(decisions), "noncombat_decisions": len(decisions), "mechanical": 0,
-                         "heuristic_rules": {"policy:map": len(decisions)} if decisions else {},
-                         "act_reached": spec["act_reached"], "act_bosses": spec["act_bosses"], "censored": False})
-        for number, (act, boss) in enumerate(decisions):
-            policy_rows.append({"run": run_id, "decision": number, "rule": "policy:map", "type": "map",
-                                "options": OPTIONS, "chosen": 0, "record": record(act, boss), "partition": "train",
-                                "round": 40, "sampled": True, "logp": -0.1, "return_before": 0.0,
-                                "policy_summary_sha256": policy_sha})
+                         "decisions": scored, "noncombat_decisions": scored, "mechanical": 0,
+                         "heuristic_rules": {rule: n for rule, n in rules.items() if n},
+                         "act_reached": spec["act_reached"], "act_bosses": spec["act_bosses"],
+                         "censored": spec["censor"] is not None, "censor_reason": spec["censor"]})
+        base = {"partition": "train", "round": 40, "sampled": True, "logp": -0.1, "return_before": 0.0,
+                "policy_summary_sha256": policy_sha}
+        for number, (act, boss) in enumerate(decisions[:scored]):
+            if number >= scored - virtual:  # a virtual Emerald skip just before this scored row
+                emerald, skip = decisions[scored + number - (scored - virtual)]
+                policy_rows.append({**base, "run": run_id, "decision": number, "rule": "policy:emerald_reward",
+                                    "type": "emerald_reward", "virtual": True, "chosen": 1,
+                                    "options": [{"kind": "key", "ident": "emerald", "upgrades": 0, "extra": []},
+                                                {"kind": "skip", "ident": "skip", "upgrades": 0, "extra": []}],
+                                    "record": record(emerald, skip)})
+            policy_rows.append({**base, "run": run_id, "decision": number, "rule": "policy:map", "type": "map",
+                                "options": OPTIONS, "chosen": 0, "record": record(act, boss)})
     summary = {"schema": "spire-learn-full-run-v1",
                "provenance": {"rules_epoch": epoch, "runs": [first, len(runs)],
                               "run_seeds": [row["seed"] for row in run_rows],
@@ -482,6 +497,223 @@ class CliTests(unittest.TestCase):
     def test_constants(self):
         self.assertEqual(check.R0SHA, "dbb87369bcf2c99e94a548f36989454330a5102c107cac69039bf3cf999c269e")
         self.assertEqual(check.PSHA, "fa3ba7845d94b1e9e594e57dc64b10350090f677afde49e3044b57c5d74b4f39")
+
+
+def edit_jsonl(path: Path, edit) -> None:
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    for row in rows:
+        edit(row)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+class SeedGuard(dict):
+    """A JSON object that fails the test if a seed field is read."""
+
+    FORBIDDEN = ("seed", "run_seeds")
+
+    def _check(self, key):
+        if key in self.FORBIDDEN:
+            raise AssertionError(f"the boss check read {key!r}")
+
+    def __getitem__(self, key):
+        self._check(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self._check(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self._check(key)
+        return super().__contains__(key)
+
+
+GUARDED_JSON = types.SimpleNamespace(loads=lambda text: json.loads(text, object_hook=SeedGuard))
+
+
+class FixRound1Tests(unittest.TestCase):
+    """Review fix round 1: no seeds, malformed evidence, the Act 2 roster, fault censors, one byte snapshot, output."""
+
+    def setUp(self):
+        self.fixture = Fixture(self)
+        self.policy = self.fixture.root / "policy"
+        self.policy.mkdir()
+        self.summary, self.digest = self.fixture.round0(TRAINED_COUNTS)
+
+    def reader(self, policy_dir, policy_sha256, *, expected_epoch):
+        return VOCAB, weights()
+
+    def main(self, chunks, out: Path) -> int:
+        argv = ["--policy", str(self.policy), "--policy-sha", POLICY_SHA, "--round0-summary", str(self.summary),
+                "--rollouts", *map(str, chunks), "--out", str(out)]
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return check.main(argv, policy_reader=self.reader, round0_sha256=self.digest)
+
+    # 1. No seeds.
+    def test_seeds_are_never_read(self):
+        chunks = self.fixture.chunks(good_runs()[:2], good_runs()[2:])
+        with mock.patch.object(det, "json", GUARDED_JSON):
+            live = check.live_mapping(chunks, VOCAB, policy_sha256=POLICY_SHA, expected_epoch=EPOCH)
+            self.assertEqual(live["champ"]["rows"], 2)
+            out = self.fixture.root / "check.json"
+            self.assertEqual(self.main(chunks, out), 0)
+            # The guard works: the shared reader's own seeded mode does read them.
+            with self.assertRaisesRegex(AssertionError, "seed"):
+                det.load_arm("rollout", chunks)
+        self.assertEqual(json.loads(out.read_text())["verdict"], "TRAINED")
+        # A seed field that disagrees with anything is irrelevant to the check.
+        chunk = chunks[0]
+        edit_jsonl(chunk / "runs.jsonl", lambda row: row.update(seed="not a seed"))
+        summary = json.loads((chunk / "summary.json").read_text())
+        summary["provenance"].pop("run_seeds")
+        (chunk / "summary.json").write_text(json.dumps(summary))
+        self.assertEqual(self.main(chunks, self.fixture.root / "again.json"), 0)
+
+    # 2. Malformed evidence is a STOP (6) with nothing written.
+    def test_malformed_evidence_is_a_stop(self):
+        def summary_array(chunk):
+            (chunk / "summary.json").write_text("[]")
+
+        def stage2_string(chunk):
+            summary = json.loads((chunk / "summary.json").read_text())
+            summary["provenance"]["stage2"] = "stage2"
+            (chunk / "summary.json").write_text(json.dumps(summary))
+
+        def act_reached_string(chunk):
+            edit_jsonl(chunk / "runs.jsonl", lambda row: row.update(act_reached="2"))
+
+        def option_kind_list(chunk):
+            edit_jsonl(chunk / "policy_decisions.jsonl",
+                       lambda row: row["options"][0].update(kind=["card"]))
+
+        def record_string(chunk):
+            edit_jsonl(chunk / "policy_decisions.jsonl", lambda row: row.update(record="record"))
+
+        def act_bosses_list(chunk):
+            edit_jsonl(chunk / "runs.jsonl", lambda row: row.update(act_bosses=["champ"]))
+
+        def censored_string(chunk):
+            edit_jsonl(chunk / "runs.jsonl", lambda row: row.update(censored="no"))
+
+        def row_array(chunk):
+            (chunk / "runs.jsonl").write_text("[]\n" * 4)
+
+        for edit in (summary_array, stage2_string, act_reached_string, option_kind_list, record_string,
+                     act_bosses_list, censored_string, row_array):
+            with self.subTest(edit.__name__):
+                root = self.fixture.root / edit.__name__
+                chunk = write_chunk(root / "run", 0, good_runs())
+                edit(chunk)
+                out = root / "check.json"
+                self.assertEqual(self.main([chunk], out), 6)
+                self.assertFalse(out.exists())
+
+    # 3. The Act 2 roster.
+    def test_stop_on_missing_automaton(self):
+        runs = [run for run in good_runs() if run["act_bosses"].get("2") != "bronze_automaton"]
+        live = check.live_mapping(self.fixture.chunks(runs), VOCAB)
+        self.assertNotIn("bronze_automaton", live)
+        with self.assertRaises(check.CheckStop) as caught:
+            check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
+        self.assertEqual(caught.exception.reason, "coverage")
+        self.assertEqual(check.ACT2_BOSSES, ("champ", "bronze_automaton", "collector"))
+
+    def test_stop_on_foreign_act2_assignment(self):
+        foreign = run_spec({"1": "slime_boss", "2": "hexaghost"}, [(2, "hexaghost")])
+        live = check.live_mapping(self.fixture.chunks([*good_runs(), foreign]), VOCAB)
+        self.assertEqual(live["hexaghost"]["ids"], {VOCAB.boss_id("hexaghost")})
+        with self.assertRaises(check.CheckStop) as caught:
+            check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
+        self.assertEqual(caught.exception.reason, "mapping")
+
+    def test_verdict_reports_roster_coverage(self):
+        live = live_for(VOCAB, champ=3, collector=4, bronze_automaton=5)
+        result = check.verdict(TRAINED_COUNTS_BY_BOSS, live, VOCAB)
+        self.assertEqual(result["coverage"]["bronze_automaton"],
+                         {"id": VOCAB.boss_id("bronze_automaton"), "live_rows": 5})
+        self.assertEqual(set(result["checked"]), {"champ", "collector"})
+
+    # 4. Fault censors.
+    def test_stop_on_fault_censor(self):
+        for reason in ("capacity", "issued_combat_cards"):
+            with self.subTest(reason):
+                root = self.fixture.root / reason
+                faulted = run_spec({"1": "hexaghost", "2": "champ"}, [(2, "champ")], censor=reason)
+                chunk = write_chunk(root / "run", 0, [*good_runs(), faulted])
+                with self.assertRaises(check.CheckStop) as caught:
+                    check.live_mapping([chunk], VOCAB)
+                self.assertEqual(caught.exception.reason, "fault")
+                out = root / "check.json"
+                self.assertEqual(self.main([chunk], out), 6)
+                self.assertFalse(out.exists())
+        unknown = run_spec({"1": "hexaghost", "2": "champ"}, [(2, "champ")], censor="mystery")
+        with self.assertRaises(check.CheckStop) as caught:
+            check.live_mapping([write_chunk(self.fixture.root / "mystery" / "run", 0, [*good_runs(), unknown])], VOCAB)
+        self.assertEqual(caught.exception.reason, "rollouts")
+        # Ordinary cap censors and virtual Emerald rows still contribute public mapping evidence.
+        capped = [run_spec({"1": "hexaghost", "2": "champ"}, [(2, "champ")], censor=reason)
+                  for reason in ("turn_cap", "fight_cap", "run_cap")]
+        emerald = run_spec({"1": "hexaghost", "2": "collector"},
+                           [(1, "hexaghost"), (2, "collector"), (2, "collector")], virtual=1)
+        live = check.live_mapping([write_chunk(self.fixture.root / "capped" / "run", 0,
+                                               [*good_runs(), *capped, emerald])], VOCAB)
+        self.assertEqual(live["champ"]["rows"], 2 + 3)
+        self.assertEqual(live["collector"]["rows"], 1 + 2)  # the virtual row and its scored row
+
+    # 5. One byte snapshot.
+    def test_rollout_hashes_are_of_the_bytes_parsed(self):
+        # Two versions of one chunk's runs.jsonl that differ only in run 0's public Act 2 assignment: the policy rows
+        # record Champ, so the good version maps and the bad one is a mapping STOP.
+        good = write_chunk(self.fixture.root / "good" / "run", 0, good_runs())
+        good_runs_bytes = (good / "runs.jsonl").read_bytes()
+        edit_jsonl(good / "runs.jsonl",
+                   lambda row: row["act_bosses"].update({"2": "collector"}) if row["index"] == 0 else None)
+        bad_runs_bytes = (good / "runs.jsonl").read_bytes()
+        self.assertNotEqual(good_runs_bytes, bad_runs_bytes)
+        original_open = Path.open
+
+        def swap_after_first_open(target: Path, replacement: bytes):
+            state = {"done": False}
+
+            def opener(self, *args, **kwargs):
+                handle = original_open(self, *args, **kwargs)
+                if not state["done"] and Path(self) == target:
+                    state["done"] = True  # replace the file (a new inode) once it has been opened
+                    staged = target.with_name("runs.jsonl.next")
+                    with original_open(staged, "wb") as stream:
+                        stream.write(replacement)
+                    os.replace(staged, target)
+                return handle
+            return opener
+
+        # Hashed while mismatched, then swapped for good rows: the mismatched bytes are what is parsed (STOP).
+        chunk = write_chunk(self.fixture.root / "first-bad" / "run", 0, good_runs())
+        (chunk / "runs.jsonl").write_bytes(bad_runs_bytes)
+        out = self.fixture.root / "first-bad.json"
+        with mock.patch.object(Path, "open", swap_after_first_open(chunk / "runs.jsonl", good_runs_bytes)):
+            code = self.main([chunk], out)
+        self.assertEqual(code, 6)
+        self.assertFalse(out.exists())
+
+        # Good bytes first, then swapped: the verdict is from the good bytes and attests their hash.
+        chunk = write_chunk(self.fixture.root / "first-good" / "run", 0, good_runs())
+        out = self.fixture.root / "first-good.json"
+        with mock.patch.object(Path, "open", swap_after_first_open(chunk / "runs.jsonl", bad_runs_bytes)):
+            code = self.main([chunk], out)
+        self.assertEqual(code, 0)
+        attested = json.loads(out.read_text())["rollouts"][0]
+        self.assertEqual(attested["runs_sha256"], hashlib.sha256(good_runs_bytes).hexdigest())
+        self.assertNotEqual((chunk / "runs.jsonl").read_bytes(), good_runs_bytes)
+        for name, file in (("summary", "summary.json"), ("fights", "fights.jsonl"),
+                           ("policy_decisions", "policy_decisions.jsonl")):
+            self.assertEqual(attested[f"{name}_sha256"], sha(chunk / file))
+
+    # 6. Output errors.
+    def test_output_errors_exit_two(self):
+        chunks = self.fixture.chunks(good_runs())
+        for error in (FileExistsError("appeared"), PermissionError("read-only")):
+            with self.subTest(type(error).__name__), mock.patch.object(check, "_write_json_new", side_effect=error):
+                self.assertEqual(self.main(chunks, self.fixture.root / "check.json"), 2)
 
 
 class BossWeightTorchTests(unittest.TestCase):

@@ -1635,7 +1635,7 @@ class ClaimTests(SupervisorCase):
         self.assertEqual(self.snapshot()["jobs"]["lane-a.c-000.a1"]["charge_cpu_s"], 0.0)
         with self.sup.lease():
             again = self.sup.launch("lane-a.c-000.a1")  # single use: the record is final
-        self.assertIn("no longer registered", again.refused)
+        self.assertIn("is not a registered, booked job", again.refused)
         self.assertEqual(self.io.spawned, [])
 
 
@@ -1953,6 +1953,196 @@ class CrossInvocationTests(unittest.TestCase):
                 log = ledger.snapshot()["log"]
             order = [e["event"] for e in log if e["event"] in ("end_job", "halt")]
             self.assertEqual(order, ["end_job", "halt"])
+
+
+
+class FixRound2Tests(SupervisorCase):
+    """Fix round 2: C1 (bind scan), C2 (duplicate launch), I1 (in-lock trip), I4 (negative revision), charge start."""
+
+    def setUp(self):
+        super().setUp()
+        self.admit("lane-a", 24)
+
+    def test_false_manifest_name_with_live_bound_container_is_adopted_and_halts(self):
+        false_name = "spire-learn-runtime-" + "9" * 20
+        # The runner names a container that does not exist, leaves its real one running and claims removal.
+        self.io.scenarios["c-000"] = {"manifest_name": false_name, "leave_running": True, "container_removed": True,
+                                      "cpu_rate": 4.0}
+        seen = {}
+        orig = self.sup._halt_supervision
+
+        def spy(reason):
+            seen.setdefault("jobs", {jid: j["status"] for jid, j in self.snapshot()["jobs"].items()})
+            return orig(reason)
+
+        self.sup._halt_supervision = spy
+        result = self.sup.run_job(self.spec("c-000", timeout=60))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_HALTED, result)
+        self.assertIn("bound to its directory", (self.state / "HALT").read_text())
+        self.assertEqual(seen["jobs"], {"lane-a.c-000.a1": "running"})  # the slot was kept at the HALT
+        rec = self.record("lane-a.c-000.a1")
+        cid = rec["container"]["id"]
+        self.assertEqual(rec["container"]["adopted_by_bind"], self.io.fake.get(cid)["name"]
+                         if self.io.fake.get(cid) else rec["container"]["adopted_by_bind"])
+        self.assertNotEqual(rec["container"]["adopted_by_bind"], false_name)
+        self.assertEqual(rec["deadline_t"], rec["container"]["created_t"] + 360)
+        self.assertIn(["docker", "kill", cid], self.io.fake.calls_on(cid))  # killed by its verified ID
+        self.assertIsNone(self.io.fake.get(cid))
+        self.assertNotEqual(rec["end"]["status"], "not_launched")
+        self.assertGreater(rec["end"]["charge_cpu_s"], 0.0)
+        self.assertGreater(self.snapshot()["jobs"]["lane-a.c-000.a1"]["charge_cpu_s"], 200.0)
+
+    def test_absent_name_with_unlistable_docker_holds(self):
+        self.io.scenarios["c-000"] = {"manifest_name": "spire-learn-runtime-" + "9" * 20, "create": False,
+                                      "container_removed": True}
+        self.io.after(0.5, lambda: self.io.fake.set_fail(ps=True))  # after the start's unowned check
+        result = self.sup.run_job(self.spec("c-000", timeout=60))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_HALTED, result)
+        rec = self.record("lane-a.c-000.a1")
+        self.assertEqual((rec["phase"], rec["end"]), ("held", None))
+        self.assertEqual(self.snapshot()["jobs"]["lane-a.c-000.a1"]["status"], "running")
+
+    def test_absent_name_and_no_bound_container_still_finalizes(self):
+        self.io.scenarios["c-000"] = {"manifest_name": "spire-learn-runtime-" + "9" * 20, "create": False,
+                                      "container_removed": True}
+        result = self.sup.run_job(self.spec("c-000", timeout=60))
+        rec = self.record("lane-a.c-000.a1")
+        self.assertEqual((rec["phase"], rec["end"]["status"]), ("ended", "failed"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_JOB_FAILED)  # no supervision HALT
+
+    def test_repeated_launch_of_an_active_job_changes_nothing(self):
+        self.io.scenarios["c-000"] = {"run_s": 600.0}
+        path = self.state / "state/jobs/lane-a.c-000.a1.json"
+        with self.sup.lease():
+            self.sup.register(self.sup.prepare(self.spec("c-000")))
+            job = self.sup.launch("lane-a.c-000.a1")
+            self.assertFalse(job.done)
+            self.io._sleep(20)
+            self.sup._tick(job)
+            self.assertEqual(self.record("lane-a.c-000.a1")["phase"], "owned")
+            before, booking = path.read_bytes(), self.snapshot()["jobs"]["lane-a.c-000.a1"]
+            again = self.sup.launch("lane-a.c-000.a1")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(self.snapshot()["jobs"]["lane-a.c-000.a1"], booking)
+            self.assertTrue(again.done)
+            self.assertIn("is not a registered, booked job (owned)", again.refused)
+            self.assertEqual(len(self.io.spawned), 1)
+            self.sup.register(self.sup.prepare(self.spec("c-001")))  # the second slot
+            with self.ledger() as ledger, self.assertRaises(BudgetRefused) as caught:
+                ledger.check_start("lane-a", "lane-a.c-002.a1", 8, 600)
+            self.assertIn("slots", str(caught.exception))
+
+    def test_recovered_trip_is_published_before_a_slow_sibling_ends(self):
+        lane = "a1-r20"
+        self.admit(lane, 24)
+        self.admit("lane-b", 24)
+        self.io.scenarios[f"{lane}.c-000.a1"] = {"outputs": {"run/summary.json": summary(400, 328)},
+                                                 "run_s": 100.0}
+        self.io.scenarios[f"{lane}.c-001.a1"] = {"outputs": {"run/summary.json": summary(400, 0)},
+                                                 "run_s": 1_000.0}
+
+        def die():
+            raise Crash()
+
+        self.io.after(50, die)
+        with self.assertRaises(Crash):
+            self.sup.run_lane(lane, [self.spec("c-000", lane=lane, timeout=1_200),
+                                     self.spec("c-001", lane=lane, timeout=1_200)],
+                              parallel=2, stop_censored_at=328)
+        other = {}
+
+        def another_invocation():
+            other["halted"] = self.halted()
+            other["sibling"] = self.snapshot()["jobs"][f"{lane}.c-001.a1"]["status"]
+            other["first"] = self.snapshot()["jobs"][f"{lane}.c-000.a1"]["status"]
+            other["result"] = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+
+        self.io.after(250, another_invocation)  # t = 300: the first chunk ended at 100, the sibling runs to 1,000
+        out = self.supervisor().recover()
+        self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
+        self.assertEqual((other["halted"], other["first"], other["sibling"]), (True, "reconciled", "running"))
+        self.assertEqual(other["result"]["exit"], cpu_budget.EXIT_REFUSED, other["result"])
+        self.assertNotIn("lane-b.c-000.a1", [s["job"] for s in self.io.spawned])
+        self.assertIn("328 censored runs", (self.state / "HALT").read_text())
+
+    def test_recovery_publishes_a_trip_left_by_a_crash_after_reconciliation(self):
+        lane = "a1-r21"
+        self.admit(lane, 24, stop_censored_at=328)
+        self.io.scenarios[f"{lane}.c-000.a1"] = {"outputs": {"run/summary.json": summary(400, 328)}}
+        with patch.object(Ledger, "halt", side_effect=Crash()), self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000", lane=lane))
+        self.assertEqual(self.snapshot()["jobs"][f"{lane}.c-000.a1"]["status"], "reconciled")
+        self.assertFalse(self.halted())
+        out = self.supervisor().recover()
+        self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
+        self.assertIn("328 censored runs", (self.state / "HALT").read_text())
+
+    def test_expected_negative_needs_the_booked_clean_revision(self):
+        self.admit("native-qual", 4)
+        declared = {"exit_code": 2, "diagnostic": "no admitted entry for"}
+        self.io.scenarios["play-pre"] = {"entry_exit": 2, "stderr": "refused: no admitted entry for policy X\n"}
+        self.io.head = "d" * 40  # booked revision; the runner's clean checkout is "a" * 40
+        result = self.sup.run_lane("native-qual", [
+            self.spec("play-pre", lane="native-qual", kind="qual-play", scope="qualification", timeout=120,
+                      expected_failure=declared)])
+        end = self.record("native-qual.play-pre.a1")["end"]
+        self.assertEqual((end["process_exit"], end["final_exit_status"], end["learner_clean"]), (2, 2, False))
+        self.assertEqual(result["jobs"][0]["outcome"], "expected_failure_mismatch")
+        self.assertEqual(result["exit"], cpu_budget.EXIT_JOB_FAILED)
+
+    def test_delayed_pid_record_does_not_drop_unpolled_time(self):
+        # Intent at 0, Docker creation at 1, PID recorded at 100, absence proven at 500, 8 CPUs.
+        self.io.scenarios["c-000"] = {"verify_s": 1.0, "run_s": 0.5, "step_s": 0.5, "remove": False,
+                                      "cpu_rate": 0.0}
+        self.io.fake.set_fail(rm=True)
+        orig = FakeIO.process_start
+
+        def slow_start(io_self, pid):
+            token = orig(io_self, pid)
+            io_self._sleep(100)
+            return token
+
+        with patch.object(FakeIO, "process_start", slow_start):
+            self.sup.run_job(self.spec("c-000", timeout=120))
+        rec = self.record("lane-a.c-000.a1")
+        t0 = rec["spawn_intent"]["t"]
+        self.assertEqual((rec["container"]["created_t"] - t0, rec["runner"]["spawned_t"] - t0), (1.0, 100.0))
+        self.assertEqual(rec["deadline_t"] - t0, 421.0)
+        self.assertEqual(self.snapshot()["jobs"]["lane-a.c-000.a1"]["status"], "orphaned")
+        self.io._sleep(t0 + 500 - self.io.fake_clock.now)
+        self.io.fake.set_fail(rm=False)
+        self.io.fake.remove(rec["container"]["id"])
+        self.clear_halt()
+        self.supervisor().recover()
+        job = self.snapshot()["jobs"]["lane-a.c-000.a1"]
+        self.assertEqual(job["charge_cpu_s"], (500 - 1) * 8)  # 3,992 CPU-s, not 3,200 from the PID time
+        self.assertGreater(job["charge_cpu_s"], job_bound(8, 120))  # above the 3,360 bound
+        self.assertTrue(self.snapshot()["cap_reached"])
+
+    def test_provisional_deadline_counts_from_the_intent(self):
+        self.io.scenarios["c-000"] = {"verify_s": 500.0}
+        orig = FakeIO.process_start
+
+        def slow_start(io_self, pid):
+            token = orig(io_self, pid)
+            io_self._sleep(100)
+            return token
+
+        with self.sup.lease(), patch.object(FakeIO, "process_start", slow_start):
+            self.sup.register(self.sup.prepare(self.spec("c-000", timeout=120)))
+            self.sup.launch("lane-a.c-000.a1")
+        rec = self.record("lane-a.c-000.a1")
+        self.assertEqual(rec["runner"]["spawned_t"] - rec["spawn_intent"]["t"], 100.0)
+        self.assertEqual(rec["deadline_t"] - rec["spawn_intent"]["t"], 420.0)
+
+    def test_charge_start_without_a_container_is_the_intent(self):
+        rec = {"spawn_intent": {"t": 5.0}, "runner": {"spawned_t": 90.0}, "container": None,
+               "manifest": {"started_t": 40.0}}
+        self.assertEqual(self.sup._charge_start(rec), 5.0)
+        rec["container"] = {"created_t": 2.0}
+        self.assertEqual(self.sup._charge_start(rec), 5.0)  # never before the intent
+        rec["container"] = {"created_t": 60.0}
+        self.assertEqual(self.sup._charge_start(rec), 40.0)
 
 
 if __name__ == "__main__":

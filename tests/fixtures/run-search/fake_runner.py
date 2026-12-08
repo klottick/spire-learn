@@ -41,6 +41,8 @@ SCENARIO_DEFAULTS = {
     "exit_before_manifest": 1,
     "manifest_output": None,  # name another job's directory in the manifest
     "manifest_name_from": None,  # copy the container name from this other job directory's manifest.json
+    "manifest_name": None,  # a literal (false) container name for manifest.json
+    "leave_running": False,  # the runner exits at once and leaves its container running
     "create_delay_s": 0.0,  # between manifest.json and docker create
     "create": True,
     "mount": None,  # the container's writable bind (default: the job directory)
@@ -251,8 +253,12 @@ class FakeDocker:
             if argv[:2] == ["docker", "ps"]:
                 if fail.get("ps"):
                     return Result(1, "", "Cannot connect to the Docker daemon")
-                rows = [f"{c['id']} {c['name']}" for c in s["containers"].values()
-                        if c["name"].startswith("spire-learn-runtime-")]
+                prefix = ""
+                if "--filter" in argv:
+                    prefix = argv[argv.index("--filter") + 1].removeprefix("name=")
+                fmt = argv[argv.index("--format") + 1] if "--format" in argv else "{{.ID}} {{.Names}}"
+                rows = [fmt.replace("{{.ID}}", c["id"]).replace("{{.Names}}", c["name"])
+                        for c in s["containers"].values() if c["name"].startswith(prefix)]
                 return Result(0, "".join(row + "\n" for row in rows))
             return Result(2, "", f"fake docker: unsupported {argv}")
 
@@ -290,6 +296,8 @@ def runner_steps(sc: dict, *, output: Path, cpus: float, timeout: float, docker:
     manifest_name = name
     if sc["manifest_name_from"]:
         manifest_name = json.loads((Path(sc["manifest_name_from"]) / "manifest.json").read_text())["container_name"]
+    if sc["manifest_name"]:
+        manifest_name = sc["manifest_name"]
     started = clock()
     named_output = sc["manifest_output"] or str(output)
     learner = sc["learner"]
@@ -310,7 +318,7 @@ def runner_steps(sc: dict, *, output: Path, cpus: float, timeout: float, docker:
                             cpus=sc["container_cpus"] or cpus, memory=memory)
         elapsed = 0.0
         killed = False
-        while elapsed < sc["run_s"]:
+        while elapsed < sc["run_s"] and not sc["leave_running"]:
             limit = sc["run_s"] if sc["ignore_timeout"] else min(sc["run_s"], timeout)
             if elapsed >= limit:
                 break
@@ -323,6 +331,8 @@ def runner_steps(sc: dict, *, output: Path, cpus: float, timeout: float, docker:
                 break
         if killed:
             status = 137
+        elif sc["leave_running"]:
+            status = sc["entry_exit"]
         elif not sc["ignore_timeout"] and sc["run_s"] > timeout:
             docker.stop(cid, now=clock(), exit_code=137)
             status = 124
@@ -349,7 +359,7 @@ def runner_steps(sc: dict, *, output: Path, cpus: float, timeout: float, docker:
             target.symlink_to(elsewhere)
         (output / "stdout.txt").write_text(sc["stdout"])
         (output / "stderr.txt").write_text(sc["stderr"])
-        if sc["remove"]:
+        if sc["remove"] and not sc["leave_running"]:
             docker.runner_remove(cid)
         removed = docker.get(cid) is None
         if not removed:

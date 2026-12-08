@@ -1605,18 +1605,21 @@ class Supervisor:
             if record.get("monitor") != self.token:
                 raise OwnershipLost(f"job {jid} is monitored by {record.get('monitor')}")
             booking = ledger.snapshot()["jobs"].get(jid)
+            registered = (record["phase"] == "registered" and record["spawn_intent"] is None
+                          and record["runner"] is None and record["end"] is None)
+            if not registered or booking is None or booking["status"] != RUNNING:
+                # A duplicate or invalid transition: nothing about the job is touched (fix round 2 C2).
+                job.done, job.refused = True, f"job {jid} is not a registered, booked job ({record['phase']})"
+                return job
             refusal = None
-            if record["phase"] != "registered" or record["spawn_intent"] is not None or record["end"] is not None:
-                refusal = f"job {jid} is no longer registered ({record['phase']})"
-            elif booking is None or booking["status"] != RUNNING:
-                refusal = f"job {jid} has no running booking"
-            elif ledger.halted:
+            if ledger.halted:
                 refusal = "HALT was written after registration"
             elif ledger.cap_reached:
                 refusal = "cap_reached was set after registration"
             if refusal is not None:
-                if booking is not None and booking["status"] == RUNNING and record["end"] is None:
-                    self._close_not_launched(job, None, f"not spawned: {refusal}", ledger)
+                # Positive proof of no launch: still registered, no spawn_intent, and this claim and lock
+                # exclude any spawn.
+                self._close_not_launched(job, None, f"not spawned: {refusal}", ledger)
                 job.done, job.refused = True, refusal
                 return job
             self._set(job, ledger, spawn_intent={"t": self.io.clock(), "nonce": nonce}, phase="spawning")
@@ -1629,7 +1632,7 @@ class Supervisor:
         job.handle = handle
         self._set(job, runner={"pid": handle.pid, "start_time": start, "spawned_t": self.io.clock(),
                                "log": str(log_path), "exit_file": str(exit_path), "nonce": nonce},
-                  phase="spawned", deadline_t=self.io.clock() + job.rec["timeout_s"] + CLEANUP_TAIL_S)
+                  phase="spawned", deadline_t=job.rec["spawn_intent"]["t"] + job.rec["timeout_s"] + CLEANUP_TAIL_S)
         return job
 
     # -- observation helpers -----------------------------------------------------------------------
@@ -1650,11 +1653,12 @@ class Supervisor:
             return "absent", None
         return "error", None
 
-    def _verify_container(self, rec: dict, info: dict, ledger: Ledger) -> str | None:
+    def _verify_container(self, rec: dict, info: dict, ledger: Ledger, *, check_name: bool = True) -> str | None:
         """Host-observed ownership (fix round 1 C1): Docker's name, the job directory as the container's only
-        writable bind, the booked CPUs and memory, and no other live job owning the same container."""
+        writable bind, the booked CPUs and memory, and no other live job owning the same container.
+        ``check_name=False`` is for a container found by its bind (the manifest's name was false)."""
         name = rec["manifest"]["container_name"]
-        if (info.get("Name") or "").lstrip("/") != name:
+        if check_name and (info.get("Name") or "").lstrip("/") != name:
             return f"Docker names the container {info.get('Name')!r}, not {name}"
         binds = _rw_binds(info)
         if binds != [rec["job_dir"]]:
@@ -1678,6 +1682,23 @@ class Supervisor:
         except ValueError:
             return f"container {info['Id']} has no readable creation time"
         return None
+
+    def _containers_bound_to(self, job_dir: str) -> tuple[str, list[dict]]:
+        """Independent absence evidence (fix round 2 C1): every container on the host, whatever its name, whose
+        writable mounts include ``job_dir``. ``("error", [])`` if Docker cannot list or inspect them."""
+        listing = self.io.docker(["docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}}"])
+        if listing.returncode != 0:
+            return "error", []
+        found = []
+        for cid in (listing.stdout or "").split():
+            state, info = self._inspect(cid)
+            if state == "absent":
+                continue
+            if state != "present":
+                return "error", []
+            if job_dir in _rw_binds(info):
+                found.append(info)
+        return "ok", found
 
     def _runner_status(self, job: _Job) -> tuple[str, int | None]:
         """``("alive"|"gone"|"unknown", exit status)`` (fix round 1 C3).
@@ -1795,7 +1816,40 @@ class Supervisor:
         if runner == "unknown":
             self._hold(job, "runner_unknown", f"job {jid}: whether its runner is alive cannot be read")
             return
-        if state == "error" or runner == "alive":
+        if state == "error":
+            if now > job.rec["deadline_t"]:
+                self._hold(job, "unresolved_name", f"job {jid}: container {name} never resolved to an ID by its "
+                                                   "deadline")
+            return
+        # The manifest's name is absent. The name is self-reported, so look for any container bound to this
+        # job's directory before treating the container as never made or already gone (fix round 2 C1).
+        scan, found = self._containers_bound_to(job.rec["job_dir"])
+        if scan == "error":
+            if runner == "gone" or now > job.rec["deadline_t"]:
+                self._hold(job, "unresolved_name", f"job {jid}: Docker cannot list the containers, so the absence "
+                                                   "of one bound to its directory cannot be proven")
+            return
+        if found:
+            problem = None
+            if len(found) > 1:
+                problem = f"{len(found)} containers are bound to its directory"
+            else:
+                info = found[0]
+                with self._ledger() as ledger:
+                    problem = self._verify_container(job.rec, info, ledger, check_name=False)
+                    if problem is None:
+                        created = parse_time(info["Created"])
+                        self._set(job, ledger, container={"id": info["Id"], "resolved_t": now, "created_t": created,
+                                                          "adopted_by_bind": (info.get("Name") or "").lstrip("/")},
+                                  deadline_t=created + job.rec["timeout_s"] + CLEANUP_TAIL_S, phase="owned")
+            if problem is not None:
+                self._hold(job, "ownership", f"job {jid}: manifest name {name} is absent and a container bound to "
+                                             f"its directory cannot be adopted: {problem}")
+            else:
+                self._halt_supervision(f"job {jid}: manifest named {name}, but Docker shows container "
+                                       f"{found[0]['Id']} bound to its directory; adopted and held to its deadline")
+            return
+        if runner == "alive":
             if now > job.rec["deadline_t"]:
                 self._hold(job, "unresolved_name", f"job {jid}: container {name} never resolved to an ID by its "
                                                    "deadline")
@@ -1902,15 +1956,18 @@ class Supervisor:
         return dict(sorted(digests.items())), errors
 
     def _charge_start(self, rec: dict) -> float | None:
-        """The charge's start: host-observed where possible. With a verified container, the earlier of the
-        manifest's start and Docker's creation time, never before the spawn; otherwise the spawn time."""
-        runner = rec.get("runner") or {}
-        spawned = runner.get("spawned_t")
-        if rec.get("container") and rec.get("manifest"):
-            start = min(rec["manifest"]["started_t"], rec["container"]["created_t"])
-            return start if spawned is None else max(spawned, start)
-        if spawned is not None:
-            return spawned
+        """The charge's start (fix round 2): bounded by the durable pre-spawn intent and Docker's verified
+        creation time, never moved forward to when the PID was recorded. With a verified container, the
+        earlier of the manifest's start and Docker's creation, but not before the intent; otherwise the
+        intent (the conservative fallback)."""
+        intent = (rec.get("spawn_intent") or {}).get("t")
+        if rec.get("container"):
+            start = rec["container"]["created_t"]
+            if rec.get("manifest"):
+                start = min(start, rec["manifest"]["started_t"])
+            return start if intent is None else max(intent, start)
+        if intent is not None:
+            return intent
         return rec["manifest"]["started_t"] if rec.get("manifest") else None
 
     def _finalize(self, job: _Job, *, absence_t: float, code: int | None) -> None:
@@ -1970,6 +2027,7 @@ class Supervisor:
             self._set(job, ledger, phase="ended", end=end)
             ledger.end_job(rec["lane"], job.job_id, charge, status,
                            verified_peak_cpu_s=peak if charge is None else None)
+            self._publish_trip(rec["lane"], ledger)
         job.done = True
 
     def _close_not_launched(self, job: _Job, code: int | None, why: str, ledger: Ledger | None = None) -> None:
@@ -1981,6 +2039,7 @@ class Supervisor:
                "why": why, "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
         self._set(job, ledger, phase="ended", end=end)
         ledger.end_job(job.rec["lane"], job.job_id, 0.0, "not_launched")
+        self._publish_trip(job.rec["lane"], ledger)
         job.done = True
 
     # -- unowned containers ------------------------------------------------------------------------
@@ -2049,7 +2108,18 @@ class Supervisor:
             record = ledger.snapshot()["lanes"].get(lane) or {}
         return record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")
 
-    def _limit_trip(self, lane: str, limits) -> str | None:
+    def _publish_trip(self, lane: str, ledger: Ledger) -> str | None:
+        """Under the lock that reconciled a job: evaluate the lane's stored C11 thresholds and write HALT before
+        the freed slot can be used by anyone (fix round 2 I1)."""
+        record = ledger.snapshot()["lanes"].get(lane) or {}
+        trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
+                                ledger=ledger)
+        if trip:
+            self._halt_reasons.add(trip)
+            ledger.halt(trip)
+        return trip
+
+    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None) -> str | None:
         """C11, on every reconciliation and before a lane launches: the lane's censored runs (summed over its
         successful gameplay chunks' ``summary.json`` aggregates, read from bytes that match the record's
         digest) reaching ``stop_censored_at``, or its reconciled CPU-s per completed run exceeding
@@ -2081,8 +2151,11 @@ class Supervisor:
         if stop is not None and censored >= stop:
             return f"lane {lane}: {censored} censored runs reach the STOP at {stop} (C11)"
         if abandon is not None and runs > 0:
-            with self._ledger() as ledger:
+            if ledger is not None:
                 spent = ledger.reconciled_cpu_s(lane)
+            else:
+                with self._ledger() as held:
+                    spent = held.reconciled_cpu_s(lane)
             if spent / runs > abandon:
                 return (f"lane {lane}: abandon, {spent / runs:.1f} CPU-s per completed run exceeds "
                         f"{abandon:g} (C11)")
@@ -2093,7 +2166,7 @@ class Supervisor:
         and the final manifest's exit both equal to the declared code, no ``manifest-post.json``, and the
         declared diagnostic in the job's logs."""
         declared, end = rec["expected_failure"], rec["end"]
-        if end["status"] != "failed" or end.get("manifest_post_present"):
+        if end["status"] != "failed" or end.get("manifest_post_present") or end.get("learner_clean") is not True:
             return False
         if end["process_exit"] is None or end["process_exit"] != declared["exit_code"]:
             return False
@@ -2353,6 +2426,10 @@ class Supervisor:
         adopted: list[_Job] = []
         holds: list[tuple[_Job, str, str]] = []
         halts: list[str] = []
+        with self._ledger() as ledger:  # a trip left unpublished by a crash after reconciliation (fix round 2 I1)
+            for lane, record in sorted(ledger.snapshot()["lanes"].items()):
+                if record.get("stop_censored_at") is not None or record.get("abandon_cpu_s_per_run") is not None:
+                    self._publish_trip(lane, ledger)
         jids = [rec["job_id"] for rec in self._records()]
         for jid in jids:
             action = None
@@ -2365,6 +2442,7 @@ class Supervisor:
                         ledger.end_job(rec["lane"], jid, end.get("charge_cpu_s"), end["status"],
                                        verified_peak_cpu_s=end.get("verified_peak_cpu_s")
                                        if end.get("charge_cpu_s") is None else None)
+                        self._publish_trip(rec["lane"], ledger)
                         reconciled_lanes.add(rec["lane"])
                         action = "reconciled from its end block"
                 elif not self._claim(jid, ledger):

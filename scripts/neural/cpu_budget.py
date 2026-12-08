@@ -13,6 +13,11 @@ job records (``state/jobs/<job_id>.json``, schema ``spire-learn-run-search-job-v
   every start and admission until ``clear_halt`` is given a reason.
 - The base cap is at most 700 core-h. It can be raised once, to at most 750, only after the controller
   has recorded that stage B was routed (user ruling, 2026-12-08; preflight C1).
+- A live booking is released only from trustworthy host evidence: a readable job record that matches the
+  booking and carries a complete terminal end block. A damaged or incomplete record keeps its slot and
+  bound: starts are refused with ``pending_end``, and ``recover`` HALTs, reports the job and goes on to the
+  valid jobs. The booking can be released only after its record is restored from trustworthy host evidence
+  (then ``recover`` again); there is no command that releases it on the controller's word.
 
 Stdlib only; importing this module has no side effects.
 """
@@ -807,6 +812,8 @@ class Ledger:
 # =========================================================================================================
 
 JOB_SCHEMA = "spire-learn-run-search-job-v1"
+RECORD_KEYS = ("lane", "kind", "cpus", "bound_cpu_s", "job_dir", "monitor", "phase", "spawn_intent", "runner",
+               "manifest", "container", "polls", "end")
 DEFAULT_STATE_DIR = "~/scratch/spire-learn/run-search"
 JOBS_SUBDIR = Path("state/jobs")
 LOGS_SUBDIR = Path("state/logs")
@@ -1509,6 +1516,69 @@ class Supervisor:
     def read_record(self, jid: str) -> dict:
         return json.loads(self._record_path(jid).read_text())
 
+    def _read_valid_record(self, jid: str) -> dict:
+        """The job record, with its identity and shape checked. Raises ``OSError`` or ``ValueError``."""
+        rec = self.read_record(jid)
+        if not isinstance(rec, dict):
+            raise ValueError("the record is not a JSON object")
+        if rec.get("schema") != JOB_SCHEMA or rec.get("job_id") != jid:
+            raise ValueError(f"the record is not the {JOB_SCHEMA} record of {jid}")
+        missing = [key for key in RECORD_KEYS if key not in rec]
+        if missing:
+            raise ValueError(f"the record lacks {', '.join(missing)}")
+        return rec
+
+    def _terminal_end(self, jid: str, booking: dict, rec: dict) -> dict:
+        """The end block of a validated record, if it is complete terminal evidence for ``booking`` (fix round
+        5): the booking's identity, phase ``ended``, a terminal status with its absence or no-launch proof, the
+        charge fields present (an explicit null is not an omission) and the persisted C11 decision. Anything
+        else raises ``BudgetRefused`` (``pending_end``) and the booking stays."""
+
+        def bad(why: str):
+            return _refuse("pending_end", f"job {jid}: {why}; its booking stays until trustworthy host evidence "
+                                          "is restored (see recover)")
+
+        def number(value) -> bool:
+            return _is_number(value) and math.isfinite(value) and value >= 0
+
+        if any(rec.get(key) != booking.get(key) for key in ("lane", "cpus", "bound_cpu_s")):
+            raise bad("its record does not match its booking")
+        end = rec["end"]
+        if not isinstance(end, dict):
+            raise bad("its end block is not an object")
+        if rec["phase"] != "ended":
+            raise bad(f"an end block with phase {rec['phase']!r} is not terminal")
+        missing = [key for key in ("status", "charge_cpu_s", "charged_cpu_s", "c11") if key not in end]
+        if missing:
+            raise bad(f"its end block omits {', '.join(missing)}")
+        status, charge, charged, c11 = end["status"], end["charge_cpu_s"], end["charged_cpu_s"], end["c11"]
+        if not number(charged):
+            raise bad("its end block has no usable charged_cpu_s")
+        if not isinstance(c11, dict) or "trip" not in c11 or not (
+                c11["trip"] is None or (isinstance(c11["trip"], str) and c11["trip"].strip())):
+            raise bad("its end block has no usable C11 decision")
+        if status == "not_launched":
+            if not (number(charge) and charge == 0 and charged == 0 and isinstance(end.get("why"), str)
+                    and rec["manifest"] is None and rec["container"] is None):
+                raise bad("its end block lacks the no-launch proof")
+        elif status in ("success", "failed"):
+            if rec["spawn_intent"] is None or not number(end.get("absence_t")):
+                raise bad("its end block lacks the absence proof")
+            if "verified_peak_cpu_s" not in end or not (end["verified_peak_cpu_s"] is None
+                                                        or number(end["verified_peak_cpu_s"])):
+                raise bad("its end block omits verified_peak_cpu_s")
+            if charge is None:
+                expected = max(booking["bound_cpu_s"], float(end["verified_peak_cpu_s"] or 0.0))
+            elif number(charge):
+                expected = charge
+            else:
+                raise bad("its end block has no usable charge_cpu_s")
+            if charged != expected:
+                raise bad("its end block's charge fields disagree")
+        else:
+            raise bad(f"end status {status!r} is not terminal")
+        return end
+
     def _records(self, lane: str | None = None) -> list[dict]:
         if not self.jobs_dir.is_dir():
             return []
@@ -2054,8 +2124,9 @@ class Supervisor:
             "verified_peak_cpu_s": peak, "charged_cpu_s": charged, "digests": digests, "digest_errors": digest_errors,
         }
         with self._ledger() as ledger:
+            end["c11"] = self._c11_decision(ledger, {**rec, "phase": "ended", "end": end})
             self._set(job, ledger, phase="ended", end=end)
-            self._reconcile(ledger, rec["lane"], job.job_id, charge, status, peak)
+            self._reconcile(ledger, rec["lane"], job.job_id, end)
         job.done = True
 
     def _close_not_launched(self, job: _Job, code: int | None, why: str, ledger: Ledger | None = None) -> None:
@@ -2065,8 +2136,9 @@ class Supervisor:
                 return self._close_not_launched(job, code, why, held)
         end = {"t": self.io.clock(), "status": "not_launched", "runner_success": False, "process_exit": code,
                "why": why, "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
+        end["c11"] = self._c11_decision(ledger, {**job.rec, "phase": "ended", "end": end})
         self._set(job, ledger, phase="ended", end=end)
-        self._reconcile(ledger, job.rec["lane"], job.job_id, 0.0, "not_launched", None)
+        self._reconcile(ledger, job.rec["lane"], job.job_id, end)
         job.done = True
 
     # -- unowned containers ------------------------------------------------------------------------
@@ -2135,17 +2207,23 @@ class Supervisor:
             record = ledger.snapshot()["lanes"].get(lane) or {}
         return record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")
 
-    def _reconcile(self, ledger: Ledger, lane: str, job_id: str, charge: float | None, status: str,
-                   peak: float | None) -> None:
-        """Release a job's slot with its C11 trip, if any, in the same ledger commit (fix round 3 I1). The
-        job's end block is already written, so its summary counts; its prospective charge (what ``end_job``
-        will reconcile) counts toward the abandon rule."""
-        booking = ledger.snapshot()["jobs"][job_id]
-        prospective = charge if charge is not None else max(booking["bound_cpu_s"], float(peak or 0.0))
+    def _c11_decision(self, ledger: Ledger, rec: dict) -> dict:
+        """The lane's C11 decision for a job that is about to end, made once under the ledger lock and stored
+        in its end block (fix round 5 I1). ``rec`` is the record with that end block, so its summary and its
+        charge count. Release, settlement and recovery publish this decision and never re-derive it: a sibling
+        that ends later must not average an already-made trip away."""
+        lane = rec["lane"]
         record = ledger.snapshot()["lanes"].get(lane) or {}
         trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
-                                ledger=ledger, pending_cpu_s=prospective)
-        ledger.end_job(lane, job_id, charge, status, verified_peak_cpu_s=peak if charge is None else None,
+                                ledger=ledger, pending=rec)
+        return {"t": self.io.clock(), "trip": trip}
+
+    def _reconcile(self, ledger: Ledger, lane: str, job_id: str, end: dict) -> None:
+        """Release a job's slot from its durable end block, with the C11 trip stored there, if any, made HALT
+        before the release and logged in the same ledger commit (fix rounds 3 and 5 I1)."""
+        charge, trip = end["charge_cpu_s"], end["c11"]["trip"]
+        ledger.end_job(lane, job_id, charge, end["status"],
+                       verified_peak_cpu_s=end.get("verified_peak_cpu_s") if charge is None else None,
                        halt_reason=trip)
         if trip:
             self._halt_reasons.add(trip)
@@ -2156,28 +2234,22 @@ class Supervisor:
         that died between persisting the end block and committing the release (``_finalize`` and
         ``_close_not_launched`` hold this lock across both writes, so no live supervisor can be seen in
         between). Its C11 trip, if any, is published with the release by ``_reconcile``, so the start checks
-        that follow see HALT. A live booking whose record cannot be read refuses the start."""
+        that follow see HALT. The release needs a complete terminal end block (``_terminal_end``); a live booking
+        whose record is missing, damaged or incomplete refuses the start and keeps its booking."""
         ledger._require_open()
         settled = []
         for jid, booking in sorted(ledger.snapshot()["jobs"].items()):
             if booking["status"] not in LIVE_STATES:
                 continue
             try:
-                rec = self.read_record(jid)
-            except FileNotFoundError:
-                continue  # no record, so no end block; recover HALTs on a booking without a record
+                rec = self._read_valid_record(jid)
             except (OSError, ValueError) as exc:
-                raise _refuse("pending_end", f"the record of live job {jid} cannot be read ({exc}); recover "
-                                             "first") from None
-            end = rec.get("end") if isinstance(rec, dict) else None
-            if end is None:
+                raise _refuse("pending_end", f"job {jid}: its host job record cannot be used ({exc}); its booking "
+                                             "stays until trustworthy host evidence is restored (see recover)"
+                              ) from None
+            if rec["end"] is None:
                 continue
-            try:
-                self._reconcile(ledger, booking["lane"], jid, end.get("charge_cpu_s"), end["status"],
-                                end.get("verified_peak_cpu_s"))
-            except (AttributeError, KeyError, TypeError) as exc:
-                raise _refuse("pending_end", f"the end block of live job {jid} cannot be used ({exc!r}); "
-                                             "recover first") from None
+            self._reconcile(ledger, booking["lane"], jid, self._terminal_end(jid, booking, rec))
             settled.append(jid)
         return settled
 
@@ -2191,21 +2263,38 @@ class Supervisor:
             ledger.halt(trip)
         return trip
 
-    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None, pending_cpu_s: float = 0.0) -> str | None:
-        """C11, on every reconciliation and before a lane launches: the lane's censored runs (summed over its
+    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None, pending: dict | None = None) -> str | None:
+        """C11, when a job ends and before a lane launches: the lane's censored runs (summed over its
         successful gameplay chunks' ``summary.json`` aggregates, read from bytes that match the record's
-        digest) reaching ``stop_censored_at``, or its reconciled CPU-s per completed run exceeding
-        ``abandon_cpu_s_per_run``."""
+        digest) reaching ``stop_censored_at``, or its CPU-s per completed run exceeding
+        ``abandon_cpu_s_per_run``. The CPU-s are the lane's reconciled spend plus the charge of every ended
+        job whose booking is still live. ``pending`` is the record of a job about to end, with its end block."""
         stop, abandon = limits
         if stop is None and abandon is None:
             return None
-        censored = runs = 0
-        for rec in self._records(lane):
-            end = rec.get("end")
-            if not end or end["status"] != "success" or not _kind(rec["kind"]).gameplay:
-                continue
-            path = Path(rec["entry_output"]) / "summary.json"
+        records = {}
+        paths = sorted(self.jobs_dir.glob(f"{lane}.*.json")) if self.jobs_dir.is_dir() else []
+        for path in paths:  # one at a time: a damaged record is a named stop, not a crash (fix round 5)
             try:
+                rec = json.loads(path.read_text())
+                if not isinstance(rec, dict) or rec.get("job_id") != path.name[:-len(".json")]:
+                    raise ValueError("not this job's record")
+            except (OSError, ValueError) as exc:
+                return f"lane {lane}: the job record {path.name} cannot be used for the C11 rules ({exc})"
+            records[rec["job_id"]] = rec
+        if pending is not None:
+            records[pending["job_id"]] = pending
+        censored = runs = 0
+        ended = []
+        for rec in records.values():
+            end = rec.get("end")
+            if not end:
+                continue
+            ended.append(rec)
+            try:
+                if end["status"] != "success" or not _kind(rec["kind"]).gameplay:
+                    continue
+                path = Path(rec["entry_output"]) / "summary.json"
                 rel = path.relative_to(rec["job_dir"]).as_posix()
                 data = path.read_bytes()
                 if end["digests"].get(rel) != hashlib.sha256(data).hexdigest():
@@ -2216,18 +2305,28 @@ class Supervisor:
                         or not all(type(v) is int and v >= 0 for v in counts.values())
                         or sum(counts.values()) > count):
                     raise ValueError("bad aggregates (counts must be non-negative ints, censored <= runs)")
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                return f"lane {lane}: the summary of {rec['job_id']} cannot be used for the C11 rules ({exc})"
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                return f"lane {lane}: the summary of {rec.get('job_id')} cannot be used for the C11 rules ({exc})"
             censored += sum(counts.values())
             runs += count
         if stop is not None and censored >= stop:
             return f"lane {lane}: {censored} censored runs reach the STOP at {stop} (C11)"
         if abandon is not None and runs > 0:
-            if ledger is not None:
-                spent = ledger.reconciled_cpu_s(lane) + pending_cpu_s
-            else:
-                with self._ledger() as held:
-                    spent = held.reconciled_cpu_s(lane) + pending_cpu_s
+
+            def spend(held: Ledger) -> float:
+                jobs = held.snapshot()["jobs"]
+                unreconciled = [float(rec["end"]["charged_cpu_s"]) for rec in ended
+                                if (jobs.get(rec["job_id"]) or {}).get("status") in LIVE_STATES]
+                return math.fsum([held.reconciled_cpu_s(lane), *unreconciled])
+
+            try:
+                if ledger is not None:
+                    spent = spend(ledger)
+                else:
+                    with self._ledger() as held:
+                        spent = spend(held)
+            except (KeyError, TypeError, ValueError) as exc:
+                return f"lane {lane}: an ended job's charge cannot be used for the C11 rules ({exc!r})"
             if spent / runs > abandon:
                 return (f"lane {lane}: abandon, {spent / runs:.1f} CPU-s per completed run exceeds "
                         f"{abandon:g} (C11)")
@@ -2502,19 +2601,33 @@ class Supervisor:
             for lane, record in sorted(ledger.snapshot()["lanes"].items()):
                 if record.get("stop_censored_at") is not None or record.get("abandon_cpu_s_per_run") is not None:
                     self._publish_trip(lane, ledger)
-        jids = [rec["job_id"] for rec in self._records()]
+        jids = sorted(p.name[:-len(".json")] for p in self.jobs_dir.glob("*.json")) if self.jobs_dir.is_dir() else []
         for jid in jids:
             action = None
             with self._ledger() as ledger:
-                rec = self.read_record(jid)
                 booking = ledger.snapshot()["jobs"].get(jid)
-                if rec["end"] is not None:
-                    if booking is not None and booking["status"] in LIVE_STATES:  # died between the two writes
-                        end = rec["end"]
-                        self._reconcile(ledger, rec["lane"], jid, end.get("charge_cpu_s"), end["status"],
-                                        end.get("verified_peak_cpu_s"))
-                        reconciled_lanes.add(rec["lane"])
-                        action = "reconciled from its end block"
+                live = booking is not None and booking["status"] in LIVE_STATES
+                try:  # each record on its own: a damaged one must not stop the valid jobs (fix round 5)
+                    rec = self._read_valid_record(jid)
+                except (OSError, ValueError) as exc:
+                    rec = None
+                    halts.append(f"job {jid}: its host job record is damaged ({exc}); "
+                                 + ("its slot and bound stay booked until trustworthy host evidence is restored"
+                                    if live else "it has no live booking"))
+                    action = "damaged record: " + ("booking kept" if live else "no live booking")
+                if rec is None:
+                    pass
+                elif rec["end"] is not None:
+                    if live:  # died between the two writes
+                        try:
+                            end = self._terminal_end(jid, booking, rec)
+                        except BudgetRefused as exc:
+                            halts.append(str(exc))
+                            action = "incomplete end block: booking kept"
+                        else:
+                            self._reconcile(ledger, rec["lane"], jid, end)
+                            reconciled_lanes.add(rec["lane"])
+                            action = "reconciled from its end block"
                 elif not self._claim(jid, ledger):
                     action = "left alone: a live supervisor monitors it"
                 else:
@@ -2714,7 +2827,9 @@ def _build_parser():
     clear = sub.add_parser("clear-halt", parents=[common])
     clear.add_argument("--reason", required=True)
     sub.add_parser("status", parents=[common])
-    sub.add_parser("recover", parents=[common])
+    sub.add_parser("recover", parents=[common],
+                   help="re-adopt or reconcile unfinished jobs; a damaged job record HALTs and keeps its booking "
+                        "until trustworthy host evidence is restored")
     run = sub.add_parser("run", parents=[common],
                          usage="cpu_budget.py run --lane L --label X --kind K --scope S --cpus C --timeout T "
                                "[--expect K=V ...] -- --entry E [--env K=V ...] -- <entry args>")

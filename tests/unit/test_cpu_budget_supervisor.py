@@ -2403,5 +2403,182 @@ class FixRound4Tests(SupervisorCase):
         self.assertEqual(self.snapshot()["jobs"]["lane-b.c-000.a1"]["status"], "running")  # held for recover
 
 
+class FixRound5Tests(SupervisorCase):
+    """Fix round 5: the C11 decision is stored with the end block and published as made (I1); settlement needs
+    a complete terminal end block; recovery survives a damaged record."""
+
+    def setUp(self):
+        super().setUp()
+        self.admit("lane-a", 24)
+        self.admit("lane-b", 24)
+
+    def _trip_then_sibling_finishes(self):
+        """Lane b-r50: chunk c-000 trips the cost rule (about 100 CPU-s/run) and its supervisor dies before HALT;
+        the sibling c-001, taken over by another supervisor, then ends cheaply and dilutes the lane average."""
+        lane = "b-r50"
+        first, sibling = f"{lane}.c-000.a1", f"{lane}.c-001.a1"
+        self.admit(lane, 24, abandon_cpu_s_per_run=90.0)
+        self.io.scenarios[first] = {"outputs": {"run/summary.json": summary(8, 0)}, "run_s": 100.0, "cpu_rate": 8.0}
+        self.io.scenarios[sibling] = {"outputs": {"run/summary.json": summary(8, 0)}, "run_s": 200.0,
+                                      "cpu_rate": 0.2}
+        orig = Ledger._write_halt_file
+
+        def crashing(ledger, reason):
+            raise Crash()
+
+        with patch.object(Ledger, "_write_halt_file", crashing), self.assertRaises(Crash):
+            self.sup.run_lane(lane, [self.spec("c-000", lane=lane, args=gameplay_args("0:8")),
+                                     self.spec("c-001", lane=lane, args=gameplay_args("8:16"))], parallel=2)
+        self.assertEqual(Ledger._write_halt_file, orig)
+        self.assertIn("abandon", self.record(first)["end"]["c11"]["trip"])  # the decision is durable
+        self.assertEqual(self.snapshot()["jobs"][first]["status"], "running")
+        other = self.supervisor()  # an independent monitor finishes the sibling during the gap
+        with other.lease():
+            with other._ledger() as ledger:
+                self.assertTrue(other._claim(sibling, ledger))
+            job = cpu_budget._Job(other.read_record(sibling))
+            for _ in range(200):
+                if job.done:
+                    break
+                self.io._sleep(5.0)
+                other._tick(job)
+        snap = self.snapshot()
+        self.assertEqual((snap["jobs"][first]["status"], snap["jobs"][sibling]["status"]), ("running", "reconciled"))
+        self.assertIsNone(self.record(sibling)["end"]["c11"]["trip"])
+        # The diluted average no longer trips: a recompute would lose the stop.
+        total = self.record(first)["end"]["charged_cpu_s"] + snap["jobs"][sibling]["charge_cpu_s"]
+        self.assertGreater(self.record(first)["end"]["charged_cpu_s"] / 8, 90.0)
+        self.assertLess(total / 16, 90.0)
+        self.assertFalse(self.halted())
+        return first
+
+    def test_sibling_ending_in_the_gap_cannot_average_the_trip_away(self):
+        first = self._trip_then_sibling_finishes()
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_REFUSED, result)
+        self.assertNotIn("lane-b.c-000.a1", [s["job"] for s in self.io.spawned])
+        self.assertNotIn("lane-b.c-000.a1", self.snapshot()["jobs"])
+        self.assertEqual(self.snapshot()["jobs"][first]["status"], "reconciled")
+        halt = json.loads((self.state / "HALT").read_text())
+        self.assertEqual(halt["reason"], self.record(first)["end"]["c11"]["trip"])  # published as made
+
+    def test_recovery_publishes_the_stored_trip_after_a_sibling_ended(self):
+        first = self._trip_then_sibling_finishes()
+        out = self.supervisor().recover()
+        self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
+        self.assertIn({"job_id": first, "action": "reconciled from its end block"}, out["jobs"])
+        self.assertEqual(json.loads((self.state / "HALT").read_text())["reason"],
+                         self.record(first)["end"]["c11"]["trip"])
+
+    def _orphan(self):
+        self.io.scenarios["c-000"] = {"remove": False}
+        self.io.fake.set_fail(rm=True)
+        self.sup.run_job(self.spec("c-000", timeout=60))
+        jid = "lane-a.c-000.a1"
+        self.assertEqual(self.snapshot()["jobs"][jid]["status"], "orphaned")
+        self.assertEqual(self.record(jid)["phase"], "held")
+        self.clear_halt()
+        return jid
+
+    def _write_record(self, jid, rec):
+        (self.state / "state/jobs" / f"{jid}.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+
+    def test_held_orphan_with_a_bare_end_block_is_not_released(self):
+        jid = self._orphan()
+        rec = self.record(jid)
+        rec["end"] = {"status": "failed"}  # phase stays "held": no terminal evidence at all
+        self._write_record(jid, rec)
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))
+        self.assertEqual(result["exit"], cpu_budget.EXIT_REFUSED, result)
+        self.assertIn("pending_end", result["stop"])
+        self.assertEqual(len(self.io.spawned), 1)
+        booking = self.snapshot()["jobs"][jid]
+        self.assertEqual((booking["status"], booking["charge_cpu_s"]), ("orphaned", None))
+        out = self.supervisor().recover()  # recovery does not release it either: it HALTs and keeps it
+        self.assertEqual(out["exit"], cpu_budget.EXIT_HALTED, out)
+        self.assertIn({"job_id": jid, "action": "incomplete end block: booking kept"}, out["jobs"])
+        self.assertEqual(self.snapshot()["jobs"][jid]["status"], "orphaned")
+        self.assertTrue(self.halted())
+
+    def test_incomplete_terminal_end_blocks_are_refused(self):
+        # A real, complete end block left unreconciled by a crash; each defect below must keep the booking.
+        jid = "lane-a.c-000.a1"
+        with patch.object(Supervisor, "_reconcile", side_effect=Crash()), self.assertRaises(Crash):
+            self.sup.run_job(self.spec("c-000"))
+        good = self.record(jid)
+        self.assertIsNotNone(good["end"]["charge_cpu_s"])
+
+        def without(key):
+            return lambda rec: rec["end"].pop(key)
+
+        defects = {
+            "phase": lambda rec: rec.update(phase="owned"),
+            "lane": lambda rec: rec.update(lane="lane-b"),
+            "bound": lambda rec: rec.update(bound_cpu_s=1.0),
+            "job_id": lambda rec: rec.update(job_id="lane-a.c-009.a1"),
+            "no charge_cpu_s": without("charge_cpu_s"),
+            "no charged_cpu_s": without("charged_cpu_s"),
+            "no verified_peak_cpu_s": without("verified_peak_cpu_s"),
+            "no absence_t": without("absence_t"),
+            "no c11": without("c11"),
+            "status": lambda rec: rec["end"].update(status="running"),
+            "charges disagree": lambda rec: rec["end"].update(charged_cpu_s=0.0),
+            "null charge is not the bound": lambda rec: rec["end"].update(charge_cpu_s=None),
+            "no-launch without proof": lambda rec: rec["end"].update(status="not_launched", charge_cpu_s=0.0,
+                                                                     charged_cpu_s=0.0, why="x"),
+            "not an object": lambda rec: rec.update(end=[1]),
+        }
+        for name, damage in defects.items():
+            with self.subTest(name):
+                rec = json.loads(json.dumps(good))
+                damage(rec)
+                self._write_record(jid, rec)
+                with self.supervisor()._ledger() as ledger, self.assertRaises(BudgetRefused) as caught:
+                    self.supervisor()._settle_ended(ledger)
+                self.assertEqual(caught.exception.codes, ["pending_end"])
+                self.assertEqual(self.snapshot()["jobs"][jid]["status"], "running")
+        # An explicit null charge with the bound as the charge (the no-start-time case) is complete.
+        rec = json.loads(json.dumps(good))
+        rec["end"].update(charge_cpu_s=None, verified_peak_cpu_s=None, charged_cpu_s=good["bound_cpu_s"])
+        self._write_record(jid, rec)
+        with self.supervisor()._ledger() as ledger:
+            self.assertEqual(self.supervisor()._settle_ended(ledger), [jid])
+        self.assertEqual(self.snapshot()["jobs"][jid]["charge_cpu_s"], good["bound_cpu_s"])
+
+    def test_recover_survives_a_damaged_record_and_handles_the_valid_sibling(self):
+        damaged, valid = "lane-a.c-000.a1", "lane-a.c-001.a1"
+        self.io.scenarios["c-000"] = {"run_s": 300.0}
+        self.io.scenarios["c-001"] = {"run_s": 5_000.0, "ignore_timeout": True}  # outlives its deadline: recovery must enforce it
+
+        def die():
+            raise Crash()
+
+        self.io.after(50, die)
+        with self.assertRaises(Crash):
+            self.sup.run_lane("lane-a", [self.spec("c-000", timeout=600), self.spec("c-001", timeout=120)],
+                              parallel=2)
+        container = self.record(valid)["container"]["id"]
+        (self.state / "state/jobs" / f"{damaged}.json").write_text("{")
+        result = self.supervisor().run_job(self.spec("c-000", lane="lane-b"))  # refused; its container is unowned
+        self.assertIn("pending_end", result["stop"])
+        self.assertEqual(len(self.io.spawned), 2)
+        self.clear_halt()
+        out = self.supervisor().recover()  # must not raise
+        self.assertEqual(out["exit"], cpu_budget.EXIT_HALTED, out)
+        self.assertIn({"job_id": damaged, "action": "damaged record: booking kept"}, out["jobs"])
+        self.assertIn({"job_id": valid, "action": "re-adopted (owned)"}, out["jobs"])
+        self.assertIn(valid, out["outcomes"])
+        self.assertIn("kill", [c[1] for c in self.io.fake.calls_on(container)])  # its deadline was enforced
+        snap = self.snapshot()
+        self.assertEqual((snap["jobs"][damaged]["status"], snap["jobs"][valid]["status"]), ("running", "reconciled"))
+        self.assertIsNotNone(self.record(valid)["end"])
+        self.assertTrue(any(damaged in r and "damaged" in r and "trustworthy host evidence" in r
+                            for r in self.halt_reasons()), self.halt_reasons())
+        self.clear_halt()  # clearing HALT does not release the damaged booking
+        again = self.supervisor().recover()
+        self.assertEqual(again["exit"], cpu_budget.EXIT_HALTED, again)
+        self.assertEqual(self.snapshot()["jobs"][damaged]["status"], "running")
+
+
 if __name__ == "__main__":
     unittest.main()

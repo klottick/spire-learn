@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
 import tomllib
 
-from spire_learn.neural.censor import FAULT_CENSOR_REASONS
+from spire_learn.neural.censor import CAP_CENSOR_REASONS, FAULT_CENSOR_REASONS, detail_key
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
     RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _require_rules_epoch, _round0_batches,
@@ -21,6 +23,7 @@ from spire_learn.neural.run_record import Option, RunStateRecord
 
 
 MAX_CENSORED_SHARE = 0.02
+_MAX_CENSORED = Fraction(1, 50)  # MAX_CENSORED_SHARE, exact: a batch is refused at censored > scheduled / 50
 # PG trains only the return head, but the shared trunk still moves, so these heads go stale.
 STALE_VALUE_HEADS = ("floor", "win")
 
@@ -92,6 +95,12 @@ class RolloutRows(Sequence[RolloutRow]):
     chunks: tuple[dict, ...]
     combat_checkpoint_sha256: str
     rules_epoch: str  # the epoch every chunk was checked against (load_rollout_rows's expected_epoch)
+    # Every censored run's boundary record (user Ruling 2's truncation and the caps): ``{run, reason, detail_key,
+    # committed_decisions, rows_masked}``, in chunk and runs.jsonl order; ``detail_key`` is None for a cap censor.
+    truncations: tuple[dict, ...]
+    # ``{scheduled, censored, fault, cap, rows_masked_share}``: run counts over the scheduled denominator, and the
+    # share of the batch's policy rows that the censored runs masked.
+    censor_rates: dict
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -106,15 +115,20 @@ def _number(value, label: str) -> float:
     return float(value)
 
 
+def _jsonl_records(lines: Iterable[bytes], label: object) -> Iterator[tuple[bytes, dict]]:
+    """Each nonblank JSON-object line of ``lines`` with its raw bytes; ``label`` names the source in errors."""
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        data = json.loads(line)
+        if not isinstance(data, dict):
+            raise RunPolicyError(f"{label}:{number}: expected a JSON object")
+        yield line, data
+
+
 def _jsonl_bytes(path: Path) -> Iterator[tuple[bytes, dict]]:
     with path.open("rb") as handle:
-        for number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            data = json.loads(line)
-            if not isinstance(data, dict):
-                raise RunPolicyError(f"{path}:{number}: expected a JSON object")
-            yield line, data
+        yield from _jsonl_records(handle, path)
 
 
 def rollout_epoch(directory: Path) -> object:
@@ -156,7 +170,10 @@ def _read_chunk(directory: Path, round_index: int, parent_sha256: str,
     return raw, provenance, count
 
 
-def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str) -> RolloutRow:
+def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str, *,
+                masked: bool = False) -> RolloutRow | None:
+    """A validated policy decision row with its return-to-go; for a ``masked`` row (a censored run), every field is
+    validated but no target is built (its run's return is partial), and None is returned."""
     run = data.get("run")
     if not isinstance(run, str) or run not in returns:
         raise RunPolicyError(f"{run!r}: policy decision has no matching run in this chunk")
@@ -180,9 +197,143 @@ def _policy_row(data: dict, returns: dict, round_index: int, parent_sha256: str)
     virtual = data.get("virtual", False)
     if type(virtual) is not bool or (virtual and (kind != "emerald_reward" or options[chosen].kind != "skip")):
         raise RunPolicyError(f"{run}: invalid virtual policy decision")
-    target = _number(returns[run] - _number(data.get("return_before"), f"{run}: return_before"),
-                     f"{run}: return-to-go")
-    return RolloutRow(run, index, kind, RunStateRecord.from_json(data["record"]), options, chosen, logp, target)
+    before = _number(data.get("return_before"), f"{run}: return_before")
+    record = RunStateRecord.from_json(data["record"])
+    if masked:
+        return None
+    target = _number(returns[run] - before, f"{run}: return-to-go")
+    return RolloutRow(run, index, kind, record, options, chosen, logp, target)
+
+
+@dataclass(frozen=True)
+class RolloutChunk:
+    """One rollout chunk's bytes, as its loader read them (once): the parser never opens a file."""
+
+    label: str  # names the chunk in errors (its directory)
+    runs: bytes  # runs.jsonl
+    decisions: bytes  # policy_decisions.jsonl
+    expected_runs: int  # the chunk summary's completed run count
+
+
+@dataclass(frozen=True)
+class ParsedRollouts:
+    """``parse_rollout_chunks``'s result: the eligible rows and the batch's truncation record."""
+
+    rows: tuple[RolloutRow, ...]
+    dataset_sha256: str  # SHA-256 of the eligible rows' raw lines, in chunk and source-line order
+    total_runs: int
+    censored_runs: int
+    censored_rows: int  # policy rows of censored runs, masked
+    chunk_censored: tuple[int, ...]  # censored runs per chunk, in chunk order
+    truncations: tuple[dict, ...]  # RolloutRows.truncations
+    censor_rates: dict  # RolloutRows.censor_rates
+
+
+def _censor_boundary(run: str, data: dict) -> dict | None:
+    """A ``runs.jsonl`` row's truncation boundary (``rows_masked`` still 0), or None for an uncensored run.
+
+    A fault censor (user Ruling 2) needs a ``censor_detail`` that passes ``censor.detail_key``; a cap censor has no
+    detail key. Either needs ``decisions``, the committed count (the faulting action included), an integer >= 1. Any
+    other ``censor_reason`` on a censored run, and any reason on an uncensored one, is refused."""
+    censored, reason = data.get("censored"), data.get("censor_reason")
+    if type(censored) is not bool:
+        raise RunPolicyError(f"{run}: censored must be a boolean")
+    if not censored:
+        if reason is not None:
+            raise RunPolicyError(f"{run}: an uncensored run records censor reason {reason!r}")
+        return None
+    if reason in FAULT_CENSOR_REASONS:
+        try:
+            key = detail_key(reason, data.get("censor_detail"))
+        except ValueError:
+            raise RunPolicyError(f"{run}: fault censor {reason} has malformed detail") from None
+    elif reason in CAP_CENSOR_REASONS:
+        key = None
+    else:
+        raise RunPolicyError(f"{run}: unknown censor reason {reason!r} (expected one of "
+                             f"{', '.join(CAP_CENSOR_REASONS + FAULT_CENSOR_REASONS)})")
+    decisions = data.get("decisions")
+    if type(decisions) is not int or decisions < 1:
+        raise RunPolicyError(f"{run}: a censored run's decisions must be an integer >= 1")
+    return {"run": run, "reason": reason, "detail_key": key, "committed_decisions": decisions, "rows_masked": 0}
+
+
+def parse_rollout_chunks(chunks: Iterable[RolloutChunk], *, scheduled: int, round: int,
+                         parent_sha256: str) -> ParsedRollouts:
+    """Join sampled train decisions to their runs' returns, masking every censored run whole (spec 5hx).
+
+    The one truncation parser for every PG batch loader. User Ruling 2 makes a fault censor (``capacity`` or
+    ``issued_combat_cards``) a training truncation; its run row is the trusted boundary record, and each of its
+    decision rows must lie below ``decisions``. No row of a censored run (a fault or a cap) enters either loss: the
+    Monte Carlo targets need the whole trajectory. ``scheduled`` is the batch's unique scheduled run count, which the
+    chunks' runs must equal; the batch is refused when more than 2% of it is censored, or when no row is eligible.
+    ``chunks`` is consumed in order, once, so a loader may yield each chunk's bytes as it reads them.
+    """
+    if type(scheduled) is not int or scheduled < 1:
+        raise RunPolicyError("the scheduled run count must be a positive integer")
+    rows, truncations, chunk_censored = [], [], []
+    run_ids: set[str] = set()
+    policy_rows = censored_rows = 0
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        returns, boundaries, seen = {}, {}, set()
+        for _, data in _jsonl_records(io.BytesIO(chunk.runs), f"{chunk.label}/runs.jsonl"):
+            run = data.get("run_id")
+            if not isinstance(run, str) or not run or run in run_ids:
+                raise RunPolicyError(f"{chunk.label}: invalid or duplicate rollout run ID {run!r}")
+            run_ids.add(run)
+            returns[run] = _number(data.get("episode_return"), f"{run}: episode_return")
+            boundary = _censor_boundary(run, data)
+            if boundary is not None:
+                boundaries[run] = boundary
+        if len(returns) != chunk.expected_runs:
+            raise RunPolicyError(f"{chunk.label}: completed run count disagrees with runs.jsonl")
+
+        for raw_line, data in _jsonl_records(io.BytesIO(chunk.decisions), f"{chunk.label}/policy_decisions.jsonl"):
+            rule = data.get("rule")
+            if not isinstance(rule, str):
+                raise RunPolicyError(f"{chunk.label}: decision rule must be a string")
+            # Every decision row of a censored run, whatever its rule, lies inside the run's boundary.
+            run = data.get("run")
+            boundary = boundaries.get(run) if isinstance(run, str) else None
+            if boundary is not None:
+                index = data.get("decision")
+                if type(index) is not int or index < 0:
+                    raise RunPolicyError(f"{run}: censored run's {rule} row has an invalid decision index")
+                if index >= boundary["committed_decisions"]:
+                    raise RunPolicyError(f"{run}: decision row {index} ({rule}) is past the censored run's "
+                                         f"boundary ({boundary['committed_decisions']} committed decisions)")
+            if not rule.startswith("policy:"):
+                continue
+            row = _policy_row(data, returns, round, parent_sha256, masked=boundary is not None)
+            key = (run, data["decision"], data.get("virtual", False))
+            if key in seen:
+                raise RunPolicyError(f"{chunk.label}: duplicate policy decision {key!r}")
+            seen.add(key)
+            policy_rows += 1
+            if boundary is not None:
+                # Masked: its fields are validated, its target never built (the run's return is partial).
+                boundary["rows_masked"] += 1
+                censored_rows += 1
+                continue
+            digest.update(raw_line)
+            rows.append(row)
+        truncations.extend(boundaries.values())
+        chunk_censored.append(len(boundaries))
+
+    if len(run_ids) != scheduled:
+        raise RunPolicyError(f"the chunks hold {len(run_ids)} runs, not the {scheduled} scheduled")
+    if not rows:
+        raise RunPolicyError("no eligible sampled rollout decisions")
+    censored = len(truncations)
+    if censored > _MAX_CENSORED * scheduled:
+        raise RunPolicyError(f"{censored}/{scheduled} runs censored (limit {MAX_CENSORED_SHARE:.0%} of the "
+                             f"scheduled runs)")
+    fault = sum(item["reason"] in FAULT_CENSOR_REASONS for item in truncations)
+    rates = {"scheduled": scheduled, "censored": censored, "fault": fault, "cap": censored - fault,
+             "rows_masked_share": censored_rows / policy_rows}
+    return ParsedRollouts(tuple(rows), digest.hexdigest(), len(run_ids), censored, censored_rows,
+                          tuple(chunk_censored), tuple(truncations), rates)
 
 
 def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: str,
@@ -191,6 +342,7 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
 
     Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``, in the rules epoch
     ``expected_epoch`` (its ``provenance.rules_epoch``), which the rows carry. Refused in an epoch where ``pg`` is held.
+    The rows go through ``parse_rollout_chunks``, with the chunk summaries' run counts as the scheduled denominator.
     """
     check_training_hold(expected_epoch, trainer="pg")
     if type(round) is not int or not 0 <= round < 64:
@@ -200,59 +352,28 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     if not isinstance(combat_checkpoint_sha256, str) or not _SHA256.fullmatch(combat_checkpoint_sha256):
         raise RunPolicyError("combat checkpoint SHA-256 must be 64 lowercase hex characters")
 
-    rows, chunks = [], []
-    run_ids: set[str] = set()
-    censored_runs = censored_rows = 0
-    digest = hashlib.sha256()
+    sources = []
     for directory in sorted(map(Path, chunk_dirs)):
-        summary_raw, provenance, expected_count = _read_chunk(directory, round, parent_sha256,
-                                                              combat_checkpoint_sha256, expected_epoch)
-        run_path = directory / "runs.jsonl"
-        returns, censored, seen = {}, set(), set()
-        for _, data in _jsonl_bytes(run_path):
-            run = data.get("run_id")
-            if not isinstance(run, str) or not run or run in run_ids:
-                raise RunPolicyError(f"{directory}: invalid or duplicate rollout run ID {run!r}")
-            run_ids.add(run)
-            returns[run] = _number(data.get("episode_return"), f"{run}: episode_return")
-            if type(data.get("censored")) is not bool:
-                raise RunPolicyError(f"{run}: censored must be a boolean")
-            if data["censored"] and data.get("censor_reason") in FAULT_CENSOR_REASONS:
-                # User Ruling 2 makes these a training truncation; no update reads them until a plan implements it.
-                raise RunPolicyError(f"{run}: fault-censored runs need the training plan's truncation rule")
-            if data["censored"]:
-                censored.add(run)
-        if len(returns) != expected_count:
-            raise RunPolicyError(f"{directory}: completed run count disagrees with runs.jsonl")
-        censored_runs += len(censored)
+        sources.append((directory, *_read_chunk(directory, round, parent_sha256, combat_checkpoint_sha256,
+                                                 expected_epoch)))
+    chunks = []
 
-        decision_path = directory / "policy_decisions.jsonl"
-        for raw_line, data in _jsonl_bytes(decision_path):
-            rule = data.get("rule")
-            if not isinstance(rule, str):
-                raise RunPolicyError(f"{directory}: decision rule must be a string")
-            if not rule.startswith("policy:"):
-                continue
-            row = _policy_row(data, returns, round, parent_sha256)
-            key = (row.run, row.decision, data.get("virtual", False))
-            if key in seen:
-                raise RunPolicyError(f"{directory}: duplicate policy decision {key!r}")
-            seen.add(key)
-            if row.run in censored:
-                censored_rows += 1
-                continue
-            digest.update(raw_line)
-            rows.append(row)
-        chunks.append({"path": str(directory), "summary_sha256": hashlib.sha256(summary_raw).hexdigest(),
-                       "runs_sha256": sha256_file(run_path),
-                       "provenance": provenance, "runs": len(returns), "censored_runs": len(censored)})
+    def read() -> Iterator[RolloutChunk]:
+        for directory, summary_raw, provenance, expected_count in sources:
+            runs_raw = (directory / "runs.jsonl").read_bytes()
+            chunks.append({"path": str(directory), "summary_sha256": hashlib.sha256(summary_raw).hexdigest(),
+                           "runs_sha256": hashlib.sha256(runs_raw).hexdigest(),
+                           "provenance": provenance, "runs": expected_count})
+            yield RolloutChunk(str(directory), runs_raw, (directory / "policy_decisions.jsonl").read_bytes(),
+                               expected_count)
 
-    if run_ids and censored_runs / len(run_ids) > MAX_CENSORED_SHARE:
-        raise RunPolicyError(f"{censored_runs}/{len(run_ids)} runs censored (limit {MAX_CENSORED_SHARE:.0%})")
-    if not rows:
-        raise RunPolicyError("no eligible sampled rollout decisions")
-    return RolloutRows(tuple(rows), round, len(run_ids), censored_runs, censored_rows, digest.hexdigest(),
-                       tuple(chunks), combat_checkpoint_sha256, expected_epoch)
+    parsed = parse_rollout_chunks(read(), scheduled=sum(source[3] for source in sources), round=round,
+                                  parent_sha256=parent_sha256)
+    for chunk, censored in zip(chunks, parsed.chunk_censored, strict=True):
+        chunk["censored_runs"] = censored
+    return RolloutRows(parsed.rows, round, parsed.total_runs, parsed.censored_runs, parsed.censored_rows,
+                       parsed.dataset_sha256, tuple(chunks), combat_checkpoint_sha256, expected_epoch,
+                       parsed.truncations, parsed.censor_rates)
 
 
 @dataclass(frozen=True)

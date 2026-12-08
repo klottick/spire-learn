@@ -273,7 +273,8 @@ class PublicTrainerHoldTests(unittest.TestCase):
     def calls(self) -> dict:
         """Every public run-policy reader and trainer, called in gym-1.2.9 with nonexistent paths and sentinels."""
         missing = self.missing
-        rows = run_policy_pg.RolloutRows((), 1, 0, 0, 0, "0" * 64, (), COMBAT, rules_epoch=NEW)
+        rows = run_policy_pg.RolloutRows((), 1, 0, 0, 0, "0" * 64, (), COMBAT, rules_epoch=NEW, truncations=(),
+                                         censor_rates={})
         return {
             "pg": {
                 "load_rollout_rows": lambda: run_policy_pg.load_rollout_rows(
@@ -331,7 +332,8 @@ class PublicTrainerHoldTests(unittest.TestCase):
     def test_pg_update_refuses_unregistered_rows_epoch(self):
         """Rollout rows with no registered epoch cannot slip past the hold."""
         for epoch in (None, "", "gym-9.9.9"):
-            rows = run_policy_pg.RolloutRows((), 1, 0, 0, 0, "0" * 64, (), COMBAT, rules_epoch=epoch)
+            rows = run_policy_pg.RolloutRows((), 1, 0, 0, 0, "0" * 64, (), COMBAT, rules_epoch=epoch,
+                                             truncations=(), censor_rates={})
             with self.subTest(epoch=epoch), patch("builtins.__import__", side_effect=_refuse_torch), \
                     self.assertRaisesRegex(RunPolicyError, "registered rules epoch"):
                 run_policy_pg.pg_update(_Untouchable(), _Untouchable(), rows, _Untouchable())

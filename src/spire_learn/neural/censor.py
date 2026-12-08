@@ -43,6 +43,8 @@ import re
 CAPACITY = "capacity"
 ISSUED_CARDS = "issued_combat_cards"
 FAULT_CENSOR_REASONS = (CAPACITY, ISSUED_CARDS)
+# The full-run producer's action-cap censors (``full_run_entry``): a run censored at its turn, fight or run cap.
+CAP_CENSOR_REASONS = ("turn_cap", "fight_cap", "run_cap")
 # The batch slot stages at which a committed slot failed after the engine applied its action.
 COMMIT_STAGES = frozenset({"encode", "step"})
 STEP_PHASE = "step"
@@ -357,7 +359,7 @@ def tallies(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, int]]:
 
 
 __all__ = [
-    "CAPACITY", "COMMIT_STAGES", "FAULT_CENSOR_REASONS", "FaultCensor", "ISSUED_CARDS", "bound_fields",
-    "branch_fault_censor", "censor_from_json", "detail_key", "fault_censor", "is_native_run_fault", "read_fault_cause",
-    "scalar_step_censor", "single_slot_censor", "slot_status", "tallies",
+    "CAPACITY", "CAP_CENSOR_REASONS", "COMMIT_STAGES", "FAULT_CENSOR_REASONS", "FaultCensor", "ISSUED_CARDS",
+    "bound_fields", "branch_fault_censor", "censor_from_json", "detail_key", "fault_censor", "is_native_run_fault",
+    "read_fault_cause", "scalar_step_censor", "single_slot_censor", "slot_status", "tallies",
 ]

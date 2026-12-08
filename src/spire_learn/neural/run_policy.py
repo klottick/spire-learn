@@ -100,7 +100,8 @@ def check_training_hold(epoch: str, *, trainer: str) -> None:
 def refuse_fault_censored_run(run: Mapping, what: str) -> bool:
     """Whether a ``runs.jsonl`` row is censored; a fault-censored run (user Ruling 2) is refused.
 
-    Ruling 2 makes a fault censor a truncation in training; no trainer reads one until a training plan implements it.
+    Ruling 2 makes a fault censor a truncation in training; a trainer that reads this refuses one until a training
+    plan implements it for that trainer (PG's reader does: ``run_policy_pg.parse_rollout_chunks``).
     """
     censored = run.get("censored")
     if type(censored) is not bool:

@@ -1166,31 +1166,40 @@ class PairingTests(unittest.TestCase):
         with self.assertRaises(run_gates.GateInputError):
             run_gates.censored_count([_run_row(0, 1, reason="capacity")])
 
-    def test_pg_refuses_fault_censored_runs(self):
+    def test_pg_truncates_fault_censored_runs(self):
+        """Ruling 2 in PG training (spec 5hx): a fault censor is a truncation, its run masked whole; a cap censor is
+        masked the same way, and a fault censor without a valid detail is refused."""
         from spire_learn.neural.run_policy_pg import load_rollout_rows
         from tests.support import lift_training_holds
         from tests.unit import test_run_policy_pg_rows as rows_tests
 
-        self.enterContext(lift_training_holds("pg"))  # PG is held in gym-1.2.9; the refusal must outlive the hold
-        for reason, refused in (("capacity", True), ("issued_combat_cards", True), ("run_cap", False)):
-            with self.subTest(reason=reason):
+        self.enterContext(lift_training_holds("pg"))  # PG is held in gym-1.2.9; lift it to reach the reader
+        for reason, detail, key in (("capacity", CAPACITY_DETAIL, "capacity:combat_cards"),
+                                    ("issued_combat_cards", ISSUED_DETAIL, "issued_combat_cards"),
+                                    ("run_cap", None, None), ("capacity", None, "refused")):
+            with self.subTest(reason=reason, detail=detail):
                 directory = tempfile.TemporaryDirectory()
                 self.addCleanup(directory.cleanup)
-                chunk = rows_tests.write_chunk(Path(directory.name), [rows_tests.decision("r1")], runs=100,
-                                               censored=1)
-                runs = [json.loads(line) for line in (chunk / "runs.jsonl").read_text().splitlines()]
-                runs[0]["censor_reason"] = reason
-                (chunk / "runs.jsonl").write_text("".join(json.dumps(run) + "\n" for run in runs))
+                chunk = rows_tests.write_chunk(
+                    Path(directory.name), [rows_tests.decision("r0"), rows_tests.decision("r1")], runs=100,
+                    run_changes={0: {"censored": True, "reason": reason, "detail": detail}})
 
                 def load():
                     return load_rollout_rows([chunk], round=1, parent_sha256=rows_tests.PARENT,
                                              combat_checkpoint_sha256=rows_tests.COMBAT,
                                              expected_epoch=rows_tests.EPOCH)
-                if refused:
-                    with self.assertRaisesRegex(RunPolicyError, "truncation rule"):
+                if key == "refused":
+                    with self.assertRaisesRegex(RunPolicyError, "malformed detail"):
                         load()
-                else:
-                    self.assertEqual(load().censored_runs, 1)
+                    continue
+                rows = load()
+                self.assertEqual([row.run for row in rows], ["r1"])
+                self.assertEqual(rows.truncations, ({"run": "r0", "reason": reason, "detail_key": key,
+                                                     "committed_decisions": rows_tests.DECISIONS,
+                                                     "rows_masked": 1},))
+                fault = reason in censor.FAULT_CENSOR_REASONS
+                self.assertEqual(rows.censor_rates, {"scheduled": 100, "censored": 1, "fault": int(fault),
+                                                     "cap": int(not fault), "rows_masked_share": 0.5})
 
 # --- the probe's dense-run mode, the fixtures and the gated selectors -----------------------------------------------
 

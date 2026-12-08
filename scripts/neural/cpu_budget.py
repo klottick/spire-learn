@@ -1,6 +1,9 @@
-"""RUN-SEARCH M1 budget ledger: the only launch authority for project containers (spec §8).
+"""RUN-SEARCH M1 budget ledger and runner supervisor: the only launch path for project containers (spec §8).
 
-Task 1 provides the ledger and its admission invariants; Task 2 adds the supervisor and CLI.
+Task 1 provides the ledger and its admission invariants. Task 2 adds the supervisor (``Supervisor``), the host
+job records (``state/jobs/<job_id>.json``, schema ``spire-learn-run-search-job-v1``), the argv renderer
+(``render_argv``) and the CLI: ``init``, ``admit-lane``, ``close-lane``, ``set-stage-b-routed``, ``set-cap``,
+``clear-halt``, ``status``, ``run``, ``lane`` and ``recover`` (``python3.12 cpu_budget.py <command> --help``).
 
 - Every job is booked at ``job_bound(cpus, timeout) = cpus x (timeout + 300 s)`` (RS-C2) while it is
   running or orphaned, and charged once its absence is proven by ``measured_charge`` (RS-C3). A charge is
@@ -10,23 +13,34 @@ Task 1 provides the ledger and its admission invariants; Task 2 adds the supervi
   every start and admission until ``clear_halt`` is given a reason.
 - The base cap is at most 700 core-h. It can be raised once, to at most 750, only after the controller
   has recorded that stage B was routed (user ruling, 2026-12-08; preflight C1).
+- A live booking is released only from trustworthy host evidence: a readable job record that matches the
+  booking and carries a complete terminal end block. A damaged or incomplete record keeps its slot and
+  bound: starts are refused with ``pending_end``, and ``recover`` HALTs, reports the job and goes on to the
+  valid jobs. The booking can be released only after its record is restored from trustworthy host evidence
+  (then ``recover`` again); there is no command that releases it on the controller's word.
 
 Stdlib only; importing this module has no side effects.
 """
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import copy
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Callable, Sequence
 
 SCHEMA = "spire-learn-run-search-budget-v2"
@@ -510,6 +524,32 @@ class Ledger:
 
         self._apply(mutate)
 
+    def set_lane_limits(self, name: str, stop_censored_at=None, abandon_cpu_s_per_run=None) -> None:
+        """Persist a lane's C11 thresholds before it launches (Task 2 fix round 1 I1). A threshold may be set
+        once; an existing one is never changed."""
+        try:
+            stop_censored_at, abandon_cpu_s_per_run = validate_lane_limits(stop_censored_at, abandon_cpu_s_per_run)
+        except ValueError as exc:
+            raise _refuse("invalid", str(exc)) from None
+        lane = self._lane(name)
+        if lane["status"] != "open":
+            raise _refuse("lane_closed", f"lane {name} is closed")
+        changes = {}
+        for key, value in (("stop_censored_at", stop_censored_at), ("abandon_cpu_s_per_run", abandon_cpu_s_per_run)):
+            if value is None or lane.get(key) == value:
+                continue
+            if lane.get(key) is not None:
+                raise _refuse("invalid", f"lane {name} already has {key} {lane[key]}; it is never changed")
+            changes[key] = value
+        if not changes:
+            return
+
+        def mutate(new, at):
+            new["lanes"][name].update(changes)
+            return {"event": "set_lane_limits", "lane": name, **changes}
+
+        self._apply(mutate)
+
     def _lane(self, name: str) -> dict:
         lanes = self._require_state()["lanes"]
         if name not in lanes:
@@ -518,9 +558,12 @@ class Ledger:
 
     # -- jobs --------------------------------------------------------------------------------------
 
-    def start_job(self, lane: str, job_id: str, cpus: float, timeout_s: float) -> None:
-        """Book a job as ``running`` with exposure ``job_bound(cpus, timeout_s)`` under invariants
-        (i) global cap, (ii) at most two live jobs, (iii) lane reservation and (vi) no HALT/cap_reached."""
+    def check_start(self, lane: str, job_id: str, cpus: float, timeout_s: float) -> float:
+        """Run ``start_job``'s checks without booking; return the bound or raise ``BudgetRefused``. The
+        supervisor calls it before it creates the job record, under the same lock as the booking."""
+        return self._start_checks(lane, job_id, cpus, timeout_s)
+
+    def _start_checks(self, lane: str, job_id: str, cpus: float, timeout_s: float) -> float:
         state = self._require_state()
         try:
             bound = job_bound(cpus, timeout_s)
@@ -547,6 +590,12 @@ class Ledger:
         if lane_reconciled + self.running_exposure_cpu_s(lane) + bound > reservation:
             failures.append(("lane_reservation", lane_reconciled + bound <= reservation))
         self._raise_failures(failures, f"job {job_id} (bound {bound:.1f} CPU-s) in lane {lane}")
+        return bound
+
+    def start_job(self, lane: str, job_id: str, cpus: float, timeout_s: float) -> None:
+        """Book a job as ``running`` with exposure ``job_bound(cpus, timeout_s)`` under invariants
+        (i) global cap, (ii) at most two live jobs, (iii) lane reservation and (vi) no HALT/cap_reached."""
+        bound = self._start_checks(lane, job_id, cpus, timeout_s)
 
         def mutate(new, at):
             new["jobs"][job_id] = {
@@ -603,9 +652,15 @@ class Ledger:
         status: str,
         *,
         verified_peak_cpu_s: float | None = None,
+        halt_reason: str | None = None,
     ) -> None:
         """Reconcile a live job at ``charge_cpu_s`` once its absence is proven. Allowed under HALT and
         cap_reached. A charge above the job's bound is kept as is and sets ``cap_reached``.
+
+        ``halt_reason`` (a C11 trip found for this reconciliation) is made durable before the slot is
+        released: the ``HALT`` file is written and fsynced first, and the halt is logged in the same commit
+        that reconciles the job. A crash in between leaves the job live under HALT, never the slot free
+        without HALT.
 
         ``charge_cpu_s=None`` is the no-start-time case (``measured_charge`` returned ``None``): the job
         is charged ``max(bound, verified_peak_cpu_s)`` (ruling T1-C5), where ``verified_peak_cpu_s`` is
@@ -623,6 +678,8 @@ class Ledger:
                 if not _is_number(verified_peak_cpu_s) or not math.isfinite(verified_peak_cpu_s) or verified_peak_cpu_s < 0:
                     raise ValueError(f"verified_peak_cpu_s must be a finite number >= 0, got {verified_peak_cpu_s!r}")
             _text("status", status)
+            if halt_reason is not None:
+                _text("halt_reason", halt_reason)
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         job = self._live_job(lane, job_id)
@@ -631,8 +688,12 @@ class Ledger:
         else:
             charge = float(charge_cpu_s)
         overrun = charge > job["bound_cpu_s"]
+        if halt_reason is not None:
+            self._write_halt_file(halt_reason)
 
         def mutate(new, at):
+            if halt_reason is not None:
+                new["log"].append({"at": at, "event": "halt", "reason": halt_reason})
             record = new["jobs"][job_id]
             record["status"] = RECONCILED
             record["charge_cpu_s"] = charge
@@ -660,6 +721,11 @@ class Ledger:
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         self._require_state()
+        self._write_halt_file(reason)
+        self._apply(lambda new, _at: {"event": "halt", "reason": reason})
+
+    def _write_halt_file(self, reason: str) -> None:
+        """Write and fsync ``HALT`` if it is absent (the first reason stays in the file)."""
         halt_path = self._dir / HALT_NAME
         at = self._now()
         if not halt_path.exists():
@@ -677,7 +743,6 @@ class Ledger:
                     pass
                 raise
             self._fsync_dir()
-        self._apply(lambda new, _at: {"event": "halt", "reason": reason})
 
     def clear_halt(self, reason: str) -> None:
         """Remove ``HALT``; the reason and the HALT text are logged with a timestamp. The log is committed
@@ -740,3 +805,2129 @@ class Ledger:
             return {"event": "set_cap", "from_core_h": old_cap, "to_core_h": new_cap, "reason": reason}
 
         self._apply(mutate)
+
+
+# =========================================================================================================
+# Task 2: the runner supervisor, host job records and the CLI (spec §1 job records, §8 supervisor)
+# =========================================================================================================
+
+JOB_SCHEMA = "spire-learn-run-search-job-v1"
+RECORD_KEYS = ("lane", "kind", "cpus", "bound_cpu_s", "job_dir", "monitor", "phase", "spawn_intent", "runner",
+               "manifest", "container", "polls", "end")
+DEFAULT_STATE_DIR = "~/scratch/spire-learn/run-search"
+JOBS_SUBDIR = Path("state/jobs")
+LOGS_SUBDIR = Path("state/logs")
+POLL_S = 5.0
+MANIFEST_WINDOW_S = 60.0
+RUNNER_EXIT_GRACE_S = 120.0
+DEFAULT_MAX_WAIT_S = 6 * 3600.0
+DOCKER_TIMEOUT_S = 60.0
+NEURAL_COMBAT = "artifacts/development/neural-combat"
+JOB_DIR_TOKEN = "{job_dir}"
+RUNTIME_PREFIX = "spire-learn-runtime-"
+RECEIPT_SCHEMA = "spire-learn-exit-v1"
+MONITORS_SUBDIR = Path("state/monitors")
+NATIVE_INTEGRATION_ENV = "SPIRE_LEARN_RUN_NATIVE_INTEGRATION"
+SCOPES = ("production", "smoke", "qualification")
+OUTPUT_FLAGS = ("--output", "--out")
+SCOPE_FLAGS = ("--policy-scope", "--batch-scope")
+# The runner options the supervisor renders from the ledger header and the job; a caller passes only
+# --entry and --env (plan, "Every container").
+RENDERED_FLAGS = frozenset({"--profile", "--root", "--authority", "--output", "--cpus", "--memory", "--timeout",
+                            "--ledger-bind", "--gpu"})
+# runtime_container.MANAGED_ENVIRONMENT plus the gated-selector switch, which only the renderer sets.
+MANAGED_ENV = frozenset({"HOME", "XDG_CACHE_HOME", "TMPDIR", "CUDA_CACHE_PATH", "CUDA_VISIBLE_DEVICES",
+                         "NVIDIA_VISIBLE_DEVICES", "SPIRE_LEARN_RUNNER_OUTPUT", "SPIRE_LEARN_RUNNER_TIMEOUT_SECONDS",
+                         "SPIRE_LEARN_RUN_NEURAL_GPU_RUNTIME", "SPIRE_LEARN_NEURAL_GPU_UUID", NATIVE_INTEGRATION_ENV})
+
+EXIT_OK = 0
+EXIT_JOB_FAILED = 1  # a job failed (a lane failure: HALT written), or an expected failure did not match
+EXIT_USAGE = 2  # refused before booking: bad arguments, rendering, scope, an existing record or directory
+EXIT_LANE_EXHAUSTED = 3  # a start refused by the lane reservation with no room left (HALT written)
+EXIT_REFUSED = 4  # a budget STOP before spawn: HALT present, cap_reached, the global cap, or a lane refusal
+EXIT_HALTED = 5  # the supervisor wrote HALT while supervising (ownership, cgroup, kill/rm, held job)
+EXIT_LIMIT_TRIP = 6  # a lane's stop_censored_at or abandon_cpu_s_per_run tripped (C11; HALT written)
+
+_ENTRY = re.compile(r"[-A-Za-z0-9_][A-Za-z0-9_.-]*\.py\Z")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
+_CONTAINER_NAME = re.compile(re.escape(RUNTIME_PREFIX) + r"[0-9a-f]{20}\Z")
+_NO_SUCH = re.compile(r"no such (?:object|container)", re.I)
+_NOT_RUNNING = re.compile(r"is not running", re.I)
+EXPECT_KEYS = ("parent_sha256", "batch_seq", "config_sha256", "round")
+
+
+class KindSpec:
+    """How a job kind is rendered (C21): its root under ``$A``, its designated entry output (relative to the
+    job directory) and the entry flag that names it, the memory limit, the pinned entry (if any), the scopes
+    it may carry, and whether its output is a gameplay chunk with a ``summary.json`` (C11)."""
+
+    def __init__(self, root, output, output_flag, memory, entry, scopes, gameplay):
+        self.root, self.output, self.output_flag = root, output, output_flag
+        self.memory, self.entry, self.scopes, self.gameplay = memory, entry, tuple(scopes), gameplay
+
+
+_FR = "full-run/gym-1.2.9/run-search"
+_FR_QUAL = "full-run/gym-1.2.9/run-search-qual"
+_POL = "run-decisions/gym-1.2.9/run-search"
+_QUAL = "run-search-qual"
+_CHECKS = "run-search-checks"
+_PROD_SMOKE = ("production", "smoke")
+_QUALIFICATION = ("qualification",)
+
+KINDS = {
+    "rollout-chunk": KindSpec(_FR, "run", "--output", "24g", "full_run_entry.py", _PROD_SMOKE, True),
+    "selection-chunk": KindSpec(_FR, "run", "--output", "24g", "full_run_entry.py", _PROD_SMOKE, True),
+    "final-chunk": KindSpec(_FR, "run", "--output", "24g", "full_run_entry.py", ("production",), True),
+    "pg-update": KindSpec(_POL, "policy", "--output", "24g", "run_policy_pg_entry.py", _PROD_SMOKE, False),
+    "boss-init": KindSpec(_POL, "policy", "--output", "24g", None, ("production",), False),
+    "check": KindSpec(_CHECKS, "check.json", "--out", "24g", None, ("production",), False),
+    "gated-selector": KindSpec(_CHECKS, None, None, "8g", "gated_tests_entry.py", ("production",), False),
+    "qual-rollout": KindSpec(_FR_QUAL, "run", "--output", "24g", "full_run_entry.py", _QUALIFICATION, True),
+    "qual-play": KindSpec(_FR_QUAL, "run", "--output", "24g", "full_run_entry.py", _QUALIFICATION, True),
+    "qual-pg": KindSpec(_QUAL, "policy", "--output", "24g", "run_search_qual_entry.py", _QUALIFICATION, False),
+}
+
+
+def _kind(kind: str) -> KindSpec:
+    if kind not in KINDS:
+        raise ValueError(f"unknown job kind {kind!r}; use one of {', '.join(KINDS)}")
+    return KINDS[kind]
+
+
+def parse_time(text) -> float:
+    """An ISO-8601 time with an offset (the runner's manifests) as epoch seconds."""
+    if not isinstance(text, str):
+        raise ValueError(f"not a time: {text!r}")
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"time without an offset: {text!r}")
+    return parsed.timestamp()
+
+
+def _fmt(value: float) -> str:
+    value = float(value)
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
+def native_suites():
+    """``gated_tests_entry.NATIVE_SUITES``, imported lazily (it is not needed to import this module)."""
+    try:
+        from scripts.neural import gated_tests_entry as module
+    except ImportError:  # run as a script from scripts/neural, without the repository root on sys.path
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("gated_tests_entry.py")
+        spec = importlib.util.spec_from_file_location("gated_tests_entry", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module.NATIVE_SUITES
+
+
+def job_directory(header: dict, kind: str, lane: str, job_id: str) -> Path:
+    """``$A/<kind root>/<lane>/<job_id>`` under the header's root (C21)."""
+    spec = _kind(kind)
+    match = _JOB_ID.match(job_id) if isinstance(job_id, str) else None
+    if match is None or match["lane"] != lane:
+        raise ValueError(f"job ID {job_id!r} is not <lane>.<label>.a<attempt> for lane {lane!r}")
+    root = _text("root", header.get("root"))
+    if not os.path.isabs(root):
+        raise ValueError(f"the header root must be absolute, got {root!r}")
+    return Path(root) / NEURAL_COMBAT / spec.root / lane / job_id
+
+
+def entry_output_path(header: dict, kind: str, lane: str, job_id: str) -> Path | None:
+    spec = _kind(kind)
+    job_dir = job_directory(header, kind, lane, job_id)
+    return None if spec.output is None else job_dir / spec.output
+
+
+def _substitute(args, job_dir: Path) -> list[str]:
+    """Replace the literal ``{job_dir}`` prefix of a whole argument with the job directory (C21). The token is
+    refused anywhere else, and the path below it may not contain empty, ``.`` or ``..`` components."""
+    out = []
+    for arg in args:
+        if not isinstance(arg, str):
+            raise ValueError(f"entry arguments must be strings, got {arg!r}")
+        if JOB_DIR_TOKEN not in arg:
+            out.append(arg)
+            continue
+        if arg == JOB_DIR_TOKEN:
+            out.append(str(job_dir))
+            continue
+        rest = arg[len(JOB_DIR_TOKEN) + 1:]
+        if not arg.startswith(JOB_DIR_TOKEN + "/") or JOB_DIR_TOKEN in rest:
+            raise ValueError(f"{JOB_DIR_TOKEN} may only begin a whole argument, got {arg!r}")
+        if any(part in ("", ".", "..") for part in rest.split("/")):
+            raise ValueError(f"the path below {JOB_DIR_TOKEN} must be plain, got {arg!r}")
+        out.append(f"{job_dir}/{rest}")
+    return out
+
+
+def _flag_values(args, flags) -> list[tuple[str, str | None]]:
+    """``(flag, value)`` for every occurrence of ``flags`` in ``args``, as ``--flag value`` or
+    ``--flag=value``."""
+    found = []
+    for i, arg in enumerate(args):
+        for flag in flags:
+            if arg == flag:
+                found.append((flag, args[i + 1] if i + 1 < len(args) else None))
+            elif arg.startswith(flag + "="):
+                found.append((flag + "=", arg[len(flag) + 1:]))
+    return found
+
+
+PROTECTED_FLAGS = OUTPUT_FLAGS + SCOPE_FLAGS
+
+
+# Entry flags that are themselves prefixes of a protected flag, per kind: the kind's entry defines them, so
+# argparse matches them exactly (the boss check's ``--policy``, plan Task 3 Step 6).
+KIND_PREFIX_FLAGS = {"check": frozenset({"--policy"})}
+
+
+def _refuse_ambiguous_flags(args, kind: str) -> None:
+    """Refuse what argparse could read as an output or scope option the renderer did not check (fix round 1
+    I3): an abbreviation of a protected flag (``--outp``, ``--policy-sc``, or ``--policy`` for an entry that
+    has no such flag) and any other ``--out*`` option."""
+    allowed = KIND_PREFIX_FLAGS.get(kind, frozenset())
+    for arg in args:
+        if not isinstance(arg, str) or not arg.startswith("--") or arg == "--":
+            continue
+        name = arg.partition("=")[0]
+        if name in PROTECTED_FLAGS or name in allowed:
+            continue
+        if any(flag.startswith(name) for flag in PROTECTED_FLAGS):
+            raise ValueError(f"entry argument {name} abbreviates a protected option ({', '.join(PROTECTED_FLAGS)})")
+        if name.startswith("--out"):
+            raise ValueError(f"entry argument {name} is an extra output option; only the designated one is allowed")
+
+
+def check_scope(kind: str, scope: str, entry_args) -> None:
+    """Refuse a scope the kind may not carry, and any ``--policy-scope``/``--batch-scope`` in the entry
+    arguments that differs from the job's scope (``qual-*`` kinds are always ``qualification``)."""
+    spec = _kind(kind)
+    if scope not in SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(SCOPES)}, got {scope!r}")
+    if scope not in spec.scopes:
+        raise ValueError(f"a {kind} job may only have scope {' or '.join(spec.scopes)}, not {scope}")
+    _refuse_ambiguous_flags(list(entry_args), kind)
+    for flag, value in _flag_values(list(entry_args), SCOPE_FLAGS):
+        if value != scope:
+            raise ValueError(f"entry argument {flag.rstrip('=')} {value} in a job booked with scope {scope}")
+
+
+def parse_runner_section(tokens) -> tuple[str, dict[str, str]]:
+    """The caller's part of the runner argv (``--entry E [--env K=V ...]``). Every rendered flag is refused."""
+    entry, env = None, {}
+    tokens = list(tokens)
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        name, eq, inline = token.partition("=") if token.startswith("--") else (token, "", "")
+        if name in ("--entry", "--env"):
+            if eq:
+                value, i = inline, i + 1
+            elif i + 1 < len(tokens):
+                value, i = tokens[i + 1], i + 2
+            else:
+                raise ValueError(f"{name} needs a value")
+            if name == "--entry":
+                if entry is not None:
+                    raise ValueError("--entry given twice")
+                entry = value
+            else:
+                key, sep, val = value.partition("=")
+                if not sep or not key:
+                    raise ValueError(f"--env must be KEY=VALUE, got {value!r}")
+                if key in env:
+                    raise ValueError(f"--env {key} given twice")
+                env[key] = val
+        elif name in RENDERED_FLAGS:
+            raise ValueError(f"{name} is rendered by the supervisor from the ledger header; callers cannot pass it")
+        else:
+            raise ValueError(f"unknown runner option {token!r}; only --entry and --env are accepted")
+    if entry is None:
+        raise ValueError("--entry is required")
+    return entry, env
+
+
+def render_argv(header: dict, kind: str, lane: str, job_id: str, cpus: float, timeout: float, entry: str,
+                env: dict, entry_args) -> list[str]:
+    """The full runtime_container argv for a job (spec §8 "Registration"; C17, C21).
+
+    ``python3.12 <root>/scripts/neural/runtime_container.py --profile --root --authority`` (from the header)
+    ``--entry --output <job dir> --cpus --memory --timeout [--env K=V ...] -- <entry args>``, with the
+    entry arguments' ``{job_dir}`` prefix substituted. Every kind with an entry output must name it exactly
+    once, with its flag, as ``{job_dir}/<output>``. A gated selector is the selector alone (a key of
+    ``gated_tests_entry.NATIVE_SUITES``) with ``--env SPIRE_LEARN_RUN_NATIVE_INTEGRATION=1``; the
+    sampled-evidence flags are never rendered.
+    """
+    spec = _kind(kind)
+    for key in ("profile", "root", "authority"):
+        _text(key, header.get(key))
+    cpus = _positive_finite("cpus", cpus)
+    timeout = _positive_finite("timeout", timeout)
+    job_dir = job_directory(header, kind, lane, job_id)
+    if not isinstance(entry, str) or _ENTRY.fullmatch(entry) is None:
+        raise ValueError(f"entry must be a simple <name>.py filename, got {entry!r}")
+    if spec.entry is not None and entry != spec.entry:
+        raise ValueError(f"a {kind} job runs {spec.entry}, not {entry}")
+    if not isinstance(env, dict):
+        raise ValueError("env must be a mapping")
+    for key, value in env.items():
+        if not isinstance(key, str) or _ENV_KEY.fullmatch(key) is None or not isinstance(value, str):
+            raise ValueError(f"environment entries must be NAME=string, got {key!r}")
+        if key in MANAGED_ENV:
+            raise ValueError(f"{key} is set by the runner or the renderer, not the caller")
+    entry_args = list(entry_args)
+    if kind == "gated-selector":
+        if env:
+            raise ValueError("a gated selector takes no caller environment")
+        if len(entry_args) != 1 or entry_args[0] not in native_suites():
+            raise ValueError(f"a gated selector is exactly one NATIVE_SUITES selector, got {entry_args!r}")
+        entry_argv = entry_args
+        rendered_env = {NATIVE_INTEGRATION_ENV: "1"}
+    else:
+        entry_argv = _substitute(entry_args, job_dir)
+        _refuse_ambiguous_flags(entry_argv, kind)
+        designated = str(job_dir / spec.output)
+        found = _flag_values(entry_argv, OUTPUT_FLAGS)
+        if found != [(spec.output_flag, designated)]:
+            raise ValueError(f"a {kind} job names its output once, as {spec.output_flag} "
+                             f"{JOB_DIR_TOKEN}/{spec.output}; got {found!r}")
+        rendered_env = dict(env)
+    root = header["root"]
+    argv = ["python3.12", str(Path(root) / "scripts/neural/runtime_container.py"),
+            "--profile", header["profile"], "--root", root, "--authority", header["authority"],
+            "--entry", entry, "--output", str(job_dir), "--cpus", _fmt(cpus), "--memory", spec.memory,
+            "--timeout", _fmt(timeout)]
+    for key in sorted(rendered_env):
+        argv += ["--env", f"{key}={rendered_env[key]}"]
+    return argv + ["--", *entry_argv]
+
+
+def normalize_expect(expect, scope: str) -> dict:
+    """The record's ``expect`` block: parent SHA, batch seq, config SHA and round (each optional), plus the
+    scope fixed at registration."""
+    if not isinstance(expect, dict):
+        raise ValueError("expect must be a mapping")
+    unknown = set(expect) - set(EXPECT_KEYS)
+    if unknown:
+        raise ValueError(f"unknown expect keys {sorted(unknown)}; use {', '.join(EXPECT_KEYS)}")
+    out = {key: None for key in EXPECT_KEYS}
+    for key, value in expect.items():
+        if value is None:
+            continue
+        if key in ("batch_seq", "round"):
+            if isinstance(value, str) and value.isdigit():
+                value = int(value)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"expect {key} must be a non-negative int, got {value!r}")
+        elif not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+            raise ValueError(f"expect {key} must be a lowercase SHA-256, got {value!r}")
+        out[key] = value
+    out["scope"] = scope
+    return out
+
+
+def _validate_expected_failure(value) -> dict | None:
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"exit_code", "diagnostic"}
+            or not isinstance(value["exit_code"], int) or isinstance(value["exit_code"], bool)
+            or value["exit_code"] == 0 or not isinstance(value["diagnostic"], str) or not value["diagnostic"].strip()):
+        raise ValueError(f"expected_failure must be {{exit_code: nonzero int, diagnostic: text}}, got {value!r}")
+    return dict(value)
+
+
+class JobSpec:
+    """One job of a lane spec (plan Task 2 ``lane --spec``)."""
+
+    FIELDS = ("lane", "label", "kind", "scope", "cpus", "timeout", "entry", "env", "args", "expect",
+              "expected_failure", "attempt")
+
+    def __init__(self, *, lane, label, kind, scope, cpus, timeout, entry, env=None, args=(), expect=None,
+                 expected_failure=None, attempt=1):
+        self.lane, self.label, self.kind, self.scope = lane, label, kind, scope
+        self.cpus, self.timeout, self.entry = cpus, timeout, entry
+        self.env = {} if env is None else env
+        self.args = list(args) if isinstance(args, (list, tuple)) else args
+        self.expect = {} if expect is None else expect
+        self.expected_failure, self.attempt = expected_failure, attempt
+
+    @classmethod
+    def from_json(cls, obj, lane: str) -> "JobSpec":
+        required = {"label", "kind", "scope", "cpus", "timeout", "entry", "args"}
+        optional = {"env", "expect", "expected_failure", "attempt"}
+        if not isinstance(obj, dict):
+            raise ValueError(f"a lane job must be an object, got {obj!r}")
+        missing, unknown = required - set(obj), set(obj) - required - optional
+        if missing or unknown:
+            raise ValueError(f"lane job {obj.get('label')!r}: missing {sorted(missing)}, unknown {sorted(unknown)}")
+        return cls(lane=lane, **obj)
+
+    def validate(self) -> None:
+        for name in ("cpus", "timeout"):
+            _positive_finite(name, getattr(self, name))
+        if not isinstance(self.args, list) or not all(isinstance(a, str) for a in self.args):
+            raise ValueError(f"job {self.label}: args must be a list of strings")
+        if not isinstance(self.env, dict):
+            raise ValueError(f"job {self.label}: env must be an object")
+
+
+class Prepared:
+    """A validated, rendered job, not yet booked."""
+
+    def __init__(self, spec: JobSpec, header: dict):
+        spec.validate()
+        self.spec = spec
+        self.header = header
+        self.job_id = job_id(spec.lane, spec.label, spec.attempt)
+        check_scope(spec.kind, spec.scope, spec.args)
+        self.expect = normalize_expect(spec.expect, spec.scope)
+        self.expected_failure = _validate_expected_failure(spec.expected_failure)
+        self.runner_argv = render_argv(header, spec.kind, spec.lane, self.job_id, spec.cpus, spec.timeout,
+                                       spec.entry, spec.env, spec.args)
+        self.entry_argv = self.runner_argv[self.runner_argv.index("--") + 1:]
+        self.job_dir = job_directory(header, spec.kind, spec.lane, self.job_id)
+        self.entry_output = entry_output_path(header, spec.kind, spec.lane, self.job_id)
+        self.bound = job_bound(spec.cpus, spec.timeout)
+
+
+class OwnershipLost(Exception):
+    """Another monitor holds the job's claim; this supervisor must stop acting on it."""
+
+
+class HostIO:
+    """The supervisor's I/O: Docker, the cgroup tree, the clock, sleep, process spawn, ``/proc`` (process
+    start times and sessions), the runner exit receipts and the learner's git state. Every part is
+    injectable for tests."""
+
+    def __init__(self, *, docker=None, cgroup_root=Path("/sys/fs/cgroup"), clock=time.time, sleep=time.sleep,
+                 proc_root=Path("/proc")):
+        self._docker = docker
+        self.cgroup_root = Path(cgroup_root)
+        self.proc_root = Path(proc_root)
+        self.clock = clock
+        self.sleep = sleep
+
+    def docker(self, argv):
+        if self._docker is not None:
+            return self._docker(list(argv))
+        try:
+            return subprocess.run(list(argv), capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return subprocess.CompletedProcess(list(argv), -1, "", f"{type(exc).__name__}: {exc}")
+
+    def read_cpu_s(self, container_id: str) -> float | None:
+        """Cumulative CPU-s from the container's cgroup ``cpu.stat`` (systemd or cgroupfs layout)."""
+        if not isinstance(container_id, str) or _CONTAINER_ID.fullmatch(container_id) is None:
+            return None
+        for relative in (f"system.slice/docker-{container_id}.scope/cpu.stat", f"docker/{container_id}/cpu.stat"):
+            try:
+                text = (self.cgroup_root / relative).read_text()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "usage_usec" and parts[1].isdigit():
+                    return int(parts[1]) / 1e6
+            return None
+        return None
+
+    def spawn(self, argv, *, log_path: Path, exit_path: Path, nonce: str):
+        return self._spawn_wrapped(argv, log_path=log_path, exit_path=exit_path, nonce=nonce)
+
+    def _spawn_wrapped(self, argv, *, log_path: Path, exit_path: Path, nonce: str, env: dict | None = None):
+        """Start ``argv`` under ``/bin/sh`` in a new session (its ID is the wrapper's PID). The wrapper runs the
+        runner in the foreground, so it waits for it, and only then writes the receipt
+        ``spire-learn-exit-v1 <nonce> <status>`` to ``exit_path`` (host-only). The nonce is a positional
+        parameter of the wrapper, never exported to the runner (ruling T2-C1, fix round 1 C3)."""
+        script = ('nonce=$1; receipt=$2; shift 2; "$@"; status=$?; '
+                  'printf "%s %s %s\\n" "' + RECEIPT_SCHEMA + '" "$nonce" "$status" > "$receipt.tmp" '
+                  '&& mv -f "$receipt.tmp" "$receipt"; exit "$status"')
+        full_env = {**os.environ, **(env or {})}
+        with open(log_path, "ab") as log:
+            return subprocess.Popen(["/bin/sh", "-c", script, "spire-learn-runner", nonce, str(exit_path), *argv],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=full_env,
+                                    start_new_session=True, close_fds=True)
+
+    def _stat_fields(self, pid) -> list[str]:
+        text = (self.proc_root / str(int(pid)) / "stat").read_text()
+        return text[text.rindex(")") + 2:].split()
+
+    def _boot_id(self) -> str:
+        return (self.proc_root / "sys/kernel/random/boot_id").read_text().strip()
+
+    def process_start(self, pid: int) -> str | None:
+        """``<boot id>:<start ticks>`` of a live (non-zombie) process, or ``None``."""
+        try:
+            fields = self._stat_fields(pid)
+            boot = self._boot_id()
+        except (OSError, ValueError):
+            return None
+        if len(fields) < 20 or fields[0] in ("Z", "X", "x"):
+            return None
+        return f"{boot}:{fields[19]}"
+
+    def process_state(self, pid: int, start: str) -> str:
+        """``alive`` (the PID still has this start time), ``gone`` (proven), or ``unknown`` (``/proc`` could not
+        be read): a failed read is never taken as "gone"."""
+        try:
+            boot = self._boot_id()
+        except OSError:
+            return "unknown"
+        if not isinstance(start, str) or ":" not in start:
+            return "unknown"
+        if start.rpartition(":")[0] != boot:
+            return "gone"  # recorded in another boot
+        try:
+            fields = self._stat_fields(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return "gone"
+        except (OSError, ValueError):
+            return "unknown"
+        if len(fields) < 20:
+            return "unknown"
+        if fields[0] in ("Z", "X", "x"):
+            return "gone"
+        return "alive" if f"{boot}:{fields[19]}" == start else "gone"
+
+    def session_alive(self, sid: int) -> bool | None:
+        """Whether any live process is in session ``sid`` (the wrapper's own session), or ``None`` if
+        ``/proc`` cannot be read. An empty session proves the runner and everything it started are gone."""
+        try:
+            entries = [entry for entry in os.listdir(self.proc_root) if entry.isdigit()]
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                fields = self._stat_fields(entry)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, ValueError):
+                return None
+            if len(fields) > 3 and fields[3] == str(int(sid)) and fields[0] not in ("Z", "X", "x"):
+                return True
+        return False
+
+    def read_exit(self, exit_path: Path, nonce: str) -> int | None:
+        """The runner's exit status from an authenticated receipt (matching nonce), else ``None``."""
+        try:
+            parts = Path(exit_path).read_text().split()
+        except OSError:
+            return None
+        if len(parts) != 3 or parts[0] != RECEIPT_SCHEMA or parts[1] != nonce:
+            return None
+        try:
+            return int(parts[2])
+        except ValueError:
+            return None
+
+    def git_state(self, root: str) -> dict:
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True,
+                               check=True).stdout.splitlines()
+        return {"head": head, "dirty": dirty}
+
+
+def _write_exclusive(path: Path, data: str) -> None:
+    """Create ``path`` with ``data`` atomically, refusing an existing file (link of a fsynced temporary)."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
+    _fsync_directory(path.parent)
+
+
+def _replace_atomic(path: Path, data: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def memory_bytes(text: str) -> int:
+    """Docker's reading of a ``--memory`` value such as ``24g``."""
+    match = re.fullmatch(r"(\d+)([bkmg]?)", str(text).lower())
+    if match is None:
+        raise ValueError(f"unknown memory size {text!r}")
+    return int(match[1]) * {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[match[2]]
+
+
+def _rw_binds(info: dict) -> list[str]:
+    """The writable mounts Docker reports for a container; a bind counts only as ``Source == Destination``."""
+    out = []
+    for mount in info.get("Mounts") or []:
+        if isinstance(mount, dict) and mount.get("RW"):
+            same = mount.get("Type") == "bind" and mount.get("Source") == mount.get("Destination")
+            out.append(mount.get("Source") if same else f"<{mount.get('Type')}:{mount.get('Destination')}>")
+    return out
+
+
+class _Job:
+    """A job the monitor loop is watching."""
+
+    def __init__(self, record: dict, handle=None):
+        self.rec = record
+        self.handle = handle
+        self.done = False
+        self.held = False
+        self.lost = False
+        self.refused = None
+
+    @property
+    def job_id(self) -> str:
+        return self.rec["job_id"]
+
+
+class Supervisor:
+    """The only launch path for project containers (spec §8).
+
+    Each job is validated and rendered (``prepare``), registered under the ledger lock (the exclusive host
+    job record, then the booking), and spawned through a single-use transition that rechecks the booking,
+    HALT and ``cap_reached`` under the lock and persists ``spawn_intent``. The supervisor then watches the job
+    until its container's absence is proven: manifest ownership within ``manifest_window_s``; host-observed
+    Docker identity (the job directory as the container's only writable bind, its CPUs and memory, one owner
+    under the lock); a persisted cgroup poll every ``poll_s``; kill and removal by ID past
+    ``created + timeout + 300``. Then the end block is written and the job is charged under RS-C3.
+    Ambiguity HALTs and holds the slot and bound.
+
+    Each job record names the supervisor that monitors it (``monitor``). A supervisor holds a flock lease on
+    ``state/monitors/<token>.lock`` while it runs a lane or a recovery; ``recover`` claims only jobs whose
+    monitor's lease is free (abandoned), and every record write checks the claim under the ledger lock.
+    """
+
+    def __init__(self, state_dir, *, cap_core_h: float = 700.0, io: HostIO | None = None, poll_s: float = POLL_S,
+                 manifest_window_s: float = MANIFEST_WINDOW_S, max_wait_s: float | None = DEFAULT_MAX_WAIT_S):
+        self.state_dir = Path(state_dir)
+        self.cap = cap_core_h
+        self.io = io if io is not None else HostIO()
+        self.poll_s = poll_s
+        self.manifest_window_s = manifest_window_s
+        self.max_wait_s = max_wait_s
+        self.ledger_path = self.state_dir / LEDGER_NAME
+        self.jobs_dir = self.state_dir / JOBS_SUBDIR
+        self.logs_dir = self.state_dir / LOGS_SUBDIR
+        self.monitors_dir = self.state_dir / MONITORS_SUBDIR
+        self.token = uuid.uuid4().hex
+        self._lease_fd: int | None = None
+        self._lease_depth = 0
+        self._halt_reasons: set[str] = set()
+        self._supervision_halts: set[str] = set()
+
+    # -- the monitor lease and claims --------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def lease(self):
+        """Hold this supervisor's monitor lease (re-entrant). Released when the block exits, also on a crash;
+        a dead process's lease is released by the kernel."""
+        if self._lease_depth == 0:
+            self.monitors_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.monitors_dir / f"{self.token}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lease_fd = fd
+        self._lease_depth += 1
+        try:
+            yield
+        finally:
+            self._lease_depth -= 1
+            if self._lease_depth == 0:
+                fd, self._lease_fd = self._lease_fd, None
+                try:
+                    os.unlink(self.monitors_dir / f"{self.token}.lock")
+                except FileNotFoundError:
+                    pass
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def _monitor_alive(self, token) -> bool:
+        if token == self.token:
+            return self._lease_fd is not None
+        if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
+            return False
+        try:
+            fd = os.open(self.monitors_dir / f"{token}.lock", os.O_RDWR | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)  # closing drops a lock we may have taken
+        return False
+
+    def _claim(self, jid: str, ledger: Ledger) -> bool:
+        """Under the ledger lock: take over a job whose monitor is abandoned. ``False`` if a live supervisor
+        still monitors it."""
+        ledger._require_open()
+        record = self.read_record(jid)
+        owner = record.get("monitor")
+        if owner == self.token:
+            return True
+        if owner is not None and self._monitor_alive(owner):
+            return False
+        claims = record.get("claims", []) + [{"t": self.io.clock(), "from": owner, "to": self.token}]
+        self._update_record(jid, lambda rec: rec.update(monitor=self.token, claims=claims), ledger, owned=False)
+        return True
+
+    # -- ledger, records, HALT ---------------------------------------------------------------------
+
+    def _ledger(self) -> Ledger:
+        return Ledger.open(self.ledger_path, cap_core_h=self.cap, clock=self.io.clock)
+
+    def _record_path(self, jid: str) -> Path:
+        return self.jobs_dir / f"{jid}.json"
+
+    def read_record(self, jid: str) -> dict:
+        return json.loads(self._record_path(jid).read_text())
+
+    def _read_valid_record(self, jid: str) -> dict:
+        """The job record, with its identity and shape checked. Raises ``OSError`` or ``ValueError``."""
+        rec = self.read_record(jid)
+        if not isinstance(rec, dict):
+            raise ValueError("the record is not a JSON object")
+        if rec.get("schema") != JOB_SCHEMA or rec.get("job_id") != jid:
+            raise ValueError(f"the record is not the {JOB_SCHEMA} record of {jid}")
+        missing = [key for key in RECORD_KEYS if key not in rec]
+        if missing:
+            raise ValueError(f"the record lacks {', '.join(missing)}")
+        return rec
+
+    def _terminal_end(self, jid: str, booking: dict, rec: dict) -> dict:
+        """The end block of a validated record, if it is complete terminal evidence for ``booking`` (fix round
+        5): the booking's identity, phase ``ended``, a terminal status with its absence or no-launch proof, the
+        charge fields present (an explicit null is not an omission) and the persisted C11 decision. Anything
+        else raises ``BudgetRefused`` (``pending_end``) and the booking stays."""
+
+        def bad(why: str):
+            return _refuse("pending_end", f"job {jid}: {why}; its booking stays until trustworthy host evidence "
+                                          "is restored (see recover)")
+
+        def number(value) -> bool:
+            return _is_number(value) and math.isfinite(value) and value >= 0
+
+        if any(rec.get(key) != booking.get(key) for key in ("lane", "cpus", "bound_cpu_s")):
+            raise bad("its record does not match its booking")
+        end = rec["end"]
+        if not isinstance(end, dict):
+            raise bad("its end block is not an object")
+        if rec["phase"] != "ended":
+            raise bad(f"an end block with phase {rec['phase']!r} is not terminal")
+        missing = [key for key in ("status", "charge_cpu_s", "charged_cpu_s", "c11") if key not in end]
+        if missing:
+            raise bad(f"its end block omits {', '.join(missing)}")
+        status, charge, charged, c11 = end["status"], end["charge_cpu_s"], end["charged_cpu_s"], end["c11"]
+        if not number(charged):
+            raise bad("its end block has no usable charged_cpu_s")
+        if not isinstance(c11, dict) or "trip" not in c11 or not (
+                c11["trip"] is None or (isinstance(c11["trip"], str) and c11["trip"].strip())):
+            raise bad("its end block has no usable C11 decision")
+        if status == "not_launched":
+            if not (number(charge) and charge == 0 and charged == 0 and isinstance(end.get("why"), str)
+                    and rec["manifest"] is None and rec["container"] is None):
+                raise bad("its end block lacks the no-launch proof")
+        elif status in ("success", "failed"):
+            if rec["spawn_intent"] is None or not number(end.get("absence_t")):
+                raise bad("its end block lacks the absence proof")
+            if "verified_peak_cpu_s" not in end or not (end["verified_peak_cpu_s"] is None
+                                                        or number(end["verified_peak_cpu_s"])):
+                raise bad("its end block omits verified_peak_cpu_s")
+            if charge is None:
+                expected = max(booking["bound_cpu_s"], float(end["verified_peak_cpu_s"] or 0.0))
+            elif number(charge):
+                expected = charge
+            else:
+                raise bad("its end block has no usable charge_cpu_s")
+            if charged != expected:
+                raise bad("its end block's charge fields disagree")
+        else:
+            raise bad(f"end status {status!r} is not terminal")
+        return end
+
+    def _records(self, lane: str | None = None) -> list[dict]:
+        if not self.jobs_dir.is_dir():
+            return []
+        pattern = f"{lane}.*.json" if lane else "*.json"
+        return [json.loads(p.read_text()) for p in sorted(self.jobs_dir.glob(pattern))]
+
+    def _update_record(self, jid: str, mutate, ledger: Ledger | None = None, *, owned: bool = True) -> dict:
+        """Reread the record, apply ``mutate`` and replace it atomically, all under the ledger lock. A record
+        with an end block is final; with ``owned``, the record must name this supervisor as its monitor."""
+        if ledger is None:
+            with self._ledger() as held:
+                return self._update_record(jid, mutate, held, owned=owned)
+        ledger._require_open()
+        record = self.read_record(jid)
+        if record.get("end") is not None:
+            raise ValueError(f"job record {jid} is final (it has an end block)")
+        if owned and record.get("monitor") != self.token:
+            raise OwnershipLost(f"job {jid} is monitored by {record.get('monitor')}, not by this supervisor")
+        mutate(record)
+        _replace_atomic(self._record_path(jid), json.dumps(record, indent=1, sort_keys=True) + "\n")
+        return record
+
+    def _set(self, job: _Job, ledger: Ledger | None = None, **fields) -> None:
+        job.rec = self._update_record(job.job_id, lambda rec: rec.update(fields), ledger)
+
+    def _mutate(self, job: _Job, mutate, ledger: Ledger | None = None) -> None:
+        job.rec = self._update_record(job.job_id, mutate, ledger)
+
+    def _halt(self, reason: str) -> None:
+        if reason in self._halt_reasons:
+            return
+        self._halt_reasons.add(reason)
+        with self._ledger() as ledger:
+            ledger.halt(reason)
+
+    def _halt_supervision(self, reason: str) -> None:
+        """A HALT for an ownership, cgroup, kill/rm or held-job problem (spec §8 "HALT"), as opposed to a lane
+        rule (a failure, exhaustion or a C11 trip). It makes the command exit ``EXIT_HALTED``."""
+        self._supervision_halts.add(reason)
+        self._halt(reason)
+
+    def _hold(self, job: _Job, kind: str, reason: str, *, orphan: bool = False) -> None:
+        """HALT and hold: the job keeps its slot and its full bound until absence is proven (``recover``)."""
+        self._halt_supervision(reason)
+        with self._ledger() as ledger:
+            if orphan and ledger.snapshot()["jobs"][job.job_id]["status"] != ORPHANED:
+                ledger.mark_orphaned(job.rec["lane"], job.job_id, reason)
+            phase = job.rec["phase"]
+            self._set(job, ledger, phase="held", held_kind=kind, held_reason=reason,
+                      held_phase=phase if phase != "held" else job.rec.get("held_phase"))
+        job.done = job.held = True
+
+    # -- registration and spawn --------------------------------------------------------------------
+
+    def header(self) -> dict:
+        with self._ledger() as ledger:
+            return ledger.header
+
+    def prepare(self, spec: JobSpec, header: dict | None = None) -> Prepared:
+        return Prepared(spec, header if header is not None else self.header())
+
+    def register(self, prepared: Prepared) -> dict:
+        """Under the ledger lock: refuse an existing record or job directory, run the start checks, create
+        the record exclusively (monitored by this supervisor), then book the job. Raises ``ValueError`` or
+        ``BudgetRefused``."""
+        spec, jid = prepared.spec, prepared.job_id
+        try:
+            revision = self.io.git_state(prepared.header["root"])
+        except Exception as exc:
+            raise ValueError(f"cannot read the learner revision at {prepared.header['root']}: {exc}") from None
+        with self._ledger() as ledger:
+            if self._record_path(jid).exists():
+                raise ValueError(f"job record {jid} exists; job IDs are never reused")
+            if prepared.job_dir.exists() or prepared.job_dir.is_symlink():
+                raise ValueError(f"job directory {prepared.job_dir} exists; every job gets a fresh one")
+            self._settle_ended(ledger)  # a trip left pending by a crash closes the gate first (fix round 4 I1)
+            ledger.check_start(spec.lane, jid, spec.cpus, spec.timeout)
+            record = {
+                "schema": JOB_SCHEMA, "job_id": jid, "lane": spec.lane, "label": spec.label, "attempt": spec.attempt,
+                "kind": spec.kind, "scope": spec.scope, "entry": spec.entry, "env": dict(spec.env),
+                "entry_args": list(spec.args), "entry_argv": prepared.entry_argv, "runner_argv": prepared.runner_argv,
+                "job_dir": str(prepared.job_dir),
+                "entry_output": None if prepared.entry_output is None else str(prepared.entry_output),
+                "cpus": float(spec.cpus), "timeout_s": float(spec.timeout), "memory": _kind(spec.kind).memory,
+                "bound_cpu_s": prepared.bound, "expect": prepared.expect, "revision": revision,
+                "header": {k: prepared.header[k] for k in ("profile", "root", "authority")},
+                "expected_failure": prepared.expected_failure, "registered_t": self.io.clock(),
+                "monitor": self.token, "claims": [],
+                "phase": "registered", "spawn_intent": None, "runner": None, "manifest": None,
+                "manifest_overdue": False, "deadline_t": None, "container": None, "polls": [],
+                "poll_failed": False, "absence_t": None, "events": [], "held_kind": None, "held_reason": None,
+                "held_phase": None, "end": None,
+            }
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            _write_exclusive(self._record_path(jid), json.dumps(record, indent=1, sort_keys=True) + "\n")
+            ledger.start_job(spec.lane, jid, spec.cpus, spec.timeout)
+        return record
+
+    def launch(self, jid: str) -> _Job:
+        """The single-use spawn transition. Under the ledger lock: this supervisor still monitors the job, it is
+        still ``registered`` with no ``spawn_intent``, its booking is still running, and neither HALT nor
+        ``cap_reached`` appeared since registration (otherwise it is closed at 0, never spawned). Then
+        ``spawn_intent`` is persisted, the runner is spawned outside the lock, and its PID and start time are
+        persisted."""
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path, exit_path = self.logs_dir / f"{jid}.log", self.logs_dir / f"{jid}.exit"
+        nonce = uuid.uuid4().hex
+        with self._ledger() as ledger:
+            record = self.read_record(jid)
+            job = _Job(record)
+            if record.get("monitor") != self.token:
+                raise OwnershipLost(f"job {jid} is monitored by {record.get('monitor')}")
+            try:  # before authorizing the spawn: publish any pending trip (fix round 4 I1)
+                self._settle_ended(ledger)
+            except BudgetRefused as exc:  # unusable evidence: no spawn, and the booking stays for recover
+                job.done, job.refused = True, str(exc)
+                return job
+            booking = ledger.snapshot()["jobs"].get(jid)
+            registered = (record["phase"] == "registered" and record["spawn_intent"] is None
+                          and record["runner"] is None and record["end"] is None)
+            if not registered or booking is None or booking["status"] != RUNNING:
+                # A duplicate or invalid transition: nothing about the job is touched (fix round 2 C2).
+                job.done, job.refused = True, f"job {jid} is not a registered, booked job ({record['phase']})"
+                return job
+            refusal = None
+            if ledger.halted:
+                refusal = "HALT was written after registration"
+            elif ledger.cap_reached:
+                refusal = "cap_reached was set after registration"
+            if refusal is not None:
+                # Positive proof of no launch: still registered, no spawn_intent, and this claim and lock
+                # exclude any spawn.
+                self._close_not_launched(job, None, f"not spawned: {refusal}", ledger)
+                job.done, job.refused = True, refusal
+                return job
+            self._set(job, ledger, spawn_intent={"t": self.io.clock(), "nonce": nonce}, phase="spawning")
+        try:
+            handle = self.io.spawn(job.rec["runner_argv"], log_path=log_path, exit_path=exit_path, nonce=nonce)
+        except Exception as exc:  # Popen itself failed: no process exists
+            self._close_not_launched(job, None, f"spawn failed: {type(exc).__name__}: {exc}")
+            return job
+        start = self.io.process_start(handle.pid)
+        job.handle = handle
+        self._set(job, runner={"pid": handle.pid, "start_time": start, "spawned_t": self.io.clock(),
+                               "log": str(log_path), "exit_file": str(exit_path), "nonce": nonce},
+                  phase="spawned", deadline_t=job.rec["spawn_intent"]["t"] + job.rec["timeout_s"] + CLEANUP_TAIL_S)
+        return job
+
+    # -- observation helpers -----------------------------------------------------------------------
+
+    def _inspect(self, target: str) -> tuple[str, dict | None]:
+        """``("present", info)`` with Docker's own container JSON, ``("absent", None)`` or ``("error", None)``."""
+        result = self.io.docker(["docker", "inspect", "--type", "container", "--format", "{{json .}}", target])
+        if result.returncode == 0:
+            try:
+                info = json.loads(result.stdout or "")
+            except ValueError:
+                return "error", None
+            if (isinstance(info, dict) and isinstance(info.get("Id"), str) and _CONTAINER_ID.fullmatch(info["Id"])
+                    and isinstance(info.get("State"), dict) and isinstance(info["State"].get("Running"), bool)):
+                return "present", info
+            return "error", None
+        if _NO_SUCH.search(result.stderr or ""):
+            return "absent", None
+        return "error", None
+
+    def _verify_container(self, rec: dict, info: dict, ledger: Ledger, *, check_name: bool = True) -> str | None:
+        """Host-observed ownership (fix round 1 C1): Docker's name, the job directory as the container's only
+        writable bind, the booked CPUs and memory, and no other live job owning the same container.
+        ``check_name=False`` is for a container found by its bind (the manifest's name was false)."""
+        name = rec["manifest"]["container_name"]
+        if check_name and (info.get("Name") or "").lstrip("/") != name:
+            return f"Docker names the container {info.get('Name')!r}, not {name}"
+        binds = _rw_binds(info)
+        if binds != [rec["job_dir"]]:
+            return f"container {info['Id']} writes to {binds}, not only this job's directory {rec['job_dir']}"
+        host = info.get("HostConfig") if isinstance(info.get("HostConfig"), dict) else {}
+        if host.get("NanoCpus") != int(round(rec["cpus"] * 1e9)):
+            return f"container {info['Id']} has NanoCpus {host.get('NanoCpus')!r}, not the booked {rec['cpus']} CPUs"
+        if host.get("Memory") != memory_bytes(rec["memory"]):
+            return f"container {info['Id']} has memory {host.get('Memory')!r}, not the booked {rec['memory']}"
+        for other, booking in ledger.snapshot()["jobs"].items():
+            if other == rec["job_id"] or booking["status"] not in LIVE_STATES:
+                continue
+            try:
+                other_rec = self.read_record(other)
+            except (OSError, ValueError):
+                continue
+            if (other_rec.get("container") or {}).get("id") == info["Id"]:
+                return f"container {info['Id']} is already owned by job {other}"
+        try:
+            parse_time(info.get("Created"))
+        except ValueError:
+            return f"container {info['Id']} has no readable creation time"
+        return None
+
+    def _containers_bound_to(self, job_dir: str) -> tuple[str, list[dict]]:
+        """Independent absence evidence (fix round 2 C1): every container on the host, whatever its name, whose
+        writable mounts include ``job_dir``. ``("error", [])`` if Docker cannot list or inspect them."""
+        listing = self.io.docker(["docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}}"])
+        if listing.returncode != 0:
+            return "error", []
+        found = []
+        for cid in (listing.stdout or "").split():
+            state, info = self._inspect(cid)
+            if state == "absent":
+                continue
+            if state != "present":
+                return "error", []
+            if job_dir in _rw_binds(info):
+                found.append(info)
+        return "ok", found
+
+    def _runner_status(self, job: _Job) -> tuple[str, int | None]:
+        """``("alive"|"gone"|"unknown", exit status)`` (fix round 1 C3).
+
+        The status comes only from the wrapper's authenticated receipt, which it writes after waiting for the
+        runner. Without a receipt, a dead wrapper is not proof: only an empty wrapper session proves the
+        runner is gone, and an unreadable ``/proc`` is ``unknown``."""
+        runner = job.rec["runner"]
+        code = self.io.read_exit(runner["exit_file"], runner["nonce"])
+        if code is not None:
+            if job.handle is not None:
+                job.handle.poll()  # reap the wrapper
+            return "gone", code
+        if job.handle is not None:
+            if job.handle.poll() is None:
+                return "alive", None
+        elif runner["start_time"] is not None:
+            state = self.io.process_state(runner["pid"], runner["start_time"])
+            if state != "gone":
+                return state, None
+        session = self.io.session_alive(runner["pid"])
+        if session is True:
+            return "alive", None
+        if session is False:
+            return "gone", None
+        return "unknown", None
+
+    def _read_json(self, path: Path):
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return None, None
+        try:
+            return json.loads(data), hashlib.sha256(data).hexdigest()
+        except ValueError:
+            return "malformed", hashlib.sha256(data).hexdigest()
+
+    def _read_manifest(self, job: _Job) -> tuple[str, object]:
+        """``("absent", None)``, ``("ok", block)`` or ``("bad", reason)``. These self-reported fields are only
+        a first filter; ownership is decided from Docker's view (``_verify_container``)."""
+        rec = job.rec
+        data, sha = self._read_json(Path(rec["job_dir"]) / "manifest.json")
+        if data is None:
+            return "absent", None
+        if not isinstance(data, dict):
+            return "bad", "manifest.json is malformed"
+        name = data.get("container_name")
+        command = data.get("command")
+        if not isinstance(command, list) or f"SPIRE_LEARN_RUNNER_OUTPUT={rec['job_dir']}" not in command:
+            return "bad", "manifest.json names another job's directory"
+        if not isinstance(name, str) or _CONTAINER_NAME.fullmatch(name) is None:
+            return "bad", f"manifest.json names a container {name!r} outside {RUNTIME_PREFIX}<hex>"
+        limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
+        if limits.get("cpus") != rec["cpus"]:
+            return "bad", f"manifest.json names {limits.get('cpus')!r} CPUs, not this job's {rec['cpus']}"
+        try:
+            started = parse_time(data.get("started_at"))
+        except ValueError as exc:
+            return "bad", f"manifest.json started_at: {exc}"
+        return "ok", {"container_name": name, "started_t": started, "sha256": sha, "learner": data.get("learner"),
+                      "read_t": self.io.clock()}
+
+    # -- the per-job state machine -----------------------------------------------------------------
+
+    def _tick(self, job: _Job) -> None:
+        now = self.io.clock()
+        try:
+            for phase, step in (("spawned", self._tick_spawned), ("named", self._tick_named),
+                                ("owned", self._tick_owned), ("absent", self._tick_absent)):
+                if not job.done and job.rec["phase"] == phase:
+                    step(job, now)
+        except OwnershipLost as exc:
+            job.done = job.lost = True
+            self._halt_supervision(f"job {job.job_id}: lost its monitor claim ({exc})")
+
+    def _tick_spawned(self, job: _Job, now: float) -> None:
+        jid = job.job_id
+        state, value = self._read_manifest(job)
+        if state == "absent":
+            runner, code = self._runner_status(job)
+            if runner == "unknown":
+                self._hold(job, "runner_unknown", f"job {jid}: whether its runner is alive cannot be read")
+                return
+            if runner == "alive":
+                if now - job.rec["runner"]["spawned_t"] > self.manifest_window_s and not job.rec["manifest_overdue"]:
+                    self._set(job, manifest_overdue=True)
+                    self._halt_supervision(f"job {jid}: no manifest.json within {self.manifest_window_s:g} s of "
+                                           "spawn; its slot and bound stay booked")
+                return
+            state, value = self._read_manifest(job)  # the runner may have written it just before exiting
+            if state == "absent":
+                # Positive proof of no launch: the runner (proven gone) writes manifest.json before it creates
+                # any container.
+                self._close_not_launched(job, code, "the runner is gone without having written manifest.json")
+                return
+        if state == "bad":
+            self._hold(job, "ambiguous_manifest", f"job {jid}: {value}")
+            return
+        self._set(job, manifest=value, phase="named")
+
+    def _tick_named(self, job: _Job, now: float) -> None:
+        jid, name = job.job_id, job.rec["manifest"]["container_name"]
+        state, info = self._inspect(name)
+        if state == "present":
+            with self._ledger() as ledger:
+                problem = self._verify_container(job.rec, info, ledger)
+                if problem is None:
+                    created = parse_time(info["Created"])
+                    self._set(job, ledger, container={"id": info["Id"], "resolved_t": now, "created_t": created},
+                              deadline_t=created + job.rec["timeout_s"] + CLEANUP_TAIL_S, phase="owned")
+            if problem is not None:
+                self._hold(job, "ownership", f"job {jid}: host-observed ownership refused: {problem}")
+            return
+        runner, code = self._runner_status(job)
+        if runner == "unknown":
+            self._hold(job, "runner_unknown", f"job {jid}: whether its runner is alive cannot be read")
+            return
+        if state == "error":
+            if now > job.rec["deadline_t"]:
+                self._hold(job, "unresolved_name", f"job {jid}: container {name} never resolved to an ID by its "
+                                                   "deadline")
+            return
+        # The manifest's name is absent. The name is self-reported, so look for any container bound to this
+        # job's directory before treating the container as never made or already gone (fix round 2 C1).
+        scan, found = self._containers_bound_to(job.rec["job_dir"])
+        if scan == "error":
+            if runner == "gone" or now > job.rec["deadline_t"]:
+                self._hold(job, "unresolved_name", f"job {jid}: Docker cannot list the containers, so the absence "
+                                                   "of one bound to its directory cannot be proven")
+            return
+        if found:
+            problem = None
+            if len(found) > 1:
+                problem = f"{len(found)} containers are bound to its directory"
+            else:
+                info = found[0]
+                with self._ledger() as ledger:
+                    problem = self._verify_container(job.rec, info, ledger, check_name=False)
+                    if problem is None:
+                        # HALT is durable before the owned transition (fix round 3): a crash in between leaves
+                        # the job named under HALT, and recovery adopts it again.
+                        reason = (f"job {jid}: manifest named {name}, but Docker shows container {info['Id']} "
+                                  "bound to its directory; adopted and held to its deadline")
+                        self._supervision_halts.add(reason)
+                        self._halt_reasons.add(reason)
+                        ledger.halt(reason)
+                        created = parse_time(info["Created"])
+                        self._set(job, ledger, container={"id": info["Id"], "resolved_t": now, "created_t": created,
+                                                          "adopted_by_bind": (info.get("Name") or "").lstrip("/")},
+                                  deadline_t=created + job.rec["timeout_s"] + CLEANUP_TAIL_S, phase="owned")
+            if problem is not None:
+                self._hold(job, "ownership", f"job {jid}: manifest name {name} is absent and a container bound to "
+                                             f"its directory cannot be adopted: {problem}")
+            return
+        if runner == "alive":
+            if now > job.rec["deadline_t"]:
+                self._hold(job, "unresolved_name", f"job {jid}: container {name} never resolved to an ID by its "
+                                                   "deadline")
+            return
+        final, _ = self._read_json(Path(job.rec["job_dir"]) / "manifest-final.json")
+        if isinstance(final, dict) and final.get("container_removed") is True:
+            self._finalize(job, absence_t=now, code=code)
+        else:
+            self._hold(job, "unresolved_name", f"job {jid}: container {name} never resolved and the final "
+                                               "manifest does not prove its removal")
+
+    def _tick_owned(self, job: _Job, now: float) -> None:
+        jid, cid = job.job_id, job.rec["container"]["id"]
+        state, info = self._inspect(cid)
+        if state == "absent":
+            self._set(job, absence_t=now, phase="absent")
+            return
+        if state == "present" and info["State"]["Running"]:
+            cpu = self.io.read_cpu_s(cid)
+            if cpu is not None:
+                self._mutate(job, lambda rec: rec["polls"].append([now, cpu]))
+            else:
+                again, info = self._inspect(cid)
+                if again == "absent":
+                    self._set(job, absence_t=now, phase="absent")
+                    return
+                if again == "present" and info["State"]["Running"]:
+                    self._set(job, poll_failed=True)
+                    self._halt_supervision(f"job {jid}: the cgroup read of running owned container {cid} failed")
+        if now > job.rec["deadline_t"]:
+            self._enforce_deadline(job, now)
+
+    def _enforce_deadline(self, job: _Job, now: float) -> None:
+        jid, cid = job.job_id, job.rec["container"]["id"]
+        events = []
+        failures = []
+        state, info = self._inspect(cid)
+        if state == "absent":
+            self._set(job, absence_t=now, phase="absent")
+            return
+        if state != "present" or info["State"]["Running"]:
+            killed = self.io.docker(["docker", "kill", cid])
+            events.append({"t": now, "event": "kill", "returncode": killed.returncode})
+            if killed.returncode != 0 and not (_NO_SUCH.search(killed.stderr or "")
+                                               or _NOT_RUNNING.search(killed.stderr or "")):
+                failures.append(f"docker kill {cid} failed: {(killed.stderr or '').strip()}")
+        removed = self.io.docker(["docker", "rm", "-f", cid])
+        events.append({"t": now, "event": "rm", "returncode": removed.returncode})
+        if removed.returncode != 0 and not _NO_SUCH.search(removed.stderr or ""):
+            failures.append(f"docker rm -f {cid} failed: {(removed.stderr or '').strip()}")
+        state, _ = self._inspect(cid)
+        self._mutate(job, lambda rec: rec["events"].extend(events))
+        if failures:
+            self._halt_supervision(f"job {jid}: past its deadline, " + "; ".join(failures))
+        if state == "absent":
+            self._set(job, absence_t=self.io.clock(), phase="absent")
+            return
+        self._hold(job, "orphan", f"job {jid}: container {cid} outlived its deadline and is still present"
+                   + (" (" + "; ".join(failures) + ")" if failures else ""), orphan=True)
+
+    def _tick_absent(self, job: _Job, now: float) -> None:
+        runner, code = self._runner_status(job)
+        limit = max(job.rec["deadline_t"] or now, job.rec["absence_t"]) + RUNNER_EXIT_GRACE_S
+        if runner != "gone" and now <= limit:
+            return  # let the runner finish its final manifest
+        self._finalize(job, absence_t=job.rec["absence_t"], code=code if runner == "gone" else None)
+
+    # -- ending a job ------------------------------------------------------------------------------
+
+    def _digest_outputs(self, rec: dict) -> tuple[dict, list]:
+        """SHA-256 of every regular file under the entry output path, read from the job directory and keyed by
+        the path relative to it. Symlinks, other non-regular entries, unreadable files and a missing output
+        are listed as errors."""
+        if rec["entry_output"] is None:
+            return {}, []
+        job_dir, output = Path(rec["job_dir"]), Path(rec["entry_output"])
+        digests, errors = {}, []
+        rel_output = output.relative_to(job_dir).as_posix()
+        if output.is_symlink():
+            return {}, [f"{rel_output} is a symlink"]
+        if output.is_file():
+            try:
+                return {rel_output: _sha256_file(output)}, []
+            except OSError as exc:
+                return {}, [f"{rel_output} cannot be read: {exc}"]
+        if not output.is_dir():
+            return {}, [f"{rel_output} is missing"]
+        for dirpath, dirnames, filenames in os.walk(output, onerror=lambda exc: errors.append(f"walk: {exc}")):
+            for name in sorted(dirnames):
+                if (Path(dirpath) / name).is_symlink():
+                    errors.append(f"{(Path(dirpath) / name).relative_to(job_dir)} is a symlink")
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                rel = path.relative_to(job_dir).as_posix()
+                if path.is_symlink() or not path.is_file():
+                    errors.append(f"{rel} is not a regular file")
+                    continue
+                try:
+                    digests[rel] = _sha256_file(path)
+                except OSError as exc:
+                    errors.append(f"{rel} cannot be read: {exc}")
+        if not digests and not errors:
+            errors.append(f"{rel_output} holds no files")
+        return dict(sorted(digests.items())), errors
+
+    def _charge_start(self, rec: dict) -> float | None:
+        """The charge's start (fix round 2): bounded by the durable pre-spawn intent and Docker's verified
+        creation time, never moved forward to when the PID was recorded. With a verified container, the
+        earlier of the manifest's start and Docker's creation, but not before the intent; otherwise the
+        intent (the conservative fallback)."""
+        intent = (rec.get("spawn_intent") or {}).get("t")
+        if rec.get("container"):
+            start = rec["container"]["created_t"]
+            if rec.get("manifest"):
+                start = min(start, rec["manifest"]["started_t"])
+            return start if intent is None else max(intent, start)
+        if intent is not None:
+            return intent
+        return rec["manifest"]["started_t"] if rec.get("manifest") else None
+
+    def _finalize(self, job: _Job, *, absence_t: float, code: int | None) -> None:
+        """Absence is proven: write the end block, then reconcile the job at its RS-C3 charge."""
+        rec = job.rec
+        job_dir = Path(rec["job_dir"])
+        final, final_sha = self._read_json(job_dir / "manifest-final.json")
+        final = final if isinstance(final, dict) else None
+        post = (job_dir / "manifest-post.json").exists()
+        removal_proven = final is not None and final.get("container_removed") is True
+        if (rec.get("container") or {}).get("adopted_by_bind") is not None:
+            # The runner named a container that was not its own (fix round 3): its removal claim and
+            # ended_at are uncorroborated, so the charge runs to the supervisor's confirmed absence.
+            removal_proven = False
+        end_t = absence_t
+        if removal_proven:
+            try:
+                end_t = parse_time(final.get("ended_at"))
+            except ValueError:
+                removal_proven = False
+        started = self._charge_start(rec)
+        id_confirmed = rec["container"] is not None
+        polls = [(float(t), float(cpu)) for t, cpu in rec["polls"]]
+        charge = None
+        if started is not None:
+            for end in dict.fromkeys((end_t, absence_t)):
+                try:
+                    charge = measured_charge(rec["cpus"], started, end, polls, id_confirmed, rec["poll_failed"])
+                    end_t = end
+                    break
+                except ValueError:
+                    continue
+        peak = verified_peak(polls, id_confirmed)
+        charged = charge if charge is not None else max(rec["bound_cpu_s"], peak or 0.0)
+        revision = rec.get("revision") or {}
+        learner_start = rec["manifest"]["learner"] if rec["manifest"] else None
+        learner_end = final.get("learner") if final else None
+        learner_changed = final.get("learner_changed") if final else None
+        learner_clean = (isinstance(learner_start, dict) and isinstance(learner_end, dict)
+                         and learner_start.get("dirty") == [] and learner_end.get("dirty") == []
+                         and revision.get("dirty") == [] and bool(revision.get("head"))
+                         and learner_start.get("head") == revision.get("head")
+                         and learner_end.get("head") == revision.get("head")
+                         and learner_changed is False)
+        final_exit = final.get("exit_status") if final else None
+        runner_success = (code == 0 and final_exit == 0 and type(final_exit) is int and not post and learner_clean)
+        digests, digest_errors = self._digest_outputs(rec)
+        output_ok = rec["entry_output"] is None or (bool(digests) and not digest_errors)
+        status = "success" if runner_success and output_ok else "failed"
+        end = {
+            "t": self.io.clock(), "status": status, "runner_success": runner_success, "output_ok": output_ok,
+            "process_exit": code, "manifest_final_sha256": final_sha, "final_exit_status": final_exit,
+            "manifest_post_present": post, "revision": revision, "learner_start": learner_start,
+            "learner_end": learner_end, "learner_changed": learner_changed, "learner_clean": learner_clean,
+            "container_removed": final.get("container_removed") if final else None,
+            "removal_proven": removal_proven, "absence_t": absence_t, "charge_start_t": started,
+            "charge_end_t": end_t, "id_confirmed": id_confirmed, "charge_cpu_s": charge,
+            "verified_peak_cpu_s": peak, "charged_cpu_s": charged, "digests": digests, "digest_errors": digest_errors,
+        }
+        with self._ledger() as ledger:
+            end["c11"] = self._c11_decision(ledger, {**rec, "phase": "ended", "end": end})
+            self._set(job, ledger, phase="ended", end=end)
+            self._reconcile(ledger, rec["lane"], job.job_id, end)
+        job.done = True
+
+    def _close_not_launched(self, job: _Job, code: int | None, why: str, ledger: Ledger | None = None) -> None:
+        """Close at 0 under one lock: the record (reread, claim checked) and the booking."""
+        if ledger is None:
+            with self._ledger() as held:
+                return self._close_not_launched(job, code, why, held)
+        end = {"t": self.io.clock(), "status": "not_launched", "runner_success": False, "process_exit": code,
+               "why": why, "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
+        end["c11"] = self._c11_decision(ledger, {**job.rec, "phase": "ended", "end": end})
+        self._set(job, ledger, phase="ended", end=end)
+        self._reconcile(ledger, job.rec["lane"], job.job_id, end)
+        job.done = True
+
+    # -- unowned containers ------------------------------------------------------------------------
+
+    def _check_unowned(self) -> None:
+        """HALT on a ``spire-learn-runtime-*`` container that no live job verifiably owns: either its ID is a
+        live job's verified container, or Docker shows its only writable bind is the directory of a live job
+        that has not bound a container yet. Containers are listed before the owners are read, and a candidate
+        that is gone when re-inspected is ignored."""
+        result = self.io.docker(["docker", "ps", "-a", "--no-trunc", "--filter", f"name={RUNTIME_PREFIX}",
+                                 "--format", "{{.ID}} {{.Names}}"])
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip()
+            self._halt_supervision(f"docker ps failed, so container ownership cannot be checked: {detail}")
+            return
+        listed = []
+        for line in (result.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("/").startswith(RUNTIME_PREFIX):
+                listed.append((parts[0], parts[1].lstrip("/")))
+        if not listed:
+            return
+        bound, pending = set(), set()
+        with self._ledger() as ledger:
+            live = [jid for jid, j in ledger.snapshot()["jobs"].items() if j["status"] in LIVE_STATES]
+        for jid in live:
+            try:
+                rec = self.read_record(jid)
+            except (OSError, ValueError):
+                continue
+            if rec.get("container"):
+                bound.add(rec["container"]["id"])
+            else:
+                pending.add(rec["job_dir"])
+        for cid, name in listed:
+            if cid in bound:
+                continue
+            state, info = self._inspect(cid)
+            if state == "absent":
+                continue
+            if state == "present":
+                if info["Id"] in bound:
+                    continue
+                binds = _rw_binds(info)
+                if len(binds) == 1 and binds[0] in pending:
+                    continue
+                self._halt_supervision(f"unowned runtime container {name} ({cid}) is present")
+            else:
+                self._halt_supervision(f"runtime container {name} ({cid}) cannot be inspected to verify its owner")
+
+    # -- lanes -------------------------------------------------------------------------------------
+
+    def _lane_limits(self, lane: str, stop, abandon) -> tuple[int | None, float | None]:
+        stop, abandon = validate_lane_limits(stop, abandon)
+        with self._ledger() as ledger:
+            record = ledger.snapshot()["lanes"].get(lane) or {}
+        stored_stop, stored_abandon = record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")
+        if stop is not None and stored_stop is not None and stop != stored_stop:
+            raise ValueError(f"lane {lane}: stop_censored_at {stop} differs from the admitted {stored_stop}")
+        if abandon is not None and stored_abandon is not None and abandon != stored_abandon:
+            raise ValueError(f"lane {lane}: abandon_cpu_s_per_run {abandon} differs from the admitted {stored_abandon}")
+        return (stop if stop is not None else stored_stop, abandon if abandon is not None else stored_abandon)
+
+    def _stored_limits(self, lane: str) -> tuple[int | None, float | None]:
+        with self._ledger() as ledger:
+            record = ledger.snapshot()["lanes"].get(lane) or {}
+        return record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")
+
+    def _c11_decision(self, ledger: Ledger, rec: dict) -> dict:
+        """The lane's C11 decision for a job that is about to end, made once under the ledger lock and stored
+        in its end block (fix round 5 I1). ``rec`` is the record with that end block, so its summary and its
+        charge count. Release, settlement and recovery publish this decision and never re-derive it: a sibling
+        that ends later must not average an already-made trip away."""
+        lane = rec["lane"]
+        record = ledger.snapshot()["lanes"].get(lane) or {}
+        trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
+                                ledger=ledger, pending=rec)
+        return {"t": self.io.clock(), "trip": trip}
+
+    def _reconcile(self, ledger: Ledger, lane: str, job_id: str, end: dict) -> None:
+        """Release a job's slot from its durable end block, with the C11 trip stored there, if any, made HALT
+        before the release and logged in the same ledger commit (fix rounds 3 and 5 I1)."""
+        charge, trip = end["charge_cpu_s"], end["c11"]["trip"]
+        ledger.end_job(lane, job_id, charge, end["status"],
+                       verified_peak_cpu_s=end.get("verified_peak_cpu_s") if charge is None else None,
+                       halt_reason=trip)
+        if trip:
+            self._halt_reasons.add(trip)
+
+    def _settle_ended(self, ledger: Ledger) -> list[str]:
+        """Under the ledger lock, before a job is admitted or a spawn is authorized (fix round 4 I1): reconcile
+        every live booking whose record already has a durable end block. Such a job was left by a supervisor
+        that died between persisting the end block and committing the release (``_finalize`` and
+        ``_close_not_launched`` hold this lock across both writes, so no live supervisor can be seen in
+        between). Its C11 trip, if any, is published with the release by ``_reconcile``, so the start checks
+        that follow see HALT. The release needs a complete terminal end block (``_terminal_end``); a live booking
+        whose record is missing, damaged or incomplete refuses the start and keeps its booking."""
+        ledger._require_open()
+        settled = []
+        for jid, booking in sorted(ledger.snapshot()["jobs"].items()):
+            if booking["status"] not in LIVE_STATES:
+                continue
+            try:
+                rec = self._read_valid_record(jid)
+            except (OSError, ValueError) as exc:
+                raise _refuse("pending_end", f"job {jid}: its host job record cannot be used ({exc}); its booking "
+                                             "stays until trustworthy host evidence is restored (see recover)"
+                              ) from None
+            if rec["end"] is None:
+                continue
+            self._reconcile(ledger, booking["lane"], jid, self._terminal_end(jid, booking, rec))
+            settled.append(jid)
+        return settled
+
+    def _publish_trip(self, lane: str, ledger: Ledger) -> str | None:
+        """A trip already standing on a reconciled lane (one left by older code or a lost write): HALT."""
+        record = ledger.snapshot()["lanes"].get(lane) or {}
+        trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
+                                ledger=ledger)
+        if trip:
+            self._halt_reasons.add(trip)
+            ledger.halt(trip)
+        return trip
+
+    def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None, pending: dict | None = None) -> str | None:
+        """C11, when a job ends and before a lane launches: the lane's censored runs (summed over its
+        successful gameplay chunks' ``summary.json`` aggregates, read from bytes that match the record's
+        digest) reaching ``stop_censored_at``, or its CPU-s per completed run exceeding
+        ``abandon_cpu_s_per_run``. The CPU-s are the lane's reconciled spend plus the charge of every ended
+        job whose booking is still live. ``pending`` is the record of a job about to end, with its end block."""
+        stop, abandon = limits
+        if stop is None and abandon is None:
+            return None
+        records = {}
+        paths = sorted(self.jobs_dir.glob(f"{lane}.*.json")) if self.jobs_dir.is_dir() else []
+        for path in paths:  # one at a time: a damaged record is a named stop, not a crash (fix round 5)
+            try:
+                rec = json.loads(path.read_text())
+                if not isinstance(rec, dict) or rec.get("job_id") != path.name[:-len(".json")]:
+                    raise ValueError("not this job's record")
+            except (OSError, ValueError) as exc:
+                return f"lane {lane}: the job record {path.name} cannot be used for the C11 rules ({exc})"
+            records[rec["job_id"]] = rec
+        if pending is not None:
+            records[pending["job_id"]] = pending
+        censored = runs = 0
+        ended = []
+        for rec in records.values():
+            end = rec.get("end")
+            if not end:
+                continue
+            ended.append(rec)
+            try:
+                if end["status"] != "success" or not _kind(rec["kind"]).gameplay:
+                    continue
+                path = Path(rec["entry_output"]) / "summary.json"
+                rel = path.relative_to(rec["job_dir"]).as_posix()
+                data = path.read_bytes()
+                if end["digests"].get(rel) != hashlib.sha256(data).hexdigest():
+                    raise ValueError(f"{rel} does not match the digest in the job record")
+                aggregates = json.loads(data)["aggregates"]
+                counts, count = aggregates["censored"], aggregates["runs"]
+                if (not isinstance(counts, dict) or type(count) is not int or count < 0
+                        or not all(type(v) is int and v >= 0 for v in counts.values())
+                        or sum(counts.values()) > count):
+                    raise ValueError("bad aggregates (counts must be non-negative ints, censored <= runs)")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                return f"lane {lane}: the summary of {rec.get('job_id')} cannot be used for the C11 rules ({exc})"
+            censored += sum(counts.values())
+            runs += count
+        if stop is not None and censored >= stop:
+            return f"lane {lane}: {censored} censored runs reach the STOP at {stop} (C11)"
+        if abandon is not None and runs > 0:
+
+            def spend(held: Ledger) -> float:
+                jobs = held.snapshot()["jobs"]
+                unreconciled = [float(rec["end"]["charged_cpu_s"]) for rec in ended
+                                if (jobs.get(rec["job_id"]) or {}).get("status") in LIVE_STATES]
+                return math.fsum([held.reconciled_cpu_s(lane), *unreconciled])
+
+            try:
+                if ledger is not None:
+                    spent = spend(ledger)
+                else:
+                    with self._ledger() as held:
+                        spent = spend(held)
+            except (KeyError, TypeError, ValueError) as exc:
+                return f"lane {lane}: an ended job's charge cannot be used for the C11 rules ({exc!r})"
+            if spent / runs > abandon:
+                return (f"lane {lane}: abandon, {spent / runs:.1f} CPU-s per completed run exceeds "
+                        f"{abandon:g} (C11)")
+        return None
+
+    def _expected_failure_matches(self, rec: dict) -> bool:
+        """A declared negative passes only with the full host evidence (fix round 1 I4): a known process exit
+        and the final manifest's exit both equal to the declared code, no ``manifest-post.json``, and the
+        declared diagnostic in the job's logs."""
+        declared, end = rec["expected_failure"], rec["end"]
+        if end["status"] != "failed" or end.get("manifest_post_present") or end.get("learner_clean") is not True:
+            return False
+        if end["process_exit"] is None or end["process_exit"] != declared["exit_code"]:
+            return False
+        if end.get("final_exit_status") != declared["exit_code"]:
+            return False
+        texts = []
+        for path in (Path(rec["job_dir"]) / "stderr.txt", Path(rec["job_dir"]) / "stdout.txt",
+                     Path((rec.get("runner") or {}).get("log") or "/nonexistent")):
+            try:
+                with open(path, "rb") as handle:
+                    texts.append(handle.read(16 << 20).decode("utf-8", errors="replace"))
+            except OSError:
+                continue
+        return any(declared["diagnostic"] in text for text in texts)
+
+    def _outcome(self, job: _Job) -> str:
+        if job.refused is not None:
+            return "refused"
+        if job.lost:
+            return "lost"
+        if job.held:
+            return "held"
+        rec = job.rec
+        status = rec["end"]["status"]
+        if rec["expected_failure"] is not None:
+            if status == "success":
+                return "unexpected_success"
+            return "expected_failure" if self._expected_failure_matches(rec) else "expected_failure_mismatch"
+        return {"success": "success", "not_launched": "not_launched"}.get(status, "failed")
+
+    def _blocked_by_held(self) -> bool:
+        with self._ledger() as ledger:
+            jobs = ledger.snapshot()["jobs"]
+        for jid, job in jobs.items():
+            if job["status"] == ORPHANED:
+                return True
+            if job["status"] == RUNNING:
+                try:
+                    if self.read_record(jid)["phase"] == "held":
+                        return True
+                except (OSError, ValueError, KeyError):
+                    return True
+        return False
+
+    def _lane_exhausted(self, lane: str, bound: float) -> bool:
+        with self._ledger() as ledger:
+            record = ledger.snapshot()["lanes"].get(lane)
+            if record is None:
+                return False
+            return ledger.reconciled_cpu_s(lane) + bound > record["reservation_core_h"] * CORE_H_CPU_S
+
+    def _lane_siblings_settled(self, lane: str) -> bool:
+        """T1-C3 across invocations (fix round 1 I2): from the locked ledger, the lane has no live job left
+        that is still being monitored. A live sibling that is orphaned or held is an explicit stop (T2-C7):
+        waiting for it would never end."""
+        with self._ledger() as ledger:
+            live = [jid for jid, j in ledger.snapshot()["jobs"].items()
+                    if j["lane"] == lane and j["status"] in LIVE_STATES]
+            statuses = {jid: ledger.snapshot()["jobs"][jid]["status"] for jid in live}
+        for jid in live:
+            if statuses[jid] == ORPHANED:
+                return True
+            try:
+                if self.read_record(jid)["phase"] == "held":
+                    return True
+            except (OSError, ValueError, KeyError):
+                return True
+        return not live
+
+    def run_job(self, spec: JobSpec) -> dict:
+        return self.run_lane(spec.lane, [spec])
+
+    def run_lane(self, lane: str, specs, *, spare: JobSpec | None = None, parallel: int = 1,
+                 stop_censored_at=None, abandon_cpu_s_per_run=None) -> dict:
+        """Run ``specs`` in order, one or two at a time, under the lane rules (plan Task 2 ``lane``; C11,
+        C26, ruling T1-C3). Returns ``{"lane", "exit", "stop", "jobs": [{label, job_id, outcome, ...}]}``."""
+        with self.lease():
+            return self._run_lane(lane, specs, spare=spare, parallel=parallel, stop_censored_at=stop_censored_at,
+                                  abandon_cpu_s_per_run=abandon_cpu_s_per_run)
+
+    def _run_lane(self, lane, specs, *, spare, parallel, stop_censored_at, abandon_cpu_s_per_run) -> dict:
+        result = {"lane": lane, "exit": None, "stop": None, "jobs": []}
+        supervision_before = set(self._supervision_halts)
+        try:
+            if parallel not in (1, 2):
+                raise ValueError("parallel must be 1 or 2 (at most two live jobs)")
+            specs = list(specs)
+            everything = specs + ([spare] if spare is not None else [])
+            if not specs:
+                raise ValueError("a lane needs at least one job")
+            if any(not isinstance(s, JobSpec) or s.lane != lane for s in everything):
+                raise ValueError(f"every job must belong to lane {lane}")
+            labels = [(s.label, s.attempt) for s in everything]
+            if len(set(labels)) != len(labels):
+                raise ValueError("labels repeat within the lane spec")
+            header = self.header()
+            prepared = [self.prepare(s, header) for s in specs]
+            spare_prepared = self.prepare(spare, header) if spare is not None else None
+            limits = self._lane_limits(lane, stop_censored_at, abandon_cpu_s_per_run)
+            if limits != self._stored_limits(lane):
+                with self._ledger() as ledger:  # durable before any launch (fix round 1 I1)
+                    ledger.set_lane_limits(lane, *limits)
+        except (ValueError, BudgetRefused) as exc:
+            result.update(exit=EXIT_USAGE, stop=str(exc))
+            return result
+
+        entries = {}
+
+        def entry(p: Prepared) -> dict:
+            if p.job_id not in entries:
+                entries[p.job_id] = {"label": p.spec.label, "job_id": p.job_id, "kind": p.spec.kind,
+                                     "outcome": "not_started", "charge_cpu_s": None}
+            return entries[p.job_id]
+
+        for p in prepared:
+            entry(p)
+        queue = list(prepared)
+        active: dict[str, _Job] = {}
+        spare_used = False
+        stop_exit = None
+        pending_halt = None
+        wait_since = None
+
+        def stop(code: int, reason: str) -> None:
+            nonlocal stop_exit
+            if stop_exit is None:
+                stop_exit = code
+                result["stop"] = reason
+
+        def waited_too_long() -> bool:
+            nonlocal wait_since
+            now = self.io.clock()
+            wait_since = now if wait_since is None else wait_since
+            return self.max_wait_s is not None and now - wait_since > self.max_wait_s
+
+        self._check_unowned()
+        trip = self._limit_trip(lane, limits)  # a restarted lane checks what already reconciled first
+        if trip:
+            self._halt(trip)
+            stop(EXIT_LIMIT_TRIP, trip)
+        while True:
+            while stop_exit is None and pending_halt is None and queue and len(active) < parallel:
+                p = queue[0]
+                try:
+                    self.register(p)
+                except ValueError as exc:
+                    queue.pop(0)
+                    entry(p)["outcome"] = "refused"
+                    stop(EXIT_USAGE, str(exc))
+                    break
+                except BudgetRefused as exc:
+                    if "duplicate_job" in exc.codes or "invalid" in exc.codes:
+                        queue.pop(0)
+                        entry(p)["outcome"] = "refused"
+                        stop(EXIT_USAGE, str(exc))
+                    elif exc.wait and not ({"halt", "cap_reached"} & set(exc.codes)):
+                        if not active and self._blocked_by_held():
+                            queue.pop(0)
+                            entry(p)["outcome"] = "refused"
+                            stop(EXIT_REFUSED, f"{exc} (the room is held by orphaned or held jobs; recover first)")
+                        elif waited_too_long():
+                            queue.pop(0)
+                            entry(p)["outcome"] = "refused"
+                            stop(EXIT_REFUSED, f"{exc} (waited {self.io.clock() - wait_since:.0f} s)")
+                    elif "lane_reservation" in exc.codes and self._lane_exhausted(lane, p.bound) and not (
+                            {"halt", "cap_reached", "global_cap"} & set(exc.codes)):
+                        queue.pop(0)
+                        entry(p)["outcome"] = "refused_lane_exhausted"
+                        reason = (f"lane {lane} is at its reservation: job {p.job_id} (bound {p.bound:.0f} CPU-s) "
+                                  "no longer fits after the lane's reconciled spend")
+                        pending_halt = reason  # T1-C3: HALT once the lane's live siblings are reconciled
+                        result["stop"] = result["stop"] or reason
+                        wait_since = None
+                    else:
+                        queue.pop(0)
+                        entry(p)["outcome"] = "refused"
+                        stop(EXIT_REFUSED, str(exc))
+                    break
+                queue.pop(0)
+                wait_since = None
+                job = self.launch(p.job_id)
+                entry(p)["outcome"] = "running"
+                active[p.job_id] = job
+                if job.done:  # refused at the spawn transition, or the spawn itself failed
+                    break
+            finished = [jid for jid, job in active.items() if job.done]
+            if not finished:
+                if not active:
+                    if pending_halt is not None and (self._lane_siblings_settled(lane) or waited_too_long()):
+                        self._halt(pending_halt)
+                        stop(EXIT_LANE_EXHAUSTED, pending_halt)
+                        pending_halt = None
+                    if pending_halt is None and (stop_exit is not None or not queue):
+                        break
+                self.io.sleep(self.poll_s)
+                self._check_unowned()
+                for job in list(active.values()):
+                    self._tick(job)
+                finished = [jid for jid, job in active.items() if job.done]
+            for jid in finished:
+                job = active.pop(jid)
+                outcome = self._outcome(job)
+                item = entries[jid]
+                item["outcome"] = outcome
+                item["charge_cpu_s"] = (job.rec.get("end") or {}).get("charged_cpu_s")
+                if outcome == "refused":
+                    stop(EXIT_REFUSED, f"job {jid}: {job.refused}")
+                    continue
+                if outcome in ("held", "lost"):
+                    stop(EXIT_HALTED, job.rec.get("held_reason") or f"job {jid}: {outcome}")
+                    continue
+                trip = self._limit_trip(lane, limits)  # C11, after every reconciliation
+                if trip:
+                    self._halt(trip)
+                    stop(EXIT_LIMIT_TRIP, trip)
+                if outcome in ("success", "expected_failure"):
+                    pass
+                elif outcome in ("unexpected_success", "expected_failure_mismatch"):
+                    reason = f"lane {lane}: job {jid} did not fail as declared ({outcome})"
+                    self._halt(reason)
+                    stop(EXIT_JOB_FAILED, reason)
+                elif spare_prepared is not None and not spare_used and stop_exit is None:
+                    spare_used = True
+                    entry(spare_prepared)
+                    queue.append(spare_prepared)
+                else:
+                    reason = (f"lane {lane}: second failure ({jid})" if spare_prepared is not None
+                              else f"lane {lane}: job {jid} failed ({outcome})")
+                    self._halt(reason)
+                    stop(EXIT_JOB_FAILED, reason)
+        if pending_halt is not None:
+            self._halt(pending_halt)
+            stop(EXIT_LANE_EXHAUSTED, pending_halt)
+        supervision = sorted(self._supervision_halts - supervision_before)
+        if supervision:  # an ownership or cleanup HALT outranks the lane's own stop
+            stop_exit = EXIT_HALTED
+            result["stop"] = "; ".join(supervision + ([result["stop"]] if result["stop"] else []))
+        result["exit"] = EXIT_OK if stop_exit is None else stop_exit
+        result["jobs"] = list(entries.values())
+        result["halted"] = (self.state_dir / HALT_NAME).exists()
+        return result
+
+    # -- recovery ----------------------------------------------------------------------------------
+
+    def recover(self) -> dict:
+        """Re-adopt or reconcile every unfinished job whose monitor is gone (spec §8 "Recovery"). A job still
+        monitored by a live supervisor is left alone. Each decision rereads the record under the ledger lock
+        after the claim, so a no-launch proof and the release of its exposure are one atomic step."""
+        with self.lease():
+            return self._recover()
+
+    def _recover(self) -> dict:
+        result = {"exit": None, "jobs": [], "stop": None}
+        supervision_before = set(self._supervision_halts)
+        halts_before = set(self._halt_reasons)
+        reconciled_lanes: set[str] = set()
+        adopted: list[_Job] = []
+        holds: list[tuple[_Job, str, str]] = []
+        halts: list[str] = []
+        with self._ledger() as ledger:  # a trip left unpublished by a crash after reconciliation (fix round 2 I1)
+            for lane, record in sorted(ledger.snapshot()["lanes"].items()):
+                if record.get("stop_censored_at") is not None or record.get("abandon_cpu_s_per_run") is not None:
+                    self._publish_trip(lane, ledger)
+        jids = sorted(p.name[:-len(".json")] for p in self.jobs_dir.glob("*.json")) if self.jobs_dir.is_dir() else []
+        for jid in jids:
+            action = None
+            with self._ledger() as ledger:
+                booking = ledger.snapshot()["jobs"].get(jid)
+                live = booking is not None and booking["status"] in LIVE_STATES
+                try:  # each record on its own: a damaged one must not stop the valid jobs (fix round 5)
+                    rec = self._read_valid_record(jid)
+                except (OSError, ValueError) as exc:
+                    rec = None
+                    halts.append(f"job {jid}: its host job record is damaged ({exc}); "
+                                 + ("its slot and bound stay booked until trustworthy host evidence is restored"
+                                    if live else "it has no live booking"))
+                    action = "damaged record: " + ("booking kept" if live else "no live booking")
+                if rec is None:
+                    pass
+                elif rec["end"] is not None:
+                    if live:  # died between the two writes
+                        try:
+                            end = self._terminal_end(jid, booking, rec)
+                        except BudgetRefused as exc:
+                            halts.append(str(exc))
+                            action = "incomplete end block: booking kept"
+                        else:
+                            self._reconcile(ledger, rec["lane"], jid, end)
+                            reconciled_lanes.add(rec["lane"])
+                            action = "reconciled from its end block"
+                elif not self._claim(jid, ledger):
+                    action = "left alone: a live supervisor monitors it"
+                else:
+                    rec = self.read_record(jid)
+                    job = _Job(rec)
+                    if booking is None:
+                        if rec["spawn_intent"] is None:
+                            end = {"t": self.io.clock(), "status": "never_booked", "runner_success": False,
+                                   "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
+                            self._set(job, ledger, phase="ended", end=end)
+                            action = "never booked"
+                        else:
+                            halts.append(f"job {jid}: a spawn_intent with no booking in the ledger")
+                    elif booking["status"] == RECONCILED:
+                        halts.append(f"job {jid}: reconciled in the ledger but its record has no end block")
+                    elif rec["spawn_intent"] is None:
+                        self._close_not_launched(job, None, "recover: no spawn_intent, so no runner was started",
+                                                 ledger)
+                        reconciled_lanes.add(rec["lane"])
+                        action = "closed at 0 (no spawn_intent)"
+                    elif rec["runner"] is None:
+                        reason = (f"job {jid}: spawn_intent without a recorded runner PID; its slot and bound stay "
+                                  "booked until the controller proves no process or container names its directory")
+                        holds.append((job, "no_pid", reason))
+                        action = "held (spawn_intent without PID)"
+                    elif rec["phase"] == "held":
+                        kind = rec["held_kind"]
+                        if kind == "orphan" and rec["container"]:
+                            self._set(job, ledger, phase="owned")
+                        elif kind == "unresolved_name" and rec["manifest"]:
+                            self._set(job, ledger, phase="named")
+                        elif kind == "runner_unknown" and rec.get("held_phase") in ("spawned", "named", "owned",
+                                                                                     "absent"):
+                            self._set(job, ledger, phase=rec["held_phase"])
+                        else:
+                            halts.append(rec["held_reason"])
+                            action = "still held"
+                        if action is None:
+                            adopted.append(job)
+                            action = f"re-adopted ({job.rec['phase']})"
+                    elif rec["phase"] in ("registered", "spawning"):
+                        halts.append(f"job {jid}: phase {rec['phase']} with a recorded runner is ambiguous")
+                    else:
+                        adopted.append(job)
+                        action = f"re-adopted ({rec['phase']})"
+            if action:
+                result["jobs"].append({"job_id": jid, "action": action})
+        for reason in halts:
+            self._halt_supervision(reason)
+        for job, kind, reason in holds:
+            if job.rec["phase"] == "held":
+                self._halt_supervision(reason)
+            else:
+                self._hold(job, kind, reason)
+        with self._ledger() as ledger:
+            booked = ledger.snapshot()["jobs"]
+        records = set(jids)
+        for jid, booking in booked.items():
+            if booking["status"] in LIVE_STATES and jid not in records:
+                self._halt_supervision(f"job {jid}: booked in the ledger without a host job record")
+        self._check_unowned()
+        active = {job.job_id: job for job in adopted}
+        outcomes = {}
+        first = True
+        while active:
+            if not first:
+                self.io.sleep(self.poll_s)
+                self._check_unowned()
+            first = False
+            for job in list(active.values()):
+                self._tick(job)
+                if job.done:
+                    outcomes[job.job_id] = ("lost" if job.lost else "held" if job.held
+                                            else job.rec["end"]["status"])
+                    if job.rec.get("end"):
+                        reconciled_lanes.add(job.rec["lane"])
+                    del active[job.job_id]
+        for lane in sorted(reconciled_lanes):  # C11 on every reconciliation, recovery included (fix round 1 I1)
+            trip = self._limit_trip(lane, self._stored_limits(lane))
+            if trip:
+                self._halt(trip)
+        result["outcomes"] = outcomes
+        new_halts = sorted(self._halt_reasons - halts_before)
+        supervision = self._supervision_halts - supervision_before
+        result["exit"] = EXIT_HALTED if supervision else EXIT_LIMIT_TRIP if new_halts else EXIT_OK
+        result["stop"] = "; ".join(new_halts) or None
+        result["halted"] = (self.state_dir / HALT_NAME).exists()
+        return result
+
+    # -- status ------------------------------------------------------------------------------------
+
+    def status(self) -> dict:
+        with self._ledger() as ledger:
+            snap = ledger.snapshot()
+            lanes = {name: {**lane, "reconciled_cpu_s": ledger.reconciled_cpu_s(name),
+                            "running_exposure_cpu_s": ledger.running_exposure_cpu_s(name)}
+                     for name, lane in snap["lanes"].items()}
+            out = {
+                "base_cap_core_h": snap["header"]["cap_core_h"], "cap_core_h": ledger.cap_core_h,
+                "cap_reached": snap["cap_reached"], "stage_b_routed": snap["stage_b_routed"],
+                "cap_raise": snap["cap_raise"], "halted": ledger.halted,
+                "reconciled_cpu_s": ledger.reconciled_cpu_s(),
+                "running_exposure_cpu_s": ledger.running_exposure_cpu_s(),
+                "committed_cpu_s": ledger.committed_cpu_s(), "lanes": lanes,
+                "live_jobs": sorted(jid for jid, j in snap["jobs"].items() if j["status"] in LIVE_STATES),
+            }
+        halt_path = self.state_dir / HALT_NAME
+        out["halt"] = halt_path.read_text().strip() if halt_path.exists() else None
+        charges, mismatches = [], []
+        for jid, job in snap["jobs"].items():
+            if job["status"] != RECONCILED:
+                continue
+            try:
+                charged = self.read_record(jid)["end"]["charged_cpu_s"]
+            except (OSError, ValueError, KeyError, TypeError):
+                mismatches.append(jid)
+                continue
+            charges.append(charged)
+            if charged != job["charge_cpu_s"]:
+                mismatches.append(jid)
+        out["record_charges_cpu_s"] = math.fsum(charges)
+        out["record_mismatches"] = sorted(mismatches)
+        out["consistent"] = not mismatches and math.isclose(out["record_charges_cpu_s"], out["reconciled_cpu_s"],
+                                                            rel_tol=0, abs_tol=1e-6)
+        return out
+
+
+# -- CLI -----------------------------------------------------------------------------------------------
+
+
+def load_lane_spec(path: Path, lane_arg: str | None = None):
+    """A lane spec file: a JSON list of jobs (with ``--lane``), or an object ``{lane, jobs, spare?,
+    parallel?, stop_censored_at?, abandon_cpu_s_per_run?}`` where ``spare`` names one of the jobs."""
+    data = json.loads(Path(path).read_text())
+    options = {"spare": None, "parallel": 1, "stop_censored_at": None, "abandon_cpu_s_per_run": None}
+    if isinstance(data, list):
+        if not lane_arg:
+            raise ValueError("a list lane spec needs --lane")
+        lane, jobs = lane_arg, data
+    elif isinstance(data, dict):
+        unknown = set(data) - {"lane", "jobs", *options}
+        if unknown or "lane" not in data or "jobs" not in data:
+            raise ValueError(f"a lane spec object needs lane and jobs; unknown keys {sorted(unknown)}")
+        lane, jobs = data["lane"], data["jobs"]
+        if lane_arg and lane_arg != lane:
+            raise ValueError(f"--lane {lane_arg} differs from the spec's lane {lane}")
+        options.update({key: data[key] for key in options if key in data})
+    else:
+        raise ValueError("a lane spec is a list or an object")
+    if not isinstance(jobs, list):
+        raise ValueError("jobs must be a list")
+    specs = [JobSpec.from_json(obj, lane) for obj in jobs]
+    spare = None
+    if options["spare"] is not None:
+        matches = [s for s in specs if s.label == options["spare"]]
+        if len(matches) != 1:
+            raise ValueError(f"spare {options['spare']!r} must name exactly one job of the spec")
+        spare = matches[0]
+        specs = [s for s in specs if s is not spare]
+    if not isinstance(options["parallel"], int) or isinstance(options["parallel"], bool):
+        raise ValueError("parallel must be 1 or 2")
+    return lane, specs, spare, options
+
+
+def _parse_expect(items) -> dict:
+    out = {}
+    for item in items or []:
+        key, sep, value = item.partition("=")
+        if not sep or key in out:
+            raise ValueError(f"--expect must be KEY=VALUE with distinct keys, got {item!r}")
+        out[key] = value
+    return out
+
+
+def _build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--state-dir", help=f"host state directory (default {DEFAULT_STATE_DIR})")
+    common.add_argument("--cap", type=float, default=700.0, help="the ledger's base cap in core-h (default 700)")
+    parser = argparse.ArgumentParser(prog="cpu_budget.py", description="RUN-SEARCH budget ledger and supervisor")
+    sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", parents=[common], help="write the ledger header once (C10)")
+    init.add_argument("--profile", required=True)
+    init.add_argument("--root", required=True)
+    init.add_argument("--authority", required=True)
+    admit = sub.add_parser("admit-lane", parents=[common])
+    admit.add_argument("--name", required=True)
+    admit.add_argument("--reservation", type=float, required=True, help="core-h")
+    admit.add_argument("--stop-censored-at", type=int)
+    admit.add_argument("--abandon-cpu-s-per-run", type=float)
+    close = sub.add_parser("close-lane", parents=[common])
+    close.add_argument("--name", required=True)
+    routed = sub.add_parser("set-stage-b-routed", parents=[common])
+    routed.add_argument("--reason", required=True)
+    cap = sub.add_parser("set-cap", parents=[common], help="raise the cap once to at most 750 core-h (C1)")
+    cap.add_argument("--core-h", type=float, required=True)
+    cap.add_argument("--reason", required=True)
+    clear = sub.add_parser("clear-halt", parents=[common])
+    clear.add_argument("--reason", required=True)
+    sub.add_parser("status", parents=[common])
+    sub.add_parser("recover", parents=[common],
+                   help="re-adopt or reconcile unfinished jobs; a damaged job record HALTs and keeps its booking "
+                        "until trustworthy host evidence is restored")
+    run = sub.add_parser("run", parents=[common],
+                         usage="cpu_budget.py run --lane L --label X --kind K --scope S --cpus C --timeout T "
+                               "[--expect K=V ...] -- --entry E [--env K=V ...] -- <entry args>")
+    run.add_argument("--lane", required=True)
+    run.add_argument("--label", required=True)
+    run.add_argument("--kind", required=True, choices=tuple(KINDS))
+    run.add_argument("--scope", required=True, choices=SCOPES)
+    run.add_argument("--cpus", type=float, required=True)
+    run.add_argument("--timeout", type=float, required=True)
+    run.add_argument("--attempt", type=int, default=1)
+    run.add_argument("--expect", action="append", metavar="KEY=VALUE")
+    run.add_argument("--expected-failure-exit", type=int)
+    run.add_argument("--expected-failure-diagnostic")
+    lane = sub.add_parser("lane", parents=[common])
+    lane.add_argument("--spec", required=True, type=Path)
+    lane.add_argument("--lane")
+    return parser
+
+
+def main(argv=None, *, io: HostIO | None = None, poll_s: float = POLL_S,
+         manifest_window_s: float = MANIFEST_WINDOW_S) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = _build_parser()
+    runner_section = entry_args = None
+    try:
+        if argv[:1] == ["run"]:
+            if argv.count("--") < 2:
+                parser.error("run needs: <options> -- --entry E [--env K=V ...] -- <entry args>")
+            cut = argv.index("--")
+            rest = argv[cut + 1:]
+            cut2 = rest.index("--")
+            runner_section, entry_args = rest[:cut2], rest[cut2 + 1:]
+            argv = argv[:cut]
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    state_dir = Path(os.path.expanduser(args.state_dir or DEFAULT_STATE_DIR))
+    ledger_path = state_dir / LEDGER_NAME
+
+    def emit(value) -> None:
+        print(json.dumps(value, indent=1, sort_keys=True))
+
+    try:
+        if args.command == "init":
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with Ledger.open(ledger_path, cap_core_h=args.cap) as ledger:
+                ledger.init(profile=args.profile, root=args.root, authority=args.authority)
+                emit({"init": ledger.header})
+            return EXIT_OK
+        if args.command in ("admit-lane", "close-lane", "set-stage-b-routed", "set-cap", "clear-halt"):
+            with Ledger.open(ledger_path, cap_core_h=args.cap) as ledger:
+                if args.command == "admit-lane":
+                    # HALT blocks admission too: publish a trip left pending by a crash first (fix round 4).
+                    Supervisor(state_dir, cap_core_h=args.cap, io=io)._settle_ended(ledger)
+                    ledger.admit_lane(args.name, args.reservation, stop_censored_at=args.stop_censored_at,
+                                      abandon_cpu_s_per_run=args.abandon_cpu_s_per_run)
+                elif args.command == "close-lane":
+                    ledger.close_lane(args.name)
+                elif args.command == "set-stage-b-routed":
+                    ledger.set_stage_b_routed(args.reason)
+                elif args.command == "set-cap":
+                    ledger.set_cap(args.core_h, args.reason)
+                else:
+                    ledger.clear_halt(args.reason)
+                emit({args.command: "ok", "log": ledger.snapshot()["log"][-1]})
+            return EXIT_OK
+        supervisor = Supervisor(state_dir, cap_core_h=args.cap, io=io, poll_s=poll_s,
+                                manifest_window_s=manifest_window_s)
+        if args.command == "status":
+            emit(supervisor.status())
+            return EXIT_OK
+        if args.command == "recover":
+            result = supervisor.recover()
+            emit(result)
+            return result["exit"]
+        if args.command == "run":
+            entry, env = parse_runner_section(runner_section)
+            expected = None
+            if args.expected_failure_exit is not None or args.expected_failure_diagnostic is not None:
+                expected = {"exit_code": args.expected_failure_exit, "diagnostic": args.expected_failure_diagnostic}
+            spec = JobSpec(lane=args.lane, label=args.label, kind=args.kind, scope=args.scope, cpus=args.cpus,
+                           timeout=args.timeout, entry=entry, env=env, args=entry_args,
+                           expect=_parse_expect(args.expect), expected_failure=expected, attempt=args.attempt)
+            result = supervisor.run_job(spec)
+        else:
+            lane, specs, spare, options = load_lane_spec(args.spec, args.lane)
+            result = supervisor.run_lane(lane, specs, spare=spare, parallel=options["parallel"],
+                                         stop_censored_at=options["stop_censored_at"],
+                                         abandon_cpu_s_per_run=options["abandon_cpu_s_per_run"])
+        emit(result)
+        return result["exit"]
+    except BudgetRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except (ValueError, TypeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

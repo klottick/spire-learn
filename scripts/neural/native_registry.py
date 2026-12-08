@@ -74,9 +74,11 @@ round, parent, epoch and S1 checkpoint (``attested_chunk_summary``), a complete 
 replica 200 at the pinned Gym, of exactly its rendered ``--runs`` range with the scheduled seeds, and carries the
 declared search identity (or none). At most one failed chunk of a production batch is replaced (``--replaces``, given
 at most once; a failed smoke or qualification rollout is a STOP): the failed job is this batch's (its round, parent,
-revision, scope and lane) and justifies no other replacement, and its spare plays the lane's predeclared range, the
-chunk size immediately after the schedule. The expected index set is the schedule, minus the failed job's range, plus
-the spare's; the jobs' ranges must tile it with the schedule's cardinality. The
+revision, scope and lane, and its effective argv's round and parent pin) and justifies no other replacement; its
+spare, in the same lane as the failed job and every kept job, plays the M1 schedule's predeclared spare
+(``SPARE_RANGES``: ``16384:256`` of ``0:16384``, ``8192:256`` of ``0:8192``; no other schedule has one). The expected
+index set is the schedule, minus the failed job's range, plus the spare's; the jobs' ranges must tile it with the
+schedule's cardinality. Each cited record is read and parsed once. The
 chunks are then checked complete (``repin_determinism.load_arm``: ownership, uniqueness, and the scored and virtual
 decision rules of ``check_policy_rows``), every file read through the trusted root and checked against the job
 record's digest. Task 8 adds the win-counter reconciliation (``check_win_counters``). A host recheck of a batch entry
@@ -100,12 +102,14 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
+from types import MappingProxyType
 
 if __package__ in (None, ""):
     _repo = Path(__file__).resolve().parents[2]
@@ -627,13 +631,14 @@ def recheck_entry(entry: dict, entries=()) -> None:
 
 
 def _recheck_batch(entry: dict, entries) -> None:
-    """A batch entry re-derived from the host records it cites (fix round 1, I3): every job is reloaded, must be the
-    record admitted and must pass every ``admit-batch`` check again (``_batch_evidence``: role, runner success at one
-    revision, designated output, current digests, the attested summary's round, parent, epoch and checkpoint, the
-    per-chunk checks including all six search provenance values against the entry's search identity, the
-    replacement's binding, the tiling and completeness), with the entry's recorded schedule and replacement as the
-    inputs; the entry's index set, job order, replacement and digests must then be exactly what that evidence
-    derives."""
+    """A batch entry re-derived from the host records it cites (fix rounds 1 and 2, I3). Each cited record (every job,
+    the spare included, and the replaced job) is read and parsed once; that one snapshot must be the record admitted
+    (its SHA-256) with the entry's digests, and the same snapshot is what every ``admit-batch`` check runs on again
+    (``_batch_evidence``: role, runner success at one revision, designated output, current digests, the attested
+    summary's round, parent, epoch and checkpoint, the per-chunk checks including all six search provenance values
+    against the entry's search identity, the replacement's binding, the tiling and completeness), with the entry's
+    recorded schedule and replacement as the inputs. The entry's index set, job order and replacement must then be
+    exactly what that evidence derives."""
     seq, scope = entry.get("seq"), entry["scope"]
     _need(scope in ei.SCOPES and scope in rb.ROLLOUT_KINDS, f"registry entry seq {seq}: unknown scope {scope!r}")
     _need(entry["rules_epoch"] == registry_epoch(),
@@ -645,28 +650,43 @@ def _recheck_batch(entry: dict, entries) -> None:
         except (TypeError, ValueError) as error:
             raise AdmissionRefused(str(error)) from None
     jobs = list(entry["jobs"])
+    replaces = [(pair["old"], pair["new"]) for pair in entry["replaced"]]
+    loaded = _load_once([*jobs, *(old for old, _ in replaces)])
     heads = set()
     for jid in jobs:
-        rec, found = load_job(jid)
+        rec, found = loaded[jid]
         _need(found == entry["job_record_sha256s"][jid],
               f"registry entry seq {seq}: job {jid}'s host record is not the one admitted")
         _require_role(rec, rb.ROLLOUT_KINDS[scope], scope, seq)
         heads.add(rec["revision"].get("head"))
-        _need(rec["end"] is not None and rec["end"].get("digests") == entry["digests"][jid],
+        _need(isinstance(rec["end"], dict) and rec["end"].get("digests") == entry["digests"][jid],
               f"registry entry seq {seq}: its digests are not job {jid}'s recorded digests")
     _need(len(heads) == 1, f"registry entry seq {seq}: its jobs ran at several revisions {sorted(map(str, heads))}")
-    replaces = [(pair["old"], pair["new"]) for pair in entry["replaced"]]
     scheduled = entry["scheduled"]
     evidence = _batch_evidence(scope=scope, round_index=entry["round"], parent_sha=entry["parent_sha256"],
                                scheduled=(scheduled["first"], scheduled["count"]), identity=identity, jobs=jobs,
                                replaces=replaces, g_run=heads.pop(), epoch=entry["rules_epoch"],
-                               combat_checkpoint_sha256=entry["combat_checkpoint_sha256"], entries=entries, seq=seq)
+                               combat_checkpoint_sha256=entry["combat_checkpoint_sha256"], entries=entries,
+                               loaded=loaded, seq=seq)
     for name, derived, recorded in (
             ("index set", evidence["index_set"], entry["index_set"]),
             ("job order", evidence["ordered"], jobs),
-            ("replacement", [{"old": old, "new": new} for old, new, _, _ in evidence["replaced"]], entry["replaced"])):
+            ("replacement", [{"old": old, "new": new} for old, new, _, _ in evidence["replaced"]], entry["replaced"]),
+            ("record SHA-256s", evidence["record_shas"], entry["job_record_sha256s"]),
+            ("digests", {jid: rec["end"]["digests"] for jid, rec in evidence["records"].items()}, entry["digests"])):
         _need(derived == recorded, f"registry entry seq {seq}: its {name} {recorded!r} is not what its host evidence "
                                    f"derives ({derived!r})")
+
+
+def _load_once(jids) -> dict[str, tuple[dict, str]]:
+    """Each job's host record, read and parsed once: ``{job ID: (record, record SHA-256)}``. Every check of an
+    admission or recheck uses this one snapshot, so no check runs on a record other than the one whose SHA-256 is
+    compared or recorded."""
+    loaded = {}
+    for jid in jids:
+        if jid not in loaded:
+            loaded[jid] = load_job(jid)
+    return loaded
 
 
 def _batch_entry(entries, batch_seq: int, seq) -> dict:
@@ -802,21 +822,43 @@ def _verified_reader(records: dict[str, dict]):
     return read
 
 
+# The M1 spare of each production round schedule (spec §4 "Faults"): stage A's 64 chunks of 256 runs (``0:16384``,
+# spare chunk 64, ``16384:256``) and stage B's 32 (``0:8192``, spare chunk 32, ``8192:256``). No other schedule has a
+# spare, so no other batch admits a replacement.
+SPARE_RANGES = MappingProxyType({(0, 16384): (16384, 256), (0, 8192): (8192, 256)})
+
+
+def _effective_gameplay(rec: dict):
+    """The failed job's entry argv as the gameplay entry itself parses it (``full_run_entry.build_parser``): the
+    effective ``--panel``, ``--round``, ``--runs`` and stage-2 policy pin, whatever its registered ``expect`` says."""
+    from scripts.neural import full_run_entry
+
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return full_run_entry.build_parser().parse_args(list(rec["entry_argv"]))
+    except SystemExit:
+        raise AdmissionRefused(f"job {rec['job_id']}: its entry argv does not parse as a gameplay command") from None
+
+
 def _replacement_ranges(replaces, *, scope: str, schedule: range, round_index: int, parent_sha: str, g_run: str,
-                        entries, seq=None) -> list[tuple[str, str, tuple, tuple]]:
-    """The batch's replacement (spec §4 "Faults"), bound to this batch: at most one, in a production batch only (a
-    failed smoke or qualification rollout is a STOP). The old job is a rollout of the scope, registered for this
-    batch's round and parent at the authorized revision ``g_run``, that ended without success, its range inside the
-    schedule, and it justifies no other entry's replacement (``seq``: the entry being rechecked, if any). The spare is
-    in the old job's lane and plays the lane's one predeclared spare range: the old job's chunk size, starting
-    immediately after the schedule (stage A ``16384:256`` of ``0:16384``, stage B ``8192:256`` of ``0:8192``), so
-    its indices are fresh and the failed range is never replayed."""
+                        entries, loaded, seq=None) -> list[tuple[str, str, tuple, tuple]]:
+    """The batch's replacement (spec §4 "Faults"), bound to this batch's booking: at most one, in a production batch
+    whose schedule has a predeclared spare (``SPARE_RANGES``: a failed smoke or qualification rollout, or a second
+    failure, is a STOP). The old job is a rollout of the scope that ended without success, registered (``expect``) and
+    actually rendered (its effective argv: panel, ``--round``, ``--runs`` and the stage-2 policy pin) for this batch's
+    round and parent, at the authorized revision ``g_run``, playing one spare-sized range inside the schedule, and it
+    justifies no other entry's replacement (``seq``: the entry being rechecked, if any). The spare is in the old job's
+    lane and plays exactly the schedule's predeclared spare range. (``_batch_evidence`` binds the kept jobs to the same
+    lane.) ``loaded`` holds each record's one parsed snapshot."""
     _need(len(replaces) <= 1, f"a batch replaces at most one failed chunk, not {len(replaces)}: a second failure in a "
                               "round is a STOP")
     out = []
     for old, new in replaces:
         _need(scope == "production", f"a failed {scope} rollout ({old}) is a STOP: only a production batch replaces a "
                                      "failed chunk by its spare")
+        spare = SPARE_RANGES.get((schedule.start, len(schedule)))
+        _need(spare is not None, f"schedule {schedule.start}:{len(schedule)} has no predeclared spare (only "
+                                 f"{', '.join(f'{f}:{c}' for f, c in SPARE_RANGES)}): its failed chunk is a STOP")
         for entry in entries:
             if seq is not None and entry.get("seq") == seq:
                 continue
@@ -824,7 +866,7 @@ def _replacement_ranges(replaces, *, scope: str, schedule: range, round_index: i
                 old not in (pair.get("old"), pair.get("new")) for pair in entry.get("replaced") or ()),
                 f"failed job {old} is already cited by registry entry seq {entry['seq']}; a failure record justifies "
                 "one replacement in one batch")
-        rec, _ = load_job(old)
+        rec, _ = loaded[old]
         _require_rollout_role(rec, scope)
         end = rec["end"]
         _need(rec["phase"] == "ended" and isinstance(end, dict), f"replaced job {old} has not ended")
@@ -837,17 +879,25 @@ def _replacement_ranges(replaces, *, scope: str, schedule: range, round_index: i
               f"{expect.get('parent_sha256')!r}, not this batch's round {round_index} and parent {parent_sha}")
         _need(isinstance(revision, dict) and revision.get("head") == g_run and revision.get("dirty") == [],
               f"replaced job {old} was registered at {revision!r}, not clean at the batch's revision {g_run}")
+        played = _effective_gameplay(rec)
+        pin = getattr(played.noncombat_player, "summary_sha256", None)
+        _need(played.panel == ROLLOUT_PANEL and played.round == round_index and pin == parent_sha,
+              f"replaced job {old} actually rendered --panel {played.panel} --round {played.round} with policy pin "
+              f"{pin!r}, not this batch's {ROLLOUT_PANEL} round {round_index} with parent {parent_sha}")
         old_first, old_count = _entry_runs(rec)
+        _need(tuple(played.runs) == (old_first, old_count),
+              f"replaced job {old}: its effective --runs {played.runs} is not {old_first}:{old_count}")
         _need(schedule.start <= old_first and old_first + old_count <= schedule.stop,
               f"replaced job {old} plays {old_first}:{old_count}, outside the schedule "
               f"{schedule.start}:{len(schedule)}")
-        new_rec, _ = load_job(new)
+        _need(old_count == spare[1], f"replaced job {old} plays {old_count} runs, not the {spare[1]} runs of the "
+                                     f"schedule's spare chunk {spare[0]}:{spare[1]}")
+        new_rec, _ = loaded[new]
         new_first, new_count = _entry_runs(new_rec)
-        _need(new_count == old_count, f"spare {new} plays {new_count} runs, not the {old_count} runs of {old}")
-        _need(new_first == schedule.stop,
-              f"spare {new} plays {new_first}:{new_count}, not the lane's predeclared spare "
-              f"{schedule.stop}:{old_count}: a spare's indices are fresh, outside the schedule "
-              f"{schedule.start}:{len(schedule)}, immediately after it (the failed range is never replayed)")
+        _need((new_first, new_count) == spare,
+              f"spare {new} plays {new_first}:{new_count}, not the predeclared spare {spare[0]}:{spare[1]} of schedule "
+              f"{schedule.start}:{len(schedule)}: a spare's indices are fresh, outside the schedule, immediately "
+              "after it (the failed range is never replayed)")
         _need(new_rec["lane"] == rec["lane"],
               f"spare {new} ran in lane {new_rec['lane']}, not lane {rec['lane']} of the failed job {old}")
         out.append((old, new, (old_first, old_count), (new_first, new_count)))
@@ -855,21 +905,27 @@ def _replacement_ranges(replaces, *, scope: str, schedule: range, round_index: i
 
 
 def _batch_evidence(*, scope: str, round_index: int, parent_sha: str, scheduled: tuple[int, int], identity, jobs,
-                    replaces, g_run: str, epoch: str, combat_checkpoint_sha256: str, entries, seq=None) -> dict:
+                    replaces, g_run: str, epoch: str, combat_checkpoint_sha256: str, entries, loaded,
+                    seq=None) -> dict:
     """Every check a batch's host evidence must pass (spec §3), shared by ``admit-batch`` and the host recheck of an
-    admitted batch, so a recheck re-derives the entry rather than trusting its claims. Returns the evidence:
-    ``records``, ``record_shas``, ``spans``, ``ordered`` jobs, ``replaced`` and ``index_set``."""
+    admitted batch, so a recheck re-derives the entry rather than trusting its claims. ``loaded`` is each cited
+    record's one parsed snapshot (``_load_once``: every job and the replaced job); nothing here reopens a record.
+    Returns the evidence: ``records``, ``record_shas``, ``spans``, ``ordered`` jobs, ``replaced`` and ``index_set``."""
     first, count = scheduled
     schedule = range(first, first + count)
     for old, new in replaces:
         _need(old not in jobs, f"job {old} is both replaced and cited in --jobs")
         _need(new in jobs, f"spare {new} is not one of --jobs")
     replaced = _replacement_ranges(replaces, scope=scope, schedule=schedule, round_index=round_index,
-                                   parent_sha=parent_sha, g_run=g_run, entries=entries, seq=seq)
+                                   parent_sha=parent_sha, g_run=g_run, entries=entries, loaded=loaded, seq=seq)
     records, record_shas, spans = {}, {}, {}
     for jid in jobs:
-        rec, record_sha = load_job(jid)
+        rec, record_sha = loaded[jid]
         _require_rollout_role(rec, scope)
+        if replaced:  # the round's booking: the kept jobs, the spare and the failed job share one lane
+            old_lane = loaded[replaced[0][0]][0]["lane"]
+            _need(rec["lane"] == old_lane, f"job {jid} ran in lane {rec['lane']}, not lane {old_lane} of the round's "
+                                           f"booking (its failed job {replaced[0][0]} and spare)")
         require_success(rec, g_run=g_run)
         require_designated_output(rec)
         require_current_digests(rec)
@@ -935,15 +991,17 @@ def admit_batch(*, scope: str, round_index: int, parent_sha: str, scheduled: tup
             entries = ei.registry_entries(epoch)
         except ei.NativeTrustError as error:
             raise AdmissionRefused(str(error)) from None
+        loaded = _load_once([*jobs, *(old for old, _ in replaces)])
         for jid in jobs:  # a job is admitted once
-            _, record_sha = load_job(jid)
+            _, record_sha = loaded[jid]
             for entry in entries:
                 cited = entry_jobs(entry)
                 _need(jid not in cited and record_sha not in cited.values(),
                       f"job {jid} is already admitted (registry entry seq {entry['seq']})")
         evidence = _batch_evidence(scope=scope, round_index=round_index, parent_sha=parent_sha,
                                    scheduled=(first, count), identity=identity, jobs=jobs, replaces=replaces,
-                                   g_run=g_run, epoch=epoch, combat_checkpoint_sha256=s1ck, entries=entries)
+                                   g_run=g_run, epoch=epoch, combat_checkpoint_sha256=s1ck, entries=entries,
+                                   loaded=loaded)
         ordered, records = evidence["ordered"], evidence["records"]
         return _append_locked(epoch, {
             "kind": "batch", "scope": scope, "round": round_index, "parent_sha256": parent_sha, "rules_epoch": epoch,

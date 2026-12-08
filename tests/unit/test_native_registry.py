@@ -303,7 +303,8 @@ class _Registry(unittest.TestCase):
 
     def chunk_job(self, first: int, count: int, *, scope: str = "production", round_index: int = 9,
                   parent: str = PSHA, lane: str = "a1-r9", identity: dict | None = None, censored=(), edit=None,
-                  revision: str = G_RUN, failed: bool = False, inline_runs: bool = False) -> tuple[str, dict]:
+                  revision: str = G_RUN, failed: bool = False, inline_runs: bool = False,
+                  argv_round: int | None = None, argv_parent: str | None = None) -> tuple[str, dict]:
         """A rollout job of ``scope`` that played ``first:count``; ``edit(files)`` changes the chunk's bytes before
         the supervisor digests them, and a ``failed`` job's record ends in a runner failure."""
         files = chunk_files(first, count, round_index=round_index, parent=parent, identity=identity,
@@ -318,7 +319,9 @@ class _Registry(unittest.TestCase):
                     (output / name).write_bytes(data)
 
         kind = rb.ROLLOUT_KINDS[scope]
-        args = gameplay_args(first, count, round_index=round_index, parent=parent, root=self.root)
+        # argv_round / argv_parent: what the job actually renders, where it differs from what it registers (expect).
+        args = gameplay_args(first, count, round_index=round_index if argv_round is None else argv_round,
+                             parent=parent if argv_parent is None else argv_parent, root=self.root)
         if inline_runs:  # --runs=FIRST:COUNT, the inline spelling the renderer and gameplay parser accept
             at = args.index("--runs")
             args[at:at + 2] = [f"--runs={first}:{count}"]
@@ -1419,6 +1422,11 @@ class _Batches(_Registry):
         self.enterContext(patch.object(run_policy_pg, "PG_REFERENCES", MappingProxyType({NEW: psha})))
         return dest, psha
 
+    def small_spare(self) -> None:
+        """A test-scale stand-in for the M1 spare table: schedule ``0:8`` in chunks of 4 has the spare ``8:4`` (the
+        real table names only ``0:16384`` -> ``16384:256`` and ``0:8192`` -> ``8192:256``)."""
+        self.enterContext(patch.object(nr, "SPARE_RANGES", MappingProxyType({(0, 8): (8, 4)})))
+
     def chunk_jobs(self, scheduled: int, size: int, **options) -> list[str]:
         return [self.chunk_job(first, size, **options)[0] for first in range(0, scheduled, size)]
 
@@ -1616,6 +1624,7 @@ class BatchAdmissionTests(_Batches):
             self.admit_batch([searched, plain], identity=IDENTITY)
 
     def test_batch_replacement_accounting(self):
+        self.small_spare()
         first = self.chunk_job(0, 4)[0]
         failed = self.chunk_job(4, 4, failed=True)[0]
         spare = self.chunk_job(8, 4)[0]
@@ -1627,7 +1636,7 @@ class BatchAdmissionTests(_Batches):
             "spare not cited": ([first], [(failed, spare)], "is not one of --jobs"),
             "successful job replaced": ([failed, spare], [(first, spare)], "succeeded"),
             "unknown old job": ([first, spare], [("a1-r9.u999.a1", spare)], "has no host job record"),
-            "other size": ([first, short_spare], [(failed, short_spare)], "plays 2 runs, not the 4"),
+            "other size": ([first, short_spare], [(failed, short_spare)], "plays 8:2, not the predeclared spare 8:4"),
             "repeated": ([first, spare], [(failed, spare), (failed, spare)], "at most one failed chunk"),
         }
         for name, (jobs, replaces, pattern) in refusals.items():
@@ -1650,6 +1659,7 @@ class BatchAdmissionTests(_Batches):
         """Fix round 1 (I2): the failed job is this batch's (round, parent, revision, lane), its spare is the lane's
         predeclared range right after the schedule, a batch replaces at most one chunk, a failure record justifies one
         replacement only, and a failed smoke or qualification rollout is a STOP."""
+        self.small_spare()
         first, spare = self.chunk_job(0, 4)[0], self.chunk_job(8, 4)[0]
         foreign = {
             "another round": (dict(round_index=10), "registered for round 10"),
@@ -1663,7 +1673,7 @@ class BatchAdmissionTests(_Batches):
                 self.admit_batch([first, spare], replaces=[(failed, spare)])
         failed = self.chunk_job(4, 4, failed=True)[0]
         far = self.chunk_job(20_000, 4)[0]
-        with self.admission_refused("not the lane's predeclared spare 8:4"):
+        with self.admission_refused("plays 20000:4, not the predeclared spare 8:4"):
             self.admit_batch([first, far], replaces=[(failed, far)])
         # Two failures in one round: a STOP, through the API and the CLI (--replaces at most once).
         failed_first, second_spare = self.chunk_job(0, 4, failed=True)[0], self.chunk_job(12, 4)[0]
@@ -1696,6 +1706,7 @@ class BatchAdmissionTests(_Batches):
         """Fix round 1 (I3): the host recheck of a batch reruns the batch checks from its records; a rewritten,
         self-consistent entry claiming a search identity, schedule, index set, order or replacement its evidence does
         not support is refused."""
+        self.small_spare()
         jobs = self.chunk_jobs(8, 4)
         seq = self.admit_batch(jobs)["seq"]
         nr.recheck_entry(ei.registry_entries(NEW)[seq - 1], ei.registry_entries(NEW))
@@ -1705,8 +1716,7 @@ class BatchAdmissionTests(_Batches):
             "schedule": (dict(scheduled={"first": 0, "count": 4}), "do not tile the expected index set"),
             "index set": (dict(index_set=[[0, 4], [4, 4]]), r"its index set \[\[0, 4\], \[4, 4\]\] is not"),
             "job order": (dict(jobs=jobs[::-1]), "its job order"),
-            "replacement": (dict(replaced=[{"old": stray, "new": jobs[1]}]), "is both replaced and cited|not the "
-                                                                              "lane's predeclared spare|not lane"),
+            "replacement": (dict(replaced=[{"old": stray, "new": jobs[1]}]), "not the predeclared spare 8:4"),
         }
         original = dict(ei.registry_entries(NEW)[seq - 1])
         for name, (claims, pattern) in forgeries.items():
@@ -1721,6 +1731,83 @@ class BatchAdmissionTests(_Batches):
         with self.admission_refused("its index set"):
             self.admit(jid, seq)
 
+    def test_spare_is_the_m1_spare_range(self):
+        """Fix round 2 (I2): the real table. Schedule ``0:16384`` has only the spare ``16384:256``, ``0:8192`` only
+        ``8192:256``; a failed 128-run job never justifies a 128-run spare, and no other schedule has a spare."""
+        for stage, scheduled in (("A", 16_384), ("B", 8_192)):
+            lane = f"{stage.lower()}-r9"
+            with self.subTest(stage=stage, case="128-run failure and spare"):
+                # Everything else in order: the kept jobs tile the schedule minus 0:128, plus the 128-run spare.
+                failed = self.chunk_job(0, 128, lane=lane, failed=True)[0]
+                spare = self.chunk_job(scheduled, 128, lane=lane)[0]
+                kept = [self.chunk_job(128, 128, lane=lane)[0],
+                        *(self.chunk_job(first, 256, lane=lane)[0] for first in range(256, scheduled, 256))]
+                with self.admission_refused(f"plays 128 runs, not the 256 runs of the schedule's spare chunk "
+                                            f"{scheduled}:256"):
+                    self.admit_batch([*kept, spare], scheduled=(0, scheduled), replaces=[(failed, spare)])
+            with self.subTest(stage=stage, case="256-run failure, 128-run spare"):
+                failed = self.chunk_job(256, 256, lane=lane, failed=True)[0]
+                spare = self.chunk_job(scheduled, 128, lane=lane)[0]
+                with self.admission_refused(f"plays {scheduled}:128, not the predeclared spare {scheduled}:256"):
+                    self.admit_batch([spare], scheduled=(0, scheduled), replaces=[(failed, spare)])
+        failed, spare = self.chunk_job(4, 4, failed=True)[0], self.chunk_job(8, 4)[0]
+        with self.admission_refused("schedule 0:8 has no predeclared spare"):
+            self.admit_batch([self.chunk_job(0, 4)[0], spare], replaces=[(failed, spare)])
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_failed_job_effective_argv_and_lane_bound(self):
+        """Fix round 2 (I2): the failed job's effective argv (not only its registered expect) is this batch's round
+        and parent pin, and the kept jobs, the failed job and the spare are one lane (the round's booking)."""
+        self.small_spare()
+        first, spare = self.chunk_job(0, 4)[0], self.chunk_job(8, 4)[0]
+        cases = {
+            "effective round": (dict(argv_round=10), r"actually rendered --panel stage2-train --round 10"),
+            "effective parent pin": (dict(argv_parent=fake_sha("other parent")), "with policy pin"),
+        }
+        for name, (options, pattern) in cases.items():
+            failed, record = self.chunk_job(4, 4, failed=True, **options)
+            self.assertEqual((record["expect"]["round"], record["expect"]["parent_sha256"]), (9, PSHA))
+            with self.subTest(name), self.admission_refused(pattern):
+                self.admit_batch([first, spare], replaces=[(failed, spare)])
+        failed = self.chunk_job(4, 4, failed=True)[0]
+        elsewhere = self.chunk_job(0, 4, lane="elsewhere")[0]
+        with self.admission_refused(f"job {elsewhere} ran in lane elsewhere, not lane a1-r9 of the round's booking"):
+            self.admit_batch([elsewhere, spare], replaces=[(failed, spare)])
+        moved_failed = self.chunk_job(4, 4, failed=True, lane="moved")[0]
+        moved_spare = self.chunk_job(8, 4, lane="moved")[0]
+        with self.admission_refused(f"job {first} ran in lane a1-r9, not lane moved"):
+            self.admit_batch([first, moved_spare], replaces=[(moved_failed, moved_spare)])
+        self.assertEqual(ei.registry_entries(NEW), ())
+        self.assertEqual(self.admit_batch([first, spare], replaces=[(failed, spare)])["replaced"],
+                         [{"old": failed, "new": spare}])
+
+    def test_recheck_reads_each_record_once(self):
+        """Fix round 2 (I3): the recheck parses each cited record (every job, the spare and the replaced job) once and
+        runs every check on that snapshot; a record that would read differently a second time is never read twice."""
+        self.small_spare()
+        first, spare = self.chunk_job(0, 4)[0], self.chunk_job(8, 4)[0]
+        failed = self.chunk_job(4, 4, failed=True)[0]
+        entry = self.admit_batch([first, spare], replaces=[(failed, spare)])
+        real, reads = nr.load_job, {}
+
+        def load_job(jid):
+            reads[jid] = reads.get(jid, 0) + 1
+            rec, record_sha = real(jid)
+            if reads[jid] > 1:  # a second read would see another record: other digests, another round
+                rec = {**rec, "expect": {**rec["expect"], "round": 10},
+                       "end": {**rec["end"], "digests": {key: fake_sha(key) for key in rec["end"]["digests"]}}}
+            return rec, record_sha
+
+        with patch.object(nr, "load_job", side_effect=load_job):
+            nr.recheck_entry(entry, ei.registry_entries(NEW))
+        self.assertEqual(reads, {first: 1, spare: 1, failed: 1})
+        # Admission reads each record once too.
+        reads.clear()
+        jobs = self.chunk_jobs(8, 4, lane="again", round_index=10)
+        with patch.object(nr, "load_job", side_effect=load_job):
+            self.admit_batch(jobs, round_index=10)
+        self.assertEqual(reads, {jid: 1 for jid in jobs})
+
     def test_inline_runs_flag_admitted(self):
         """Minor: ``--runs=FIRST:COUNT`` (the inline spelling) is read like ``--runs FIRST:COUNT``; twice is refused."""
         jobs = [self.chunk_job(0, 4, inline_runs=True)[0], self.chunk_job(4, 4)[0]]
@@ -1732,6 +1819,7 @@ class BatchAdmissionTests(_Batches):
             nr._entry_runs(nr.load_job(twice)[0])
 
     def test_replacement_keeping_failed_range_refused(self):
+        self.small_spare()
         first = self.chunk_job(0, 4)[0]
         failed = self.chunk_job(4, 4, failed=True)[0]
         same = self.chunk_job(4, 4, lane="same")[0]

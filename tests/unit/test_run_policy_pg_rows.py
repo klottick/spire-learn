@@ -4,6 +4,7 @@ The chunk-list loader ``load_rollout_rows`` is the legacy route (gym-1.2.4): its
 refuses a registry epoch. A gym-1.2.9 update reads only an admitted batch (``load_admitted_batch``; its admission
 fixtures are ``test_native_registry``'s)."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -505,7 +506,7 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
             update(relabelled, hold_override="qualification")
         edited = self.load(1)
         object.__setattr__(edited, "scope", "qualification")
-        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: scope is 'qualification'"):
             update(edited, hold_override="qualification")
         with lift_training_holds("pg"), self.assertRaises(registry_tests.TorchReached):
             update(production)  # issued rows past the lifted hold reach the update
@@ -524,6 +525,55 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
             update(hand_built(LEGACY_RUN_POLICY_EPOCH))
         with self.assertRaisesRegex(RunPolicyError, "hand-built"):
             update(hand_built(LEGACY_RUN_POLICY_EPOCH, scope="qualification"), hold_override="qualification")
+
+    def test_pg_update_trains_only_the_issued_payload(self):
+        """Fix round 2 (I1): issued rows are found by identity and held to what the loader recorded. Editing the
+        training payload after issue (a return-to-go, a row, a count) is refused, and flipping the epoch to gym-1.2.4
+        never sends issued rows down the historical route; each refusal comes before torch is imported."""
+        NEW = registry_tests.NEW
+
+        def update(rows, **options):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), **options)
+
+        production = self.admit_batch(self.chunk_jobs(8, 4))["seq"]
+        jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
+        qualification = self.admit_batch(jobs, scope="qualification")["seq"]
+
+        def load_qualification():
+            return run_policy_pg.load_admitted_batch(
+                qualification, round=9, parent_sha256=registry_tests.PSHA, search_identity=None, expected_epoch=NEW,
+                combat_checkpoint_sha256=registry_tests.S1CK, scope="qualification", hold_override="qualification")
+
+        edits = {
+            "return-to-go": lambda rows: object.__setattr__(rows.rows[0], "return_to_go", 1e6),
+            "chosen option": lambda rows: object.__setattr__(rows.rows[1], "chosen", 1),
+            "dropped row": lambda rows: object.__setattr__(rows, "rows", rows.rows[1:]),
+            "run count": lambda rows: object.__setattr__(rows, "total_runs", 7),
+            "round": lambda rows: object.__setattr__(rows, "round", 10),
+            "chunk provenance": lambda rows: rows.chunks[0].update(job="forged"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                rows = load_qualification()
+                with self.assertRaises(registry_tests.TorchReached):
+                    update(rows, hold_override="qualification")  # unchanged, it reaches the update
+                edit(rows)
+                with self.assertRaisesRegex(RunPolicyError, "training payload is not the one the loader verified"):
+                    update(rows, hold_override="qualification")
+        # The epoch flipped to gym-1.2.4 (where pg is not held): refused, with or without the hold, never historical.
+        for hold in (False, True):
+            rows = self.load(production)
+            object.__setattr__(rows, "rules_epoch", LEGACY_RUN_POLICY_EPOCH)
+            with self.subTest(hold_in_force=hold), contextlib.ExitStack() as stack:
+                if not hold:
+                    stack.enter_context(lift_training_holds("pg"))
+                with self.assertRaisesRegex(RunPolicyError, "changed after issue: rules_epoch is 'gym-1.2.4'"):
+                    update(rows)
+        flipped = load_qualification()
+        object.__setattr__(flipped, "rules_epoch", LEGACY_RUN_POLICY_EPOCH)
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: rules_epoch"):
+            update(flipped, hold_override="qualification")
 
     def test_loader_compares_search_provenance_with_summary(self):
         """Fix round 1 (I3): the loader compares each chunk summary's search provenance (the bytes it already

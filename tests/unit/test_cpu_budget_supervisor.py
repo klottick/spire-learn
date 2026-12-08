@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -1530,12 +1531,14 @@ class OwnershipFixTests(SupervisorCase):
         self.assertEqual(result["exit"], cpu_budget.EXIT_HALTED)
 
     def test_container_with_another_writable_bind_or_cpus_is_refused(self):
-        for label, sc, text in (("c-000", {"mount": str(self.tmp / "elsewhere")}, "writes to"),
-                                ("c-001", {"container_cpus": 16.0}, "NanoCpus")):
+        for label, sc, text in (("c-000", lambda: {"mount": str(self.tmp / "elsewhere")}, "writes to"),
+                                ("c-001", lambda: {"container_cpus": 16.0}, "NanoCpus")):
             with self.subTest(label):
-                if self.halted():
-                    self.clear_halt()
-                self.io.scenarios[label] = {**sc, "run_s": 30.0}
+                # Fresh state for each case: the refused container of the previous case stays present, so after
+                # a clear the same supervisor would HALT on it again before launching (Task 2-H2).
+                self.tearDown()
+                self.setUp()
+                self.io.scenarios[label] = {**sc(), "run_s": 30.0}
                 result = self.sup.run_job(self.spec(label))
                 self.assertEqual(result["exit"], cpu_budget.EXIT_HALTED)
                 self.assertTrue(any(text in r for r in self.halt_reasons()), self.halt_reasons())
@@ -3168,6 +3171,32 @@ class LaneRecordDefectTests(RecordCase):
         self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
         self.assertIn(f"lane {self.lane}: the C11 calculation failed (OverflowError", out["stop"])
         self.assertTrue(self.halted())
+        # Task 2-H2: status reports the out-of-range total as inf, with the HALT, the latch and the bookings.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cpu_budget.main(["status", "--state-dir", str(self.state)], io=self.io)
+        self.assertEqual(code, cpu_budget.EXIT_OK)
+        for status in (self.supervisor().status(), json.loads(stdout.getvalue())):
+            self.assertTrue(status["halted"])
+            self.assertIn(f"lane {self.lane}: the C11 calculation failed (OverflowError", status["halt"])
+            self.assertIn(status["cap_reached"]["job_id"], (first, sibling))
+            self.assertEqual(status["cap_reached"]["charge_cpu_s"], 1e308)
+            for key in ("reconciled_cpu_s", "committed_cpu_s", "record_charges_cpu_s"):
+                self.assertEqual(status[key], math.inf, key)
+            self.assertEqual(status["lanes"][self.lane]["reconciled_cpu_s"], math.inf)
+            self.assertEqual(status["out_of_range"], ["committed_cpu_s", f"lanes.{self.lane}.reconciled_cpu_s",
+                                                      "reconciled_cpu_s", "record_charges_cpu_s"])
+            self.assertEqual(status["live_jobs"], [])
+            self.assertEqual(status["record_mismatches"], [])
+            for jid in (first, sibling):  # each charge is kept as it is, unclamped
+                self.assertEqual((status["bookings"][jid]["status"], status["bookings"][jid]["charge_cpu_s"]),
+                                 ("reconciled", 1e308))
+        # Admission stays closed: the total out of range refuses even once HALT is cleared.
+        self.clear_halt()
+        with self.ledger() as ledger, self.assertRaises(BudgetRefused) as caught:
+            ledger.admit_lane("next", 1.0)
+        self.assertIn("total_out_of_range", caught.exception.codes)
+        self.assertIn("cap_reached", caught.exception.codes)
 
     def test_an_unforeseen_c11_exception_is_a_named_stop(self):
         first, sibling = self._ended_and_running()
@@ -3521,6 +3550,60 @@ class ValidatorSchemaTests(RecordCase):
         done["end"].update(charged_cpu_s=bound + 5.0)
         self.assertIsInstance(self._validate(done, done["job_id"], bookings["success/absent"]),
                               cpu_budget.ValidRecord)
+
+
+class HaltAfterClearTests(SupervisorCase):
+    """Task 2-H2: a failure that recurs in the same supervisor after an explicit ``clear-halt`` writes HALT again.
+    The supervisor skips a reason it already published only while HALT still exists."""
+
+    def test_a_repeated_guarded_failure_after_a_clear_writes_halt_again(self):
+        self.admit("lane-a", 24)
+        sup = self.supervisor()
+        with patch.object(Supervisor, "_check_unowned", side_effect=RuntimeError("injected scan failure")):
+            first = sup.recover()
+            self.assertEqual(first["exit"], cpu_budget.EXIT_HALTED, first)
+            self.assertTrue(self.halted())
+            self.clear_halt("the controller cleared it")
+            self.assertFalse(self.halted())
+            again = sup.recover()  # the same supervisor, the same guarded failure
+        self.assertEqual(again["exit"], cpu_budget.EXIT_HALTED, again)
+        self.assertIn("injected scan failure", again["stop"])
+        self.assertTrue(self.halted())
+        self.assertIn("the ownership scan of runtime containers: recovery stopped on RuntimeError: injected scan "
+                      "failure", json.loads((self.state / "HALT").read_text())["reason"])
+        self.assertEqual(sum("injected scan failure" in r for r in self.halt_reasons()), 2)
+        result = sup.run_job(self.spec("c-000"))  # a later launch is refused
+        self.assertEqual(result["exit"], cpu_budget.EXIT_REFUSED, result)
+        self.assertEqual(self.io.spawned, [])
+
+    def test_a_repeated_lane_trip_after_a_clear_writes_halt_again(self):
+        lane = "a1-r70"
+        self.admit(lane, 24)
+        self.admit("lane-b", 24)
+        self.io.scenarios[f"{lane}.c-000.a1"] = {"outputs": {"run/summary.json": summary(400, 328)},
+                                                 "run_s": 100.0, "cpu_rate": 8.0}
+
+        def die():
+            raise Crash()
+
+        self.io.after(50, die)
+        with self.assertRaises(Crash):
+            self.sup.run_lane(lane, [self.spec("c-000", lane=lane), self.spec("c-001", lane=lane)],
+                              stop_censored_at=328)
+        sup = self.supervisor()
+        out = sup.recover()
+        self.assertEqual(out["exit"], cpu_budget.EXIT_LIMIT_TRIP, out)
+        trip = json.loads((self.state / "HALT").read_text())["reason"]
+        self.assertIn("328 censored runs", trip)
+        self.clear_halt("the controller cleared it")
+        result = sup.run_lane(lane, [self.spec("c-001", lane=lane)])  # the same supervisor, the same C11 trip
+        self.assertEqual((result["exit"], result["stop"]), (cpu_budget.EXIT_LIMIT_TRIP, trip), result)
+        self.assertTrue(self.halted())
+        self.assertEqual(json.loads((self.state / "HALT").read_text())["reason"], trip)
+        self.assertEqual(self.halt_reasons().count(trip), 2)
+        other = sup.run_job(self.spec("c-000", lane="lane-b"))  # a later launch in another lane is refused
+        self.assertEqual(other["exit"], cpu_budget.EXIT_REFUSED, other)
+        self.assertEqual([s["job"] for s in self.io.spawned], [f"{lane}.c-000.a1"])
 
 
 if __name__ == "__main__":

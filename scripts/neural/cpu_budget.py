@@ -89,6 +89,16 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _cpu_total(values) -> float:
+    """The exact sum of finite, nonnegative CPU-s amounts, or ``math.inf`` when it is beyond the float range
+    (Task 2-H2). The ledger keeps each charge as it is; only the total is out of range. Reported as inf, it is
+    never zero or finite, and it refuses every admission (``total_out_of_range``)."""
+    try:
+        return math.fsum(values)
+    except OverflowError:
+        return math.inf
+
+
 def _positive_finite(name: str, value) -> float:
     if not _is_number(value) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a positive finite number, got {value!r}")
@@ -434,13 +444,13 @@ class Ledger:
         return [j for j in jobs if (lane is None or j["lane"] == lane) and (not states or j["status"] in states)]
 
     def reconciled_cpu_s(self, lane: str | None = None) -> float:
-        return math.fsum(j["charge_cpu_s"] for j in self._jobs(lane, (RECONCILED,)))
+        return _cpu_total(j["charge_cpu_s"] for j in self._jobs(lane, (RECONCILED,)))
 
     def lane_spend_cpu_s(self, lane: str) -> float:
         return self.reconciled_cpu_s(lane)
 
     def running_exposure_cpu_s(self, lane: str | None = None) -> float:
-        return math.fsum(j["bound_cpu_s"] for j in self._jobs(lane, LIVE_STATES))
+        return _cpu_total(j["bound_cpu_s"] for j in self._jobs(lane, LIVE_STATES))
 
     def committed_cpu_s(self) -> float:
         """What the admitted lanes commit against the cap: an open lane its reservation (or more, after an
@@ -452,7 +462,7 @@ class Ledger:
                 total.append(max(lane["reservation_core_h"] * CORE_H_CPU_S, spent))
             else:
                 total.append(spent)
-        return math.fsum(total)
+        return _cpu_total(total)
 
     # -- invariants --------------------------------------------------------------------------------
 
@@ -462,6 +472,8 @@ class Ledger:
             failures.append(("halt", False))
         if self.cap_reached:
             failures.append(("cap_reached", False))
+        if not math.isfinite(self.reconciled_cpu_s()):  # an out-of-range total: closed, latch or not (Task 2-H2)
+            failures.append(("total_out_of_range", False))
         return failures
 
     @staticmethod
@@ -1814,8 +1826,10 @@ class Supervisor:
         self.token = uuid.uuid4().hex
         self._lease_fd: int | None = None
         self._lease_depth = 0
-        self._halt_reasons: set[str] = set()
-        self._supervision_halts: set[str] = set()
+        # Every HALT reason this supervisor published, and every supervision HALT it raised, in order. A reason
+        # can recur after an explicit clear-halt; the commands report what was added during their own call.
+        self._halt_reasons: list[str] = []
+        self._supervision_halts: list[str] = []
 
     # -- the monitor lease and claims --------------------------------------------------------------
 
@@ -1934,16 +1948,19 @@ class Supervisor:
         job.rec = self._update_record(job.job_id, mutate, ledger)
 
     def _halt(self, reason: str) -> None:
-        if reason in self._halt_reasons:
-            return
-        self._halt_reasons.add(reason)
+        """Publish HALT for ``reason`` (the file first, then the log entry; ``Ledger.halt``). A reason this
+        supervisor already published is skipped only while HALT still exists: after an explicit ``clear-halt``
+        the same failure writes HALT again (Task 2-H2). The check and the write share one ledger lock."""
         with self._ledger() as ledger:
+            if reason in self._halt_reasons and ledger.halted:
+                return
             ledger.halt(reason)
+        self._halt_reasons.append(reason)
 
     def _halt_supervision(self, reason: str) -> None:
         """A HALT for an ownership, cgroup, kill/rm or held-job problem (spec §8 "HALT"), as opposed to a lane
         rule (a failure, exhaustion or a C11 trip). It makes the command exit ``EXIT_HALTED``."""
-        self._supervision_halts.add(reason)
+        self._supervision_halts.append(reason)
         self._halt(reason)
 
     def _hold(self, job: _Job, kind: str, reason: str, *, orphan: bool = False) -> None:
@@ -2276,9 +2293,9 @@ class Supervisor:
                         # the job named under HALT, and recovery adopts it again.
                         reason = (f"job {jid}: manifest named {name}, but Docker shows container {info['Id']} "
                                   "bound to its directory; adopted and held to its deadline")
-                        self._supervision_halts.add(reason)
-                        self._halt_reasons.add(reason)
                         ledger.halt(reason)
+                        self._supervision_halts.append(reason)
+                        self._halt_reasons.append(reason)
                         created = parse_time(info["Created"])
                         self._set(job, ledger, container={"id": info["Id"], "resolved_t": now, "created_t": created,
                                                           "adopted_by_bind": (info.get("Name") or "").lstrip("/")},
@@ -2586,7 +2603,7 @@ class Supervisor:
                        verified_peak_cpu_s=end.get("verified_peak_cpu_s") if charge is None else None,
                        halt_reason=trip)
         if trip:
-            self._halt_reasons.add(trip)
+            self._halt_reasons.append(trip)
 
     def _settle_ended(self, ledger: Ledger) -> list[str]:
         """Under the ledger lock, before a job is admitted or a spawn is authorized (fix round 4 I1): reconcile
@@ -2618,8 +2635,8 @@ class Supervisor:
         trip = self._limit_trip(lane, (record.get("stop_censored_at"), record.get("abandon_cpu_s_per_run")),
                                 ledger=ledger)
         if trip:
-            self._halt_reasons.add(trip)
             ledger.halt(trip)
+            self._halt_reasons.append(trip)
         return trip
 
     def _limit_trip(self, lane: str, limits, ledger: Ledger | None = None, pending: dict | None = None) -> str | None:
@@ -2775,7 +2792,7 @@ class Supervisor:
 
     def _run_lane(self, lane, specs, *, spare, parallel, stop_censored_at, abandon_cpu_s_per_run) -> dict:
         result = {"lane": lane, "exit": None, "stop": None, "jobs": []}
-        supervision_before = set(self._supervision_halts)
+        supervision_before = len(self._supervision_halts)
         try:
             if parallel not in (1, 2):
                 raise ValueError("parallel must be 1 or 2 (at most two live jobs)")
@@ -2926,7 +2943,7 @@ class Supervisor:
         if pending_halt is not None:
             self._halt(pending_halt)
             stop(EXIT_LANE_EXHAUSTED, pending_halt)
-        supervision = sorted(self._supervision_halts - supervision_before)
+        supervision = sorted(set(self._supervision_halts[supervision_before:]))
         if supervision:  # an ownership or cleanup HALT outranks the lane's own stop
             stop_exit = EXIT_HALTED
             result["stop"] = "; ".join(supervision + ([result["stop"]] if result["stop"] else []))
@@ -2946,8 +2963,8 @@ class Supervisor:
 
     def _recover(self) -> dict:
         result = {"exit": None, "jobs": [], "stop": None}
-        supervision_before = set(self._supervision_halts)
-        halts_before = set(self._halt_reasons)
+        supervision_before = len(self._supervision_halts)
+        halts_before = len(self._halt_reasons)
         reconciled_lanes: set[str] = set()
         adopted: list[_Job] = []
         holds: list[tuple[_Job, str, str]] = []
@@ -3084,8 +3101,8 @@ class Supervisor:
             if trip:
                 self._halt(trip)
         result["outcomes"] = outcomes
-        new_halts = sorted(self._halt_reasons - halts_before)
-        supervision = self._supervision_halts - supervision_before
+        new_halts = sorted(set(self._halt_reasons[halts_before:]))
+        supervision = self._supervision_halts[supervision_before:]
         result["exit"] = EXIT_HALTED if supervision else EXIT_LIMIT_TRIP if new_halts else EXIT_OK
         result["stop"] = "; ".join(new_halts) or None
         result["halted"] = (self.state_dir / HALT_NAME).exists()
@@ -3122,6 +3139,8 @@ class Supervisor:
                 "running_exposure_cpu_s": ledger.running_exposure_cpu_s(),
                 "committed_cpu_s": ledger.committed_cpu_s(), "lanes": lanes,
                 "live_jobs": sorted(jid for jid, j in snap["jobs"].items() if j["status"] in LIVE_STATES),
+                "bookings": {jid: {key: j[key] for key in ("lane", "status", "bound_cpu_s", "charge_cpu_s")}
+                             for jid, j in sorted(snap["jobs"].items())},
             }
         halt_path = self.state_dir / HALT_NAME
         out["halt"] = halt_path.read_text().strip() if halt_path.exists() else None
@@ -3137,10 +3156,16 @@ class Supervisor:
             charges.append(charged)
             if charged != job["charge_cpu_s"]:
                 mismatches.append(jid)
-        out["record_charges_cpu_s"] = math.fsum(charges)
+        out["record_charges_cpu_s"] = _cpu_total(charges)
         out["record_mismatches"] = sorted(mismatches)
         out["consistent"] = not mismatches and math.isclose(out["record_charges_cpu_s"], out["reconciled_cpu_s"],
                                                             rel_tol=0, abs_tol=1e-6)
+        # A total beyond the float range is reported as inf and named here (Task 2-H2); each charge is unclamped.
+        totals = {key: out[key] for key in ("reconciled_cpu_s", "running_exposure_cpu_s", "committed_cpu_s",
+                                             "record_charges_cpu_s")}
+        for name, lane in lanes.items():
+            totals.update({f"lanes.{name}.{key}": lane[key] for key in ("reconciled_cpu_s", "running_exposure_cpu_s")})
+        out["out_of_range"] = sorted(key for key, value in totals.items() if not math.isfinite(value))
         return out
 
 

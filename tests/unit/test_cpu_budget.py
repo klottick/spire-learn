@@ -328,6 +328,35 @@ class LedgerTests(LedgerCase):
             ledger.end_job("a1-r9", "a1-r9.c-000.a1", bound, "succeeded")
             self.assertFalse(ledger.cap_reached)
 
+    def test_out_of_range_total_is_inf_and_refuses_admission(self):
+        """Task 2-H2: two finite charges whose sum is beyond the float range. The charges stay unclamped, the
+        totals are inf (never a finite number or zero), and every admission is refused, latch or not."""
+        self.init()
+        jobs = ("a1-r9.c-000.a1", "a1-r9.c-001.a1")
+        with self.open() as ledger:
+            ledger.admit_lane("a1-r9", 24.0)
+            ledger.admit_lane("a2-r9", 24.0)
+            for jid in jobs:
+                ledger.start_job("a1-r9", jid, 8, 600)
+            for jid in jobs:
+                ledger.end_job("a1-r9", jid, 1e308, "succeeded")
+        with self.open() as ledger:
+            self.assertEqual([ledger.snapshot()["jobs"][jid]["charge_cpu_s"] for jid in jobs], [1e308, 1e308])
+            for total in (ledger.reconciled_cpu_s(), ledger.reconciled_cpu_s("a1-r9"), ledger.lane_spend_cpu_s("a1-r9"),
+                          ledger.committed_cpu_s()):
+                self.assertEqual(total, math.inf)
+            self.assertEqual(ledger.reconciled_cpu_s("a2-r9"), 0.0)
+            refused = self.assertRefused("total_out_of_range", ledger.admit_lane, "next", 1.0)
+            self.assertIn("cap_reached", refused.codes)
+            # Without the cap latch (in memory only), the out-of-range total alone still refuses.
+            ledger._require_state()["cap_reached"] = None
+            self.assertFalse(ledger.cap_reached)
+            refused = self.assertRefused("total_out_of_range", ledger.admit_lane, "next", 1.0)
+            self.assertIn("global_cap", refused.codes)
+            refused = self.assertRefused("total_out_of_range", ledger.check_start, "a2-r9", "a2-r9.c-000.a1", 8, 600)
+            self.assertIn("global_cap", refused.codes)
+            self.assertFalse(refused.wait)
+
     def test_admit_refuses_over_cap(self):
         self.init()
         with self.open() as ledger:

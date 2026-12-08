@@ -13,8 +13,8 @@ import tomllib
 from spire_learn.neural.censor import FAULT_CENSOR_REASONS
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
-    RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _round0_batches,
-    collate, encode, sha256_file, to_tensors,
+    RETURN_SCALE, SUMMARY, RunPolicyError, RunPolicyPlayerModel, _SHA256, _require_rules_epoch, _round0_batches,
+    check_training_hold, collate, encode, sha256_file, to_tensors,
 )
 from spire_learn.neural.run_policy_features import ALL_TYPES
 from spire_learn.neural.run_record import Option, RunStateRecord
@@ -91,6 +91,7 @@ class RolloutRows(Sequence[RolloutRow]):
     dataset_sha256: str
     chunks: tuple[dict, ...]
     combat_checkpoint_sha256: str
+    rules_epoch: str  # the epoch every chunk was checked against (load_rollout_rows's expected_epoch)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -189,8 +190,9 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     """Join sampled train decisions to completed run returns in sorted chunk and source-line order.
 
     Every chunk must have been played by the combat checkpoint ``combat_checkpoint_sha256``, in the rules epoch
-    ``expected_epoch`` (its ``provenance.rules_epoch``).
+    ``expected_epoch`` (its ``provenance.rules_epoch``), which the rows carry. Refused in an epoch where ``pg`` is held.
     """
+    check_training_hold(expected_epoch, trainer="pg")
     if type(round) is not int or not 0 <= round < 64:
         raise RunPolicyError("rollout round must be an integer in [0, 64)")
     if not isinstance(parent_sha256, str) or not _SHA256.fullmatch(parent_sha256):
@@ -250,7 +252,7 @@ def load_rollout_rows(chunk_dirs: Sequence[Path], *, round: int, parent_sha256: 
     if not rows:
         raise RunPolicyError("no eligible sampled rollout decisions")
     return RolloutRows(tuple(rows), round, len(run_ids), censored_runs, censored_rows, digest.hexdigest(),
-                       tuple(chunks), combat_checkpoint_sha256)
+                       tuple(chunks), combat_checkpoint_sha256, expected_epoch)
 
 
 @dataclass(frozen=True)
@@ -295,7 +297,12 @@ def exact_kl(logp, reference_logp, mask):
 
 def pg_update(model: RunPolicyPlayerModel, reference: RunPolicyPlayerModel,
               rows: RolloutRows, config: PgConfig) -> PgReport:
-    """Update the parent scorer in place, holding the rollout advantages and reference fixed."""
+    """Update the parent scorer in place, holding the rollout advantages and reference fixed.
+
+    Refused, before torch or either model is touched, when ``pg`` is held in the rows' epoch or the rows record no
+    registered epoch."""
+    check_training_hold(rows.rules_epoch, trainer="pg")
+    _require_rules_epoch(rows.rules_epoch)
     import torch
     import torch.nn.functional as F
 

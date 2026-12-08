@@ -12,8 +12,8 @@ import tomllib
 
 from spire_learn.neural.gym_contracts import require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _load_run_policy, refuse_fault_censored_run,
-    require_run_policy_epoch, to_tensors,
+    ARCHITECTURE_V4, SUMMARY, RunPolicy, RunPolicyError, _SHA256, _load_run_policy, check_training_hold,
+    refuse_fault_censored_run, require_run_policy_epoch, to_tensors,
 )
 from spire_learn.neural.run_policy_features import FeatureVocab, UNKNOWN_ID, collate, encode
 from spire_learn.neural.run_policy_pg import _jsonl_bytes
@@ -89,9 +89,17 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
 
     Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
     same bytes that admit the chunk), and its ``runs.jsonl`` must hold no fault-censored run (user Ruling 2: a
-    training truncation, which no trainer implements yet)."""
+    training truncation, which no trainer implements yet). As the PG reader does, decisions are admitted only from
+    complete, matching run evidence: ``runs.jsonl`` must hold exactly the summary's completed run count of distinct
+    run IDs, and every decision row, of any type, must join to one of them. A run ID is unique across the chunks of
+    one recorded panel (its ``panel.identity`` and ``panel.round``, which ``stage2.round`` must repeat), so overlapping
+    chunks cannot put a run in both splits; the same ordinal in another round or panel is another run. Missing or
+    ambiguous panel metadata, and any shortfall, is refused, never skipped. Refused in an epoch where
+    ``emerald_repair`` is held."""
+    check_training_hold(expected_epoch, trainer="emerald_repair")
     train, holdout = [], []
     digest = hashlib.sha256()
+    panel_runs: dict[tuple[str, int], set[str]] = {}
     directories = sorted(map(Path, chunks))
     if len({directory.resolve() for directory in directories}) != len(directories):
         raise RunPolicyError("duplicate emerald rollout chunk")
@@ -109,19 +117,46 @@ def load_emerald_rows(chunks: Sequence[Path], *, expected_epoch: str) -> Emerald
                 or panel.get("name") != "stage2-train" or panel.get("partition", "train") != "train"
                 or stage2.get("sample") is not True):
             raise RunPolicyError(f"{directory}: expected a completed sampled stage2-train chunk")
+        identity, panel_round = panel.get("identity"), panel.get("round")
+        if (not isinstance(identity, str) or not _SHA256.fullmatch(identity)
+                or type(panel_round) is not int or panel_round < 0
+                or type(stage2.get("round")) is not int or stage2["round"] != panel_round):
+            raise RunPolicyError(f"{directory}: expected the recorded panel identity and round (a SHA-256 "
+                                 "panel.identity and a nonnegative integer panel.round that stage2.round repeats)")
+        seen_in_panel = panel_runs.setdefault((identity, panel_round), set())
+        expected_count = (summary.get("aggregates") or {}).get("runs")
+        if type(expected_count) is not int or expected_count < 1:
+            raise RunPolicyError(f"{directory}: expected a positive completed run count")
         runs = directory / "runs.jsonl"
         if not runs.is_file():
             raise RunPolicyError(f"{directory}: missing runs.jsonl for completed rollout chunk")
+        run_ids: set[str] = set()
         for _, run in _jsonl_bytes(runs):
-            refuse_fault_censored_run(run, f"{directory}: rollout run {run.get('run_id')!r}")
+            run_id = run.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                raise RunPolicyError(f"{directory}: invalid rollout run ID {run_id!r}")
+            if run_id in run_ids:
+                raise RunPolicyError(f"{directory}: duplicate rollout run ID {run_id!r}")
+            if run_id in seen_in_panel:
+                raise RunPolicyError(f"{directory}: rollout run {run_id!r} is already in another chunk of panel "
+                                     f"{identity} round {panel_round}")
+            run_ids.add(run_id)
+            seen_in_panel.add(run_id)
+            refuse_fault_censored_run(run, f"{directory}: rollout run {run_id!r}")
+        if len(run_ids) != expected_count:
+            raise RunPolicyError(f"{directory}: completed run count disagrees with runs.jsonl "
+                                 f"({expected_count} in the summary, {len(run_ids)} rows)")
         resolved = directory.resolve()
         train_root = next((parent for parent in resolved.parents if parent.name == "train"), None)
         chunk_id = resolved.relative_to(train_root).as_posix() if train_root is not None else resolved.as_posix()
         for _, data in _jsonl_bytes(directory / "policy_decisions.jsonl"):
+            run = data.get("run")
+            if not isinstance(run, str) or run not in run_ids:  # every row joins its chunk's runs, whatever its type
+                raise RunPolicyError(f"{directory}: {data.get('type')!r} decision for {run!r} has no matching run in "
+                                     "runs.jsonl")
             if data.get("type") != EMERALD_TYPE:
                 continue
-            run = data.get("run")
-            if not isinstance(run, str) or not run or data.get("partition", "train") != "train":
+            if data.get("partition", "train") != "train":
                 raise RunPolicyError(f"{directory}: expected an emerald decision with a train run ID")
             try:
                 record = RunStateRecord.from_json(data["record"])
@@ -164,7 +199,9 @@ def repair_emerald(parent_dir: Path, parent_sha256: str, rows: EmeraldRows, conf
                    expected_epoch: str):
     """Train only newly appended embedding rows and return a policy only after passing holdout.
 
-    The parent must be from ``expected_epoch``; that is checked before torch loads."""
+    The parent must be from ``expected_epoch``; that is checked before torch loads. Refused first, before the rows or
+    parent are read, in an epoch where ``emerald_repair`` is held."""
+    check_training_hold(expected_epoch, trainer="emerald_repair")
     if not rows.train or not rows.holdout:
         raise RunPolicyError("emerald repair needs both train and holdout rows")
     parent = _load_run_policy(parent_dir, read_repair_parent(parent_dir, parent_sha256, expected_epoch=expected_epoch),

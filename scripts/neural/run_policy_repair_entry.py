@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     try:
         # A host tool: the parent must be from the pinned contract's rules epoch, unless that epoch is held.
         epoch = PINNED_CONTRACT.rules_epoch
-        check_training_hold(epoch, what="emerald repair")
+        check_training_hold(epoch, trainer="emerald_repair")
         if args.output.exists() or args.output.is_symlink():
             raise ValueError("--output must be a new directory")
         _check_output(args.output.resolve())

@@ -10,13 +10,16 @@ from unittest.mock import patch
 
 from scripts.neural import run_policy_pg_entry as entry
 from spire_learn.neural.run_policy import ARCHITECTURE_V4, sha256_file
+from tests.support import lift_training_holds
 from tests.unit.test_run_policy_pg_rows import COMBAT, EPOCH, decision, write_chunk
 
 
 class PgEntryCombatPinTests(unittest.TestCase):
     def test_pg_entry_requires_combat_pin(self):
-        # PG updates are held in the pinned epoch (test_epoch_guards); clear the hold to reach the combat pin.
-        with tempfile.TemporaryDirectory() as directory, patch.object(entry, "PG_HOLD_EPOCHS", frozenset()):
+        # PG updates are held in the pinned epoch (test_training_holds); lift PG's hold, in the entry's preflight and
+        # in load_rollout_rows, to reach the combat pin.
+        with tempfile.TemporaryDirectory() as directory, patch.object(entry, "PG_HOLD_EPOCHS", frozenset()), \
+                lift_training_holds("pg"):
             root = Path(directory).resolve()
             parent = root / "parent"
             parent.mkdir()

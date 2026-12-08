@@ -193,3 +193,20 @@ def vector_step_fixture() -> dict[str, object]:
         "states_after_source": (7, 9),
         "reset_state": lambda slot: 0 if slot == 0 else None,
     }
+
+
+def lift_training_holds(*trainers: str):
+    """A patch that lifts the run-policy training hold for ``trainers`` only; every other trainer stays held.
+
+    It replaces ``run_policy.TRAINING_HOLDS`` (read by ``check_training_hold`` at call time), not the CLI-only
+    ``PG_HOLD_EPOCHS`` alias of the PG entry."""
+    from types import MappingProxyType
+    from unittest.mock import patch
+
+    from spire_learn.neural import run_policy
+
+    unknown = sorted(set(trainers) - set(run_policy.TRAINING_HOLDS))
+    if unknown or not trainers:
+        raise ValueError(f"name one or more known trainers to lift, not {unknown or 'none'}")
+    lifted = {**run_policy.TRAINING_HOLDS, **{trainer: frozenset() for trainer in trainers}}
+    return patch.object(run_policy, "TRAINING_HOLDS", MappingProxyType(lifted))

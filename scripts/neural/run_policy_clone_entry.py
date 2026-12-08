@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     try:
         # A host tool: training runs in the pinned contract's rules epoch, unless that epoch is held.
         epoch = PINNED_CONTRACT.rules_epoch
-        check_training_hold(epoch, what="round-0 clone training")
+        check_training_hold(epoch, trainer="round0_clone")
         config = load_round0_config(args.config)
         if args.output.exists() or args.output.is_symlink():
             raise ValueError("--output must be a new directory")

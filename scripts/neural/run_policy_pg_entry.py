@@ -19,17 +19,18 @@ if __package__ in (None, ""):
 from scripts.neural.run_policy_train_entry import _check_output, _learner_state
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, require_epoch
 from spire_learn.neural.run_policy import (
-    ARCHITECTURE_V4, SUMMARY, TRAINING_HOLD_EPOCHS, TrainingHoldError, _load_run_policy, run_policy_epoch,
+    ARCHITECTURE_V4, SUMMARY, TRAINING_HOLDS, TrainingHoldError, _load_run_policy, run_policy_epoch,
     save_run_policy_v4, sha256_file,
 )
 from spire_learn.neural.run_policy_pg import (
     STALE_VALUE_HEADS, load_pg_config, load_rollout_rows, pg_update, rollout_epoch,
 )
 
-# Rules epochs in which PG updates are held (controller decision, 2026-12-04): the shared run-policy training hold.
-# gym-1.2.9 has no current-epoch round-0 reference: the round-0 reference s2-round0 is a gym-1.2.4 policy and not a
-# Ruling-1 import. The next training plan defines one and lifts the hold.
-PG_HOLD_EPOCHS = TRAINING_HOLD_EPOCHS
+# Rules epochs in which PG updates are held (controller decision, 2026-12-04): an alias of PG's own run-policy training
+# hold, which this preflight checks first and load_rollout_rows and pg_update check again. gym-1.2.9 has no
+# current-epoch round-0 reference: the round-0 reference s2-round0 is a gym-1.2.4 policy and not a Ruling-1 import.
+# The next training plan defines one and lifts the hold.
+PG_HOLD_EPOCHS = TRAINING_HOLDS["pg"]
 
 
 class PgHoldError(TrainingHoldError):

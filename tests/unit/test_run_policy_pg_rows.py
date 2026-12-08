@@ -10,6 +10,7 @@ from spire_learn.neural.gym_contracts import PINNED_CONTRACT
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.run_policy_pg import load_pg_config, load_rollout_rows
 from spire_learn.neural.run_record import Option, RunStateRecord
+from tests.support import lift_training_holds
 
 
 PARENT = "a" * 64
@@ -56,6 +57,8 @@ class RolloutRowsTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # PG is held in gym-1.2.9 (test_training_holds); lift only its hold to reach the reader's checks.
+        self.enterContext(lift_training_holds("pg"))
 
     def load(self, rows, *, pin=COMBAT, **chunk):
         write_chunk(self.root, rows, **chunk)

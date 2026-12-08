@@ -42,6 +42,7 @@ from spire_learn.neural.gym_contracts import (
     GYM_V1_2_5_CONTRACT, GYM_V1_2_8_CONTRACT, GYM_V1_2_9_CONTRACT, LEGACY_RUN_POLICY_EPOCH,
     PINNED_CONTRACT, EpochMismatchError, epoch_of_revision, require_epoch,
 )
+from tests.support import lift_training_holds
 from tests.unit import test_distill_label_runcases as labelling_tests
 from tests.unit import test_distill_revisions as revisions_tests
 from tests.unit import test_epoch_import as import_tests
@@ -200,7 +201,7 @@ class RunPolicyEpochTests(unittest.TestCase):
             with self.assertRaisesRegex(EpochMismatchError, BOTH):
                 run_policy_repair.read_repair_parent(directory, sha, expected_epoch=NEW)
             rows = SimpleNamespace(train=(object(),), holdout=(object(),))
-            with self.assertRaisesRegex(EpochMismatchError, BOTH):
+            with lift_training_holds("emerald_repair"), self.assertRaisesRegex(EpochMismatchError, BOTH):
                 run_policy_repair.repair_emerald(directory, sha, rows, run_policy_repair.RepairConfig(),
                                                  expected_epoch=NEW)
             # The same legacy policy is past the epoch check under its own epoch.
@@ -233,10 +234,10 @@ class RunPolicyEpochTests(unittest.TestCase):
         config = self.root / "repair.toml"
         config.write_text("")
         errors = io.StringIO()
-        # The hold refuses every gym-1.2.9 repair; clear it so the legacy parent reaches the epoch check.
+        # The hold refuses every gym-1.2.9 repair; lift it so the legacy parent reaches the epoch check.
         with patch.object(repair_entry, "load_emerald_rows", side_effect=_fail("load_emerald_rows")), \
                 patch.object(repair_entry, "repair_emerald", side_effect=_fail("repair_emerald")), \
-                patch.object(run_policy, "TRAINING_HOLD_EPOCHS", frozenset()), redirect_stderr(errors):
+                lift_training_holds("emerald_repair"), redirect_stderr(errors):
             status = repair_entry.main(["--parent", str(directory), "--parent-sha", sha, "--rollouts",
                                         str(self.root), "--config", str(config), "--output",
                                         str(self.root / "repair-out")])
@@ -259,17 +260,20 @@ class RunPolicyEpochTests(unittest.TestCase):
         """A completed sampled stage2-train rollout chunk of emerald decisions recorded in ``epoch``."""
         chunk = self.root / "train" / name / "runs"
         chunk.mkdir(parents=True)
-        provenance = {"partition": "train", "panel": {"name": "stage2-train"}, "stage2": {"sample": True}}
+        provenance = {"partition": "train", "panel": {"name": "stage2-train", "identity": hashlib.sha256(
+            name.encode()).hexdigest(), "round": 1}, "stage2": {"sample": True, "round": 1}}
         if epoch is not None:
             provenance["rules_epoch"] = epoch
-        (chunk / "summary.json").write_text(json.dumps({"provenance": provenance}))
+        (chunk / "summary.json").write_text(json.dumps({"aggregates": {"runs": 40}, "provenance": provenance}))
         write_rows(chunk / "policy_decisions.jsonl", [clone_row(f"run{index}", decision=1) for index in range(40)])
         write_rows(chunk / "runs.jsonl", [{"run_id": f"run{index}", "censored": False} for index in range(40)])
         return chunk
 
     def test_repair_rollouts_checked_per_chunk(self):
         """Every emerald rollout chunk must be from the parent's (the pinned) epoch, checked from the summary bytes
-        that admit it: an archived chunk with a current parent is refused, and the reverse."""
+        that admit it: an archived chunk with a current parent is refused, and the reverse. Emerald repair is held in
+        gym-1.2.9; its hold is lifted here to reach the epoch checks."""
+        self.enterContext(lift_training_holds("emerald_repair"))
         current, old, legacy = (self.emerald_chunk(name, epoch)
                                 for name, epoch in (("current", NEW), ("old", OLD), ("legacy", None)))
         self.assertTrue(run_policy_repair.load_emerald_rows([current], expected_epoch=NEW).train)
@@ -289,7 +293,7 @@ class RunPolicyEpochTests(unittest.TestCase):
             errors = io.StringIO()
             with self.subTest(parent=parent_epoch), patch.object(repair_entry, "PINNED_CONTRACT", pinned), \
                     patch.object(repair_entry, "repair_emerald", side_effect=_fail("repair_emerald")), \
-                    patch.object(run_policy, "TRAINING_HOLD_EPOCHS", frozenset()), redirect_stderr(errors):
+                    redirect_stderr(errors):
                 status = repair_entry.main(["--parent", str(directory), "--parent-sha", sha, "--rollouts",
                                             str(chunk), "--config", str(config), "--output", str(output)])
             self.assertEqual(status, 1)
@@ -366,6 +370,7 @@ class PolicyGradientEpochTests(unittest.TestCase):
         self.assertNotIn("EpochMismatchError", errors)
 
     def test_rollout_rows_check_each_chunk(self):
+        self.enterContext(lift_training_holds("pg"))  # PG is held in gym-1.2.9; lift it to reach the epoch checks
         parent = "a" * 64
         old = write_rollout_chunk(self.root / "old", OLD, parent=parent, prefix="o")
         new = write_rollout_chunk(self.root / "new", NEW, parent=parent, prefix="n")

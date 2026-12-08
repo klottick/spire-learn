@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 from time import perf_counter, process_time
 import tomllib
+from types import MappingProxyType
 from typing import Any
 
 from spire_learn.neural.censor import FAULT_CENSOR_REASONS
@@ -55,10 +56,26 @@ class RunPolicyError(ValueError):
     """A run-policy config, output or artifact is refused."""
 
 
-# Rules epochs in which run-policy training is held: PG updates (controller decision, 2026-12-04) and emerald repair,
-# round-0 clone and v3 imitation training (controller ruling FR-1, 2026-12-07). gym-1.2.9 has no training plan yet;
-# that plan defines the current-epoch references and Ruling 2's training truncation, and lifts the hold.
-TRAINING_HOLD_EPOCHS = frozenset({"gym-1.2.9"})
+# The run-policy trainers, each with its own hold, and the label its hold message names.
+TRAINERS = MappingProxyType({
+    "pg": "PG updates",
+    "emerald_repair": "emerald repair",
+    "round0_clone": "round-0 clone training",
+    "v3_imitation": "run-policy imitation training",
+})
+# Rules epochs in which each run-policy trainer is held: PG updates (controller decision, 2026-12-04) and emerald
+# repair, round-0 clone and v3 imitation training (controller ruling FR-1, 2026-12-07). gym-1.2.9 has no training plan
+# yet; that plan defines the current-epoch references and Ruling 2's training truncation, and lifts a trainer's hold.
+# Holds are per trainer so a plan can lift one (RUN-SEARCH lifts only ``pg``) and leave the others held. The mapping is
+# read-only, and ``check_training_hold`` reads it at call time.
+TRAINING_HOLDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "pg": frozenset({"gym-1.2.9"}),
+    "emerald_repair": frozenset({"gym-1.2.9"}),
+    "round0_clone": frozenset({"gym-1.2.9"}),
+    "v3_imitation": frozenset({"gym-1.2.9"}),
+})
+# Every epoch in which some trainer is held (informational; the checks read ``TRAINING_HOLDS``).
+TRAINING_HOLD_EPOCHS = frozenset().union(*TRAINING_HOLDS.values())
 TRAINING_PLAN = "docs/neural-gym-1.2.9-rebaseline.md, caveat 'Training holds'"
 
 
@@ -66,11 +83,18 @@ class TrainingHoldError(RuntimeError):
     """Run-policy training is held in the pinned rules epoch."""
 
 
-def check_training_hold(epoch: str, *, what: str) -> None:
-    """Refuse ``what`` (a run-policy trainer) in a held epoch, before any model or rollout is read."""
-    if epoch in TRAINING_HOLD_EPOCHS:
-        raise TrainingHoldError(f"{what} is held in rules epoch {epoch} until the training plan lifts the hold "
-                                f"(it defines current-epoch references and Ruling 2's truncation; {TRAINING_PLAN})")
+def check_training_hold(epoch: str, *, trainer: str) -> None:
+    """Refuse ``trainer`` (a ``TRAINING_HOLDS`` key) in an epoch it is held in, before any model or rollout is read.
+
+    It is the first statement of every public run-policy reader and trainer, and of each trainer's CLI. An unknown
+    trainer raises ``ValueError``, whatever the epoch."""
+    holds = TRAINING_HOLDS
+    if not isinstance(trainer, str) or trainer not in holds or trainer not in TRAINERS:
+        raise ValueError(f"unknown run-policy trainer {trainer!r}; expected one of {sorted(TRAINERS)}")
+    if epoch in holds[trainer]:
+        raise TrainingHoldError(f"{TRAINERS[trainer]} is held in rules epoch {epoch} until the training plan lifts "
+                                f"the hold (TRAINING_HOLDS[{trainer!r}]; it defines current-epoch references and "
+                                f"Ruling 2's truncation; {TRAINING_PLAN})")
 
 
 def refuse_fault_censored_run(run: Mapping, what: str) -> bool:
@@ -296,8 +320,9 @@ def train_run_policy(config_path: Path, dataset_path: Path, output: Path, *, rul
     """Train on the train split, early-stop on selection NLL, write the best checkpoint and ``summary.json``.
 
     The final split is dropped while reading. ``output`` must be absent or empty. ``rules_epoch`` (the trainer's) is
-    recorded in the summary.
+    recorded in the summary; training is refused in an epoch where ``v3_imitation`` is held.
     """
+    check_training_hold(rules_epoch, trainer="v3_imitation")
     rules_epoch = _require_rules_epoch(rules_epoch)
     config = load_run_policy_config(config_path)
     output = Path(output)
@@ -615,10 +640,14 @@ class ReturnRow:
 
 
 class CloneRows(list[CloneRow]):
-    """Rule labels plus the joined, deduplicated value dataset and input provenance."""
+    """Rule labels plus the joined, deduplicated value dataset and input provenance.
 
-    def __init__(self):
+    ``rules_epoch`` is the epoch every chunk was checked against (``build_clone_rows``'s ``expected_epoch``);
+    ``train_round0`` refuses rows from any other epoch."""
+
+    def __init__(self, *, rules_epoch: str | None):
         super().__init__()
+        self.rules_epoch = rules_epoch
         self.value_rows: list[ReturnRow] = []
         self.return_censored_rows = 0
         self.clone_unrouted = 0
@@ -652,8 +681,10 @@ def build_clone_rows(chunk_dirs: Sequence[Path], *, expected_epoch: str) -> Clon
 
     Every chunk must be from rules epoch ``expected_epoch`` (its summary's ``provenance.rules_epoch``, read from the
     same bytes that admit the chunk), and no run may be fault-censored (user Ruling 2: a training truncation, which
-    no trainer implements yet)."""
-    rows = CloneRows()
+    no trainer implements yet). The rows carry ``expected_epoch`` as their ``rules_epoch``. Refused in an epoch where
+    ``round0_clone`` is held."""
+    check_training_hold(expected_epoch, trainer="round0_clone")
+    rows = CloneRows(rules_epoch=expected_epoch)
     run_ids: set[str] = set()
     for directory in sorted(map(Path, chunk_dirs)):
         summary_path = directory / SUMMARY
@@ -781,7 +812,12 @@ def _clone_census(counts: Mapping[str, int]) -> dict:
 def train_round0(config: Round0Config | Path, clone_rows: CloneRows, expert_dir: Path, adopted_dir: Path,
                  output: Path, *, adopted_sha: str = ADOPTED_V3_SHA, provenance: Mapping | None = None,
                  expected_epoch: str) -> dict:
-    """Transfer the pinned v3 policy and train the clone, expert anchor and return objectives on CPU."""
+    """Transfer the pinned v3 policy and train the clone, expert anchor and return objectives on CPU.
+
+    Refused in an epoch where ``round0_clone`` is held, and for clone rows read for another epoch, before anything is
+    read or written."""
+    check_training_hold(expected_epoch, trainer="round0_clone")
+    require_epoch(getattr(clone_rows, "rules_epoch", None), expected_epoch, what="the round-0 clone dataset")
     if isinstance(config, Round0Config):
         config = _run_policy_config(asdict(config), Round0Config)
     else:

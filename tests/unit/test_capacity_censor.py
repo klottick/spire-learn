@@ -1168,8 +1168,10 @@ class PairingTests(unittest.TestCase):
 
     def test_pg_refuses_fault_censored_runs(self):
         from spire_learn.neural.run_policy_pg import load_rollout_rows
+        from tests.support import lift_training_holds
         from tests.unit import test_run_policy_pg_rows as rows_tests
 
+        self.enterContext(lift_training_holds("pg"))  # PG is held in gym-1.2.9; the refusal must outlive the hold
         for reason, refused in (("capacity", True), ("issued_combat_cards", True), ("run_cap", False)):
             with self.subTest(reason=reason):
                 directory = tempfile.TemporaryDirectory()

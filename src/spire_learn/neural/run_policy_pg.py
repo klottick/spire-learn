@@ -507,9 +507,10 @@ def _digest_value(value, what: str):
     """``value`` as plain JSON data, checking exact types all the way down: exactly ``str``, ``int``, ``float``
     (finite), ``bool`` or ``None``; exactly a ``tuple`` or ``list`` of such values; exactly a ``dict`` with exactly
     ``str`` keys. Anything else (a subclass, a substitute with the same text, another container) is refused, so what
-    is hashed is what the update reads."""
+    is hashed is what the update reads. Every type test is by identity: ``kind in (...)`` or ``kind == t`` would let a
+    metaclass's ``__eq__`` admit a subclass as a built-in type (fix round 4)."""
     kind = type(value)
-    if value is None or kind in _DIGEST_PRIMITIVES:
+    if value is None or any(kind is primitive for primitive in _DIGEST_PRIMITIVES):
         if kind is float and not math.isfinite(value):
             raise RunPolicyError(f"the rollout rows' {what} is not finite")
         return value
@@ -560,7 +561,12 @@ def _payload_sha256(rows: object) -> str:
     """The SHA-256 of everything an update trains on or records, streamed row by row: every ``_PAYLOAD_FIELDS`` value
     and every row in order (its run, decision, type, record, options, chosen option, behaviour log-probability and
     return-to-go), each built from the actual field values with exact types checked recursively (``_digest_row``,
-    ``_digest_value``) and hashed as canonical JSON."""
+    ``_digest_value``) and hashed as canonical JSON. ``rows`` must be exactly a ``RolloutRows``: a subclass (or an
+    issued object whose ``__class__`` was reassigned) could serve one value to the digest and another to training
+    through a property or ``__getattribute__`` (fix round 4)."""
+    if type(rows) is not RolloutRows:
+        raise RunPolicyError(f"the rollout rows are a {type(rows).__module__}.{type(rows).__qualname__}, not "
+                             "RolloutRows")
     try:
         header = {name: getattr(rows, name) for name in _PAYLOAD_FIELDS}
         payload = getattr(rows, "rows")
@@ -597,11 +603,17 @@ def _issued_batch(rows: object) -> _Issued | None:
 
 def _check_issued_fields(rows: object, issued: _Issued) -> None:
     """Issued rows still carry the epoch, scope and batch recorded at issue (a changed field is refused, never
-    followed: an issued object never takes the historical route)."""
+    followed: an issued object never takes the historical route). Its type must still be exactly ``RolloutRows``,
+    and each field's type is compared by identity before its value, so no substitute's code runs here (fix round
+    4)."""
+    if type(rows) is not RolloutRows:
+        raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
+                             f"after issue: they are a {type(rows).__module__}.{type(rows).__qualname__}, not "
+                             "RolloutRows")
     recorded = {"batch_seq": issued.batch_seq, "scope": issued.scope, "rules_epoch": issued.rules_epoch}
     for name, value in recorded.items():
         current = getattr(rows, name, None)
-        if current != value or type(current) is not type(value):
+        if type(current) is not type(value) or current != value:
             raise RunPolicyError(f"the rollout rows load_admitted_batch issued (batch {issued.batch_seq}) were changed "
                                  f"after issue: {name} is {current!r}, not the issued {value!r}")
 

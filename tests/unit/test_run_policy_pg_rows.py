@@ -640,6 +640,115 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
                 with self.assertRaisesRegex(RunPolicyError, "not plain data|not RunStateRecord|not Option"):
                     update(rows)
 
+    def _issued_qualification_rows(self):
+        """A loader for one admitted qualification batch, and an update that fails the test if torch is reached."""
+        seq = self.admit_batch(self.chunk_jobs(8, 4, scope="qualification", lane="native-qual"),
+                               scope="qualification")["seq"]
+
+        def load():
+            return run_policy_pg.load_admitted_batch(
+                seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None,
+                expected_epoch=registry_tests.NEW, combat_checkpoint_sha256=registry_tests.S1CK,
+                scope="qualification", hold_override="qualification")
+
+        def update(rows):
+            with patch("builtins.__import__", side_effect=registry_tests._refuse_torch):
+                run_policy_pg.pg_update(object(), object(), rows, object(), hold_override="qualification")
+
+        return load, update
+
+    def test_pg_update_digest_compares_primitive_types_by_identity(self):
+        """Fix round 4: a primitive subclass whose metaclass makes it compare equal to the built-in type (so
+        ``kind in (str, int, float, bool)`` admits it) and whose canonical JSON is the original's is refused before
+        torch, wherever it is substituted: a record field (where it changes the scalar feature ``encode`` reads), an
+        option field and a header field."""
+        from spire_learn.neural.rollout_batch import canonical_json
+        from spire_learn.neural.run_policy_features import _scalars
+
+        load, update = self._issued_qualification_rows()
+
+        def lying(base, **methods):
+            """A ``base`` subclass whose type compares equal to ``base``."""
+            class Meta(type):
+                def __eq__(cls, other):
+                    return other is base or cls is other
+
+                __hash__ = type.__hash__
+
+            return Meta(f"Lying{base.__name__}", (base,), methods)
+
+        LyingInt = lying(int, __truediv__=lambda self, other: 1.0)
+        LyingStr = lying(str)
+        for kind in (LyingInt, LyingStr):
+            self.assertIn(kind, run_policy_pg._DIGEST_PRIMITIVES)  # membership calls the metaclass's __eq__
+
+        def substitute(owner, name, kind):
+            value = getattr(owner, name)
+            object.__setattr__(owner, name, kind(value))
+            self.assertEqual(canonical_json(getattr(owner, name)), canonical_json(value))  # the same bytes
+
+        def record_hp(rows):
+            record = rows.rows[0].record
+            before = _scalars(record)
+            substitute(record, "hp", LyingInt)
+            self.assertNotEqual(_scalars(record), before)  # encode reads another hp fraction
+
+        cases = {"record hp": record_hp,
+                 "option ident": lambda rows: substitute(rows.rows[0].options[0], "ident", LyingStr),
+                 "header total_runs": lambda rows: substitute(rows, "total_runs", LyingInt)}
+        for name, case in cases.items():
+            with self.subTest(name):
+                rows = load()
+                case(rows)
+                with self.assertRaisesRegex(RunPolicyError, "not plain data"):
+                    update(rows)
+
+    def test_pg_update_refuses_issued_rows_of_another_class(self):
+        """Fix round 4: issued rows are found by identity, so reassigning the object's ``__class__`` to a
+        ``RolloutRows`` subclass keeps the issue record. A property on that subclass could serve the issued rows to
+        the digest and other rows to training; the update refuses any type but exactly ``RolloutRows`` before
+        torch, and before the property is read."""
+        load, update = self._issued_qualification_rows()
+        rows = load()
+        forged = (dataclasses.replace(rows.rows[0], return_to_go=rows.rows[0].return_to_go + 100.0),
+                  *rows.rows[1:])
+        reads = []
+
+        class Shifting(RolloutRows):
+            @property
+            def rows(self):
+                reads.append(None)
+                return self.__dict__["rows"] if len(reads) == 1 else forged
+
+        object.__setattr__(rows, "__class__", Shifting)
+        self.assertIsNotNone(run_policy_pg._issued_batch(rows))  # still the issued object
+        with self.assertRaisesRegex(RunPolicyError, "not RolloutRows"):
+            update(rows)
+        self.assertEqual(reads, [])
+
+    def test_issued_field_check_runs_no_substitute_code(self):
+        """Fix round 4: the issued-field check compares each field's type by identity before its value, so a
+        substituted field is refused without its comparison methods being called."""
+        load, update = self._issued_qualification_rows()
+        calls = []
+
+        class Watched(str):
+            def __eq__(self, other):
+                calls.append("eq")
+                return str.__eq__(self, other)
+
+            def __ne__(self, other):
+                calls.append("ne")
+                return str.__ne__(self, other)
+
+            __hash__ = str.__hash__
+
+        rows = load()
+        object.__setattr__(rows, "scope", Watched(rows.scope))
+        with self.assertRaisesRegex(RunPolicyError, "changed after issue: scope"):
+            update(rows)
+        self.assertEqual(calls, [])
+
     def test_loader_compares_search_provenance_with_summary(self):
         """Fix round 1 (I3): the loader compares each chunk summary's search provenance (the bytes it already
         reads) with the entry's identity, so an entry claiming a search identity its chunks lack is refused."""

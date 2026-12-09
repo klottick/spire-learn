@@ -87,13 +87,14 @@ class FakeFacts:
     scenario measurements."""
 
     def __init__(self, plan: rss.Plan = PLAN, *, c_a=2.2, c_b=60.0, w_b=2100.0, spent=152.0, cap=700.0,
-                 c_meas=None, means=None, failures=()):
+                 c_meas=None, means=None, failures=(), smoke_spend=1.0):
         self.plan = plan
         self.c_a, self.c_b, self.w_b = c_a, c_b, w_b
         self.spent, self.cap, self.raised = spent, cap, False
         self.c_meas = dict(c_meas or {})
         self.means = dict(means or {})
         self.failures = set(failures)  # (lane, label) of failed rollout chunks: their spare plays
+        self.smoke_spend = smoke_spend  # smoke-a's reconciled core-h (rollout and update) when it closes
         self.ran: dict[str, list[dict]] = {}
         self.seqs: dict = {}
         self.ledger_calls = 0
@@ -145,6 +146,10 @@ class FakeFacts:
         c = self.c_meas.get(k, self.c_b)
         return c * 8192, 8192
 
+    def closed_lane_spend(self, lane: str) -> float:
+        assert lane == "smoke-a", lane
+        return self.smoke_spend
+
     def ledger(self) -> dict:
         self.ledger_calls += 1
         spent = self.spent.get(self.ledger_calls, 152.0) if isinstance(self.spent, dict) else self.spent
@@ -157,15 +162,20 @@ class FakeFacts:
 
 
 def gate_document(receipt: dict, code: int, means=(20.0, 20.0)) -> dict:
+    """The fields ``run_gates.py`` writes that the receipt check reads, as the producer writes them for the command
+    (its pins verbatim, its alpha, the admitted arms' panel)."""
     verdict = rss.GATE_VERDICTS[code]
     arms = {name: arm for name, arm in receipt["arms"].items() if arm is not None}
-    admitted = {name: {"seq": seq, "policy_sha256": sha, "panel": "selection-256"} for name, (seq, sha) in arms.items()}
+    admitted = {name: {"seq": seq, "policy_sha256": sha, "panel": receipt["panel"]}
+                for name, (seq, sha) in arms.items()}
     if receipt["kind"] == "stage2-round":
-        pairs = {"previous": {"verdict": {"PASS": "PASS", "FAIL": "FAIL", "STOP": "STOP"}[verdict]},
-                 "round0": {"verdict": "STOP" if verdict == "STOP" else "PASS"}}
+        pair = {"gate": "S2-ROUND", "alpha": run_gates.R3_ALPHA}
+        pairs = {"previous": {**pair, "verdict": verdict}, "round0": {**pair, "verdict": "STOP" if verdict == "STOP"
+                                                                     else "PASS"}}
         return {"accepted": verdict == "PASS", "pairs": pairs, "admitted": admitted,
                 "candidate_round": receipt["round"]}
-    return {"gate": receipt["gate"], "verdict": verdict, "paired": "b" in arms,
+    return {"gate": receipt["gate"], "pins": dict(receipt["pins"]), "alpha": receipt["alpha"], "verdict": verdict,
+            "paired": "b" in arms,
             "arms": {name: {"runs": 256, "mean_floors": mean} for name, mean in zip(("a", "b"), means) if name in arms},
             "provenance": {"admitted": admitted}}
 
@@ -223,7 +233,8 @@ def round_ids(task: int, arm: str, k: int, *, rollouts: bool) -> list[str]:
 
 TASK11 = ["t11.checks", "t11.r0-sel", "t11.r0-sel.admit-arm", "t11.base-search", "t11.search-identity",
           "t11.base-search.admit-arm", "t11.replay", "t11.smoke-a.rollout", "t11.smoke-a.measure",
-          "t11.smoke-a.admit-batch", "t11.smoke-a.update", "t11.smoke-a.admit-policy", "t11.smoke-a.play"]
+          "t11.smoke-a.admit-batch", "t11.smoke-a.update", "t11.smoke-a.admit-policy", "t11.smoke-a.envelope",
+          "t11.smoke-a.play"]
 
 
 def task12_ids() -> list[str]:
@@ -394,7 +405,13 @@ class StepGeneratorTests(unittest.TestCase):
                 self.assertEqual((ids(trace)[-1], end.status), (gate_step, "hold"))
                 self.assertIn("does not confirm", end.reason)
                 self.assertFalse(trace[-1].value.evidence["valid"])
-        for name, facts, last in (("smoke-a above 4.4 CPU-s per run", FakeFacts(c_a=4.41), "t11.smoke-a.measure"),
+        # Smoke A's 4 core-h envelope over its two lanes: smoke-a's spend plus the play's full bound (0.933334).
+        with self.subTest("smoke A envelope at its edge"):
+            trace, end = drive(FakeFacts(smoke_spend=4.0 - 0.933334))
+            self.assertEqual((end.status, step(trace, "t11.smoke-a.envelope").value["verdict"]), ("complete", "pass"))
+        for name, facts, last in (("smoke A envelope exceeded", FakeFacts(smoke_spend=0.312889 + 3.2),
+                                   "t11.smoke-a.envelope"),
+                                  ("smoke-a above 4.4 CPU-s per run", FakeFacts(c_a=4.41), "t11.smoke-a.measure"),
                                   ("B abandoned above 90 CPU-s per run", FakeFacts(c_b=90.5),
                                    "t15.smoke-b.measure")):
             with self.subTest(f"STOP: {name}"):
@@ -911,10 +928,31 @@ class ReplayProvenanceTests(unittest.TestCase):
 
 class ReceiptTests(unittest.TestCase):
     def receipts(self) -> dict:
+        """Receipts captured from rendered commands, as the program emits them."""
         out = Path("/gates")
-        return {"pair": rss.pair_receipt(out / "a1.json", "RUN-SEARCH", (7, "b" * 64), (2, PSHA)),
-                "one-arm": rss.pair_receipt(out / "final.json", "RUN-SEARCH-FINAL", (9, "b" * 64), None),
-                "round": rss.round_receipt(out / "a1-r10.json", 10, (7, "b" * 64), (5, "c" * 64), (1, PSHA))}
+        pins = ["--checkpoint", rss.S1CK, "--search-config-sha", rss.SCFG]
+        return {
+            "pair": rss.pair_receipt(PLAN.gate("pair", "--gate", "RUN-SEARCH", "--a-arm", 7, "--b-arm", 2, *pins,
+                                               "--a-policy-sha", "b" * 64, "--b-policy-sha", PSHA, "--alpha", "0.025",
+                                               "--out", out / "a1.json")),
+            "one-arm": rss.pair_receipt(PLAN.gate("pair", "--gate", "RUN-SEARCH-FINAL", "--a-arm", 9, *pins,
+                                                  "--a-policy-sha", "b" * 64, "--out", out / "final.json")),
+            "round": rss.round_receipt(PLAN.gate("stage2-round", "--candidate-arm", 7, "--candidate-sha", "b" * 64,
+                                                 "--candidate-round", 10, "--previous-arm", 5, "--previous-sha",
+                                                 "c" * 64, "--round0-arm", 1, "--round0-sha", PSHA, "--out",
+                                                 out / "a1-r10.json"))}
+
+    def test_receipt_captures_the_command(self):
+        receipts = self.receipts()
+        self.assertEqual(receipts["pair"]["pins"], {"checkpoint": rss.S1CK, "search_config_sha": rss.SCFG,
+                                                    "a_policy_sha": "b" * 64, "b_policy_sha": PSHA, "alpha": "0.025"})
+        self.assertEqual((receipts["pair"]["alpha"], receipts["pair"]["panel"]), (0.025, "selection-256"))
+        self.assertEqual((receipts["one-arm"]["alpha"], receipts["one-arm"]["panel"], receipts["one-arm"]["arms"]["b"]),
+                         (None, "final-512", None))
+        self.assertNotIn("b_policy_sha", receipts["one-arm"]["pins"])
+        self.assertEqual(receipts["round"]["arms"], {"candidate": [7, "b" * 64], "previous": [5, "c" * 64],
+                                                     "round0": [1, PSHA]})
+        self.assertEqual(rss.S2_ROUND_ALPHA, run_gates.R3_ALPHA)
 
     def test_valid_receipts(self):
         for name, receipt in self.receipts().items():
@@ -936,6 +974,16 @@ class ReceiptTests(unittest.TestCase):
 
         nan = doc("pair")
         nan["arms"]["a"]["mean_floors"] = float("nan")
+        # The producer's record of a run at alpha 0.05 (p = 0.03 PASSes there, not at the command's 0.025).
+        wrong_alpha = {**doc("pair"), "alpha": 0.05, "p": 0.03,
+                       "pins": {**receipts["pair"]["pins"], "alpha": "0.05"}}
+        alpha_only = {**doc("pair"), "alpha": 0.05}
+        pins_only = {**doc("pair"), "pins": {**receipts["pair"]["pins"], "alpha": "0.05"}}
+        overflow = json.dumps(doc("pair")).replace('"mean_floors": 20.0', '"mean_floors": ' + "1" + "0" * 400, 1)
+        round_alpha = doc("round")
+        round_alpha["pairs"]["round0"]["alpha"] = 0.025
+        wrong_panel = doc("pair")
+        wrong_panel["provenance"]["admitted"]["b"]["panel"] = "final-512"
         two_arms = doc("one-arm")
         two_arms["arms"]["b"] = {"runs": 512, "mean_floors": 20.0}
         two_arms["provenance"]["admitted"]["b"] = {"seq": 2, "policy_sha256": PSHA}
@@ -957,6 +1005,16 @@ class ReceiptTests(unittest.TestCase):
             "round accepted": ("round", {**doc("round"), "accepted": False}, rss.GATE_PASS),
             "round number": ("round", {**doc("round"), "candidate_round": 11}, rss.GATE_PASS),
             "round STOP as FAIL": ("round", doc("round", rss.GATE_STOP), rss.GATE_FAIL),
+            "wrong alpha PASS": ("pair", wrong_alpha, rss.GATE_PASS),
+            "alpha differs from the pins": ("pair", alpha_only, rss.GATE_PASS),
+            "pins differ": ("pair", pins_only, rss.GATE_PASS),
+            "missing pins": ("pair", {k: v for k, v in doc("pair").items() if k != "pins"}, rss.GATE_PASS),
+            "one-arm with an alpha": ("one-arm", {**doc("one-arm"), "alpha": 0.025}, rss.GATE_PASS),
+            "paired flag": ("pair", {**doc("pair"), "paired": False}, rss.GATE_PASS),
+            "wrong panel": ("pair", wrong_panel, rss.GATE_PASS),
+            "overflow mean": ("pair", overflow.encode(), rss.GATE_PASS),
+            "round pair alpha": ("round", round_alpha, rss.GATE_PASS),
+            "deeply nested": ("pair", b"[" * 100000 + b"]" * 100000, rss.GATE_PASS),
         }
         for name, (kind, document, code) in cases.items():
             with self.subTest(name):
@@ -967,31 +1025,57 @@ class ReceiptTests(unittest.TestCase):
                 if name == "unexpected arm b":
                     self.assertIn("the command named none", evidence["error"])
 
+    def advance(self, plan: rss.Plan, facts: FakeFacts, target: str) -> rss.Driver:
+        """A driver at ``target``, every earlier step recorded with exit 0 (their gate documents written as the
+        producer would write them)."""
+        driver = rss.Driver(plan, facts, [])
+        for _ in range(2000):
+            driver.decide()
+            item = driver.item
+            if item.id == target:
+                return driver
+            if item.spec is not None:
+                facts.lane_ran(item.spec)
+            if item.receipt is not None:
+                path = Path(item.receipt["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(facts.gate_document(item.receipt, 0)))
+            driver.record(item.id, 0, None)
+        raise AssertionError(f"{target} was not reached")
+
     def test_record_keeps_the_exit_of_an_unconfirmed_gate(self):
-        """``record`` stores the exit even when the gate document is missing; the evidence says why, and M1 holds."""
-        with tempfile.TemporaryDirectory(prefix="run-search-receipt-") as temporary:
-            plan = rss.Plan(root=Path(temporary), state_dir=Path(temporary) / "state", g_run="c" * 40)
-            facts = FakeFacts(plan)
-            driver = rss.Driver(plan, facts, [])
-            for _ in range(200):
-                driver.decide()
+        """``record`` stores the exit whatever the gate document holds (missing, an overflowing mean, or a run at
+        the wrong alpha): the evidence says why, M1 holds, and a replay keeps both."""
+        cases = {"missing": ("t12.a1.r9.acceptance", None),
+                 "overflow mean": ("t13.a1.gate", lambda doc: json.dumps(doc).replace(
+                     '"mean_floors": 20.0', '"mean_floors": 1' + "0" * 400, 1)),
+                 "wrong-alpha PASS": ("t13.a1.gate", lambda doc: json.dumps(
+                     {**doc, "alpha": 0.05, "p": 0.03, "pins": {**doc["pins"], "alpha": "0.05"}}))}
+        for name, (target, render) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory(prefix="run-search-receipt-") as temporary:
+                plan = rss.Plan(root=Path(temporary), state_dir=Path(temporary) / "state", g_run="c" * 40)
+                facts = FakeFacts(plan)
+                driver = self.advance(plan, facts, target)
                 item = driver.item
-                if item.id == "t12.a1.r9.acceptance":
-                    break
-                if item.spec is not None:
-                    facts.lane_ran(item.spec)
-                driver.record(item.id, 0, None)
-            self.assertIsNotNone(item.receipt)
-            event, _ = driver.record(item.id, rss.GATE_PASS, None)
-            self.assertEqual(event["exit"], rss.GATE_PASS)
-            self.assertFalse(event["evidence"]["valid"])
-            self.assertEqual(driver.events[-1], event)
-            self.assertEqual(driver.item.status, "hold")
-            # Replaying the history (with the document now present) keeps the recorded evidence and the hold.
-            Path(item.receipt["path"]).parent.mkdir(parents=True)
-            Path(item.receipt["path"]).write_text(json.dumps(facts.gate_document(item.receipt, rss.GATE_PASS)))
-            replayed = rss.Driver(plan, facts, driver.events)
-            self.assertEqual((replayed.item.status, replayed.item.reason), (driver.item.status, driver.item.reason))
+                self.assertIsNotNone(item.receipt)
+                path = Path(item.receipt["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if render is not None:
+                    text = render(facts.gate_document(item.receipt, rss.GATE_PASS))
+                    self.assertIn('"mean_floors"', text)
+                    path.write_text(text)
+                before = len(driver.events)
+                event, _ = driver.record(item.id, rss.GATE_PASS, None)
+                self.assertEqual((len(driver.events), driver.events[-1]), (before + 1, event))
+                self.assertEqual(event["exit"], rss.GATE_PASS)
+                self.assertFalse(event["evidence"]["valid"])
+                self.assertEqual(driver.item.status, "hold")
+                self.assertIn("does not confirm", driver.item.reason)
+                # Replaying the history (with a valid document now in place) keeps the recorded evidence and the hold.
+                path.write_text(json.dumps(facts.gate_document(item.receipt, rss.GATE_PASS)))
+                replayed = rss.Driver(plan, facts, driver.events)
+                self.assertEqual((replayed.item.status, replayed.item.reason),
+                                 (driver.item.status, driver.item.reason))
 
 
 class FinalBaseAdmissionTests(unittest.TestCase):
@@ -1131,6 +1215,7 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.config_names = {str(self.root / path): name for name, path in rss.CONFIGS.items()}
         self.stories: dict = {}
         self.censored: dict = {}  # job ID -> its censored runs (the C11 stop rules read them)
+        self.charges: dict = {}  # job ID -> the CPU-s its container uses (default: half its CPUs for 1 s)
         self.executed: list[list[str]] = []
 
     # -- execution -------------------------------------------------------------------------------------------
@@ -1206,6 +1291,11 @@ class ControllerRehearsalTests(unittest.TestCase):
                        else None))
             self.rounds[policy_sha] = expect["round"]
             outputs = {f"policy/{path.name}": path.read_bytes().decode() for path in directory.iterdir()}
+        used = self.charges.get(cb.job_id(lane, job_["label"]))
+        if used is not None:
+            # At least ``used`` CPU-s measured: the supervisor charges the last poll (every 5 s) plus the tail at the
+            # job's CPUs, so the container reaches ``used`` by its 95th second of 100.
+            return {"outputs": outputs or None, "run_s": 100.0, "cpu_rate": used / 95.0}
         return {"outputs": outputs or None, "run_s": 1.0, "cpu_rate": float(job_["cpus"]) * 0.5}
 
     def rehearse(self, *, until: str | None = None) -> tuple[dict, list[str]]:
@@ -1351,6 +1441,33 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertEqual((lanes["smoke-a-play"]["stop_censored_at"], lanes["smoke-a-play"]["status"]), (None, "closed"))
         decided = {event["step"]: event["decision"] for event in self.steps("status")["events"] if "decision" in event}
         self.assertEqual(decided["t11.smoke-a.measure"]["censored"], 5)
+
+    def test_smoke_a_envelope_high_charges(self):
+        """Smoke A's envelope with the split lanes (fix round 2): the rollout at 4.4 CPU-s per run (0.312889 core-h)
+        and an update charged 3.2 core-h (within its own 3.333333 bound) leave no room for the play's full 0.933334
+        bound inside 4 core-h, so smoke-a-play is never booked: M1 holds at the envelope (scaled by 1/800 here)."""
+        scale = REHEARSAL_SIZING.scale
+        self.charges.update({"smoke-a.rollout.a1": 0.312889 * scale * cb.CORE_H_CPU_S,
+                             "smoke-a.update.a1": 3.2 * scale * cb.CORE_H_CPU_S})
+        end, order = self.rehearse()
+        self.assertEqual((order[-2:], end["status"]), (["t11.smoke-a.update", "t11.smoke-a.admit-policy"], "hold"))
+        self.assertIn("t11.smoke-a.envelope: Smoke A exceeded its envelope", end["reason"])
+        decided = {event["step"]: event["decision"] for event in self.steps("status")["events"] if "decision" in event}
+        envelope = decided["t11.smoke-a.envelope"]
+        self.assertEqual(envelope["verdict"], "stop")
+        # The measured charges are at least the review's case, 0.312889 + 3.2 core-h (unscaled), and at most one
+        # poll interval's usage more.
+        self.assertGreaterEqual(envelope["smoke_a_spent_core_h"] / scale, 3.512889 - 1e-6)
+        self.assertLess(envelope["smoke_a_spent_core_h"] / scale, 3.512889 * 100 / 95 + 0.01)
+        self.assertAlmostEqual(envelope["play_reservation_core_h"], rss.ceil_core_h(0.01 * 420 / 3600))
+        self.assertEqual(envelope["envelope_core_h"], 4.0 * scale)
+        self.assertGreater(envelope["total_core_h"], envelope["envelope_core_h"])
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=REHEARSAL_CAP) as ledger:
+            lanes = ledger.snapshot()["lanes"]
+            spent = ledger.reconciled_cpu_s("smoke-a") / cb.CORE_H_CPU_S
+        self.assertEqual(lanes["smoke-a"]["status"], "closed")
+        self.assertNotIn("smoke-a-play", lanes)  # never booked
+        self.assertEqual(spent, envelope["smoke_a_spent_core_h"])
 
     def test_smoke_a_rollout_stop_at_six(self):
         """Six censored runs in the smoke rollout: the supervisor's C11 STOP, and M1 holds before stage A."""

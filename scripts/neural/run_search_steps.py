@@ -35,10 +35,14 @@ revisions and input identities) and ``admit-final-base`` (#4c: exit 4 only for a
 ``status`` prints the history and arm states. Public information only: every input is a job's own output, an admitted
 registry entry or the ledger.
 
-- **Gate receipts.** A gate step names the document its command writes (``receipt``). ``record`` checks it once
-  against the completed command (verdict, admitted arms, finite means) and keeps the evidence in the history with the
-  exit; routing (acceptance, the stage-A, continuation and B gates, #1e) reads only that recorded copy. A missing or
-  damaged document is recorded as invalid evidence, and M1 holds.
+- **Gate receipts.** A gate step's ``receipt`` is captured from its own command: the document path, the gate (the
+  mode), panel, every outcome-defining pin as given (``alpha`` included) and the admitted arms. ``record`` checks the
+  document once against it (the producer's recorded pins and alpha, the verdict the exit means, the arms, finite
+  means) and keeps the evidence in the history with the exit; routing (acceptance, the stage-A, continuation and B
+  gates, #1e) reads only that recorded copy. The check never raises: a missing, damaged or mismatched document is
+  recorded as invalid evidence with the exit, and M1 holds.
+- **Smoke A's envelope.** The play runs in lane ``smoke-a-play`` (the 6-run stop is the rollout's), booked at its
+  full job bound only if closed ``smoke-a``'s reconciled spend plus that bound fits 4 core-h; otherwise a STOP.
 - **The end.** ``complete`` with ``closing`` ``recommendation`` (a stage-A or continuation candidate, or a B PASS:
   ``result``) or ``all-fail`` (no ``result``; ``final.candidate`` is the report-only fallback, P18); or ``hold``.
 - **Commands** are absolute ``python3.12 $G/scripts/neural/<script>.py`` lines that run from any directory without
@@ -526,6 +530,15 @@ class HostFacts:
                 runs += measured["runs"] or 0
         return cpu, runs
 
+    def closed_lane_spend(self, lane: str) -> float:
+        """A closed lane's reconciled spend in core-h (what it still commits against the cap)."""
+        path = self.plan.state_dir / cb.LEDGER_NAME
+        with cb.Ledger.open(path, cap_core_h=self.plan.base_cap) as ledger:
+            record = ledger.snapshot()["lanes"].get(lane)
+            if record is None or record["status"] != "closed":
+                raise StepsError(f"lane {lane} is {'not admitted' if record is None else record['status']}, not closed")
+            return ledger.reconciled_cpu_s(lane) / cb.CORE_H_CPU_S
+
     def ledger(self) -> dict:
         """The ledger now: spend (reconciled plus live exposure) and the effective cap, in core-h."""
         path = self.plan.state_dir / cb.LEDGER_NAME
@@ -617,26 +630,62 @@ def _describe(outcome: Outcome, step: Step) -> str:
 
 # -- gate receipts (I5): checked once, at record, and kept in the history ---------------------------------------------
 
-def pair_receipt(out: Path, gate: str, a: tuple[int, str], b: tuple[int, str] | None) -> dict:
-    """What a ``run_gates.py pair`` RUN-SEARCH(-FINAL) document must say: its gate, and the admitted arms
-    (``[seq, policy sha]``) it read; arm b None for a one-arm final."""
-    return {"path": str(out), "kind": "pair", "gate": gate, "arms": {"a": list(a), "b": None if b is None else list(b)}}
+# The pins ``run_gates.py pair`` takes as flags and records verbatim in its document's ``pins`` (non-null values only).
+PAIR_PIN_FLAGS = {"--checkpoint": "checkpoint", "--a-policy-sha": "a_policy_sha", "--b-policy-sha": "b_policy_sha",
+                  "--search-config-sha": "search_config_sha", "--alpha": "alpha"}
+GATE_PANELS = {"RUN-SEARCH": SELECTION_PANEL, "RUN-SEARCH-FINAL": FINAL_PANEL}
+# ``stage2-round``'s two pairs are S2-ROUND at the producer's fixed alpha (``run_gates.R3_ALPHA``); no flag sets them.
+S2_ROUND_GATE, S2_ROUND_ALPHA = "S2-ROUND", 0.05
 
 
-def round_receipt(out: Path, k: int, candidate: tuple[int, str], previous: tuple[int, str],
-                  round0: tuple[int, str]) -> dict:
-    """What a ``run_gates.py stage2-round`` document on admitted arms must say."""
-    return {"path": str(out), "kind": "stage2-round", "round": k,
-            "arms": {"candidate": list(candidate), "previous": list(previous), "round0": list(round0)}}
+def _flags(command: list) -> dict:
+    """A rendered command's ``--flag value`` pairs (every gate flag the steps emit takes one value)."""
+    parts = [str(part) for part in command]
+    verb = parts.index("pair") if "pair" in parts else parts.index("stage2-round")
+    args = parts[verb + 1:]
+    if len(args) % 2 or not all(flag.startswith("--") for flag in args[::2]):
+        raise StepsError(f"cannot read the gate flags of {parts}")
+    return dict(zip(args[::2], args[1::2]))
+
+
+def pair_receipt(command: list) -> dict:
+    """What the document of an emitted ``run_gates.py pair`` RUN-SEARCH(-FINAL) command must say, captured from the
+    command itself: its gate (the mode), panel, every outcome-defining pin as given (``alpha`` included) and the
+    admitted arms (``[seq, policy sha]``; arm b None for a one-arm final)."""
+    flags = _flags(command)
+    gate = flags["--gate"]
+    pins = {name: flags[flag] for flag, name in PAIR_PIN_FLAGS.items() if flag in flags}
+    b = [int(flags["--b-arm"]), flags["--b-policy-sha"]] if "--b-arm" in flags else None
+    return {"path": flags["--out"], "kind": "pair", "gate": gate, "panel": GATE_PANELS[gate], "pins": pins,
+            "alpha": float(pins["alpha"]) if "alpha" in pins else None,
+            "arms": {"a": [int(flags["--a-arm"]), flags["--a-policy-sha"]], "b": b}}
+
+
+def round_receipt(command: list) -> dict:
+    """What the document of an emitted ``run_gates.py stage2-round`` command on admitted arms must say, captured from
+    the command: its three arms, the candidate round, the panel and the producer's fixed S2-ROUND pairs."""
+    flags = _flags(command)
+    return {"path": flags["--out"], "kind": "stage2-round", "round": int(flags["--candidate-round"]),
+            "panel": SELECTION_PANEL, "pair_gate": S2_ROUND_GATE, "pair_alpha": S2_ROUND_ALPHA,
+            "arms": {name: [int(flags[f"--{name}-arm"]), flags[f"--{name}-sha"]]
+                     for name in ("candidate", "previous", "round0")}}
 
 
 def _finite(value, what: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    """A JSON number as a finite float: a bool, a string, a non-finite value or an integer beyond the float range
+    (``10**400``: ``OverflowError``) is refused as a ``ValueError``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} is not a number ({value!r})")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise ValueError(f"{what} is not a finite float ({str(value)[:40]}...)") from None
+    if not math.isfinite(number):
         raise ValueError(f"{what} is not a finite number ({value!r})")
-    return float(value)
+    return number
 
 
-def _admitted_matches(admitted, name: str, expected: list) -> None:
+def _admitted_matches(admitted, name: str, expected: list, panel: str) -> None:
     entry = admitted.get(name) if isinstance(admitted, dict) else None
     if not isinstance(entry, dict):
         raise ValueError(f"it records no admitted arm {name}")
@@ -644,69 +693,92 @@ def _admitted_matches(admitted, name: str, expected: list) -> None:
     if type(seq) is not int or [seq, sha] != list(expected):
         raise ValueError(f"its arm {name} is registry seq {seq!r} of policy {sha!r}, not the command's "
                          f"{expected[0]} of {expected[1]}")
+    if entry.get("panel") != panel:
+        raise ValueError(f"its arm {name} is a {entry.get('panel')!r} arm, not {panel}")
+
+
+def _check_document(receipt: dict, document, verdict: str) -> dict:
+    if not isinstance(document, dict):
+        raise ValueError("the gate document is not a JSON object")
+    if receipt["kind"] == "pair":
+        if document.get("gate") != receipt["gate"]:
+            raise ValueError(f"it is a {document.get('gate')!r} document, not {receipt['gate']}")
+        if document.get("pins") != receipt["pins"]:
+            raise ValueError(f"its pins {document.get('pins')!r} are not the command's {receipt['pins']}")
+        alpha = document.get("alpha")
+        if receipt["alpha"] is None:
+            if alpha is not None:
+                raise ValueError(f"its alpha {alpha!r} is not the command's (none)")
+        elif _finite(alpha, "its alpha") != receipt["alpha"]:
+            raise ValueError(f"its alpha {alpha!r} is not the command's {receipt['alpha']}")
+        if document.get("paired") is not (receipt["arms"]["b"] is not None):
+            raise ValueError(f"its paired flag {document.get('paired')!r} does not match the command's arms")
+        if document.get("verdict") != verdict:
+            raise ValueError(f"its verdict {document.get('verdict')!r} is not the exit's {verdict}")
+        admitted = (document.get("provenance") or {}).get("admitted")
+        arms = document.get("arms")
+        if not isinstance(arms, dict):
+            raise ValueError("it has no arms object")
+        means = {}
+        for name, expected in receipt["arms"].items():
+            if expected is None:
+                if arms.get(name) is not None or (isinstance(admitted, dict) and name in admitted):
+                    raise ValueError(f"it has an arm {name}, but the command named none")
+                means[name] = None
+                continue
+            _admitted_matches(admitted, name, expected, receipt["panel"])
+            means[name] = _finite((arms.get(name) or {}).get("mean_floors"), f"arm {name}'s mean_floors")
+        return {"gate": receipt["gate"], "alpha": receipt["alpha"], "verdict": verdict, "mean_floors": means}
+    if receipt["kind"] == "stage2-round":
+        pairs = document.get("pairs")
+        if not isinstance(pairs, dict) or not all(isinstance(pairs.get(name), dict) for name in ("previous", "round0")):
+            raise ValueError("it has no previous and round0 pairs")
+        for name in ("previous", "round0"):
+            pair = pairs[name]
+            if pair.get("gate") != receipt["pair_gate"] or _finite(pair.get("alpha"), f"its {name} alpha") \
+                    != receipt["pair_alpha"]:
+                raise ValueError(f"its {name} pair is {pair.get('gate')!r} at alpha {pair.get('alpha')!r}, not "
+                                 f"{receipt['pair_gate']} at {receipt['pair_alpha']}")
+        verdicts = {name: pairs[name].get("verdict") for name in ("previous", "round0")}
+        if not all(value in ("PASS", "FAIL", "STOP") for value in verdicts.values()):
+            raise ValueError(f"its pair verdicts {verdicts} are not PASS, FAIL or STOP")
+        accepted = document.get("accepted")
+        derived = "STOP" if "STOP" in verdicts.values() else "PASS" if set(verdicts.values()) == {"PASS"} else "FAIL"
+        if type(accepted) is not bool or accepted != (set(verdicts.values()) == {"PASS"}) or derived != verdict:
+            raise ValueError(f"accepted {accepted!r} with pair verdicts {verdicts} is not the exit's {verdict}")
+        for name, expected in receipt["arms"].items():
+            _admitted_matches(document.get("admitted"), name, expected, receipt["panel"])
+        if type(document.get("candidate_round")) is not int or document["candidate_round"] != receipt["round"]:
+            raise ValueError(f"its candidate round {document.get('candidate_round')!r} is not {receipt['round']}")
+        return {"verdict": verdict, "accepted": accepted, "pairs": verdicts}
+    raise ValueError(f"unknown receipt kind {receipt['kind']!r}")
 
 
 def check_receipt(receipt: dict, data: bytes | None, exit_code: int) -> dict:
     """A gate step's evidence: its document (``data``, None if unreadable) checked against the completed command (the
-    verdict its exit code means, the admitted arms the command named, finite means). Never raises: a missing or
-    damaged document is evidence ``{"valid": false, "error": ...}``, recorded with the exit, and the program holds.
-    The program routes on this recorded evidence alone, never on the file, which may change after recording."""
+    verdict its exit code means; the gate, panel, pins and alpha the command gave; the admitted arms it named; finite
+    means). Never raises: anything wrong with the document (missing, damaged, mismatched, a number that is not a
+    finite float, or any other failure while reading it) is evidence ``{"valid": false, "error": ...}``, recorded with
+    the exit before anything else can fail, and the program holds. Routing reads this recorded evidence alone, never
+    the file, which may change after recording."""
     try:
         verdict = GATE_VERDICTS.get(exit_code)
         if verdict is None:
             raise ValueError(f"exit {exit_code} is not a gate verdict")
         if data is None:
             raise ValueError("the gate document is missing or unreadable")
-        document = json.loads(data)
-        if not isinstance(document, dict):
-            raise ValueError("the gate document is not a JSON object")
-        if receipt["kind"] == "pair":
-            if document.get("gate") != receipt["gate"]:
-                raise ValueError(f"it is a {document.get('gate')!r} document, not {receipt['gate']}")
-            if document.get("verdict") != verdict:
-                raise ValueError(f"its verdict {document.get('verdict')!r} is not the exit's {verdict}")
-            admitted = (document.get("provenance") or {}).get("admitted")
-            arms = document.get("arms")
-            if not isinstance(arms, dict):
-                raise ValueError("it has no arms object")
-            means = {}
-            for name, expected in receipt["arms"].items():
-                if expected is None:
-                    if arms.get(name) is not None or (isinstance(admitted, dict) and name in admitted):
-                        raise ValueError(f"it has an arm {name}, but the command named none")
-                    means[name] = None
-                    continue
-                _admitted_matches(admitted, name, expected)
-                means[name] = _finite((arms.get(name) or {}).get("mean_floors"), f"arm {name}'s mean_floors")
-            found = {"gate": receipt["gate"], "verdict": verdict, "mean_floors": means}
-        elif receipt["kind"] == "stage2-round":
-            pairs = document.get("pairs")
-            verdicts = {name: (pairs.get(name) or {}).get("verdict") if isinstance(pairs, dict) else None
-                        for name in ("previous", "round0")}
-            if not all(value in ("PASS", "FAIL", "STOP") for value in verdicts.values()):
-                raise ValueError(f"its pair verdicts {verdicts} are not PASS, FAIL or STOP")
-            accepted = document.get("accepted")
-            derived = ("STOP" if "STOP" in verdicts.values() else
-                       "PASS" if set(verdicts.values()) == {"PASS"} else "FAIL")
-            if type(accepted) is not bool or accepted != (set(verdicts.values()) == {"PASS"}) or derived != verdict:
-                raise ValueError(f"accepted {accepted!r} with pair verdicts {verdicts} is not the exit's {verdict}")
-            for name, expected in receipt["arms"].items():
-                _admitted_matches(document.get("admitted"), name, expected)
-            if document.get("candidate_round") != receipt["round"]:
-                raise ValueError(f"its candidate round {document.get('candidate_round')!r} is not {receipt['round']}")
-            found = {"verdict": verdict, "accepted": accepted, "pairs": verdicts}
-        else:
-            raise ValueError(f"unknown receipt kind {receipt['kind']!r}")
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeDecodeError) as error:
-        return {"valid": False, "path": receipt.get("path"), "error": str(error)}
-    return {"valid": True, "path": receipt["path"], "sha256": _sha256(data), **found}
+        found = _check_document(receipt, json.loads(data), verdict)
+        return {"valid": True, "path": receipt["path"], "sha256": _sha256(data), **found}
+    except Exception as error:  # noqa: BLE001 -- the exit must be recorded whatever the document holds (I5)
+        return {"valid": False, "path": receipt.get("path") if isinstance(receipt, dict) else None,
+                "error": f"{type(error).__name__}: {str(error)[:500]}"}
 
 
 def read_receipt(receipt: dict, exit_code: int) -> dict:
-    """``check_receipt`` on the document as it is now (at record time)."""
+    """``check_receipt`` on the document as it is now (at record time); never raises."""
     try:
         data = Path(receipt["path"]).read_bytes()
-    except OSError:
+    except Exception:  # noqa: BLE001 -- unreadable is invalid evidence, recorded with the exit
         data = None
     return check_receipt(receipt, data, exit_code)
 
@@ -932,9 +1004,26 @@ class M1:
                     "--output", f"{cb.JOB_DIR_TOKEN}/run"], scope="smoke", expect={"parent_sha256": policy.sha})
         # Its own lane (fix round 1 I1): the 6-run stop is the 256-run rollout's (plan Task 11 Step 5.2); a lane's C11
         # rules count every gameplay job in it, so the play, which must only exit 0, never shares smoke-a's rule.
+        # Smoke A's envelope (spec §8, 4 core-h) still bounds the two lanes together (fix round 2): smoke-a is closed,
+        # so its reconciled spend is final, and the play is booked at its full job bound only if both fit.
+        play_reservation = ceil_core_h(bound_core_h(cpus, timeout))
+        envelope = self.sizing.core_h(RESERVATIONS["smoke-a"])
+
+        def within_envelope() -> dict:
+            spent = self.facts.closed_lane_spend("smoke-a")
+            total = spent + play_reservation
+            return {"verdict": "pass" if total <= envelope else "stop", "smoke_a_spent_core_h": spent,
+                    "play_reservation_core_h": play_reservation, "total_core_h": total, "envelope_core_h": envelope}
+
+        fit = yield Decision("t11.smoke-a.envelope", 11, "book smoke-a-play only if smoke-a's reconciled spend plus "
+                             "the play's full bound fits Smoke A's 4 core-h; otherwise STOP", within_envelope)
+        if fit["verdict"] != "pass":
+            raise Hold(f"t11.smoke-a.envelope: Smoke A exceeded its envelope: smoke-a spent "
+                       f"{fit['smoke_a_spent_core_h']:.6f} core-h, and the play's bound "
+                       f"{fit['play_reservation_core_h']:.6f} would make {fit['total_core_h']:.6f} > "
+                       f"{fit['envelope_core_h']:g} core-h")
         yield from self.lane("t11.smoke-a.play", 11, "play the admitted smoke policy for 8 runs (must exit 0)",
-                             lane_spec("smoke-a-play", [play], parallel=1),
-                             reservation=ceil_core_h(bound_core_h(cpus, timeout)))
+                             lane_spec("smoke-a-play", [play], parallel=1), reservation=play_reservation)
 
     # Task 12 ------------------------------------------------------------------------------------------------
 
@@ -1001,8 +1090,7 @@ class M1:
                              "5": f"rejected: the round is discarded; {arm} keeps its last accepted policy (#1a)",
                              "6": "STOP: a censor margin of 3 or more", "2": "STOP: an input error",
                              "other": STOP_ALWAYS})
-        step.receipt = round_receipt(out, k, (selection.seq, policy.sha), (state["sel_arm_seq"], state["policy_sha"]),
-                                     (self.r0.seq, PSHA))
+        step.receipt = round_receipt(step.commands[0])
         outcome = yield step
         if outcome.exit not in (GATE_PASS, GATE_FAIL) or outcome.command is not None:
             raise Hold(_describe(outcome, step))
@@ -1032,7 +1120,7 @@ class M1:
             "--a-policy-sha", a_sha, "--b-policy-sha", b_sha, "--search-config-sha", SCFG, "--alpha", alpha,
             "--out", out)], {"0": "PASS", "5": "FAIL", "6": "STOP: a censor margin of 3 or more (#2b): hold",
                              "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
-        step.receipt = pair_receipt(out, "RUN-SEARCH", (a_arm.seq, a_sha), (b_arm.seq, b_sha))
+        step.receipt = pair_receipt(step.commands[0])
         outcome = yield step
         if outcome.exit not in (GATE_PASS, GATE_FAIL) or outcome.command is not None:
             raise Hold(_describe(outcome, step))
@@ -1305,8 +1393,7 @@ class M1:
             "--a-policy-sha", sha, "--search-config-sha", SCFG, "--out", out)],
             {"0": "PASS (report-only): M1 complete", "6": "STOP: a censor margin of 3 or more: hold",
              "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
-        step.receipt = pair_receipt(out, "RUN-SEARCH-FINAL", (cand.seq, sha),
-                                    None if base is None else (base.seq, PSHA))
+        step.receipt = pair_receipt(step.commands[0])
         outcome = yield step
         if not outcome.ok:
             raise Hold(_describe(outcome, step))

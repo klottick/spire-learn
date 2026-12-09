@@ -2342,6 +2342,8 @@ def arm_run(index: int, *, panel: str, floors: int = 20, act: int = 2, heart: bo
     outcome)``; a censored outcome settles no encounter."""
     run_id = full.run_id(index, panel=panel)
     rows = []
+    # The producer's censor contract (fix round 1): a censored fight is the last fight of a censored run (run_cap).
+    censored = censored or any(outcome == "censored" for _, _, outcome in fights)
     for number, (fight_act, kind, outcome) in enumerate(fights):
         rows.append({"case_id": f"{run_id}/fight-{number:03d}", "run": index, "run_id": run_id, "act": fight_act,
                      "floor": 3 + number, "boss": kind == "boss", "kind": kind,
@@ -2678,6 +2680,121 @@ class ArmAdmissionTests(_Arms):
         # The control: the same story without the defect is admitted.
         jobs = [self.arm_job(0, 128, lane="fights-ok", story=story)[0], self.arm_job(128, 128, lane="fights-ok")[0]]
         self.assertEqual(self.admit_arm(jobs)["policy_round"], 8)
+
+    def refused_both_ways(self, edit, pattern, *, story=None, lane="defect"):
+        """Jobs whose chunk 0:128 carries ``edit`` are refused by ``admit-arm``, and by the gate's reader when an
+        entry the host never admitted cites them (the shared arm evidence check)."""
+        jobs = [self.arm_job(0, 128, lane=lane, story=story, edit=edit)[0], self.arm_job(128, 128, lane=lane)[0]]
+        with self.admission_refused(pattern):
+            self.admit_arm(jobs)
+        entry = nr._append_entry(NEW, forged_arm_entry(self, jobs))
+        with self.admission_refused(pattern):
+            nr.load_admitted_arm(entry["seq"], panel=SELECTION, policy_sha=PSHA)
+
+    def test_fight_label_refusals(self):
+        """Fix round 1 (I1): a fight's act and kind are the producer's labels; a damaged one is refused, never dropped
+        from the Act 1 boss count."""
+        self.assertEqual(set(nr.ARM_FIGHT_KINDS), {*full.FIGHT_KINDS.values(), "other"})
+        boss = {"floors": 30, "act": 2, "fights": [(1, "hallway", "victory"), (1, "boss", "death")]}
+
+        def story(index):
+            return boss if index == 3 else default_story(index)
+
+        def label(change):
+            return edit_jsonl("fights.jsonl", lambda row: row["run"] == 3 and row["kind"] == "boss", change)
+
+        cases = (("act '1'", label(lambda row: row.update(act="1")), "act '1' is not an integer"),
+                 ("act true", label(lambda row: row.update(act=True)), "act True is not an integer"),
+                 ("act 0", label(lambda row: row.update(act=0)), "act 0 is not an integer"),
+                 ("act 5", label(lambda row: row.update(act=5)), "act 5 is not an integer"),
+                 ("missing act", label(lambda row: row.pop("act")), "act None is not an integer"),
+                 ("missing kind", label(lambda row: row.pop("kind")), "kind None is not one of"),
+                 ("unknown kind", label(lambda row: row.update(kind="miniboss")), "kind 'miniboss' is not one of"),
+                 ("kind not text", label(lambda row: row.update(kind=["boss"])), "is not one of"),
+                 ("encounter not text", label(lambda row: row.update(encounter=["hexaghost"])),
+                  "encounter .* is not text"))
+        for n, (name, edit, pattern) in enumerate(cases):
+            with self.subTest(name):
+                self.refused_both_ways(edit, pattern, story=story, lane=f"label{n}")
+        jobs = [self.arm_job(0, 128, lane="label-ok", story=story)[0], self.arm_job(128, 128, lane="label-ok")[0]]
+        self.assertEqual(self.admit_arm(jobs)["kind"], "arm")
+
+    def test_censor_consistency_refusals(self):
+        """Fix round 1 (I2): a run's censored flag, its reason (and fault detail) and its fight outcomes agree."""
+        fought = {"floors": 30, "act": 2, "fights": [(1, "hallway", "victory"), (1, "boss", "censored")]}
+        quiet = {"floors": 30, "act": 2, "censored": True, "fights": [(1, "hallway", "victory")]}
+
+        def story(play):
+            return lambda index: play if index == 3 else default_story(index)
+
+        def run(change):
+            return edit_jsonl("runs.jsonl", lambda row: row["index"] == 3, change)
+
+        def fight(change):
+            return edit_jsonl("fights.jsonl", lambda row: row["run"] == 3 and row["case_id"].endswith("001"), change)
+
+        def both(*edits):
+            def edit(files):
+                for one in edits:
+                    one(files)
+            return edit
+
+        cases = (
+            ("uncensored with a reason and a censored fight", fought, run(lambda row: row.update(censored=False)),
+             "uncensored run records"),
+            ("uncensored with a reason", default_story(3), run(lambda row: row.update(censor_reason="run_cap")),
+             "uncensored run records"),
+            ("censored flag not a boolean", quiet, run(lambda row: row.update(censored=1)), "is not a boolean"),
+            ("censored without a reason", quiet, run(lambda row: row.update(censor_reason=None)),
+             "no recognised censor_reason"),
+            ("censored with an unknown reason", quiet, run(lambda row: row.update(censor_reason="timeout")),
+             "no recognised censor_reason"),
+            ("fault censor without detail", quiet, run(lambda row: row.update(censor_reason="capacity")),
+             "no valid censor_detail"),
+            ("fault censor with bad detail", quiet,
+             run(lambda row: row.update(censor_reason="capacity", censor_detail={"group": "x", "required": 1,
+                                                                                 "capacity": 2})),
+             "no valid censor_detail"),
+            ("censored fight of another reason", fought, fight(lambda row: row.update(censor_reason="fight_cap")),
+             "not the run's"),
+            ("censored outcome without a fight reason", fought, fight(lambda row: row.update(censor_reason=None)),
+             "disagree"),
+            ("turn cap outside a fight", quiet, run(lambda row: row.update(censor_reason="turn_cap")),
+             "no fight of the run is censored"),
+            ("censored fight not the last", {"floors": 30, "act": 2, "censored": True,
+                                             "fights": [(1, "boss", "censored"), (1, "hallway", "victory")]},
+             both(), "last and only"),
+        )
+        for n, (name, play, edit, pattern) in enumerate(cases):
+            with self.subTest(name):
+                self.refused_both_ways(edit, pattern, story=story(play), lane=f"censor{n}")
+        # Consistent evidence is admitted: a run_cap outside combat, a censored fight, and a valid fault censor.
+        for n, (play, edit) in enumerate((
+                (quiet, None), (fought, None),
+                (quiet, run(lambda row: row.update(censor_reason="capacity", censor_detail=CAPACITY_DETAIL))))):
+            jobs = [self.arm_job(0, 128, lane=f"censor-ok{n}", story=story(play), edit=edit)[0],
+                    self.arm_job(128, 128, lane=f"censor-ok{n}")[0]]
+            self.assertEqual(self.admit_arm(jobs)["kind"], "arm")
+
+    def test_malformed_shapes_exit_2(self):
+        """Fix round 1 (I3): a non-object ``aggregates`` and a malformed Act 2 assignment are refusals (exit 2), never
+        a traceback."""
+        cases = (("aggregates list", edit_summary(lambda p: None, aggregates=[128]), "aggregates"),
+                 ("aggregates text", edit_summary(lambda p: None, aggregates="128"), "aggregates"),
+                 ("assignment list", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                                lambda row: row.update(act_bosses={"2": ["champ"]})), "act_bosses"),
+                 ("assignment int", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                               lambda row: row.update(act_bosses={"2": 7})), "act_bosses"),
+                 ("act_bosses list", edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                                lambda row: row.update(act_bosses=["champ"])), "act_bosses"))
+        for n, (name, edit, pattern) in enumerate(cases):
+            with self.subTest(name):
+                lane = f"shape{n}"
+                jobs = [self.arm_job(0, 128, lane=lane, edit=edit)[0], self.arm_job(128, 128, lane=lane)[0]]
+                code, err = self.cli_admit_arm(jobs)
+                self.assertEqual(code, 2, err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn(pattern, err)
 
     def test_no_registry_flag_for_arms(self):
         self.assertFalse({"registry", "registry_path", "path_override"} & set(

@@ -994,27 +994,37 @@ def act1_boss(rows: list[dict], fights: dict) -> dict:
 def act2_bosses(rows: list[dict], fights: dict) -> dict:
     """Act 2 bosses, reported for each arm (spec §6): ``assigned`` counts the runs that reached Act 2 by their public
     ``act_bosses["2"]`` (``"unknown"`` without one); each Act 2 boss fight that settled is attributed by its settled
-    ``encounter`` (wins, losses and other outcomes), and counted ``unmatched`` when that is not its run's assignment;
-    a censored fight settles no encounter and is counted under ``censored``."""
+    ``encounter`` (wins, losses and other outcomes; ``"unknown"`` when it records none), and counted ``unmatched``
+    when it records none or not its run's assignment; a censored fight (``outcome == "censored"``) settles no
+    encounter and is counted under ``censored``. A malformed assignment or encounter (not text) is an input error."""
     assigned: Counter = Counter()
     bosses: dict[str, dict] = {}
     censored = unmatched = 0
     for row in rows:
-        bosses_seen = row.get("act_bosses") if isinstance(row.get("act_bosses"), dict) else {}
-        assignment = bosses_seen.get("2") or "unknown"
+        bosses_seen = row.get("act_bosses")
+        if bosses_seen is not None and not isinstance(bosses_seen, dict):
+            raise GateInputError(f"run {row.get('index')}: act_bosses is not an object")
+        assignment = (bosses_seen or {}).get("2")
+        if assignment is not None and type(assignment) is not str:
+            raise GateInputError(f"run {row.get('index')}: its Act 2 assignment {assignment!r} is not a boss id")
+        assignment = assignment or "unknown"
         if type(row.get("act_reached")) is int and row["act_reached"] >= 2:
             assigned[assignment] += 1
         for fight in fights.get(row["index"], ()):
             if not (_is_act(fight, 2) and fight.get("kind") == "boss"):
                 continue
-            encounter = fight.get("encounter")
-            if fight.get("outcome") == "censored" or encounter is None:
+            if fight.get("outcome") == "censored":
                 censored += 1
                 continue
-            unit = bosses.setdefault(str(encounter), {"fights": 0, "wins": 0, "losses": 0, "other": 0})
+            encounter = fight.get("encounter")
+            if encounter is not None and type(encounter) is not str:
+                raise GateInputError(f"run {row.get('index')}: an Act 2 boss encounter {encounter!r} is not text")
+            missing = encounter is None  # unattributable: always unmatched, even against an unknown assignment
+            encounter = "unknown" if missing else encounter
+            unit = bosses.setdefault(encounter, {"fights": 0, "wins": 0, "losses": 0, "other": 0})
             unit["fights"] += 1
             unit[{"victory": "wins", "death": "losses"}.get(fight.get("outcome"), "other")] += 1
-            unmatched += encounter != assignment
+            unmatched += missing or encounter != assignment
     return {"assigned": dict(sorted(assigned.items())), "bosses": dict(sorted(bosses.items())),
             "censored": censored, "unmatched": unmatched}
 

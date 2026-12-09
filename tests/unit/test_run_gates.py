@@ -1518,8 +1518,9 @@ class RunSearchGateTest(tnr._Arms):
         self.assertTrue(all(criterion["pass"] for criterion in doc["criteria"].values()))
         self.assertEqual(doc["floors"], "observed floors")
         settled = doc["settled_sensitivity"]
+        # Excluded: the candidate's runs 200-202 and 13, and the baseline's run 5 (each story's censored Act 2 fight).
         self.assertEqual((settled["excluded_censored"], settled["n"], settled["higher"], settled["lower"]),
-                         (3, 253, 60, 20))
+                         (5, 251, 58, 20))
         self.assertIn("criteria", settled)
         # Two more censored runs in the baseline than the candidate is not a STOP.
         code, err, doc = self.gate(self.search_arm(story(PASSING)), self.baseline(story(act3=5, boss_won=40,
@@ -1757,6 +1758,94 @@ class RunSearchGateTest(tnr._Arms):
         for function in (rg.load_admitted, rg.evaluate_pair, nr.load_admitted_arm):
             self.assertFalse({"registry", "registry_path", "path_override"} & set(
                 inspect.signature(function).parameters))
+
+    def forged(self, play=None, edit=None, *, pattern: str) -> int:
+        """A candidate arm's jobs whose chunks carry ``edit``: ``admit-arm`` refuses them, so they are cited by an entry
+        appended without admission (what a forger would write). Returns its seq."""
+        jobs = self.arm_jobs(policy=CANDIDATE, identity=tnr.IDENTITY, policy_round=10, story=play, edit=edit)
+        with self.admission_refused(pattern):
+            self.admit_arm(jobs, policy=CANDIDATE, identity=tnr.IDENTITY)
+        return nr._append_entry(tnr.NEW, tnr.forged_arm_entry(self, jobs, policy=CANDIDATE, policy_round=10,
+                                                              identity=tnr.IDENTITY))["seq"]
+
+    def test_damaged_boss_label_refused(self):
+        """Fix round 1 (I1): two losing Act 1 boss fights relabelled ``act: "1"`` would turn 52/100 (FAIL) into
+        52/98 (PASS); the label is refused at admission and by the gate."""
+        b = self.baseline()
+        code, err, doc = self.gate(self.search_arm(story(PASSING, boss_won=52)), b)
+        self.assertEqual((code, doc["criteria"]["act1_boss"]["entered"]), (5, 100), err)
+        relabel = tnr.edit_jsonl("fights.jsonl", lambda row: row["run"] in (52, 53) and row["kind"] == "boss",
+                                 lambda row: row.update(act="1"))
+        seq = self.forged(story(PASSING, boss_won=52), relabel, pattern="act '1' is not an integer")
+        code, err, doc = self.gate(seq, b)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("act '1' is not an integer", err)
+        for label, change, pattern in (("missing kind", lambda row: row.pop("kind"), "kind None"),
+                                       ("unknown kind", lambda row: row.update(kind="miniboss"), "kind 'miniboss'")):
+            with self.subTest(label):
+                edit = tnr.edit_jsonl("fights.jsonl", lambda row: row["run"] == 60 and row["kind"] == "boss", change)
+                code, err, doc = self.gate(self.forged(story(PASSING), edit, pattern=pattern), b)
+                self.assertEqual(code, 2, err)
+                self.assertIn(pattern, err)
+
+    def test_inconsistent_censor_rows_refused(self):
+        """Fix round 1 (I2): three runs that end in a censored fight but record ``censored: false`` would hide a
+        censor margin of 3 (the STOP); they are refused at admission and by the gate."""
+        base = story(PASSING)
+
+        def play(index):
+            run = base(index)
+            if index in (200, 201, 202):
+                run = {**run, "fights": [*run["fights"], (1, "elite", "censored")]}
+            return run
+
+        b = self.baseline()
+        code, err, doc = self.gate(self.search_arm(play), b)
+        self.assertEqual((code, doc["verdict"], doc["a_minus_b_censored"]), (6, "STOP", 3), err)
+        hide = tnr.edit_jsonl("runs.jsonl", lambda row: row["index"] in (200, 201, 202),
+                              lambda row: row.update(censored=False))
+        seq = self.forged(play, hide, pattern="uncensored run records")
+        code, err, doc = self.gate(seq, b)
+        self.assertEqual(code, 2, err)
+        self.assertIsNone(doc)
+        self.assertIn("uncensored run records", err)
+
+    def test_malformed_shapes_exit_2(self):
+        """Fix round 1 (I3): a non-object ``aggregates`` or a malformed Act 2 assignment in an arm the gate reads is
+        an input error (exit 2), never a traceback."""
+        b = self.baseline()
+        for label, edit, pattern in (
+                ("aggregates list", tnr.edit_summary(lambda p: None, aggregates=[128]), "aggregates"),
+                ("assignment list", tnr.edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                                   lambda row: row.update(act_bosses={"2": ["champ"]})), "act_bosses"),
+                ("assignment int", tnr.edit_jsonl("runs.jsonl", lambda row: row["index"] == 3,
+                                                  lambda row: row.update(act_bosses={"2": 7})), "act_bosses")):
+            with self.subTest(label):
+                code, err, doc = self.gate(self.forged(story(PASSING), edit, pattern=pattern), b)
+                self.assertEqual(code, 2, err)
+                self.assertIsNone(doc)
+                self.assertNotIn("Traceback", err)
+                self.assertIn(pattern, err)
+        # The report's own guard on an arm dict that reaches it (defence in depth).
+        for assignment in (["champ"], 7):
+            with self.assertRaisesRegex(rg.GateInputError, "Act 2 assignment"):
+                rg.act2_bosses([{"index": 0, "act_reached": 2, "act_bosses": {"2": assignment}}], {})
+
+    def test_act2_report_censored_and_missing_encounter(self):
+        """Minor: only ``outcome == "censored"`` is censored; a settled fight without an encounter stays in an
+        ``unknown`` bucket and counts as unmatched."""
+        rows = [{"index": i, "act_reached": 2, "act_bosses": {"2": "champ"}} for i in range(4)]
+        fights = {0: [{"act": 2, "kind": "boss", "encounter": "champ", "outcome": "victory"}],
+                  1: [{"act": 2, "kind": "boss", "encounter": None, "outcome": "death"}],
+                  2: [{"act": 2, "kind": "boss", "encounter": None, "outcome": "censored"}],
+                  3: [{"act": 2, "kind": "boss", "encounter": "collector", "outcome": "escaped"}]}
+        self.assertEqual(rg.act2_bosses(rows, fights), {
+            "assigned": {"champ": 4},
+            "bosses": {"champ": {"fights": 1, "wins": 1, "losses": 0, "other": 0},
+                       "collector": {"fights": 1, "wins": 0, "losses": 0, "other": 1},
+                       "unknown": {"fights": 1, "wins": 0, "losses": 1, "other": 0}},
+            "censored": 1, "unmatched": 2})
 
     def end_digests(self, jid: str) -> dict:
         return json.loads((self.state / "state/jobs" / f"{jid}.json").read_text())["end"]["digests"]

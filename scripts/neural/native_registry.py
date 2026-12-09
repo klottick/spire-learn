@@ -1322,6 +1322,8 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
 ARM_KINDS = MappingProxyType({"selection-256": "selection-chunk", "final-512": "final-chunk"})
 ARM_CHARACTER = "ironclad"
 ARM_FIGHT_OUTCOMES = ("victory", "death", "escaped", "censored")
+# The producer's fight kinds (``full_run_entry.FIGHT_KINDS`` values, and ``other`` for a non-fight room).
+ARM_FIGHT_KINDS = ("hallway", "elite", "boss", "event", "other")
 
 
 def arm_panels() -> dict[str, tuple[int, int]]:
@@ -1369,8 +1371,10 @@ def check_arm_chunk(rec: dict, summary: dict, span: tuple[int, int], *, panel: s
     block = provenance.get("panel") if isinstance(provenance.get("panel"), dict) else {}
     learner = provenance.get("learner") if isinstance(provenance.get("learner"), dict) else {}
     first, count = span
-    _need(summary.get("status", "complete") == "complete" and (summary.get("aggregates") or {}).get("runs") == count,
-          f"job {jid}: its chunk summary is not a complete chunk of {count} runs")
+    aggregates = summary.get("aggregates")
+    _need(summary.get("status", "complete") == "complete" and isinstance(aggregates, dict)
+          and aggregates.get("runs") == count, f"job {jid}: its chunk summary is not a complete chunk of {count} runs "
+                                               "(an aggregates object whose runs is the count)")
     _need(provenance.get("runs") == [first, count],
           f"job {jid}: its chunk attests runs {provenance.get('runs')!r}, not its rendered --runs {first}:{count}")
     _need(provenance.get("gym_revision") == PINNED_CONTRACT.source_revision,
@@ -1414,23 +1418,83 @@ def check_arm_completeness(arm: dict) -> None:
     """Spec §6's completeness rules on top of ``repin_determinism.load_arm`` (which has checked that each chunk's run
     rows are its recorded runs and seeds, that run indices and IDs are unique, that every fight row belongs to a run
     of its own chunk, and that each run's fight rows are exactly ``<run_id>/fight-000`` onwards, ``fights`` of them):
-    each chunk's ``aggregates.runs`` is its run-row count; each run's ``act_reached`` is an int from 1 to 4; every
-    fight outcome is one of ``ARM_FIGHT_OUTCOMES``; each run's ``fight_outcomes`` is its fight rows' histogram."""
+
+    - each chunk's ``aggregates`` is an object whose ``runs`` is its run-row count;
+    - each run's ``act_reached`` is an int from 1 to 4, and its public ``act_bosses`` maps act numbers to boss ids
+      (text), so the Act 2 assignment is text or absent;
+    - every fight row carries the producer's labels: ``act`` an int from 1 to 4, ``kind`` one of ``ARM_FIGHT_KINDS``
+      (``full_run_entry.FIGHT_KINDS``' values and ``other``), ``encounter`` text or null, and an outcome in
+      ``ARM_FIGHT_OUTCOMES`` (fix round 1: a damaged label is refused, never silently dropped from a criterion);
+    - each run's ``fight_outcomes`` is its fight rows' histogram;
+    - the censor evidence agrees (``check_run_censor``)."""
     for directory, summary in arm["summaries"]:
         recorded = summary["provenance"]["runs"]
-        _need((summary.get("aggregates") or {}).get("runs") == recorded[1],
-              f"arm chunk {directory}: aggregates.runs is not its {recorded[1]} run rows")
+        aggregates = summary.get("aggregates")
+        _need(isinstance(aggregates, dict) and aggregates.get("runs") == recorded[1],
+              f"arm chunk {directory}: its aggregates are not an object whose runs is its {recorded[1]} run rows")
     for run in arm["runs"]:
         where = f"run {run['index']} ({run['run_id']})"
         act = run.get("act_reached")
         _need(type(act) is int and 1 <= act <= 4, f"{where}: act_reached {act!r} is not an integer from 1 to 4")
-        outcomes = [row.get("outcome") for row in arm["fights"].get(run["index"], ())]
+        bosses = run.get("act_bosses")
+        _need(isinstance(bosses, dict) and all(type(key) is str and type(value) is str
+                                               for key, value in bosses.items()),
+              f"{where}: act_bosses {bosses!r} is not an object of act numbers to boss ids (text)")
+        fights = arm["fights"].get(run["index"], ())
+        for fight in fights:
+            label = f"{where} fight {fight.get('case_id')!r}"
+            _need(type(fight.get("act")) is int and 1 <= fight["act"] <= 4,
+                  f"{label}: act {fight.get('act')!r} is not an integer from 1 to 4")
+            _need(type(fight.get("kind")) is str and fight["kind"] in ARM_FIGHT_KINDS,
+                  f"{label}: kind {fight.get('kind')!r} is not one of {list(ARM_FIGHT_KINDS)}")
+            _need(fight.get("encounter") is None or type(fight["encounter"]) is str,
+                  f"{label}: encounter {fight.get('encounter')!r} is not text or null")
+        outcomes = [row.get("outcome") for row in fights]
         unknown = sorted({str(outcome) for outcome in outcomes if outcome not in ARM_FIGHT_OUTCOMES})
         _need(not unknown, f"{where}: fight outcome(s) {unknown} are not in {list(ARM_FIGHT_OUTCOMES)}")
         recorded = run.get("fight_outcomes")
         _need(isinstance(recorded, dict) and all(type(n) is int for n in recorded.values())
               and recorded == dict(Counter(outcomes)),
               f"{where}: its fight_outcomes {recorded!r} are not its fight rows' outcomes {dict(Counter(outcomes))}")
+        check_run_censor(where, run, fights)
+
+
+def check_run_censor(where: str, run: dict, fights) -> None:
+    """A run's censor evidence agrees (fix round 1; ``full_run_entry.play_run``'s contract):
+
+    - ``censored`` is a boolean; an uncensored run has no ``censor_reason`` and no censored fight;
+    - a censored run's reason is a cap (``censor.CAP_CENSOR_REASONS``) or a fault censor
+      (``censor.FAULT_CENSOR_REASONS``) whose ``censor_detail`` passes ``censor.detail_key``;
+    - a fight is ``censored`` exactly when it records a ``censor_reason``; a censored run has at most one censored
+      fight, its last, with the run's reason; a ``turn_cap`` or ``fight_cap`` (always inside a fight) has one; a
+      ``run_cap`` or fault censor outside combat has none."""
+    from spire_learn.neural import censor
+
+    flag, reason = run.get("censored"), run.get("censor_reason")
+    _need(type(flag) is bool, f"{where}: censored {flag!r} is not a boolean")
+    for fight in fights:
+        _need((fight.get("outcome") == "censored") == (fight.get("censor_reason") is not None),
+              f"{where} fight {fight.get('case_id')!r}: outcome {fight.get('outcome')!r} and censor_reason "
+              f"{fight.get('censor_reason')!r} disagree")
+    censored = [index for index, fight in enumerate(fights) if fight.get("outcome") == "censored"]
+    if not flag:
+        _need(reason is None and not censored,
+              f"{where}: an uncensored run records censor_reason {reason!r} and {len(censored)} censored fight(s)")
+        return
+    _need(reason in censor.CAP_CENSOR_REASONS + censor.FAULT_CENSOR_REASONS,
+          f"{where}: a censored run records no recognised censor_reason ({reason!r})")
+    if reason in censor.FAULT_CENSOR_REASONS:
+        try:
+            censor.detail_key(reason, run.get("censor_detail"))
+        except ValueError:
+            raise AdmissionRefused(f"{where}: its {reason} censor has no valid censor_detail") from None
+    _need(len(censored) <= 1 and (not censored or censored[0] == len(fights) - 1),
+          f"{where}: a censored run's censored fight is its last and only one (got positions {censored})")
+    if censored:
+        found = fights[censored[0]].get("censor_reason")
+        _need(found == reason, f"{where}: its censored fight records {found!r}, not the run's {reason!r}")
+    _need(reason not in ("turn_cap", "fight_cap") or censored,
+          f"{where}: a {reason} censor ends a fight, but no fight of the run is censored")
 
 
 def _arm_evidence(*, panel: str, policy_sha: str, identity, jobs, loaded, g_run: str, current: bool) -> dict:

@@ -47,6 +47,17 @@ the file atomically (temporary file, fsync, ``os.replace``, directory fsync), so
      job_record_sha256s,        # {job ID: SHA-256 of its host job record file}
      win_counters}              # "reconciled": every run's public win counters reconciled at admission (Task 8)
 
+**The ``arm`` entry** (Task 9, ``admit-arm``; exactly these fields, ``epoch_import.ARM_ENTRY_FIELDS``)::
+
+    {seq, prev_sha256, kind: "arm", scope: "production",
+     panel,                # selection-256 or final-512
+     policy_sha256,        # the stage-2 policy every chunk played (each chunk's stage2.policy_summary_sha256)
+     policy_round,         # that policy's training round (each chunk's stage2.policy_round)
+     search_identity,      # null (no search) or the object of the six SEARCH_PROVENANCE values
+     jobs,                 # [job ID, ...], the evaluation jobs in index order
+     digests,              # {job ID: {path relative to the job directory: SHA-256}}, from each job record
+     job_record_sha256s}   # {job ID: SHA-256 of its host job record file} (preflight ruling C4)
+
 An entry admitted before Task 8 has no ``win_counters`` (``epoch_import.LEGACY_BATCH_ENTRY_FIELDS``). Its recheck
 accepts counterless chunks only when its jobs ran at ``PRE_COUNTER_REVISION`` or an ancestor (Git ancestry), and such
 a batch is not counter-reconciled: only a ``floors`` policy may cite it.
@@ -102,12 +113,31 @@ delegates each run to ``win_counters.check_win_counters``, the PG loader's own c
 with its recorded schedule and replacement as the inputs, and requires the entry's index set, job order, replacement
 and ``win_counters`` to be what they derive (a pre-Task-8 entry: see the ``batch`` entry above).
 
+**``admit-arm``** (spec §6, Task 9) admits a gate or acceptance arm from its jobs' host records: each job is a
+production ``selection-chunk`` (panel ``selection-256``) or ``final-chunk`` (``final-512``), rendered, successful at
+``--g-run``, with its designated output and unchanged digests, never in another entry, all in one lane. Each chunk's
+attested summary (``attested_chunk_summary``: rules epoch, panel round 0, ``stage2.policy_summary_sha256 ==
+--policy-sha`` and the S1 checkpoint; the job's ``expect`` where set) is a complete argmax chunk of the panel (its
+name, partition, identity, research seed, scheduled seeds of exactly its rendered ``--runs``) at the clean learner
+``--g-run`` with the declared search identity, one ``stage2.policy_round`` across chunks; the effective argv plays
+that panel, range, seed and production policy pin, with ``--search-player`` exactly when an identity is declared.
+The jobs tile the panel's indices exactly. The chunks are then checked complete (``repin_determinism.load_arm``:
+ownership, unique run IDs and indices, the scheduled seeds, fight rows ``<run_id>/fight-NNN`` matching each run's
+``fights``) plus ``check_arm_completeness`` (``aggregates.runs``, ``act_reached`` an int 1-4, fight outcomes in
+``ARM_FIGHT_OUTCOMES`` matching ``fight_outcomes``).
+
+**``load_admitted_arm``** (the gates' only arm reader) reads the canonical registry, requires an ``arm`` entry of
+the requested scope, panel and policy pin, rechecks it against its host job records (``_recheck_arm``: the record
+SHA-256s and digests, no other entry citing its jobs, one revision, then every ``admit-arm`` check again on that
+snapshot), and reads each chunk file once through the trusted root, refusing any byte that is not the recorded digest.
+
 Commands (exit 0 on success, 2 on a refusal or a usage error):
 
 - ``admit-batch --scope S --round K --parent-sha SHA --scheduled FIRST:COUNT --search-identity FILE|none
   --jobs J... [--replaces J_OLD=J_NEW] --g-run SHA``.
 - ``admit-policy --job J --batch-seq N --config-sha SHA --scope S --g-run SHA``. The job records are read only from
   the supervisor's host state (``cpu_budget.DEFAULT_STATE_DIR``), the trust root; no command takes another.
+- ``admit-arm --panel P --policy-sha S --search-identity FILE|none --jobs J... --g-run SHA``.
 - ``verify``: verify the canonical chain and print its length and head.
 
 Stdlib only; importing this module has no side effects.
@@ -116,7 +146,10 @@ Stdlib only; importing this module has no side effects.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from collections.abc import Mapping
 import contextlib
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import io
@@ -581,7 +614,7 @@ CHUNK_SUMMARY_SCHEMA = "spire-learn-full-run-v1"
 
 
 def attested_chunk_summary(rec: dict, *, round_index: int, parent_sha256: str, rules_epoch: str,
-                           combat_checkpoint_sha256: str) -> dict:
+                           combat_checkpoint_sha256: str, read=None, what: str = "batch") -> dict:
     """A rollout job's chunk summary as attested by its host record, checked against a batch's claims; returns it.
 
     The summary (``<entry output>/summary.json``) is read once through the trusted root descriptor (no-follow,
@@ -590,17 +623,21 @@ def attested_chunk_summary(rec: dict, *, round_index: int, parent_sha256: str, r
     (``provenance.stage2.policy_summary_sha256``) on round ``round_index`` (``provenance.stage2.round``) with the
     combat checkpoint ``combat_checkpoint_sha256`` (``provenance.checkpoint.sha256``). The job's registered
     expectations, where set, must agree. Shared by the host recheck and Task 7's ``admit-batch``, which adds the
-    schedule, seed and completeness checks on the same parsed summary."""
+    schedule, seed and completeness checks on the same parsed summary. ``read`` (a ``_verified_reader`` with a cache)
+    reads the summary instead, so an arm's later completeness pass reuses these very bytes (one read per file)."""
     jid = rec["job_id"]
     output = Path(rec["entry_output"])
     rel = f"{output.relative_to(Path(rec['job_dir'])).as_posix()}/{ei.SUMMARY}"
     _need(rel in rec["end"]["digests"], f"job {jid}: its record digests no chunk summary {rel}")
     try:
-        fd, _ = ei._open_policy_directory(output, f"job {jid} output {output}")
-        try:
-            data = ei._read_leaf(fd, ei.SUMMARY, f"job {jid} output {output}")
-        finally:
-            os.close(fd)
+        if read is not None:
+            data = read(output / ei.SUMMARY)
+        else:
+            fd, _ = ei._open_policy_directory(output, f"job {jid} output {output}")
+            try:
+                data = ei._read_leaf(fd, ei.SUMMARY, f"job {jid} output {output}")
+            finally:
+                os.close(fd)
         summary = ei._loads(data, f"job {jid} chunk summary")
     except ValueError as error:
         raise AdmissionRefused(str(error)) from None
@@ -617,10 +654,10 @@ def attested_chunk_summary(rec: dict, *, round_index: int, parent_sha256: str, r
                 "combat checkpoint": (checkpoint.get("sha256"), combat_checkpoint_sha256)}
     for name, (found, claimed) in attested.items():
         _need(found == claimed and (name != "round" or type(found) is int),
-              f"job {jid}: its attested chunk {name} is {found!r}, not the batch's {claimed!r}")
+              f"job {jid}: its attested chunk {name} is {found!r}, not the {what}'s {claimed!r}")
     for key, claimed in (("round", round_index), ("parent_sha256", parent_sha256)):
         _need(rec["expect"][key] is None or rec["expect"][key] == claimed,
-              f"job {jid} was registered expecting {key} {rec['expect'][key]!r}, not the batch's {claimed!r}")
+              f"job {jid} was registered expecting {key} {rec['expect'][key]!r}, not the {what}'s {claimed!r}")
     return summary
 
 
@@ -637,6 +674,7 @@ def recheck_entry(entry: dict, entries=(), *, checked: dict | None = None) -> No
       registered inputs are the entry's (``require_pg_inputs``).
     - ``boss-init``: the job is a ``boss-init`` job that succeeded at its registration revision, with the entry's
       path, digests and parent. (Task 3b adds its role checks.)
+    - ``arm``: every check ``admit-arm`` ran, rerun from the records it cites (``_recheck_arm``, Task 9).
 
     A run-policy trained on a counted reward (any but ``floors``) relies on its batch's ``win_counters`` marker, so
     that batch is rechecked first (``_recheck_batch``: the marker is re-derived from its chunks; fix round 2).
@@ -650,6 +688,9 @@ def recheck_entry(entry: dict, entries=(), *, checked: dict | None = None) -> No
         _recheck_batch(entry, entries)
         if checked is not None:
             checked[key] = True
+        return
+    if kind == "arm":
+        _recheck_arm(entry, entries)
         return
     _need(kind in ei.POLICY_ENTRY_KINDS, f"registry entry seq {seq}: no host recheck exists for a {kind} entry yet")
     jid = entry["job"]
@@ -816,7 +857,12 @@ def _entry_runs(rec: dict) -> tuple[int, int]:
 
 
 def _require_rollout_role(rec: dict, scope: str) -> None:
-    jid, expected = rec["job_id"], rb.ROLLOUT_KINDS[scope]
+    _require_job_role(rec, rb.ROLLOUT_KINDS[scope], scope)
+
+
+def _require_job_role(rec: dict, expected: str, scope: str) -> None:
+    """The job is a rendered ``expected`` job of its kind's pinned entry, registered with ``scope``."""
+    jid = rec["job_id"]
     _need(rec["kind"] == expected, f"job {jid} is a {rec['kind']} job, not {expected}")
     _need(rec["entry"] == cb.KINDS[expected].entry, f"job {jid} ran {rec['entry']}, not {cb.KINDS[expected].entry}")
     _need(rec["scope"] == scope and rec["expect"]["scope"] == scope,
@@ -857,15 +903,20 @@ def check_rollout_chunk(rec: dict, summary: dict, span: tuple[int, int], round_i
           f"job {jid}: its chunk is not the {ROLLOUT_CHARACTER} rollout with --seed {ROLLOUT_SEED}")
     _need(provenance.get("run_seeds") == _seeds(round_index, first, count),
           f"job {jid}: its chunk's run seeds are not the scheduled seeds of indices {first}:{count}")
+    _check_chunk_identity(jid, provenance, identity, "batch")
+
+
+def _check_chunk_identity(jid: str, provenance: dict, identity, what: str) -> None:
+    """The chunk's six ``search_*`` provenance values are the declared search identity (None: it records none)."""
     try:
         played = rb.chunk_search_identity(provenance)
     except ValueError as error:
         raise AdmissionRefused(f"job {jid}: {error}") from None
     if identity is None:
-        _need(played is None, f"job {jid}: its chunk records search provenance; the batch was declared without "
+        _need(played is None, f"job {jid}: its chunk records search provenance; the {what} was declared without "
                               "search (--search-identity none)")
         return
-    _need(played is not None, f"job {jid}: its chunk records no search provenance; the batch declares a search "
+    _need(played is not None, f"job {jid}: its chunk records no search provenance; the {what} declares a search "
                               "identity")
     for key in rb.SEARCH_IDENTITY_KEYS:
         _need(played[key] == identity[key],
@@ -919,10 +970,13 @@ def check_win_counters(arm: dict, *, legacy: bool = False) -> str | None:
     return WIN_COUNTERS_RECONCILED
 
 
-def _verified_reader(records: dict[str, dict]):
+def _verified_reader(records: dict[str, dict], cache: dict | None = None):
     """``load_arm``'s ``read``: each chunk file reached from the trusted root (no-follow, nonblocking, regular) and
-    required to have its job record's end digest."""
+    required to have its job record's end digest. With ``cache`` (an arm's evidence pass), a file is read from disk
+    once and its verified bytes are reused by every later parse."""
     def read(path: Path) -> bytes:
+        if cache is not None and str(path) in cache:
+            return cache[str(path)]
         output = Path(path).parent
         rec = records.get(str(output))
         _need(rec is not None, f"{path} is not a file of an admitted job's chunk")
@@ -939,6 +993,8 @@ def _verified_reader(records: dict[str, dict]):
         except ei.NativeTrustError as error:
             raise AdmissionRefused(str(error)) from None
         _need(_sha256(data) == digest, f"job {jid}: its {relative} is not the file the supervisor digested")
+        if cache is not None:
+            cache[str(path)] = data
         return data
     return read
 
@@ -1260,6 +1316,362 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
             "inputs": {"batch_seq": batch_seq, "config_sha256": config_sha, "g_run": g_run}})
 
 
+# -- admit-arm and the admitted-arm reader (Task 9, spec §6) -------------------------------------------------------
+
+# The job kind of each evaluation panel's chunks; the panel's research seed and size are ``run_gates.GATE_PANEL``'s.
+ARM_KINDS = MappingProxyType({"selection-256": "selection-chunk", "final-512": "final-chunk"})
+ARM_CHARACTER = "ironclad"
+ARM_FIGHT_OUTCOMES = ("victory", "death", "escaped", "censored")
+# The producer's fight kinds (``full_run_entry.FIGHT_KINDS`` values, and ``other`` for a non-fight room).
+ARM_FIGHT_KINDS = ("hallway", "elite", "boss", "event", "other")
+
+
+def arm_panels() -> dict[str, tuple[int, int]]:
+    """``{panel: (research seed, runs)}`` of the evaluation panels: ``run_gates.GATE_PANEL`` (``selection-256`` with
+    ``R3_SEED`` and 256 runs, ``final-512`` with ``S2_FINAL_SEED`` and 512)."""
+    from scripts.neural import run_gates
+
+    return {panel: (seed, runs) for panel, seed, runs in run_gates.GATE_PANEL.values()}
+
+
+@dataclass(frozen=True)
+class ArmEvidence:
+    """An admitted arm as the gate reads it (``load_admitted_arm``): its entry, rechecked against the host records,
+    and its chunks' bytes, each file read once and checked against its record's digest.
+
+    ``chunks`` holds ``(chunk directory, summary, run rows)`` in index order; ``runs`` every run row in index order;
+    ``fights`` the fight rows by run index. ``revision`` is the learner revision every job ran at."""
+
+    seq: int
+    entry: Mapping
+    panel: str
+    policy_sha256: str
+    policy_round: int
+    search_identity: dict | None
+    revision: str
+    jobs: tuple
+    chunks: tuple
+    runs: tuple
+    fights: Mapping
+
+
+def check_arm_chunk(rec: dict, summary: dict, span: tuple[int, int], *, panel: str, policy_sha: str, identity,
+                    g_run: str) -> int:
+    """An evaluation job's attested chunk summary (``attested_chunk_summary`` has checked its epoch, panel round 0,
+    policy and S1 checkpoint) and its effective argv: a complete ``panel`` chunk of exactly the job's rendered
+    ``--runs`` with the panel's scheduled seeds and identity, played argmax by ``policy_sha`` with the panel's research
+    seed on the pinned Gym at the clean learner ``g_run``, with the declared search identity (None: no ``search_*``
+    provenance). Returns the chunk's ``stage2.policy_round``."""
+    from scripts.neural import full_run_entry as full
+
+    jid = rec["job_id"]
+    seed, _ = arm_panels()[panel]
+    provenance = summary["provenance"]
+    stage2 = provenance["stage2"]
+    block = provenance.get("panel") if isinstance(provenance.get("panel"), dict) else {}
+    learner = provenance.get("learner") if isinstance(provenance.get("learner"), dict) else {}
+    first, count = span
+    aggregates = summary.get("aggregates")
+    _need(summary.get("status", "complete") == "complete" and isinstance(aggregates, dict)
+          and aggregates.get("runs") == count, f"job {jid}: its chunk summary is not a complete chunk of {count} runs "
+                                               "(an aggregates object whose runs is the count)")
+    _need(provenance.get("runs") == [first, count],
+          f"job {jid}: its chunk attests runs {provenance.get('runs')!r}, not its rendered --runs {first}:{count}")
+    _need(provenance.get("gym_revision") == PINNED_CONTRACT.source_revision,
+          f"job {jid}: its chunk was played on Gym {provenance.get('gym_revision')!r}, not the pinned "
+          f"{PINNED_CONTRACT.source_revision}")
+    _need(block.get("name") == panel and provenance.get("partition") == full.panel_partition(panel)
+          and provenance.get("smoke") is False and block.get("identity") == full.panel_identity(panel, ARM_CHARACTER),
+          f"job {jid}: its chunk is not a {panel} panel chunk (panel {block.get('name')!r}, partition "
+          f"{provenance.get('partition')!r})")
+    _need(provenance.get("character") == ARM_CHARACTER and provenance.get("seed") == seed
+          and stage2.get("research_seed") == seed,
+          f"job {jid}: its chunk is not the {ARM_CHARACTER} {panel} play with research seed {seed} (seed "
+          f"{provenance.get('seed')!r})")
+    _need(provenance.get("run_seeds") == [full.run_seed(index, panel=panel, character=ARM_CHARACTER)
+                                          for index in range(first, first + count)],
+          f"job {jid}: its chunk's run seeds are not {panel}'s seeds of indices {first}:{count}")
+    _need(stage2.get("sample") is False, f"job {jid}: its chunk was not played argmax (stage2.sample "
+                                         f"{stage2.get('sample')!r})")
+    _need(learner.get("revision") == g_run and learner.get("dirty") is False,
+          f"job {jid}: its chunk records learner {learner.get('revision')!r} (dirty {learner.get('dirty')!r}), not "
+          f"the clean revision {g_run} the job ran at")
+    _check_chunk_identity(jid, provenance, identity, "arm")
+    policy_round = stage2.get("policy_round")
+    _need(type(policy_round) is int and policy_round >= 0,
+          f"job {jid}: its chunk records no policy round (stage2.policy_round {policy_round!r})")
+    # What the job was asked to play (its effective argv, as the gameplay entry itself parses it).
+    played = _effective_gameplay(rec)
+    spec = played.noncombat_player
+    _need(played.panel == panel and tuple(played.runs) == span and played.seed == seed,
+          f"job {jid}: it rendered --panel {played.panel} --runs {played.runs} --seed {played.seed}, not {panel} "
+          f"{first}:{count} with seed {seed}")
+    _need(getattr(spec, "kind", None) == "stage2" and spec.summary_sha256 == policy_sha and spec.sample is False
+          and played.policy_scope == "production",
+          f"job {jid}: it rendered a non-combat player other than the argmax production stage-2 policy {policy_sha}")
+    _need((played.search_player is None) == (identity is None),
+          f"job {jid}: its rendered --search-player {played.search_player!r} is not the arm's search identity")
+    return policy_round
+
+
+def check_arm_completeness(arm: dict) -> None:
+    """Spec §6's completeness rules on top of ``repin_determinism.load_arm`` (which has checked that each chunk's run
+    rows are its recorded runs and seeds, that run indices and IDs are unique, that every fight row belongs to a run
+    of its own chunk, and that each run's fight rows are exactly ``<run_id>/fight-000`` onwards, ``fights`` of them):
+
+    - each chunk's ``aggregates`` is an object whose ``runs`` is its run-row count;
+    - each run's ``act_reached`` is an int from 1 to 4, and its public ``act_bosses`` maps act numbers to boss ids
+      (text), so the Act 2 assignment is text or absent;
+    - every fight row carries the producer's labels: ``act`` an int from 1 to 4, ``kind`` one of ``ARM_FIGHT_KINDS``
+      (``full_run_entry.FIGHT_KINDS``' values and ``other``), ``encounter`` text or null, and an outcome in
+      ``ARM_FIGHT_OUTCOMES`` (fix round 1: a damaged label is refused, never silently dropped from a criterion);
+    - each run's ``fight_outcomes`` is its fight rows' histogram;
+    - the censor evidence agrees (``check_run_censor``)."""
+    for directory, summary in arm["summaries"]:
+        recorded = summary["provenance"]["runs"]
+        aggregates = summary.get("aggregates")
+        _need(isinstance(aggregates, dict) and aggregates.get("runs") == recorded[1],
+              f"arm chunk {directory}: its aggregates are not an object whose runs is its {recorded[1]} run rows")
+    for run in arm["runs"]:
+        where = f"run {run['index']} ({run['run_id']})"
+        act = run.get("act_reached")
+        _need(type(act) is int and 1 <= act <= 4, f"{where}: act_reached {act!r} is not an integer from 1 to 4")
+        bosses = run.get("act_bosses")
+        _need(isinstance(bosses, dict) and all(type(key) is str and type(value) is str
+                                               for key, value in bosses.items()),
+              f"{where}: act_bosses {bosses!r} is not an object of act numbers to boss ids (text)")
+        fights = arm["fights"].get(run["index"], ())
+        for fight in fights:
+            label = f"{where} fight {fight.get('case_id')!r}"
+            _need(type(fight.get("act")) is int and 1 <= fight["act"] <= 4,
+                  f"{label}: act {fight.get('act')!r} is not an integer from 1 to 4")
+            _need(type(fight.get("kind")) is str and fight["kind"] in ARM_FIGHT_KINDS,
+                  f"{label}: kind {fight.get('kind')!r} is not one of {list(ARM_FIGHT_KINDS)}")
+            _need(fight.get("encounter") is None or type(fight["encounter"]) is str,
+                  f"{label}: encounter {fight.get('encounter')!r} is not text or null")
+        outcomes = [row.get("outcome") for row in fights]
+        unknown = sorted({str(outcome) for outcome in outcomes if outcome not in ARM_FIGHT_OUTCOMES})
+        _need(not unknown, f"{where}: fight outcome(s) {unknown} are not in {list(ARM_FIGHT_OUTCOMES)}")
+        recorded = run.get("fight_outcomes")
+        _need(isinstance(recorded, dict) and all(type(n) is int for n in recorded.values())
+              and recorded == dict(Counter(outcomes)),
+              f"{where}: its fight_outcomes {recorded!r} are not its fight rows' outcomes {dict(Counter(outcomes))}")
+        check_run_censor(where, run, fights)
+
+
+def check_run_censor(where: str, run: dict, fights) -> None:
+    """A run's censor evidence agrees (fix round 1; ``full_run_entry.play_run``'s contract):
+
+    - ``censored`` is a boolean; an uncensored run has no ``censor_reason`` and no censored fight;
+    - a censored run's reason is a cap (``censor.CAP_CENSOR_REASONS``) or a fault censor
+      (``censor.FAULT_CENSOR_REASONS``) whose ``censor_detail`` passes ``censor.detail_key``;
+    - a fight is ``censored`` exactly when it records a ``censor_reason``; a censored run has at most one censored
+      fight, its last, with the run's reason; a ``turn_cap`` or ``fight_cap`` (always inside a fight) has one; a
+      ``run_cap`` or fault censor outside combat has none."""
+    from spire_learn.neural import censor
+
+    flag, reason = run.get("censored"), run.get("censor_reason")
+    _need(type(flag) is bool, f"{where}: censored {flag!r} is not a boolean")
+    for fight in fights:
+        _need((fight.get("outcome") == "censored") == (fight.get("censor_reason") is not None),
+              f"{where} fight {fight.get('case_id')!r}: outcome {fight.get('outcome')!r} and censor_reason "
+              f"{fight.get('censor_reason')!r} disagree")
+    censored = [index for index, fight in enumerate(fights) if fight.get("outcome") == "censored"]
+    if not flag:
+        _need(reason is None and not censored,
+              f"{where}: an uncensored run records censor_reason {reason!r} and {len(censored)} censored fight(s)")
+        return
+    _need(reason in censor.CAP_CENSOR_REASONS + censor.FAULT_CENSOR_REASONS,
+          f"{where}: a censored run records no recognised censor_reason ({reason!r})")
+    if reason in censor.FAULT_CENSOR_REASONS:
+        try:
+            censor.detail_key(reason, run.get("censor_detail"))
+        except ValueError:
+            raise AdmissionRefused(f"{where}: its {reason} censor has no valid censor_detail") from None
+    _need(len(censored) <= 1 and (not censored or censored[0] == len(fights) - 1),
+          f"{where}: a censored run's censored fight is its last and only one (got positions {censored})")
+    if censored:
+        found = fights[censored[0]].get("censor_reason")
+        _need(found == reason, f"{where}: its censored fight records {found!r}, not the run's {reason!r}")
+    _need(reason not in ("turn_cap", "fight_cap") or censored,
+          f"{where}: a {reason} censor ends a fight, but no fight of the run is censored")
+
+
+def _arm_evidence(*, panel: str, policy_sha: str, identity, jobs, loaded, g_run: str, current: bool) -> dict:
+    """Every check an arm's host evidence must pass (spec §6), shared by ``admit-arm`` and the gate's reader, so the
+    reader re-derives the entry rather than trusting it. ``loaded`` is each job's one parsed record (``_load_once``).
+    ``current`` (admission) also re-digests every output file now; the reader instead relies on each file it parses
+    being read once and checked against its record's digest. Returns ``records``, ``record_shas``, ``ordered`` jobs,
+    ``policy_round`` and the completeness-checked ``arm``."""
+    _need(panel in ARM_KINDS, f"--panel must be one of {', '.join(ARM_KINDS)}, not {panel!r}")
+    kind, (_, size) = ARM_KINDS[panel], arm_panels()[panel]
+    s1ck = ei.PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+    for jid in jobs:
+        rec, _ = loaded[jid]
+        _require_job_role(rec, kind, "production")
+    lanes = {loaded[jid][0]["lane"] for jid in jobs}
+    _need(len(lanes) == 1, f"the arm's jobs ran in lanes {sorted(map(str, lanes))}; an arm is one booking and its "
+                           "jobs run in one lane")
+    records, record_shas, spans, rounds = {}, {}, {}, {}
+    cache: dict = {}
+    reader = _verified_reader({loaded[jid][0]["entry_output"]: loaded[jid][0] for jid in jobs}, cache)
+    for jid in jobs:
+        rec, record_sha = loaded[jid]
+        require_success(rec, g_run=g_run)
+        require_designated_output(rec)
+        if current:
+            require_current_digests(rec)
+        summary = attested_chunk_summary(rec, round_index=0, parent_sha256=policy_sha, rules_epoch=registry_epoch(),
+                                         combat_checkpoint_sha256=s1ck, read=reader, what="arm")
+        spans[jid] = _entry_runs(rec)
+        rounds[jid] = check_arm_chunk(rec, summary, spans[jid], panel=panel, policy_sha=policy_sha,
+                                      identity=identity, g_run=g_run)
+        _need(rec["expect"].get("search_identity") in (None, rb.search_identity_digest(identity)),
+              f"job {jid} was registered expecting search identity {rec['expect'].get('search_identity')!r}, not "
+              "the arm's")
+        records[jid], record_shas[jid] = rec, record_sha
+    _need(len(set(rounds.values())) == 1,
+          f"the arm's chunks record several policy rounds {sorted(set(rounds.values()))}")
+    _need(rb.tiles(spans.values(), [[0, size]]),
+          f"the jobs' --runs ranges {sorted(spans.values())} do not tile {panel}'s indices 0:{size}")
+    ordered = sorted(jobs, key=lambda jid: spans[jid])
+    try:
+        arm = completeness.load_arm("arm", [Path(records[jid]["entry_output"]) for jid in ordered], seeds=True,
+                                    read=reader)
+    except completeness.DeterminismError as error:
+        raise AdmissionRefused(str(error)) from None
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise AdmissionRefused(f"the arm's chunks are malformed ({error!r})") from None
+    check_arm_completeness(arm)
+    return {"records": records, "record_shas": record_shas, "ordered": ordered,
+            "policy_round": next(iter(rounds.values())), "arm": arm}
+
+
+def _arm_identity(identity, what: str):
+    if identity is None:
+        return None
+    try:
+        return rb.parse_search_identity(rb.canonical_json(dict(identity)), what)
+    except (TypeError, ValueError) as error:
+        raise AdmissionRefused(str(error)) from None
+
+
+def admit_arm(*, panel: str, policy_sha: str, search_identity, jobs, g_run: str) -> dict:
+    """Admit the evaluation arm of host jobs ``jobs`` (spec §6): ``selection-chunk`` (``selection-256``) or
+    ``final-chunk`` (``final-512``) jobs of production scope that succeeded at ``g_run``, rendered, with their
+    designated outputs and unchanged digests, never in another entry, covering exactly the panel's indices, each chunk
+    played by ``policy_sha`` with ``search_identity`` (None: no search). Returns the appended entry."""
+    _need(panel in ARM_KINDS, f"--panel must be one of {', '.join(ARM_KINDS)}")
+    _need(ei._is_sha256(policy_sha), "--policy-sha must be a lowercase SHA-256")
+    _need(isinstance(g_run, str) and _REVISION.match(g_run) is not None, "--g-run must be a 40-hex revision")
+    identity = _arm_identity(search_identity, "--search-identity")
+    jobs = list(jobs)
+    _need(bool(jobs) and len(set(jobs)) == len(jobs), "--jobs must name distinct jobs")
+    epoch = registry_epoch()
+    state_directory()
+    with registry_lock(epoch):
+        try:
+            entries = ei.registry_entries(epoch)
+        except ei.NativeTrustError as error:
+            raise AdmissionRefused(str(error)) from None
+        loaded = _load_once(jobs)
+        for jid in jobs:  # a job is admitted once
+            _, record_sha = loaded[jid]
+            for entry in entries:
+                cited = entry_jobs(entry)
+                _need(jid not in cited and record_sha not in cited.values(),
+                      f"job {jid} is already admitted (registry entry seq {entry['seq']})")
+        evidence = _arm_evidence(panel=panel, policy_sha=policy_sha, identity=identity, jobs=jobs, loaded=loaded,
+                                 g_run=g_run, current=True)
+        ordered, records = evidence["ordered"], evidence["records"]
+        return _append_locked(epoch, {
+            "kind": "arm", "scope": "production", "panel": panel, "policy_sha256": policy_sha,
+            "policy_round": evidence["policy_round"], "search_identity": identity, "jobs": ordered,
+            "digests": {jid: records[jid]["end"]["digests"] for jid in ordered},
+            "job_record_sha256s": {jid: evidence["record_shas"][jid] for jid in ordered}})
+
+
+def _recheck_arm(entry: dict, entries) -> dict:
+    """An arm entry re-derived from the host records it cites (C4): each record, read once, must be the one admitted
+    (its SHA-256) with the entry's digests; no other entry cites its jobs; all ran at one revision; and every
+    ``admit-arm`` check passes again on that snapshot (``_arm_evidence``) with the entry's panel, policy and search
+    identity as the inputs. Its job order, policy round, record SHA-256s and digests must be what the evidence
+    derives. Returns the evidence."""
+    seq = entry.get("seq")
+    _need(entry["scope"] == "production",
+          f"registry entry seq {seq}: an arm has production scope, not {entry['scope']} (admit-arm writes only "
+          "production arms)")
+    _need(entry["panel"] in ARM_KINDS, f"registry entry seq {seq}: unknown panel {entry['panel']!r}")
+    identity = _arm_identity(entry["search_identity"], f"registry entry seq {seq} search identity")
+    jobs = list(entry["jobs"])
+    loaded = _load_once(jobs)
+    heads = set()
+    for jid in jobs:
+        rec, found = loaded[jid]
+        _need(found == entry["job_record_sha256s"][jid],
+              f"registry entry seq {seq}: job {jid}'s host record is not the one admitted")
+        _need(isinstance(rec["end"], dict) and rec["end"].get("digests") == entry["digests"][jid],
+              f"registry entry seq {seq}: its digests are not job {jid}'s recorded digests")
+        heads.add(rec["revision"].get("head"))
+    shas = set(entry["job_record_sha256s"].values())
+    for other in entries:
+        if other.get("seq") == seq:
+            continue
+        cited = entry_jobs(other)
+        _need(not set(jobs) & set(cited) and not shas & set(cited.values()),
+              f"registry entry seq {seq}: its jobs are also cited by registry entry seq {other['seq']}")
+    _need(len(heads) == 1, f"registry entry seq {seq}: its jobs ran at several revisions {sorted(map(str, heads))}")
+    g_run = heads.pop()
+    evidence = _arm_evidence(panel=entry["panel"], policy_sha=entry["policy_sha256"], identity=identity, jobs=jobs,
+                             loaded=loaded, g_run=g_run, current=False)
+    for name, derived, recorded in (
+            ("job order", evidence["ordered"], jobs),
+            ("policy round", evidence["policy_round"], entry["policy_round"]),
+            ("record SHA-256s", evidence["record_shas"], entry["job_record_sha256s"]),
+            ("digests", {jid: rec["end"]["digests"] for jid, rec in evidence["records"].items()}, entry["digests"])):
+        _need(derived == recorded, f"registry entry seq {seq}: its {name} {recorded!r} is not what its host evidence "
+                                   f"derives ({derived!r})")
+    evidence["revision"] = g_run
+    evidence["identity"] = identity
+    return evidence
+
+
+def load_admitted_arm(seq: int, *, panel: str, policy_sha: str | None, scope: str = "production") -> ArmEvidence:
+    """The admitted arm at registry ``seq`` for a gate (spec §6, I3): read from the canonical registry only (its chain
+    verified), of ``scope`` and ``panel``, played by ``policy_sha`` (None only for a gate mode that pins no policy for
+    this arm), rechecked against its host job records (``_recheck_arm``), with each chunk's ``summary.json``,
+    ``runs.jsonl`` and ``fights.jsonl`` read once and refused unless its bytes have the recorded digest, and the
+    spec §6 completeness rules applied. Any refusal raises ``AdmissionRefused`` before a statistic is computed."""
+    _need(scope in ei.SCOPES, f"scope must be one of {', '.join(ei.SCOPES)}")
+    _need(panel in ARM_KINDS, f"panel must be one of {', '.join(ARM_KINDS)}, not {panel!r}")
+    _need(type(seq) is int and seq >= 1, f"an arm is named by its positive registry seq, not {seq!r}")
+    _need(policy_sha is None or ei._is_sha256(policy_sha), f"the policy pin {policy_sha!r} is not a SHA-256")
+    epoch = registry_epoch()
+    state_directory()
+    try:
+        entries = ei.registry_entries(epoch)
+    except ei.NativeTrustError as error:
+        raise AdmissionRefused(str(error)) from None
+    _need(seq <= len(entries), f"registry entry {seq} does not exist (the canonical chain has {len(entries)} entries)")
+    entry = entries[seq - 1]
+    _need(entry["kind"] == "arm", f"registry entry {seq} is a {entry['kind']} entry, not an arm")
+    _need(entry["scope"] == scope, f"registry entry {seq} is an arm of scope {entry['scope']}, not {scope}")
+    _need(entry["panel"] == panel, f"registry entry {seq} is a {entry['panel']} arm, not {panel}")
+    _need(policy_sha is None or entry["policy_sha256"] == policy_sha,
+          f"registry entry {seq} is an arm of policy {entry['policy_sha256']}, not the pinned policy {policy_sha}")
+    evidence = _recheck_arm(entry, entries)
+    arm = evidence["arm"]
+    chunks = []
+    for directory, summary in arm["summaries"]:
+        first, count = summary["provenance"]["runs"]
+        chunks.append((directory, summary, tuple(run for run in arm["runs"] if first <= run["index"] < first + count)))
+    return ArmEvidence(seq=seq, entry=MappingProxyType(dict(entry)), panel=entry["panel"],
+                       policy_sha256=entry["policy_sha256"], policy_round=entry["policy_round"],
+                       search_identity=evidence["identity"], revision=evidence["revision"], jobs=tuple(entry["jobs"]),
+                       chunks=tuple(chunks), runs=tuple(sorted(arm["runs"], key=lambda run: run["index"])),
+                       fights=MappingProxyType(dict(arm["fights"])))
+
+
 def verify() -> dict:
     """Verify the canonical chain; returns its epoch, length and head (the SHA-256 of its last line)."""
     epoch = registry_epoch()
@@ -1312,6 +1724,13 @@ def build_parser() -> argparse.ArgumentParser:
     admit.add_argument("--config-sha", required=True, help="SHA-256 of the PG config the job read")
     admit.add_argument("--scope", choices=ei.SCOPES, required=True)
     admit.add_argument("--g-run", required=True, help="the revision every job record must name")
+    arm = commands.add_parser("admit-arm", help="admit an evaluation arm from its jobs")
+    arm.add_argument("--panel", choices=tuple(ARM_KINDS), required=True)
+    arm.add_argument("--policy-sha", required=True, help="the summary SHA-256 of the stage-2 policy every chunk played")
+    arm.add_argument("--search-identity", required=True, metavar="FILE|none",
+                     help="a JSON file of the six search provenance values, or none")
+    arm.add_argument("--jobs", nargs="+", required=True, help="the evaluation jobs' global job IDs")
+    arm.add_argument("--g-run", required=True, help="the revision every job record must name")
     commands.add_parser("verify", help="verify the canonical chain")
     return parser
 
@@ -1333,6 +1752,16 @@ def main(argv=None) -> int:
         elif args.command == "admit-policy":
             result = admit_policy(job=args.job, batch_seq=args.batch_seq, config_sha=args.config_sha,
                                   scope=args.scope, g_run=args.g_run)
+        elif args.command == "admit-arm":
+            identity = None
+            if args.search_identity != rb.NO_SEARCH:
+                try:
+                    identity = rb.parse_search_identity(Path(args.search_identity).read_bytes(),
+                                                        f"--search-identity {args.search_identity}")
+                except (OSError, ValueError) as error:
+                    raise AdmissionRefused(str(error)) from None
+            result = admit_arm(panel=args.panel, policy_sha=args.policy_sha, search_identity=identity,
+                               jobs=args.jobs, g_run=args.g_run)
         else:
             result = verify()
     except AdmissionRefused as error:

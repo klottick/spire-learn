@@ -34,7 +34,7 @@ from spire_learn.neural.gym_contracts import (
 )
 from spire_learn.neural.run_policy import RunPolicyError, TrainingHoldError
 from spire_learn.neural.run_policy_features import EXTRA_FEATURES
-from tests.support import lift_training_holds
+from tests.support import impose_training_holds, lift_training_holds
 from tests.unit.test_epoch_guards import ArchivedArtifactTests, _PastEpochCheck, _fail, _refuse_torch, write_policy
 from tests.unit.test_run_policy_clone import clone_row, write_chunk as write_clone_chunk, write_rows
 from tests.unit.test_run_policy_pg_rows import COMBAT
@@ -118,23 +118,42 @@ class HoldTests(unittest.TestCase):
 
     def test_hold_aliases(self):
         holds = run_policy.TRAINING_HOLDS
-        self.assertEqual(dict(holds), {trainer: frozenset({NEW}) for trainer in run_policy.TRAINERS})
         self.assertEqual(set(run_policy.TRAINERS), {"pg", "emerald_repair", "round0_clone", "v3_imitation"})
         with self.assertRaises(TypeError):
-            holds["pg"] = frozenset()  # read-only: a hold is lifted by the training plan, not by a caller
+            holds["pg"] = frozenset({NEW})  # read-only: a hold is set or lifted by a training plan, not by a caller
         self.assertEqual(run_policy.TRAINING_HOLD_EPOCHS, frozenset().union(*holds.values()))
-        self.assertIn(PINNED_CONTRACT.rules_epoch, run_policy.TRAINING_HOLD_EPOCHS)
+        self.assertIn(PINNED_CONTRACT.rules_epoch, run_policy.TRAINING_HOLD_EPOCHS)  # the other three stay held
         # The PG entry's preflight keeps its alias of PG's own hold (and its message); its error is a training hold.
         self.assertIs(pg_entry.PG_HOLD_EPOCHS, holds["pg"])
         self.assertTrue(issubclass(pg_entry.PgHoldError, TrainingHoldError))
-        for trainer, label in (("pg", "PG updates"), ("emerald_repair", "emerald repair"),
-                               ("round0_clone", "round-0 clone training"),
-                               ("v3_imitation", "run-policy imitation training")):
-            message = rf"^{label} is held in rules epoch {NEW} until the training plan lifts the hold "
-            with self.subTest(trainer=trainer):
-                run_policy.check_training_hold(OLD, trainer=trainer)  # a historical epoch is not held
-                with self.assertRaisesRegex(TrainingHoldError, message + rf"\(TRAINING_HOLDS\['{trainer}'\]"):
-                    run_policy.check_training_hold(NEW, trainer=trainer)
+        # The hold mechanism, for every trainer (PG's imposed again: RUN-SEARCH lifted it in production).
+        with impose_training_holds("pg"):
+            for trainer, label in (("pg", "PG updates"), ("emerald_repair", "emerald repair"),
+                                   ("round0_clone", "round-0 clone training"),
+                                   ("v3_imitation", "run-policy imitation training")):
+                message = rf"^{label} is held in rules epoch {NEW} until the training plan lifts the hold "
+                with self.subTest(trainer=trainer):
+                    run_policy.check_training_hold(OLD, trainer=trainer)  # a historical epoch is not held
+                    with self.assertRaisesRegex(TrainingHoldError, message + rf"\(TRAINING_HOLDS\['{trainer}'\]"):
+                        run_policy.check_training_hold(NEW, trainer=trainer)
+
+    def test_only_pg_is_lifted(self):
+        """RUN-SEARCH M1 Task 10: PG's gym-1.2.9 hold is lifted in production; emerald repair, round-0 clone and v3
+        imitation training stay held in gym-1.2.9 (spec section 1, "Then the lift")."""
+        self.assertEqual(dict(run_policy.TRAINING_HOLDS),
+                         {"pg": frozenset(), "emerald_repair": frozenset({NEW}), "round0_clone": frozenset({NEW}),
+                          "v3_imitation": frozenset({NEW})})
+        self.assertEqual(run_policy.TRAINING_HOLD_EPOCHS, frozenset({NEW}))
+        self.assertEqual(pg_entry.PG_HOLD_EPOCHS, frozenset())
+        for epoch in (NEW, OLD):
+            run_policy.check_training_hold(epoch, trainer="pg")  # lifted: no refusal in any epoch
+            pg_entry.check_hold(epoch)  # the PG CLI preflight reads the same lifted hold at call time
+        for trainer in ("emerald_repair", "round0_clone", "v3_imitation"):
+            with self.subTest(trainer=trainer), self.assertRaisesRegex(TrainingHoldError, f"held in rules epoch {NEW}"):
+                run_policy.check_training_hold(NEW, trainer=trainer)
+        # The PG entry reads the hold at call time, so a held epoch is still refused when a hold is in force.
+        with impose_training_holds("pg"), self.assertRaises(pg_entry.PgHoldError):
+            pg_entry.check_hold(NEW)
 
     def test_unknown_trainer_refused(self):
         for trainer in ("PG", "ppo", "", None, "emerald repair"):
@@ -302,7 +321,9 @@ class PublicTrainerHoldTests(unittest.TestCase):
                   "v3_imitation": "run-policy imitation training"}
         calls = self.calls()
         self.assertEqual(sum(map(len, calls.values())), 7)
-        with patch("builtins.__import__", side_effect=_refuse_torch):  # no torch import before the hold
+        # PG's hold is imposed again (RUN-SEARCH lifted it in production) to show it is still the first statement.
+        with impose_training_holds("pg"), \
+                patch("builtins.__import__", side_effect=_refuse_torch):  # no torch import before the hold
             for trainer, functions in calls.items():
                 for name, call in functions.items():
                     message = f"^{labels[trainer]} is held in rules epoch {NEW}"

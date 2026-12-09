@@ -1,0 +1,18 @@
+# RUN-SEARCH M1: stage-A arm A2 (rounds 9-12, and 13-16 in a continuation).
+# Pre-registered (plan Task 10): the stage-2 PG values of run-policy-ironclad-s2-pg.toml, unchanged except
+# reward and rollout_runs.
+lr = 1e-4
+weight_decay = 1e-4
+epochs = 3
+minibatch = 2048
+clip = 0.2
+value_coef = 0.5
+entropy_coef = 0
+kl_coef = 0.05
+grad_clip = 1.0
+seed_base = 20261202
+rollout_runs = 16384
+max_censored_share = 0.02
+threads = 8
+device = "cpu"
+reward = "floors+wins-v1"

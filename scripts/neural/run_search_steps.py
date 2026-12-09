@@ -1,0 +1,1563 @@
+#!/usr/bin/env python3.12
+"""RUN-SEARCH M1 controller steps (plan Tasks 11-16; spec §6b, §5 and §8): every lane spec, admission, gate command and
+state transition the controller runs after ``G_RUN``.
+
+The controller drives M1 as a loop of three host commands, run from the gated checkout ``$G`` at ``G_RUN``:
+
+```sh
+python3.12 $G/scripts/neural/run_search_steps.py init --g-run G_RUN       # once
+python3.12 $G/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
+#   ... run the step's "commands" in order; stop at the first nonzero exit ...
+python3.12 $G/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
+```
+
+- **The program.** ``M1.run`` is the whole of Tasks 11-16 as one generator, in plan order: the gated selectors, the
+  baseline arms and the P11 replay, the stage-A smoke, stage A (round 9 shared, then the two arms round by round),
+  the stage-A gates, then the continuation (#1c) or stage B (#1d, #1e, #4a, C1), then ``final-512`` (#4b, #4c). It
+  yields one ``Step`` at a time (a short command list whose first nonzero exit ends it) and receives the step's
+  ``Outcome``; every branch of spec §6b is decided from those exit codes and from the host evidence (``HostFacts``:
+  the supervisor's job records, the canonical registry, the ledger and the gate documents).
+- **Decisions** that read mutable evidence (the smoke measurements, the stage-B funding checks) are ``Decision`` items:
+  ``next`` evaluates each once and records its value with the evidence it used, so replaying the history never
+  re-decides.
+- **History.** ``state/m1.json`` in the supervisor's host state (``native_registry.state_directory()``, never mounted)
+  holds ``G_RUN`` and every recorded outcome and decision. Each command replays the program over it, so the history is
+  the authority; the arm tuples of spec §6b (``{policy_path, policy_sha, policy_round, sel_arm_seq,
+  accepted_in_stage}``) are written whole to ``state/<arm>.json`` (``a1``, ``a2``, ``b``) after every change.
+- **Lane specs** are written to ``state/specs/<step>.json`` and run with ``cpu_budget.py lane --spec``; job IDs are
+  the supervisor's global ``<lane>.<label>.a<attempt>``. Timeouts, CPUs and reservations are spec §8's; rollout lanes
+  carry their predeclared spare (A ``c-064`` ``16384:256``, B ``c-032`` ``8192:256``) and the C11 stop rules (A 328
+  censored runs; B 164 and 90 CPU-s per completed run; each smoke 6).
+
+Helpers the steps call: ``search-identity`` (C7: writes ``$FR/search-identity.json`` from ``base-search``'s
+provenance, checked against ``SCFG``) and ``replay`` (C12: the P11 determinism replay). ``status`` prints the history
+and arm states. Public information only: every input is a job's own output, an admitted registry entry or the ledger.
+
+``_TEST_SIZING`` and ``_TEST_IO`` are the unit tests' private overrides (a synthetic cap rehearsal); production never
+sets them. Importing this module has no side effects.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, Decimal
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import sys
+from typing import Callable
+
+if __package__ in (None, ""):
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path[:0] = [str(_repo / "src"), str(_repo)]
+
+from scripts.neural import cpu_budget as cb  # noqa: E402
+from scripts.neural import native_registry as nr  # noqa: E402
+from scripts.neural import repin_determinism as completeness  # noqa: E402
+from spire_learn.neural import epoch_import as ei  # noqa: E402
+from spire_learn.neural import rollout_batch as rb  # noqa: E402
+
+# -- pinned constants (plan "Pinned constants"; spec §4, §5, §6, §8) -------------------------------------------------
+
+PSHA = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
+S1CK = ei.PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+SCFG = rb.SCFG
+EPOCH = "gym-1.2.9"
+ROLLOUT_SEED, SELECTION_SEED, FINAL_SEED = 2026120201, 2026120101, 2026120301
+A_ROUNDS, CONTINUATION_ROUNDS, B_ROUNDS = (9, 10, 11, 12), (13, 14, 15, 16), (9, 10, 11)
+SMOKE_A_ROUND, SMOKE_B_ROUND = 62, 61
+START_ROUND = 8  # the imported stage-2 policy's round (P0 = $P, PSHA: Task 3 gave TRAINED, so no boss-init)
+ROLLOUT_CHUNK_RUNS = 256
+SMOKE_PLAY_RUNS = 8
+SELECTION_PANEL, FINAL_PANEL = "selection-256", "final-512"
+PANEL_RUNS = {SELECTION_PANEL: 256, FINAL_PANEL: 512}
+PANEL_SEEDS = {SELECTION_PANEL: SELECTION_SEED, FINAL_PANEL: FINAL_SEED}
+PANEL_KINDS = {SELECTION_PANEL: "selection-chunk", FINAL_PANEL: "final-chunk"}
+PARALLEL = "8"  # the gameplay entry's workers per container (--cpus 8 --parallel 8)
+GATED_SELECTORS = ("--run-policy-pg", "--run-policy-v4", "--run-policy-repair", "--repin-129-gym",
+                   "--repin-129-censor")
+SEARCH_PLAYER = "teacher:onemove-10x-v2"
+TEACHERS = Path("configs/neural/search-teacher-gym-1.2.4/teachers-probe.json")
+SEARCH_KINDS = "elite,boss"
+CONFIGS = {name: Path(f"configs/neural/run-decisions/run-search-{name}.toml")
+           for name in ("a1", "a2", "b-floors", "b-wins", "smoke")}
+BOSS_CHECK_ROUND0 = Path("run-decisions/s2-round0/train/summary.json")  # under $A (plan Task 3 Step 6)
+BOSS_CHECK_CHUNKS = 16
+
+# Job sizes (spec §8 "Job timeouts"): (cpus, timeout s).
+S1_EVAL = (8, 120)  # an S1 selection or smoke-play chunk of 8 runs
+S1_ROLLOUT = (8, 600)  # an S1 rollout chunk of 256 runs
+SEARCH_EVAL = (8, 780)  # a search selection or final chunk of 8 runs
+SMOKE_B_TIMEOUT = 4500  # the B smoke's search rollout chunk; B rounds use T_B from it
+PG_A = (8, 1200)  # a PG update on 16,384 runs (and the smoke's)
+PG_B = (8, 600)  # a PG update on 8,192 runs
+SELECTOR = (4, 3600)
+BOSS_CHECK = (2, 3600)
+BOSS_INIT = (2, 1800)
+GAMEPLAY_CPUS = 8
+
+# Lane reservations in core-h (spec §8 "Reservations"; RS-C1).
+RESERVATIONS = {"checks": 6.0, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4.0, "a-round": 24.0, "a-update": 4.0,
+                "selection": 1.5, "gate": 7.5, "final": 12.5, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5}
+U = RESERVATIONS["b-update"] + RESERVATIONS["b-selection"]  # 4: the per-round non-rollout reserve of stage B
+F = RESERVATIONS["gate"] + RESERVATIONS["final"]  # 20: the ring-fenced B gate arm and final-512 candidate
+BASE_CAP, RAISED_CAP = 700.0, 750.0  # C1: the raise to 750 only if stage B is reached and its rounds need it
+
+# Stop rules (C11; spec §1 "The 2% rule", §4 P14/P15, §5).
+A_STOP_CENSORED, B_STOP_CENSORED, SMOKE_STOP_CENSORED = 328, 164, 6
+B_ABANDON_CPU_S_PER_RUN = 90.0
+SMOKE_A_MAX_CPU_S_PER_RUN = 4.4
+
+M1_SCHEMA = "spire-learn-run-search-m1-v1"
+REPLAY_SCHEMA = "spire-learn-run-search-replay-v1"
+REPLAY_FIELDS = ("floors_reached", "terminal_reason", "censored", "censor_reason", "censor_detail", "censor_fight")
+EXIT_OK, EXIT_ERROR, EXIT_STOP = 0, 2, 6
+GATE_PASS, GATE_FAIL, GATE_STOP, GATE_INPUT = 0, 5, 6, 2
+
+
+@dataclass(frozen=True)
+class Sizing:
+    """The run's geometry and budget scale. Production is spec §8's; a unit test may scale CPUs, reservations and the
+    B reserves by ``scale`` (with the ledger's cap) and shrink the rollout schedules, to rehearse every step against
+    the fake runner under a synthetic cap (with fewer, larger evaluation chunks; ``admit-arm`` takes any tiling of
+    the panel)."""
+
+    scale: float = 1.0
+    a_chunks: int = 64
+    b_chunks: int = 32
+    eval_chunk_runs: int = 8  # an evaluation chunk's runs (Task 9: selection-256 32 x 8, final-512 64 x 8)
+
+    def cpus(self, base: int):
+        return base if self.scale == 1.0 else base * self.scale
+
+    def core_h(self, base: float) -> float:
+        return base if self.scale == 1.0 else base * self.scale
+
+
+PRODUCTION = Sizing()
+_TEST_SIZING: Sizing | None = None  # test-only: the rehearsal's synthetic sizing
+_TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for init's revision check
+
+
+class StepsError(Exception):
+    """The history, the host evidence or the arguments are not usable: an input error (exit 2)."""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fmt(value) -> str:
+    value = float(value)
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
+def ceil_core_h(value: float) -> float:
+    """A reservation rounded up to 1e-6 core-h, so a formula's exact fit is never lost to float rounding."""
+    return float(Decimal(repr(value)).quantize(Decimal("0.000001"), rounding=ROUND_CEILING))
+
+
+# -- B funding (spec §5; RS-C1; C1) --------------------------------------------------------------------------------
+
+def bound_core_h(cpus: float, timeout_s: float) -> float:
+    """A job's booked bound ``cpus × (timeout + 300 s)`` in core-h (RS-C2)."""
+    return cpus * (timeout_s + cb.CLEANUP_TAIL_S) / cb.CORE_H_CPU_S
+
+
+def t_b(w_b: float) -> int:
+    """The B chunk timeout ``ceil(2 × w_B / 300) × 300`` from the B smoke's chunk wall time."""
+    return int(math.ceil(2 * w_b / 300.0)) * 300
+
+
+def r_b(c: float, t_b_s: float, sizing: Sizing = PRODUCTION) -> float:
+    """``R_B(c) = max(1.1 × N × c / 3600, (N − 256) × c / 3600 + 2 × bound_B)`` core-h, N = 8,192 runs: 10% over the
+    expected spend, or the last launch after one failure (the other chunks, the failed job at its bound and the spare's
+    bound), whichever is larger."""
+    runs = sizing.b_chunks * ROLLOUT_CHUNK_RUNS
+    bound = bound_core_h(sizing.cpus(GAMEPLAY_CPUS), t_b_s)
+    return max(1.1 * runs * c / 3600.0, (runs - ROLLOUT_CHUNK_RUNS) * c / 3600.0 + 2 * bound)
+
+
+def funding_need(spent: float, j: int, r: float, sizing: Sizing = PRODUCTION) -> float:
+    """``reconciled + (4 − j) × (R_B + U) + F`` core-h before B round ``j`` (``j`` = 1 is the round-1 check)."""
+    return spent + (4 - j) * (r + sizing.core_h(U)) + sizing.core_h(F)
+
+
+def funding_verdict(need: float, *, cap: float, raised: bool, raised_cap: float, j: int) -> str:
+    """``pass`` within the effective cap; ``raise`` when it fails at 700 but passes at 750 and the cap was never
+    raised (C1: one ``set-cap``, after ``set-stage-b-routed``); otherwise ``stop`` before round 1 (a budget STOP) or
+    ``short`` before round j ≥ 2 (the gate plays round j − 1)."""
+    if need <= cap:
+        return "pass"
+    if not raised and need <= raised_cap:
+        return "raise"
+    return "stop" if j == 1 else "short"
+
+
+# -- the plan's roots and commands ---------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Plan:
+    """Where everything is (plan "Roots") and how commands are rendered."""
+
+    root: Path
+    state_dir: Path
+    g_run: str
+    base_cap: float = BASE_CAP
+    sizing: Sizing = PRODUCTION
+
+    @property
+    def a(self) -> Path:
+        return self.root / cb.NEURAL_COMBAT
+
+    @property
+    def fr(self) -> Path:
+        return self.a / "full-run/gym-1.2.9/run-search"
+
+    @property
+    def p(self) -> Path:
+        return self.root / ei.IMPORT_ROOT / EPOCH / "stage2-policy"
+
+    @property
+    def s1(self) -> Path:
+        return self.root / ei.IMPORT_ROOT / EPOCH / "s1"
+
+    @property
+    def identity_file(self) -> Path:
+        return self.fr / "search-identity.json"  # C7: inside the checkout, readable by the containers
+
+    @property
+    def gates(self) -> Path:
+        return self.fr / "gates"
+
+    @property
+    def raised_cap(self) -> float:
+        return self.base_cap * RAISED_CAP / BASE_CAP
+
+    def config(self, name: str) -> Path:
+        return self.root / CONFIGS[name]
+
+    def script(self, name: str) -> str:
+        return str(self.root / "scripts/neural" / name)
+
+    def budget(self, verb: str, *args) -> list[str]:
+        return ["python3.12", self.script("cpu_budget.py"), verb, "--state-dir", str(self.state_dir),
+                "--cap", _fmt(self.base_cap), *map(str, args)]
+
+    def registry(self, verb: str, *args) -> list[str]:
+        return ["python3.12", self.script("native_registry.py"), verb, *map(str, args)]
+
+    def gate(self, verb: str, *args) -> list[str]:
+        return ["python3.12", self.script("run_gates.py"), verb, *map(str, args)]
+
+    def steps(self, verb: str, *args) -> list[str]:
+        return ["python3.12", self.script("run_search_steps.py"), verb, *map(str, args)]
+
+    def spec_file(self, step_id: str) -> Path:
+        return self.state_dir / "state/specs" / f"{step_id}.json"
+
+    def job_dir(self, kind: str, lane: str, jid: str) -> Path:
+        return cb.job_directory({"root": str(self.root)}, kind, lane, jid)
+
+    def policy_dir(self, lane: str, jid: str) -> Path:
+        return self.job_dir("pg-update", lane, jid) / "policy"
+
+
+def search_args(plan: Plan) -> list[str]:
+    return ["--search-player", SEARCH_PLAYER, "--teachers", str(plan.root / TEACHERS), "--search-kinds", SEARCH_KINDS]
+
+
+def job(label: str, kind: str, cpus, timeout, entry: str, args: list[str], *, scope: str = "production",
+        expect: dict | None = None) -> dict:
+    """One lane-spec job (``cpu_budget.JobSpec.from_json``'s keys)."""
+    return {"label": label, "kind": kind, "scope": scope, "cpus": cpus, "timeout": timeout, "entry": entry,
+            "args": list(args), "expect": dict(expect or {})}
+
+
+def lane_spec(name: str, jobs: list[dict], *, spare: dict | None = None, parallel: int = 2,
+              stop_censored_at: int | None = None, abandon: float | None = None) -> dict:
+    spec = {"lane": name, "parallel": parallel, "jobs": [*jobs, *([spare] if spare else [])]}
+    if spare is not None:
+        spec["spare"] = spare["label"]
+    if stop_censored_at is not None:
+        spec["stop_censored_at"] = stop_censored_at
+    if abandon is not None:
+        spec["abandon_cpu_s_per_run"] = abandon
+    return spec
+
+
+def chunk_label(index: int) -> str:
+    return f"c-{index:03d}"
+
+
+def rollout_spec(plan: Plan, name: str, *, round_index: int, parent_dir: Path, parent_sha: str, search: str | None,
+                 scope: str = "production", chunks: int | None = None, timeout: int | None = None,
+                 stop_censored_at: int | None = None, abandon: float | None = None, spare: bool = True) -> dict:
+    """A rollout lane: ``chunks`` sampled ``stage2-train`` chunks of 256 runs from the parent, S1 combat, the search
+    player at elites and bosses iff ``search`` (the identity digest, or None), and the predeclared spare with fresh
+    indices right after the schedule (``chunks`` × 256, 256)."""
+    cpus = plan.sizing.cpus(GAMEPLAY_CPUS)
+    timeout = S1_ROLLOUT[1] if timeout is None else timeout
+    expect = {"parent_sha256": parent_sha, "round": round_index, "search_identity": search or rb.NO_SEARCH}
+
+    def chunk(index: int) -> dict:
+        args = ["--panel", "stage2-train", "--round", str(round_index), "--runs",
+                f"{index * ROLLOUT_CHUNK_RUNS}:{ROLLOUT_CHUNK_RUNS}", "--seed", str(ROLLOUT_SEED),
+                "--combat-player", f"student:{plan.s1}", "--noncombat-player",
+                f"stage2:{parent_dir},sha={parent_sha},sample=on", "--parallel", PARALLEL,
+                *(search_args(plan) if search else []), "--output", f"{cb.JOB_DIR_TOKEN}/run"]
+        return job(chunk_label(index), "rollout-chunk", cpus, timeout, "full_run_entry.py", args, scope=scope,
+                   expect=expect)
+
+    count = chunks if chunks is not None else 1
+    return lane_spec(name, [chunk(i) for i in range(count)], spare=chunk(count) if spare else None,
+                     stop_censored_at=stop_censored_at, abandon=abandon)
+
+
+def eval_spec(plan: Plan, name: str, *, panel: str, policy_dir: Path, policy_sha: str, search: str | None,
+              expect_identity: bool = True) -> dict:
+    """An evaluation arm's lane: the panel in 8-run chunks (``selection-256`` 32 × 8, ``final-512`` 64 × 8), argmax
+    stage-2 play of the pinned policy with S1 combat, plus the search player iff ``search``. ``expect`` binds the
+    policy (``parent_sha256``) and, unless ``expect_identity`` is false (``base-search``, whose identity is derived from
+    its own chunks), the search identity; ``round`` is never set (Task 9)."""
+    cpus, timeout = SEARCH_EVAL if search is not None else S1_EVAL
+    cpus = plan.sizing.cpus(cpus)
+    expect = {"parent_sha256": policy_sha}
+    if expect_identity:
+        expect["search_identity"] = search or rb.NO_SEARCH
+    jobs = []
+    size = plan.sizing.eval_chunk_runs
+    for index in range(PANEL_RUNS[panel] // size):
+        args = ["--panel", panel, "--seed", str(PANEL_SEEDS[panel]), "--runs",
+                f"{index * size}:{size}", "--combat-player", f"student:{plan.s1}",
+                "--noncombat-player", f"stage2:{policy_dir},sha={policy_sha}", "--parallel", PARALLEL,
+                *(search_args(plan) if search is not None else []), "--output", f"{cb.JOB_DIR_TOKEN}/run"]
+        jobs.append(job(chunk_label(index), PANEL_KINDS[panel], cpus, timeout, "full_run_entry.py", args,
+                        expect=expect))
+    return lane_spec(name, jobs)
+
+
+def pg_job(plan: Plan, *, parent_dir: Path, parent_sha: str, batch_seq: int, config: str, config_sha: str,
+           round_index: int, search: str | None, timeout: int, scope: str = "production") -> dict:
+    """The PG update: ``run_policy_pg_entry.py`` on the admitted batch (Tasks 6-7's job contract: all five ``expect``
+    keys, each bound input flag once, absolute plain paths, the canonical ``$P`` reference, ``--batch-scope`` for a
+    nonproduction batch, ``--search-identity`` the batch's)."""
+    args = ["--parent", str(parent_dir), "--reference", str(plan.p), "--batch-seq", str(batch_seq),
+            *(["--batch-scope", scope] if scope != "production" else []),
+            "--search-identity", str(plan.identity_file) if search else rb.NO_SEARCH,
+            "--config", str(plan.config(config)), "--round", str(round_index), "--combat-checkpoint", S1CK,
+            "--output", f"{cb.JOB_DIR_TOKEN}/policy"]
+    expect = {"parent_sha256": parent_sha, "batch_seq": batch_seq, "config_sha256": config_sha,
+              "round": round_index, "search_identity": search or rb.NO_SEARCH}
+    return job("update", "pg-update", plan.sizing.cpus(PG_A[0]), timeout, "run_policy_pg_entry.py", args,
+               scope=scope, expect=expect)
+
+
+def selectors_spec(plan: Plan) -> dict:
+    """The five gated selectors at ``G_RUN`` (Task 11 Step 2), one job each, serial; each is the sole entry argument
+    (the supervisor adds the integration switch)."""
+    cpus, timeout = SELECTOR
+    jobs = [job(selector.lstrip("-"), "gated-selector", plan.sizing.cpus(cpus), timeout, "gated_tests_entry.py",
+                [selector]) for selector in GATED_SELECTORS]
+    return lane_spec("checks", jobs, parallel=1)
+
+
+def boss_check_spec(plan: Plan) -> dict:
+    """The act-boss row check (plan Task 3 Step 6; ran before ``G_RUN``, rendered here for the parser rehearsal)."""
+    cpus, timeout = BOSS_CHECK
+    rollouts = [str(plan.a / f"full-run/gym-1.2.9/stage2-r40/chunk-{i}/run") for i in range(BOSS_CHECK_CHUNKS)]
+    args = ["--policy", str(plan.p), "--policy-sha", PSHA, "--round0-summary", str(plan.a / BOSS_CHECK_ROUND0),
+            "--rollouts", *rollouts, "--out", f"{cb.JOB_DIR_TOKEN}/check.json"]
+    return lane_spec("boss-check", [job("check", "check", plan.sizing.cpus(cpus), timeout, "boss_rows_check.py",
+                                        args)], parallel=1)
+
+
+# -- host evidence -------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Policy:
+    seq: int
+    path: Path
+    sha: str
+    round: int
+
+
+@dataclass(frozen=True)
+class Arm:
+    seq: int
+    policy_sha: str
+    policy_round: int
+
+
+def lane_of(jid: str) -> str:
+    return jid.split(".", 1)[0]
+
+
+def _chunk_summary(rec: dict) -> dict:
+    """A gameplay job's chunk summary, read once and checked against the digest the supervisor recorded."""
+    output = Path(rec["entry_output"])
+    relative = f"{output.relative_to(Path(rec['job_dir'])).as_posix()}/{ei.SUMMARY}"
+    digest = (rec.get("end") or {}).get("digests", {}).get(relative)
+    if digest is None:
+        raise StepsError(f"job {rec['job_id']}: its record digests no {relative}")
+    try:
+        fd, _ = ei._open_policy_directory(output, f"job {rec['job_id']} output")
+        try:
+            data = ei._read_leaf(fd, ei.SUMMARY, f"job {rec['job_id']} output")
+        finally:
+            os.close(fd)
+    except ei.NativeTrustError as error:
+        raise StepsError(str(error)) from None
+    if _sha256(data) != digest:
+        raise StepsError(f"job {rec['job_id']}: its chunk summary is not the one the supervisor digested")
+    try:
+        summary = json.loads(data)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise StepsError(f"job {rec['job_id']}: its chunk summary is not JSON ({error})") from None
+    if not isinstance(summary, dict):
+        raise StepsError(f"job {rec['job_id']}: its chunk summary is not an object")
+    return summary
+
+
+class HostFacts:
+    """The host evidence the program reads: supervisor job records (validated), the canonical registry, the ledger
+    and the gate documents. Every lookup is of evidence that never changes once written, except ``ledger``, which only
+    ``Decision``s read (and record)."""
+
+    def __init__(self, plan: Plan):
+        self.plan = plan
+
+    def _entries(self) -> tuple[dict, ...]:
+        try:
+            return ei.registry_entries(EPOCH)
+        except ei.NativeTrustError as error:
+            raise StepsError(str(error)) from None
+
+    def records(self, lane: str) -> list[dict]:
+        """Every host job record of ``lane``, validated, in (label, attempt) order."""
+        directory = self.plan.state_dir / cb.JOBS_SUBDIR
+        out = []
+        for path in sorted(directory.glob(f"{lane}.*.json")):
+            jid = path.name[:-len(".json")]
+            if cb._JOB_ID.match(jid) is None or lane_of(jid) != lane:
+                continue
+            try:
+                out.append(nr.load_job(jid)[0])
+            except nr.AdmissionRefused as error:
+                raise StepsError(str(error)) from None
+        return sorted(out, key=lambda rec: (rec["label"], rec["attempt"]))
+
+    def record(self, jid: str) -> dict:
+        try:
+            return nr.load_job(jid)[0]
+        except nr.AdmissionRefused as error:
+            raise StepsError(str(error)) from None
+
+    def _one(self, kind: str, match: Callable[[dict], bool], what: str) -> dict:
+        found = [entry for entry in self._entries() if entry.get("kind") == kind and match(entry)]
+        if len(found) != 1:
+            raise StepsError(f"{len(found)} registry {kind} entries for {what}, not exactly one")
+        return found[0]
+
+    def batch_seq(self, lane: str) -> int:
+        entry = self._one("batch", lambda e: {lane_of(j) for j in e["jobs"]} == {lane}, f"lane {lane}")
+        return entry["seq"]
+
+    def policy(self, jid: str) -> Policy:
+        entry = self._one("run-policy", lambda e: e.get("job") == jid, f"job {jid}")
+        return Policy(entry["seq"], self.plan.root / entry["path"], entry["digests"][ei.SUMMARY], entry["round"])
+
+    def arm(self, lane: str) -> Arm:
+        entry = self._one("arm", lambda e: {lane_of(j) for j in e["jobs"]} == {lane}, f"lane {lane}")
+        return Arm(entry["seq"], entry["policy_sha256"], entry["policy_round"])
+
+    def identity_digest(self) -> str:
+        path = self.plan.identity_file
+        try:
+            identity = rb.parse_search_identity(path.read_bytes(), str(path))
+        except (OSError, ValueError) as error:
+            raise StepsError(f"the search identity file: {error}") from None
+        return rb.search_identity_digest(identity)
+
+    def config_sha(self, name: str) -> str:
+        return _sha256(self.plan.config(name).read_bytes())
+
+    def chunk(self, jid: str) -> dict:
+        """A finished gameplay job's measurement: charged CPU-s, runs, censored runs and wall time."""
+        rec = self.record(jid)
+        end = rec.get("end") or {}
+        summary = _chunk_summary(rec) if end.get("status") == "success" else {}
+        aggregates = summary.get("aggregates") if isinstance(summary.get("aggregates"), dict) else {}
+        censored = aggregates.get("censored") if isinstance(aggregates.get("censored"), dict) else {}
+        return {"job": jid, "status": end.get("status"), "charged_cpu_s": end.get("charged_cpu_s"),
+                "runs": aggregates.get("runs"), "censored": sum(censored.values()),
+                "wall_s": (end["charge_end_t"] - end["charge_start_t"]) if end.get("charge_start_t") is not None
+                and end.get("charge_end_t") is not None else None}
+
+    def lane_cost(self, lane: str) -> tuple[float, int]:
+        """A rollout lane's charged CPU-s (every job, failed ones included: failed work is charged) and its completed
+        runs (successful chunks)."""
+        cpu, runs = 0.0, 0
+        for rec in self.records(lane):
+            measured = self.chunk(rec["job_id"])
+            cpu += measured["charged_cpu_s"] or 0.0
+            if measured["status"] == "success":
+                runs += measured["runs"] or 0
+        return cpu, runs
+
+    def ledger(self) -> dict:
+        """The ledger now: spend (reconciled plus live exposure) and the effective cap, in core-h."""
+        path = self.plan.state_dir / cb.LEDGER_NAME
+        with cb.Ledger.open(path, cap_core_h=self.plan.base_cap) as ledger:
+            snap = ledger.snapshot()
+            spent = (ledger.reconciled_cpu_s() + ledger.running_exposure_cpu_s()) / cb.CORE_H_CPU_S
+            return {"spent_core_h": spent, "cap_core_h": ledger.cap_core_h, "raised": snap["cap_raise"] is not None}
+
+    def gate_means(self, path: Path) -> tuple[float, float | None]:
+        """A RUN-SEARCH document's candidate and baseline mean floors."""
+        try:
+            document = json.loads(Path(path).read_text())
+            arms = document["arms"]
+            return float(arms["a"]["mean_floors"]), (None if arms.get("b") is None
+                                                     else float(arms["b"]["mean_floors"]))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise StepsError(f"gate document {path}: {error}") from None
+
+
+# -- the program ---------------------------------------------------------------------------------------------------
+
+@dataclass
+class Step:
+    """One controller step: run ``commands`` in order; the first nonzero exit (or the last command's exit) is the
+    outcome, recorded with ``record --step ID --exit N [--command I]``."""
+
+    id: str
+    task: int
+    title: str
+    commands: list[list[str]]
+    transitions: dict[str, str]
+    spec: dict | None = None
+    spec_file: Path | None = None
+    lane: dict | None = None  # {name, reservation_core_h, stop_censored_at, abandon_cpu_s_per_run} when admitted here
+
+
+@dataclass
+class Decision:
+    """A branch the program decides from mutable host evidence: evaluated once by ``next`` and recorded."""
+
+    id: str
+    task: int
+    title: str
+    evaluate: Callable[[], dict]
+
+
+@dataclass
+class End:
+    status: str  # "complete" | "hold"
+    reason: str
+    result: dict | None = None
+    final: dict | None = None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    exit: int
+    command: int | None = None  # the index of the command that exited nonzero (None: all ran; ``exit`` is the last's)
+
+    @property
+    def ok(self) -> bool:
+        return self.exit == 0
+
+
+class Hold(Exception):
+    """A STOP (or an abandon or budget STOP): M1 holds for the user, with no ``final-512`` (#4b)."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class Ctx:
+    """What the program knows: the arm tuples (spec §6b) and its transition log."""
+
+    arms: dict = field(default_factory=dict)
+    log: list = field(default_factory=list)
+
+    def set_arm(self, arm: str, *, policy_path, policy_sha: str, policy_round: int, sel_arm_seq, accepted: bool,
+                why: str) -> None:
+        self.arms[arm] = {"policy_path": str(policy_path), "policy_sha": policy_sha, "policy_round": policy_round,
+                          "sel_arm_seq": sel_arm_seq, "accepted_in_stage": accepted}
+        self.log.append(f"{why}: {arm} := {self.arms[arm]}")
+
+
+LANE_EXITS = {1: "a job failed (HALT)", 2: "refused before booking", 3: "the lane reservation is exhausted (HALT)",
+              4: "a budget refusal", 5: "a supervision HALT", 6: "a C11 stop rule tripped (HALT)"}
+STOP_ALWAYS = "any other exit, at any command: STOP (hold for the user; no final-512)"
+
+
+def _describe(outcome: Outcome, step: Step) -> str:
+    where = f"command {outcome.command}" if outcome.command is not None else "its last command"
+    return f"{step.id}: {where} exited {outcome.exit}"
+
+
+class M1:
+    """RUN-SEARCH M1 after ``G_RUN`` (plan Tasks 11-16), as a generator of ``Step``/``Decision`` items ending in an
+    ``End``."""
+
+    def __init__(self, plan: Plan, facts, ctx: Ctx):
+        self.plan, self.facts, self.ctx = plan, facts, ctx
+        self.sizing = plan.sizing
+        self.r0: Arm | None = None
+        self.base: Arm | None = None
+        self.p0 = (plan.p, PSHA, START_ROUND)
+
+    # -- step makers -----------------------------------------------------------------------------------------
+
+    def command(self, step_id: str, task: int, title: str, commands: list[list[str]], transitions=None) -> Step:
+        return Step(step_id, task, title, commands,
+                    transitions or {"0": "continue", "other": STOP_ALWAYS})
+
+    def lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
+             close: bool = True):
+        """Run a lane spec: admit the lane first when ``reservation`` is given (with the spec's C11 limits), and close
+        it after when ``close``. Any nonzero exit is a STOP."""
+        name = spec["lane"]
+        commands, lane = [], None
+        if reservation is not None:
+            limits = []
+            if spec.get("stop_censored_at") is not None:
+                limits += ["--stop-censored-at", spec["stop_censored_at"]]
+            if spec.get("abandon_cpu_s_per_run") is not None:
+                limits += ["--abandon-cpu-s-per-run", _fmt(spec["abandon_cpu_s_per_run"])]
+            commands.append(self.plan.budget("admit-lane", "--name", name, "--reservation", _fmt(reservation),
+                                             *limits))
+            lane = {"name": name, "reservation_core_h": reservation,
+                    "stop_censored_at": spec.get("stop_censored_at"),
+                    "abandon_cpu_s_per_run": spec.get("abandon_cpu_s_per_run")}
+        spec_file = self.plan.spec_file(step_id)
+        commands.append(self.plan.budget("lane", "--spec", spec_file))
+        if close:
+            commands.append(self.plan.budget("close-lane", "--name", name))
+        transitions = {"0": "every job succeeded (a failed rollout chunk replaced once by its spare): continue"}
+        transitions.update({str(code): f"STOP: {text}" for code, text in LANE_EXITS.items()})
+        transitions["other"] = STOP_ALWAYS
+        step = Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane)
+        outcome = yield step
+        if not outcome.ok:
+            raise Hold(_describe(outcome, step))
+        return outcome
+
+    def run_command(self, step_id: str, task: int, title: str, commands: list[list[str]]):
+        step = self.command(step_id, task, title, commands)
+        outcome = yield step
+        if not outcome.ok:
+            raise Hold(_describe(outcome, step))
+
+    # -- admissions ------------------------------------------------------------------------------------------
+
+    def admit_arm(self, step_id: str, task: int, lane: str, *, panel: str, policy_sha: str, search: bool):
+        jobs = [rec["job_id"] for rec in self.facts.records(lane)]
+        yield from self.run_command(step_id, task, f"admit the {panel} arm of lane {lane}", [self.plan.registry(
+            "admit-arm", "--panel", panel, "--policy-sha", policy_sha, "--search-identity",
+            self.plan.identity_file if search else rb.NO_SEARCH, "--jobs", *jobs, "--g-run", self.plan.g_run)])
+        arm = self.facts.arm(lane)
+        if arm.policy_sha != policy_sha:
+            raise StepsError(f"lane {lane}'s admitted arm plays {arm.policy_sha}, not {policy_sha}")
+        return arm
+
+    def batch_jobs(self, lane: str, *, chunks: int, spare: str | None) -> tuple[list[str], list[str]]:
+        """A finished rollout lane's batch: the successful jobs, and the one ``J_OLD=J_NEW`` replacement if a chunk
+        failed and its spare played (spec §4 "Faults"). Anything else is an input error."""
+        records = self.facts.records(lane)
+        labels = {chunk_label(i) for i in range(chunks)}
+        ok = [rec["job_id"] for rec in records if (rec.get("end") or {}).get("status") == "success"]
+        failed = [rec["job_id"] for rec in records if (rec.get("end") or {}).get("status") != "success"]
+        played = {rec["label"] for rec in records}
+        replaces = []
+        if spare is not None and spare in played:
+            if len(failed) != 1 or failed[0].split(".")[1] not in labels:
+                raise StepsError(f"lane {lane}: its spare played, but its failures are {failed}, not one chunk")
+            replaces = [f"{failed[0]}={cb.job_id(lane, spare)}"]
+        elif failed:
+            raise StepsError(f"lane {lane}: failed jobs {failed} without the spare")
+        expected = (labels - {failed[0].split(".")[1]}) | {spare} if replaces else labels
+        if {jid.split(".")[1] for jid in ok} != expected or len(ok) != len(expected):
+            raise StepsError(f"lane {lane}: its successful jobs {sorted(ok)} are not the schedule's chunks")
+        return ok, replaces
+
+    def admit_batch(self, step_id: str, task: int, lane: str, *, scope: str, round_index: int, parent_sha: str,
+                    chunks: int, spare: str | None, search: bool) -> int:
+        jobs, replaces = self.batch_jobs(lane, chunks=chunks, spare=spare)
+        command = self.plan.registry(
+            "admit-batch", "--scope", scope, "--round", round_index, "--parent-sha", parent_sha, "--scheduled",
+            f"0:{chunks * ROLLOUT_CHUNK_RUNS}", "--search-identity",
+            self.plan.identity_file if search else rb.NO_SEARCH, "--jobs", *jobs,
+            *[arg for pair in replaces for arg in ("--replaces", pair)], "--g-run", self.plan.g_run)
+        yield from self.run_command(step_id, task, f"admit the round-{round_index} batch of lane {lane}", [command])
+        return self.facts.batch_seq(lane)
+
+    def admit_policy(self, step_id: str, task: int, jid: str, *, batch_seq: int, config: str,
+                     scope: str = "production") -> Policy:
+        yield from self.run_command(step_id, task, f"admit the policy of {jid}", [self.plan.registry(
+            "admit-policy", "--job", jid, "--batch-seq", batch_seq, "--config-sha", self.facts.config_sha(config),
+            "--scope", scope, "--g-run", self.plan.g_run)])
+        return self.facts.policy(jid)
+
+    # -- the program -----------------------------------------------------------------------------------------
+
+    def run(self):
+        try:
+            result, final = yield from self.m1()
+            end = End("complete", "M1 ended (a recommendation only, #1f)", result=result, final=final)
+        except Hold as hold:
+            end = End("hold", hold.reason)
+        while True:
+            yield end
+
+    def m1(self):
+        yield from self.task11()
+        candidates = yield from self.task12()
+        gates = yield from self.task13(candidates)
+        if any(verdict == "PASS" for verdict, _ in gates.values()):
+            result, gated = yield from self.task14(candidates, gates)
+        else:
+            result, gated = yield from self.task15(candidates, gates)
+        final = yield from self.task16(result, gated)
+        return result, final
+
+    # Task 11 ------------------------------------------------------------------------------------------------
+
+    def task11(self):
+        plan = self.plan
+        yield from self.lane("t11.checks", 11, "the five gated selectors at G_RUN, serial (any failure is a STOP)",
+                             selectors_spec(plan), reservation=self.sizing.core_h(RESERVATIONS["checks"]))
+        yield from self.lane("t11.r0-sel", 11, "r0-sel: the import with S1 on selection-256 (32 x 8, argmax)",
+                             eval_spec(plan, "r0-sel", panel=SELECTION_PANEL, policy_dir=plan.p, policy_sha=PSHA,
+                                       search=None),
+                             reservation=self.sizing.core_h(RESERVATIONS["r0-sel"]))
+        self.r0 = yield from self.admit_arm("t11.r0-sel.admit-arm", 11, "r0-sel", panel=SELECTION_PANEL,
+                                            policy_sha=PSHA, search=False)
+        yield from self.lane("t11.base-search", 11, "base-search: the import with S1 and search at elites and bosses",
+                             eval_spec(plan, "base-search", panel=SELECTION_PANEL, policy_dir=plan.p,
+                                       policy_sha=PSHA, search="identity", expect_identity=False),
+                             reservation=self.sizing.core_h(RESERVATIONS["base-search"]))
+        yield from self.run_command("t11.search-identity", 11, "write $FR/search-identity.json from base-search's "
+                                    "provenance and check it against SCFG (C7)",
+                                    [plan.steps("search-identity", "--lane", "base-search")])
+        self.base = yield from self.admit_arm("t11.base-search.admit-arm", 11, "base-search", panel=SELECTION_PANEL,
+                                              policy_sha=PSHA, search=True)
+        step = self.command("t11.replay", 11, "the P11 determinism replay of r0-sel and base-search (C12)",
+                            [plan.steps("replay", "--r0-sel-arm", self.r0.seq, "--base-search-arm",
+                                        self.base.seq)],
+                            {"0": "no r0-sel difference (base-search differences are reported only): continue",
+                             "6": "STOP: an r0-sel floor or outcome difference (P11)",
+                             "2": "STOP: a missing or extra (index, seed) pair, or unreadable evidence",
+                             "other": STOP_ALWAYS})
+        outcome = yield step
+        if not outcome.ok:
+            raise Hold(_describe(outcome, step) + (" (P11: an r0-sel difference)" if outcome.exit == 6 else ""))
+        # Task 11 Step 4 (boss-init) does not apply: Task 3 gave TRAINED, so P0 is the import and PREV_SEL r0-sel.
+        yield from self.smoke_a()
+
+    def smoke_a(self):
+        plan = self.plan
+        p_dir, p_sha, _ = self.p0
+        spec = rollout_spec(plan, "smoke-a", round_index=SMOKE_A_ROUND, parent_dir=p_dir, parent_sha=p_sha,
+                            search=None, scope="smoke", stop_censored_at=SMOKE_STOP_CENSORED, spare=False)
+        spec["jobs"][0]["label"] = "rollout"
+        yield from self.lane("t11.smoke-a.rollout", 11, "smoke A: one 256-run chunk at round 62 from P0 "
+                             "(STOP at 6 censored runs)", spec,
+                             reservation=self.sizing.core_h(RESERVATIONS["smoke-a"]), close=False)
+        rollout = cb.job_id("smoke-a", "rollout")
+
+        def measure() -> dict:
+            chunk = self.facts.chunk(rollout)
+            c_a = chunk["charged_cpu_s"] / chunk["runs"]
+            return {"verdict": "stop" if c_a > SMOKE_A_MAX_CPU_S_PER_RUN else "pass", "c_A": c_a, **chunk}
+
+        decision = yield Decision("t11.smoke-a.measure", 11, f"STOP if c_A > {SMOKE_A_MAX_CPU_S_PER_RUN} CPU-s per "
+                                  "run (P14)", measure)
+        if decision["verdict"] != "pass":
+            raise Hold(f"t11.smoke-a.measure: c_A {decision['c_A']:.3f} CPU-s per run exceeds "
+                       f"{SMOKE_A_MAX_CPU_S_PER_RUN} (P14)")
+        yield from self.run_command("t11.smoke-a.admit-batch", 11, "admit the smoke batch (counter reconciliation)",
+                                    [plan.registry("admit-batch", "--scope", "smoke", "--round", SMOKE_A_ROUND,
+                                                   "--parent-sha", p_sha, "--scheduled", f"0:{ROLLOUT_CHUNK_RUNS}",
+                                                   "--search-identity", rb.NO_SEARCH, "--jobs", rollout,
+                                                   "--g-run", plan.g_run)])
+        batch = self.facts.batch_seq("smoke-a")
+        update = pg_job(plan, parent_dir=p_dir, parent_sha=p_sha, batch_seq=batch, config="smoke",
+                        config_sha=self.facts.config_sha("smoke"), round_index=SMOKE_A_ROUND, search=None,
+                        timeout=PG_A[1], scope="smoke")
+        yield from self.lane("t11.smoke-a.update", 11, "the smoke update (run-search-smoke.toml, rollout_runs 0)",
+                             lane_spec("smoke-a", [update], parallel=1), reservation=None, close=False)
+        policy = yield from self.admit_policy("t11.smoke-a.admit-policy", 11, cb.job_id("smoke-a", "update"),
+                                              batch_seq=batch, config="smoke", scope="smoke")
+        cpus, timeout = S1_EVAL
+        play = job("play", "selection-chunk", self.sizing.cpus(cpus), timeout, "full_run_entry.py",
+                   ["--panel", "smoke", "--runs", f"0:{SMOKE_PLAY_RUNS}", "--seed", str(SELECTION_SEED),
+                    "--combat-player", f"student:{plan.s1}", "--noncombat-player",
+                    f"stage2:{policy.path},sha={policy.sha}", "--policy-scope", "smoke", "--parallel", PARALLEL,
+                    "--output", f"{cb.JOB_DIR_TOKEN}/run"], scope="smoke", expect={"parent_sha256": policy.sha})
+        yield from self.lane("t11.smoke-a.play", 11, "play the admitted smoke policy for 8 runs (must exit 0)",
+                             lane_spec("smoke-a", [play], parallel=1), reservation=None, close=True)
+
+    # Task 12 ------------------------------------------------------------------------------------------------
+
+    def task12(self):
+        p_dir, p_sha, p_round = self.p0
+        for arm in ("a1", "a2"):
+            self.ctx.set_arm(arm, policy_path=p_dir, policy_sha=p_sha, policy_round=p_round,
+                             sel_arm_seq=self.r0.seq, accepted=False, why="stage A starts (spec §6b)")
+        chunks = self.sizing.a_chunks
+        spare = chunk_label(chunks)
+        yield from self.lane("t12.r9.rollouts", 12, "round 9, shared by A1 and A2 (#5b): 64 chunks from P0 and the "
+                             "spare c-064", rollout_spec(self.plan, "r9", round_index=9, parent_dir=p_dir,
+                                                        parent_sha=p_sha, search=None, chunks=chunks,
+                                                        stop_censored_at=A_STOP_CENSORED),
+                             reservation=self.sizing.core_h(RESERVATIONS["a-round"]))
+        shared = yield from self.admit_batch("t12.r9.admit-batch", 12, "r9", scope="production", round_index=9,
+                                             parent_sha=p_sha, chunks=chunks, spare=spare, search=False)
+        for k in A_ROUNDS:
+            for arm in ("a1", "a2"):
+                yield from self.a_round(arm, k, task=12, batch_seq=shared if k == 9 else None)
+        return {arm: (dict(self.ctx.arms[arm]) if self.ctx.arms[arm]["accepted_in_stage"] else None)
+                for arm in ("a1", "a2")}
+
+    def a_round(self, arm: str, k: int, *, task: int, batch_seq: int | None):
+        """One stage-A (or continuation) round of ``arm`` (Task 12 Step 2): rollouts (k > 9), update, selection and
+        the pinned ``stage2-round`` acceptance (#1a)."""
+        plan, state = self.plan, self.ctx.arms[arm]
+        prefix = f"t{task}.{arm}.r{k}"
+        chunks = self.sizing.a_chunks
+        if batch_seq is None:
+            lane = f"{arm}-r{k}"
+            yield from self.lane(f"{prefix}.rollouts", task, f"{arm} round {k}: rollouts from its last accepted "
+                                 "policy", rollout_spec(plan, lane, round_index=k,
+                                                       parent_dir=Path(state["policy_path"]),
+                                                       parent_sha=state["policy_sha"], search=None, chunks=chunks,
+                                                       stop_censored_at=A_STOP_CENSORED),
+                                 reservation=self.sizing.core_h(RESERVATIONS["a-round"]))
+            batch_seq = yield from self.admit_batch(f"{prefix}.admit-batch", task, lane, scope="production",
+                                                    round_index=k, parent_sha=state["policy_sha"], chunks=chunks,
+                                                    spare=chunk_label(chunks), search=False)
+        update_lane = f"{arm}-u{k}"
+        update = pg_job(plan, parent_dir=Path(state["policy_path"]), parent_sha=state["policy_sha"],
+                        batch_seq=batch_seq, config=arm, config_sha=self.facts.config_sha(arm), round_index=k,
+                        search=None, timeout=PG_A[1])
+        yield from self.lane(f"{prefix}.update", task, f"{arm} round {k}: the PG update (run-search-{arm}.toml)",
+                             lane_spec(update_lane, [update], parallel=1),
+                             reservation=self.sizing.core_h(RESERVATIONS["a-update"]))
+        policy = yield from self.admit_policy(f"{prefix}.admit-policy", task, cb.job_id(update_lane, "update"),
+                                              batch_seq=batch_seq, config=arm)
+        sel_lane = f"{arm}-s{k}"
+        yield from self.lane(f"{prefix}.selection", task, f"{arm} round {k}: S1 selection-256 of the new policy",
+                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
+                                       policy_sha=policy.sha, search=None),
+                             reservation=self.sizing.core_h(RESERVATIONS["selection"]))
+        selection = yield from self.admit_arm(f"{prefix}.admit-arm", task, sel_lane, panel=SELECTION_PANEL,
+                                              policy_sha=policy.sha, search=False)
+        out = plan.gates / f"{arm}-r{k}-acceptance.json"
+        step = self.command(f"{prefix}.acceptance", task, f"{arm} round {k}: pinned stage2-round acceptance",
+                            [plan.gate("stage2-round", "--candidate-arm", selection.seq, "--candidate-sha",
+                                       policy.sha, "--candidate-round", k, "--previous-arm", state["sel_arm_seq"],
+                                       "--previous-sha", state["policy_sha"], "--round0-arm", self.r0.seq,
+                                       "--round0-sha", PSHA, "--out", out)],
+                            {"0": f"accepted: {arm} := (this round's policy, sha, {k}, its selection arm, true)",
+                             "5": f"rejected: the round is discarded; {arm} keeps its last accepted policy (#1a)",
+                             "6": "STOP: a censor margin of 3 or more", "2": "STOP: an input error",
+                             "other": STOP_ALWAYS})
+        outcome = yield step
+        if outcome.exit == GATE_PASS:
+            self.ctx.set_arm(arm, policy_path=policy.path, policy_sha=policy.sha, policy_round=k,
+                             sel_arm_seq=selection.seq, accepted=True, why=f"{arm} round {k} accepted")
+        elif outcome.exit == GATE_FAIL and outcome.command is None:
+            self.ctx.log.append(f"{arm} round {k} rejected: discarded")
+        else:
+            raise Hold(_describe(outcome, step))
+
+    # Task 13 ------------------------------------------------------------------------------------------------
+
+    def gate_arm(self, prefix: str, task: int, lane: str, policy_dir, policy_sha: str, *, reservation):
+        """A search ``selection-256`` gate arm of the policy, admitted with the search identity."""
+        identity = self.facts.identity_digest()
+        yield from self.lane(f"{prefix}.gate-arm", task, f"the gate arm of {policy_sha[:12]} (32 x 8 with search)",
+                             eval_spec(self.plan, lane, panel=SELECTION_PANEL, policy_dir=Path(policy_dir),
+                                       policy_sha=policy_sha, search=identity), reservation=reservation)
+        return (yield from self.admit_arm(f"{prefix}.gate-arm.admit-arm", task, lane, panel=SELECTION_PANEL,
+                                          policy_sha=policy_sha, search=True))
+
+    def run_search_gate(self, step_id: str, task: int, *, a_arm: Arm, a_sha: str, b_arm: Arm, b_sha: str,
+                        alpha: str, out: Path, what: str):
+        step = self.command(step_id, task, f"gate RUN-SEARCH: {what}, alpha {alpha}", [self.plan.gate(
+            "pair", "--gate", "RUN-SEARCH", "--a-arm", a_arm.seq, "--b-arm", b_arm.seq, "--checkpoint", S1CK,
+            "--a-policy-sha", a_sha, "--b-policy-sha", b_sha, "--search-config-sha", SCFG, "--alpha", alpha,
+            "--out", out)], {"0": "PASS", "5": "FAIL", "6": "STOP: a censor margin of 3 or more (#2b): hold",
+                             "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
+        outcome = yield step
+        if outcome.exit == GATE_PASS and outcome.command is None:
+            return "PASS"
+        if outcome.exit == GATE_FAIL and outcome.command is None:
+            return "FAIL"
+        raise Hold(_describe(outcome, step))
+
+    def task13(self, candidates: dict):
+        """The stage-A gates, for each arm with a candidate, at 0.025 against ``base-search``. Returns
+        ``{arm: (verdict, gate)}``; ``gate`` is ``{arm seq, sha, path, round, mean}`` (None for no candidate)."""
+        gates = {}
+        for arm in ("a1", "a2"):
+            candidate = candidates[arm]
+            if candidate is None:
+                self.ctx.log.append(f"{arm}: FAIL, no candidate (#1a); its #1e mean is the baseline's")
+                gates[arm] = ("FAIL", None)
+                continue
+            gate = yield from self.gate_arm(f"t13.{arm}", 13, f"{arm}-gate", candidate["policy_path"],
+                                            candidate["policy_sha"],
+                                            reservation=self.sizing.core_h(RESERVATIONS["gate"]))
+            out = self.plan.gates / f"{arm}.json"
+            verdict = yield from self.run_search_gate(f"t13.{arm}.gate", 13, a_arm=gate, a_sha=candidate["policy_sha"],
+                                                      b_arm=self.base, b_sha=PSHA, alpha="0.025", out=out,
+                                                      what=f"{arm}'s candidate against base-search")
+            mean, baseline = self.facts.gate_means(out)
+            gates[arm] = (verdict, {"arm": arm, "seq": gate.seq, "sha": candidate["policy_sha"],
+                                    "path": candidate["policy_path"], "round": candidate["policy_round"],
+                                    "mean": mean, "baseline_mean": baseline, "stage": "A"})
+            self.ctx.log.append(f"{arm} gate: {verdict} (mean floors {mean})")
+        return gates
+
+    # Task 14 ------------------------------------------------------------------------------------------------
+
+    def task14(self, candidates: dict, gates: dict):
+        passing = [arm for arm in ("a1", "a2") if gates[arm][0] == "PASS"]
+        arm = passing[0] if len(passing) == 1 else max(passing, key=lambda a: (gates[a][1]["mean"], a == "a1"))
+        stage_a = gates[arm][1]
+        self.ctx.log.append(f"continuation with {arm} (#1c)")
+        # final-512's candidate is reserved up front (#4b): admitted now, before any continuation lane.
+        yield from self.run_command("t14.final-cand.admit-lane", 14, "reserve the final-512 candidate lane up front",
+                                    [self.plan.budget("admit-lane", "--name", "final-cand", "--reservation",
+                                                      _fmt(self.sizing.core_h(RESERVATIONS["final"])))])
+        candidate = candidates[arm]
+        self.ctx.set_arm(arm, policy_path=candidate["policy_path"], policy_sha=candidate["policy_sha"],
+                         policy_round=candidate["policy_round"], sel_arm_seq=candidate["sel_arm_seq"],
+                         accepted=False, why="the continuation starts from the passing candidate (spec §6b)")
+        for k in CONTINUATION_ROUNDS:
+            yield from self.a_round(arm, k, task=14, batch_seq=None)
+        state = self.ctx.arms[arm]
+        gated = {a: gates[a][1] for a in ("a1", "a2") if gates[a][1] is not None}
+        if not state["accepted_in_stage"]:
+            self.ctx.log.append("continuation: no candidate; the M1 result is the stage-A candidate")
+            return self.result(stage_a, "the stage-A candidate (the continuation had no accepted round)"), gated
+        gate = yield from self.gate_arm(f"t14.{arm}.continuation", 14, f"{arm}-cgate", state["policy_path"],
+                                        state["policy_sha"], reservation=self.sizing.core_h(RESERVATIONS["gate"]))
+        out = self.plan.gates / f"{arm}-continuation.json"
+        verdict = yield from self.run_search_gate(
+            f"t14.{arm}.continuation.gate", 14, a_arm=gate, a_sha=state["policy_sha"],
+            b_arm=Arm(stage_a["seq"], stage_a["sha"], stage_a["round"]), b_sha=stage_a["sha"], alpha="0.025",
+            out=out, what=f"{arm}'s continuation candidate against the stage-A candidate's gate arm")
+        if verdict == "PASS":
+            mean, _ = self.facts.gate_means(out)
+            cont = {"arm": arm, "seq": gate.seq, "sha": state["policy_sha"], "path": state["policy_path"],
+                    "round": state["policy_round"], "mean": mean, "stage": "continuation"}
+            return self.result(cont, "the continuation candidate (continuation gate PASS)"), gated
+        return self.result(stage_a, "the stage-A candidate (continuation gate FAIL)"), gated
+
+    @staticmethod
+    def result(gate: dict, why: str) -> dict:
+        return {"why": why, "arm": gate["arm"], "stage": gate["stage"], "policy_path": gate["path"],
+                "policy_sha": gate["sha"], "policy_round": gate["round"]}
+
+    # Task 15 ------------------------------------------------------------------------------------------------
+
+    def b_variant(self, gates: dict) -> str:
+        """#1e: B's return follows the A arm whose candidate has the higher gate mean floors; a no-candidate arm counts
+        the baseline's mean; a tie goes to floors."""
+        baseline = next((gate["baseline_mean"] for _, gate in gates.values() if gate is not None), None)
+        means = {arm: (gate["mean"] if gate is not None else baseline) for arm, (_, gate) in gates.items()}
+        if means["a1"] is None or means["a2"] is None or means["a2"] <= means["a1"]:
+            return "b-floors"
+        return "b-wins"
+
+    def task15(self, candidates: dict, gates: dict):
+        plan, sizing = self.plan, self.sizing
+        variant = self.b_variant(gates)
+        self.ctx.log.append(f"two stage-A FAILs: stage B (#1d), return {variant} (#1e)")
+        yield from self.run_command("t15.route", 15, "record that M1 is routed to stage B (C1's precondition)",
+                                    [plan.budget("set-stage-b-routed", "--reason",
+                                                 "two stage-A FAILs (#1d): RUN-SEARCH M1 stage B")])
+        p_dir, p_sha, p_round = self.p0
+        identity = self.facts.identity_digest()
+        spec = rollout_spec(plan, "smoke-b", round_index=SMOKE_B_ROUND, parent_dir=p_dir, parent_sha=p_sha,
+                            search=identity, scope="smoke", timeout=SMOKE_B_TIMEOUT,
+                            stop_censored_at=SMOKE_STOP_CENSORED, spare=False)
+        spec["jobs"][0]["label"] = "rollout"
+        yield from self.lane("t15.smoke-b.rollout", 15, "smoke B: one 256-run chunk at round 61 from P0 with the "
+                             "search flags (STOP at 6 censored runs)", spec,
+                             reservation=sizing.core_h(RESERVATIONS["smoke-b"]))
+        rollout = cb.job_id("smoke-b", "rollout")
+        yield from self.run_command("t15.smoke-b.admit-batch", 15, "admit the B smoke batch as a check of its "
+                                    "provenance against $FR/search-identity.json",
+                                    [plan.registry("admit-batch", "--scope", "smoke", "--round", SMOKE_B_ROUND,
+                                                   "--parent-sha", p_sha, "--scheduled", f"0:{ROLLOUT_CHUNK_RUNS}",
+                                                   "--search-identity", plan.identity_file, "--jobs", rollout,
+                                                   "--g-run", plan.g_run)])
+
+        def measure() -> dict:
+            chunk = self.facts.chunk(rollout)
+            c_b = chunk["charged_cpu_s"] / chunk["runs"]
+            return {"verdict": "abandon" if c_b > B_ABANDON_CPU_S_PER_RUN else "pass", "c_B": c_b,
+                    "w_B": chunk["wall_s"], "T_B": t_b(chunk["wall_s"]), **chunk}
+
+        smoke = yield Decision("t15.smoke-b.measure", 15, "c_B, w_B and T_B from the B smoke; abandon B if c_B > 90",
+                               measure)
+        if smoke["verdict"] != "pass":
+            raise Hold(f"t15.smoke-b.measure: B abandoned, c_B {smoke['c_B']:.2f} CPU-s per run exceeds "
+                       f"{B_ABANDON_CPU_S_PER_RUN}")
+        timeout_b = smoke["T_B"]
+        candidate_round = None
+        for j, k in enumerate(B_ROUNDS, start=1):
+            fund = yield from self.funding(j, smoke["c_B"], timeout_b)
+            if fund["verdict"] == "stop":
+                raise Hold(f"t15.fund.r1: stage B is not funded (a budget STOP, no final-512; report stage A and "
+                           f"ask the user): needs {fund['need_core_h']:.2f} core-h")
+            if fund["verdict"] == "short":
+                self.ctx.log.append(f"short B: the round-{j} check failed; the gate plays round {k - 1}")
+                break
+            if fund["verdict"] == "raise":
+                yield from self.run_command(f"t15.fund.r{j}.set-cap", 15, "raise the cap to 750 core-h, once (C1)",
+                                            [plan.budget("set-cap", "--core-h", _fmt(plan.raised_cap), "--reason",
+                                                         f"C1: stage B round {j} needs it")])
+            if j == 1:
+                # F is ring-fenced: b-gate and final-cand are admitted before any B rollout lane.
+                yield from self.run_command("t15.ring-fence", 15, "admit b-gate and final-cand before any B rollout",
+                                            [plan.budget("admit-lane", "--name", "b-gate", "--reservation",
+                                                         _fmt(sizing.core_h(RESERVATIONS["gate"]))),
+                                             plan.budget("admit-lane", "--name", "final-cand", "--reservation",
+                                                         _fmt(sizing.core_h(RESERVATIONS["final"])))])
+                self.ctx.set_arm("b", policy_path=p_dir, policy_sha=p_sha, policy_round=p_round,
+                                 sel_arm_seq=self.r0.seq, accepted=False, why="stage B starts from P0 (#1b)")
+            yield from self.b_round(j, k, variant=variant, identity=identity, timeout_b=timeout_b,
+                                    reservation=fund["reservation_core_h"])
+            candidate_round = k
+        if candidate_round is None:
+            raise StepsError("stage B ended without a round")  # unreachable: round 1 is played or STOPs
+        state = self.ctx.arms["b"]
+        gate = yield from self.gate_arm("t15.b", 15, "b-gate", state["policy_path"], state["policy_sha"],
+                                        reservation=None)
+        out = plan.gates / "b.json"
+        label = "round 3" if candidate_round == B_ROUNDS[-1] else f"short B, round {candidate_round}"
+        verdict = yield from self.run_search_gate("t15.b.gate", 15, a_arm=gate, a_sha=state["policy_sha"],
+                                                  b_arm=self.base, b_sha=PSHA, alpha="0.05", out=out,
+                                                  what=f"the B candidate ({label}) against base-search")
+        mean, _ = self.facts.gate_means(out)
+        b_gate = {"arm": "b", "seq": gate.seq, "sha": state["policy_sha"], "path": state["policy_path"],
+                  "round": state["policy_round"], "mean": mean, "stage": "B"}
+        gated = {a: gates[a][1] for a in ("a1", "a2") if gates[a][1] is not None}
+        gated["b"] = b_gate
+        if verdict == "PASS":
+            return self.result(b_gate, f"the B candidate ({label}; B gate PASS, no continuation #1f)"), gated
+        self.ctx.log.append("B FAIL: M1 closes with no retuning; the next project is self-play (spire-5ir)")
+        # Every gate failed: the gated candidate with the highest gate mean floors; a tie goes to the later stage,
+        # then to A1 (P18).
+        order = {"b": 2, "a1": 1, "a2": 0}
+        best = max(gated.values(), key=lambda g: (g["mean"], order[g["arm"]]))
+        return self.result(best, "every gate failed: the gated candidate with the highest gate mean floors"), gated
+
+    def funding(self, j: int, c_b: float, timeout_b: int):
+        """The funded-path check before B round ``j`` (#4a, RS-C1, C1), decided once and recorded."""
+        sizing = self.sizing
+
+        def evaluate() -> dict:
+            ledger = self.facts.ledger()
+            if j == 1:
+                c = c_b
+            else:
+                cpu = runs = 0
+                for k in B_ROUNDS[:j - 1]:
+                    lane_cpu, lane_runs = self.facts.lane_cost(f"b-r{k}")
+                    cpu, runs = cpu + lane_cpu, runs + lane_runs
+                c = cpu / runs
+            r = r_b(c, timeout_b, sizing)
+            need = funding_need(ledger["spent_core_h"], j, r, sizing)
+            verdict = funding_verdict(need, cap=ledger["cap_core_h"], raised=ledger["raised"],
+                                      raised_cap=self.plan.raised_cap, j=j)
+            return {"verdict": verdict, "c": c, "R_B": r, "reservation_core_h": ceil_core_h(r), "need_core_h": need,
+                    "spent_core_h": ledger["spent_core_h"], "cap_core_h": ledger["cap_core_h"],
+                    "raised": ledger["raised"], "T_B": timeout_b}
+
+        what = "c_B" if j == 1 else "c_meas"
+        title = (f"funded-path check before B round {j}: reconciled + {4 - j} x (R_B({what}) + U) + F <= cap; "
+                 "fails at 700 but passes at 750: raise once (C1); else " + ("a budget STOP" if j == 1 else
+                                                                               "short B"))
+        return (yield Decision(f"t15.fund.r{j}", 15, title, evaluate))
+
+    def b_round(self, j: int, k: int, *, variant: str, identity: str, timeout_b: int, reservation: float):
+        plan, sizing, state = self.plan, self.sizing, self.ctx.arms["b"]
+        prefix = f"t15.b.r{k}"
+        lane = f"b-r{k}"
+        chunks = sizing.b_chunks
+        yield from self.lane(f"{prefix}.rollouts", 15, f"B round {j} (k = {k}): 32 search chunks and the spare c-032 "
+                             "(STOP at 164 censored; abandon above 90 CPU-s per completed run)",
+                             rollout_spec(plan, lane, round_index=k, parent_dir=Path(state["policy_path"]),
+                                          parent_sha=state["policy_sha"], search=identity, chunks=chunks,
+                                          timeout=timeout_b, stop_censored_at=B_STOP_CENSORED,
+                                          abandon=B_ABANDON_CPU_S_PER_RUN),
+                             reservation=reservation)
+        batch = yield from self.admit_batch(f"{prefix}.admit-batch", 15, lane, scope="production", round_index=k,
+                                            parent_sha=state["policy_sha"], chunks=chunks, spare=chunk_label(chunks),
+                                            search=True)
+        update_lane = f"b-u{k}"
+        update = pg_job(plan, parent_dir=Path(state["policy_path"]), parent_sha=state["policy_sha"], batch_seq=batch,
+                        config=variant, config_sha=self.facts.config_sha(variant), round_index=k, search=identity,
+                        timeout=PG_B[1])
+        yield from self.lane(f"{prefix}.update", 15, f"B round {j}: the PG update (run-search-{variant}.toml)",
+                             lane_spec(update_lane, [update], parallel=1),
+                             reservation=sizing.core_h(RESERVATIONS["b-update"]))
+        policy = yield from self.admit_policy(f"{prefix}.admit-policy", 15, cb.job_id(update_lane, "update"),
+                                              batch_seq=batch, config=variant)
+        sel_lane = f"b-s{k}"
+        yield from self.lane(f"{prefix}.selection", 15, f"B round {j}: the flagged diagnostic S1 selection-256 "
+                             "(no acceptance, #1b)",
+                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
+                                       policy_sha=policy.sha, search=None),
+                             reservation=sizing.core_h(RESERVATIONS["b-selection"]))
+        selection = yield from self.admit_arm(f"{prefix}.admit-arm", 15, sel_lane, panel=SELECTION_PANEL,
+                                              policy_sha=policy.sha, search=False)
+        self.ctx.set_arm("b", policy_path=policy.path, policy_sha=policy.sha, policy_round=k,
+                         sel_arm_seq=selection.seq, accepted=False, why=f"B round {j} chains (#1b)")
+
+    # Task 16 ------------------------------------------------------------------------------------------------
+
+    def task16(self, result: dict, gated: dict):
+        """``final-512`` (#4b, #4c): the candidate in the up-front ``final-cand`` lane, then the import if the ledger
+        admits ``final-base``, then RUN-SEARCH-FINAL (report-only)."""
+        plan, sizing = self.plan, self.sizing
+        identity = self.facts.identity_digest()
+        sha, path = result["policy_sha"], Path(result["policy_path"])
+        yield from self.lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with search)",
+                             eval_spec(plan, "final-cand", panel=FINAL_PANEL, policy_dir=path, policy_sha=sha,
+                                       search=identity), reservation=None)
+        cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, "final-cand", panel=FINAL_PANEL,
+                                         policy_sha=sha, search=True)
+        step = self.command("t16.final-base.admit-lane", 16, "try to admit final-base for the import (#4c)",
+                            [plan.budget("admit-lane", "--name", "final-base", "--reservation",
+                                         _fmt(sizing.core_h(RESERVATIONS["final"])))],
+                            {"0": "admitted: play and admit the import's final-512 arm; the final is paired",
+                             str(cb.EXIT_REFUSED): "not admitted by the ledger: the final is one-arm (#4c)",
+                             "other": STOP_ALWAYS})
+        outcome = yield step
+        base = None
+        if outcome.ok:
+            yield from self.lane("t16.final-base", 16, "final-512 of the import with search",
+                                 eval_spec(plan, "final-base", panel=FINAL_PANEL, policy_dir=plan.p, policy_sha=PSHA,
+                                           search=identity), reservation=None)
+            base = yield from self.admit_arm("t16.final-base.admit-arm", 16, "final-base", panel=FINAL_PANEL,
+                                             policy_sha=PSHA, search=True)
+        elif outcome.exit != cb.EXIT_REFUSED:
+            raise Hold(_describe(outcome, step))
+        pair = ["--b-arm", base.seq, "--b-policy-sha", PSHA] if base is not None else []
+        step = self.command("t16.final", 16, "RUN-SEARCH-FINAL (report-only: PASS unless STOP)", [plan.gate(
+            "pair", "--gate", "RUN-SEARCH-FINAL", "--a-arm", cand.seq, *pair, "--checkpoint", S1CK,
+            "--a-policy-sha", sha, "--search-config-sha", SCFG, "--out", plan.gates / "final.json")],
+            {"0": "PASS (report-only): M1 complete", "6": "STOP: a censor margin of 3 or more: hold",
+             "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
+        outcome = yield step
+        if not outcome.ok:
+            raise Hold(_describe(outcome, step))
+        return {"candidate_arm": cand.seq, "baseline_arm": None if base is None else base.seq,
+                "paired": base is not None, "gated": gated}
+
+
+# -- the driver: history, replay, next and record ------------------------------------------------------------------
+
+def m1_path(state_dir: Path) -> Path:
+    return state_dir / "state" / "m1.json"
+
+
+def arm_path(state_dir: Path, arm: str) -> Path:
+    return state_dir / "state" / f"{arm}.json"
+
+
+def _write_atomic(path: Path, data: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cb._replace_atomic(path, data)
+
+
+def load_history(state_dir: Path) -> dict:
+    path = m1_path(state_dir)
+    try:
+        history = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise StepsError(f"{path} does not exist: run init --g-run G_RUN first") from None
+    except ValueError as error:
+        raise StepsError(f"{path} is not JSON ({error})") from None
+    if not isinstance(history, dict) or history.get("schema") != M1_SCHEMA or not isinstance(history.get("events"),
+                                                                                             list):
+        raise StepsError(f"{path} is not a {M1_SCHEMA} history")
+    return history
+
+
+class Driver:
+    """The program replayed over a recorded history."""
+
+    def __init__(self, plan: Plan, facts, events: list):
+        self.plan, self.facts = plan, facts
+        self.ctx = Ctx()
+        self.gen = M1(plan, facts, self.ctx).run()
+        self.item = next(self.gen)
+        self.events = list(events)
+        for event in events:
+            self._feed(event)
+
+    def _feed(self, event: dict):
+        item = self.item
+        if isinstance(item, End):
+            raise StepsError(f"the history continues after M1 ended ({event.get('step')})")
+        if event.get("step") != item.id:
+            raise StepsError(f"the history records {event.get('step')!r} where the program is at {item.id!r}")
+        if isinstance(item, Decision):
+            if "decision" not in event:
+                raise StepsError(f"{item.id} is a decision; the history records no decision for it")
+            value = event["decision"]
+        else:
+            if "exit" not in event:
+                raise StepsError(f"{item.id} is a step; the history records no exit for it")
+            value = Outcome(event["exit"], event.get("command"))
+        before = len(self.ctx.log)
+        self.item = self.gen.send(value)
+        return self.ctx.log[before:]
+
+    def decide(self) -> list[dict]:
+        """Evaluate pending decisions (each once), returning their new events."""
+        added = []
+        while isinstance(self.item, Decision):
+            value = self.item.evaluate()
+            event = {"step": self.item.id, "decision": value}
+            self._feed(event)
+            self.events.append(event)
+            added.append(event)
+        return added
+
+    def record(self, step_id: str, exit_code: int, command: int | None) -> tuple[dict, list[str]]:
+        if not isinstance(self.item, Step):
+            raise StepsError(f"no step is pending (the program is at {getattr(self.item, 'id', 'its end')})")
+        if step_id != self.item.id:
+            raise StepsError(f"--step {step_id} is not the pending step {self.item.id}")
+        if command is not None:
+            if not 0 <= command < len(self.item.commands):
+                raise StepsError(f"--command {command} is not one of the step's {len(self.item.commands)} commands")
+            if command == len(self.item.commands) - 1:
+                command = None
+        if command is not None and exit_code == 0:
+            raise StepsError("--command names the command that exited nonzero; it cannot have exited 0")
+        event = {"step": step_id, "exit": exit_code, **({"command": command} if command is not None else {})}
+        log = self._feed(event)
+        self.events.append(event)
+        return event, log
+
+
+def _plan_from_state(history: dict | None = None) -> Plan:
+    root = ei.repository_root()
+    state_dir = nr.state_directory()
+    sizing = _TEST_SIZING or PRODUCTION
+    ledger = state_dir / cb.LEDGER_NAME
+    try:
+        base_cap = json.loads(ledger.read_text())["header"]["cap_core_h"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StepsError(f"the ledger {ledger} has no readable header ({error})") from None
+    g_run = history["g_run"] if history is not None else ""
+    return Plan(root=root, state_dir=state_dir, g_run=g_run, base_cap=float(base_cap), sizing=sizing)
+
+
+def _sync_arms(plan: Plan, ctx: Ctx) -> list[str]:
+    """Write each changed arm tuple whole to ``state/<arm>.json`` (spec §6b)."""
+    written = []
+    for arm, tuple_ in ctx.arms.items():
+        path = arm_path(plan.state_dir, arm)
+        data = json.dumps(tuple_, indent=1, sort_keys=True) + "\n"
+        if not path.exists() or path.read_text() != data:
+            _write_atomic(path, data)
+            written.append(arm)
+    return written
+
+
+def _save_history(plan: Plan, history: dict, events: list) -> None:
+    history = {**history, "events": events}
+    _write_atomic(m1_path(plan.state_dir), json.dumps(history, indent=1, sort_keys=True) + "\n")
+
+
+def _shell(command: list[str]) -> str:
+    return " ".join(shlex.quote(str(part)) for part in command)
+
+
+def describe(item, plan: Plan, ctx: Ctx) -> dict:
+    if isinstance(item, End):
+        return {"step": None, "end": {"status": item.status, "reason": item.reason, "result": item.result,
+                                      "final": item.final}, "arms": ctx.arms}
+    out = {"step": item.id, "task": item.task, "title": item.title,
+           "commands": [[str(part) for part in command] for command in item.commands],
+           "shell": [_shell(command) for command in item.commands], "transitions": item.transitions,
+           "record": _shell(plan.steps("record", "--step", item.id, "--exit", "N")) + " [--command I]",
+           "arms": ctx.arms}
+    if item.spec is not None:
+        out["spec_file"] = str(item.spec_file)
+        out["lane_spec"] = item.spec
+    if item.lane is not None:
+        out["lane"] = item.lane
+    return out
+
+
+def _write_spec(item: Step) -> None:
+    """The step's lane spec file, written once (an existing file must be identical)."""
+    data = json.dumps(item.spec, indent=1, sort_keys=True) + "\n"
+    path = item.spec_file
+    if path.exists():
+        if path.read_text() != data:
+            raise StepsError(f"{path} exists with another lane spec")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    temporary.write_text(data)
+    try:
+        os.link(temporary, path)
+    finally:
+        temporary.unlink()
+
+
+def cmd_init(g_run: str) -> dict:
+    if not isinstance(g_run, str) or len(g_run) != 40 or any(ch not in "0123456789abcdef" for ch in g_run):
+        raise StepsError("--g-run must be a 40-hex revision")
+    plan = _plan_from_state({"g_run": g_run})
+    path = m1_path(plan.state_dir)
+    if path.exists():
+        raise StepsError(f"{path} exists; M1's history is never restarted")
+    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
+    learner = io.git_state(str(plan.root))
+    if learner.get("head") != g_run or learner.get("dirty"):
+        raise StepsError(f"--g-run {g_run} is not the checkout's clean head ({learner})")
+    history = {"schema": M1_SCHEMA, "g_run": g_run, "root": str(plan.root), "events": []}
+    _save_history(plan, history, [])
+    return {"init": str(path), "g_run": g_run}
+
+
+def _driver() -> tuple[Plan, dict, Driver]:
+    history = load_history(nr.state_directory())
+    plan = _plan_from_state(history)
+    if history.get("root") != str(plan.root):
+        raise StepsError(f"the history was started in {history.get('root')}, not this checkout {plan.root}")
+    return plan, history, Driver(plan, HostFacts(plan), history["events"])
+
+
+def cmd_next() -> dict:
+    plan, history, driver = _driver()
+    added = driver.decide()
+    if added:
+        _save_history(plan, history, driver.events)
+    written = _sync_arms(plan, driver.ctx)
+    item = driver.item
+    if isinstance(item, Step):
+        if item.spec is not None:
+            _write_spec(item)
+        plan.gates.mkdir(parents=True, exist_ok=True)
+    out = describe(item, plan, driver.ctx)
+    out["decided"] = added
+    out["arm_writes"] = written
+    return out
+
+
+def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
+    plan, history, driver = _driver()
+    if isinstance(driver.item, Decision):
+        raise StepsError(f"decision {driver.item.id} is pending: run next first")
+    event, log = driver.record(step_id, exit_code, command)
+    _save_history(plan, history, driver.events)
+    written = _sync_arms(plan, driver.ctx)
+    item = driver.item
+    following = item.id if not isinstance(item, End) else None
+    out = {"recorded": event, "transitions": log, "arm_writes": written, "arms": driver.ctx.arms, "next": following}
+    if isinstance(item, End):
+        out["end"] = describe(item, plan, driver.ctx)["end"]
+    return out
+
+
+def cmd_status() -> dict:
+    plan, history, driver = _driver()
+    return {"g_run": history["g_run"], "events": driver.events, "arms": driver.ctx.arms, "log": driver.ctx.log,
+            "pending": describe(driver.item, plan, driver.ctx)}
+
+
+# -- C7: the search identity file ----------------------------------------------------------------------------------
+
+def write_search_identity(lane: str = "base-search") -> dict:
+    """``$FR/search-identity.json`` from the six ``search_*`` provenance values of every chunk of ``lane`` (each read
+    once against its record's digest): all equal, ``search_config_sha256 == SCFG``. Written once; an existing file
+    must hold the same identity."""
+    plan = _plan_from_state()
+    facts = HostFacts(plan)
+    records = facts.records(lane)
+    if not records:
+        raise StepsError(f"lane {lane} has no job records")
+    identities = []
+    for rec in records:
+        if (rec.get("end") or {}).get("status") != "success":
+            raise StepsError(f"job {rec['job_id']} did not succeed")
+        provenance = _chunk_summary(rec).get("provenance")
+        if not isinstance(provenance, dict):
+            raise StepsError(f"job {rec['job_id']}: its chunk summary has no provenance object")
+        try:
+            identities.append(rb.chunk_search_identity(provenance))
+        except ValueError as error:
+            raise StepsError(f"job {rec['job_id']}: {error}") from None
+    first = identities[0]
+    if first is None or any(identity != first for identity in identities):
+        raise IdentityStop(f"lane {lane}'s chunks do not record one search identity")
+    if first["search_config_sha256"] != SCFG:
+        raise IdentityStop(f"lane {lane} played search config {first['search_config_sha256']}, not SCFG {SCFG}")
+    data = rb.canonical_json(first) + b"\n"
+    rb.parse_search_identity(data, "the search identity")
+    path = plan.identity_file
+    if path.exists():
+        existing = rb.parse_search_identity(path.read_bytes(), str(path))
+        if existing != first:
+            raise StepsError(f"{path} exists with another search identity")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+        temporary.write_bytes(data)
+        try:
+            os.link(temporary, path)
+        finally:
+            temporary.unlink()
+    return {"search_identity": str(path), "digest": rb.search_identity_digest(first), "chunks": len(records)}
+
+
+class IdentityStop(StepsError):
+    """The baseline's search provenance is not the frozen teacher: a STOP (exit 6)."""
+
+
+# -- C12: the P11 determinism replay -------------------------------------------------------------------------------
+
+class ReplayError(StepsError):
+    """A missing or extra (index, seed) pair, or unreadable evidence: an input error (exit 2)."""
+
+
+def rebaseline_dirs(plan: Plan, arm: str) -> list[Path]:
+    """The gym-1.2.9 re-baseline arm (``s1`` or ``s1-search``, played at ``0fc27ef``): 32 chunks of 8 runs."""
+    return [plan.a / f"full-run/gym-1.2.9/{arm}/chunk-{i}/run" for i in range(PANEL_RUNS[SELECTION_PANEL] // 8)]
+
+
+def replay_join(label: str, new_runs, old_runs) -> dict:
+    """Join two arms' run rows on the complete set of (index, seed) pairs and compare ``REPLAY_FIELDS``. A pair present
+    in one arm only is a ``ReplayError``."""
+    def keyed(runs, side):
+        out = {}
+        for row in runs:
+            key = (row.get("index"), row.get("seed"))
+            if key in out:
+                raise ReplayError(f"{label} {side}: (index, seed) {key} appears twice")
+            out[key] = row
+        return out
+
+    new, old = keyed(new_runs, "G_RUN arm"), keyed(old_runs, "re-baseline arm")
+    missing, extra = sorted(set(old) - set(new)), sorted(set(new) - set(old))
+    if missing or extra:
+        raise ReplayError(f"{label}: the (index, seed) sets differ: {len(missing)} missing from the G_RUN arm "
+                          f"{missing[:3]}, {len(extra)} extra {extra[:3]}")
+    differences = []
+    for key in sorted(new):
+        fields = [name for name in REPLAY_FIELDS if new[key].get(name) != old[key].get(name)]
+        if fields:
+            differences.append({"index": key[0], "seed": key[1], "fields": fields,
+                                "g_run": {name: new[key].get(name) for name in fields},
+                                "rebaseline": {name: old[key].get(name) for name in fields}})
+    return {"pairs": len(new), "differences": differences}
+
+
+def replay(r0_new, r0_old, base_new, base_old) -> tuple[int, dict]:
+    """P11: an ``r0-sel`` difference is a STOP (exit 6); ``base-search`` differences are reported only (exit 0)."""
+    r0 = replay_join("r0-sel", r0_new, r0_old)
+    base = replay_join("base-search", base_new, base_old)
+    status = "STOP" if r0["differences"] else "PASS"
+    report = {"schema": REPLAY_SCHEMA, "status": status, "fields": list(REPLAY_FIELDS), "r0-sel": r0,
+              "base-search": {**base, "reported_only": True}}
+    return (EXIT_STOP if r0["differences"] else EXIT_OK), report
+
+
+def run_replay(r0_seq: int, base_seq: int, out: Path | None) -> tuple[int, dict]:
+    plan = _plan_from_state()
+    try:
+        r0 = nr.load_admitted_arm(r0_seq, panel=SELECTION_PANEL, policy_sha=PSHA)
+        base = nr.load_admitted_arm(base_seq, panel=SELECTION_PANEL, policy_sha=PSHA)
+    except nr.AdmissionRefused as error:
+        raise ReplayError(str(error)) from None
+    if r0.search_identity is not None or base.search_identity is None:
+        raise ReplayError("--r0-sel-arm must be the arm without search and --base-search-arm the arm with search")
+    try:
+        old_r0 = completeness.load_arm("s1", rebaseline_dirs(plan, "s1"), seeds=True)
+        old_base = completeness.load_arm("s1-search", rebaseline_dirs(plan, "s1-search"), seeds=True)
+    except (completeness.DeterminismError, OSError, ValueError) as error:
+        raise ReplayError(f"the re-baseline arms: {error}") from None
+    code, report = replay(r0.runs, old_r0["runs"], base.runs, old_base["runs"])
+    report["arms"] = {"r0-sel": r0_seq, "base-search": base_seq}
+    path = out if out is not None else plan.gates / "replay-p11.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as handle:
+        handle.write(json.dumps(report, indent=1, sort_keys=True) + "\n")
+    report["report"] = str(path)
+    return code, report
+
+
+# -- CLI -------------------------------------------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="run_search_steps.py", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="start M1's history at G_RUN (once)")
+    init.add_argument("--g-run", required=True)
+    sub.add_parser("next", help="print the pending step (deciding and recording any pending decision)")
+    record = sub.add_parser("record", help="record the pending step's outcome")
+    record.add_argument("--step", required=True)
+    record.add_argument("--exit", type=int, required=True, dest="exit_code")
+    record.add_argument("--command", type=int, dest="command_index",
+                        help="the index of the command that exited nonzero (default: the last)")
+    sub.add_parser("status", help="print the history, the arm states and the pending step")
+    identity = sub.add_parser("search-identity", help="write $FR/search-identity.json from a lane's chunks (C7)")
+    identity.add_argument("--lane", default="base-search")
+    replay_parser = sub.add_parser("replay", help="the P11 determinism replay (C12)")
+    replay_parser.add_argument("--r0-sel-arm", type=int, required=True)
+    replay_parser.add_argument("--base-search-arm", type=int, required=True)
+    replay_parser.add_argument("--out", type=Path)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "init":
+            out, code = cmd_init(args.g_run), EXIT_OK
+        elif args.command == "next":
+            out, code = cmd_next(), EXIT_OK
+        elif args.command == "record":
+            out, code = cmd_record(args.step, args.exit_code, args.command_index), EXIT_OK
+        elif args.command == "status":
+            out, code = cmd_status(), EXIT_OK
+        elif args.command == "search-identity":
+            out, code = write_search_identity(args.lane), EXIT_OK
+        else:
+            code, out = run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
+    except IdentityStop as stop:
+        print(f"STOP: {stop}", file=sys.stderr)
+        return EXIT_STOP
+    except (StepsError, cb.BudgetRefused, OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(out, indent=1, sort_keys=True, default=str))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

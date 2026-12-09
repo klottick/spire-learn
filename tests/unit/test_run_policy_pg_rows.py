@@ -22,7 +22,7 @@ from spire_learn.neural.run_policy_pg import (
     RolloutChunk, RolloutRows, load_pg_config, load_rollout_rows, parse_rollout_chunks,
 )
 from spire_learn.neural.run_record import Option, RunStateRecord
-from tests.support import lift_training_holds
+from tests.support import impose_training_holds, lift_training_holds
 from tests.unit import test_native_registry as registry_tests
 
 
@@ -487,13 +487,14 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
             return RolloutRows((), 9, 0, 0, 0, "0" * 64, (), registry_tests.S1CK, epoch, (), {}, **fields)
 
         forged = hand_built(batch_seq=1, scope="qualification")
-        # Hand-built qualification rows: refused with the lift, with the hold in force or lifted.
-        with self.assertRaisesRegex(RunPolicyError, "hand-built"):
+        # Hand-built qualification rows: refused with the lift, with the hold in force (imposed again: RUN-SEARCH
+        # lifted it in production) or lifted.
+        with impose_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
             update(forged, hold_override="qualification")
         with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
             update(forged, hold_override="qualification")
         # Without the lift: the hold first; once it is lifted, hand-built registry rows are still refused.
-        with self.assertRaisesRegex(TrainingHoldError, "held"):
+        with impose_training_holds("pg"), self.assertRaisesRegex(TrainingHoldError, "held"):
             update(forged)
         with lift_training_holds("pg"), self.assertRaisesRegex(RunPolicyError, "hand-built"):
             update(forged)
@@ -510,16 +511,17 @@ class AdmittedBatchLoaderTests(registry_tests._Batches):
             update(edited, hold_override="qualification")
         with lift_training_holds("pg"), self.assertRaises(registry_tests.TorchReached):
             update(production)  # issued rows past the lifted hold reach the update
-        # Issued qualification rows take the lift with the hold in force.
+        # Issued qualification rows take the lift with the hold in force (imposed again: RUN-SEARCH lifted it).
         jobs = self.chunk_jobs(8, 4, scope="qualification", lane="native-qual")
         seq = self.admit_batch(jobs, scope="qualification")["seq"]
         qualification = run_policy_pg.load_admitted_batch(
             seq, round=9, parent_sha256=registry_tests.PSHA, search_identity=None, expected_epoch=NEW,
             combat_checkpoint_sha256=registry_tests.S1CK, scope="qualification", hold_override="qualification")
-        with self.assertRaises(registry_tests.TorchReached):
-            update(qualification, hold_override="qualification")
-        with self.assertRaisesRegex(TrainingHoldError, "held"):
-            update(qualification)
+        with impose_training_holds("pg"):
+            with self.assertRaises(registry_tests.TorchReached):
+                update(qualification, hold_override="qualification")
+            with self.assertRaisesRegex(TrainingHoldError, "held"):
+                update(qualification)
         # Legacy rows stay hand-buildable (the gym-1.2.4 route never had a registry).
         with self.assertRaises(registry_tests.TorchReached):
             update(hand_built(LEGACY_RUN_POLICY_EPOCH))

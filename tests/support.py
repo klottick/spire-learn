@@ -210,3 +210,22 @@ def lift_training_holds(*trainers: str):
         raise ValueError(f"name one or more known trainers to lift, not {unknown or 'none'}")
     lifted = {**run_policy.TRAINING_HOLDS, **{trainer: frozenset() for trainer in trainers}}
     return patch.object(run_policy, "TRAINING_HOLDS", MappingProxyType(lifted))
+
+
+def impose_training_holds(*trainers: str, epoch: str = "gym-1.2.9"):
+    """A patch that holds ``trainers`` in ``epoch`` (default gym-1.2.9), whatever ``run_policy.TRAINING_HOLDS`` says.
+
+    RUN-SEARCH M1 Task 10 lifted PG's gym-1.2.9 hold in production; the hold mechanism itself (the first statement of
+    every PG reader, trainer and CLI, and the qualification's explicit lift) is still tested by imposing it here. Like
+    ``lift_training_holds`` it replaces ``run_policy.TRAINING_HOLDS``, which every check reads at call time."""
+    from types import MappingProxyType
+    from unittest.mock import patch
+
+    from spire_learn.neural import run_policy
+
+    unknown = sorted(set(trainers) - set(run_policy.TRAINING_HOLDS))
+    if unknown or not trainers:
+        raise ValueError(f"name one or more known trainers to hold, not {unknown or 'none'}")
+    held = {**run_policy.TRAINING_HOLDS, **{trainer: run_policy.TRAINING_HOLDS[trainer] | {epoch}
+                                            for trainer in trainers}}
+    return patch.object(run_policy, "TRAINING_HOLDS", MappingProxyType(held))

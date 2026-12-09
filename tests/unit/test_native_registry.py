@@ -36,7 +36,7 @@ from spire_learn.neural import rollout_batch as rb
 from spire_learn.neural import run_policy, run_policy_pg, stage2_player, win_counters
 from spire_learn.neural.gym_contracts import PINNED_CONTRACT, EpochMismatchError
 from spire_learn.neural.run_record import Option, RunStateRecord
-from tests.support import lift_training_holds
+from tests.support import impose_training_holds, lift_training_holds
 
 REPO = Path(__file__).resolve().parents[2]
 NEW, OLD = "gym-1.2.9", "gym-1.2.4"
@@ -2297,7 +2297,8 @@ class BatchAdmissionTests(_Batches):
                                                  expected_epoch=NEW, combat_checkpoint_sha256=S1CK,
                                                  scope="qualification", hold_override="qualification")
         self.assertEqual(rows.scope, "qualification")
-        with self.assertRaisesRegex(run_policy.TrainingHoldError, "held"):
+        # Without the lift, a hold in force refuses (imposed again: RUN-SEARCH lifted PG's hold in production).
+        with impose_training_holds("pg"), self.assertRaisesRegex(run_policy.TrainingHoldError, "held"):
             run_policy_pg.load_admitted_batch(seq, round=9, parent_sha256=PSHA, search_identity=None,
                                               expected_epoch=NEW, combat_checkpoint_sha256=S1CK,
                                               scope="qualification")

@@ -21,7 +21,7 @@ from spire_learn.neural import epoch_import as ei
 from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT, LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT
 from spire_learn.neural.run_policy import ARCHITECTURE_V4, SUMMARY_SCHEMA_V4, RunPolicyError, sha256_file
 from spire_learn.neural.run_policy_pg import PG_REFERENCES, PgReport, check_lineage, pg_base_roles
-from tests.support import lift_training_holds
+from tests.support import impose_training_holds, lift_training_holds
 from tests.unit import test_native_registry as registry_tests
 from tests.unit.test_run_policy_pg_rows import COMBAT, EPOCH, decision, write_chunk
 
@@ -456,8 +456,9 @@ class RegistryRouteTests(registry_tests._Batches):
                                               hold_override="qualification")
         self.assertEqual(code, 0, errors)
         self.assertEqual((seen["rows"].scope, seen["options"]), ("qualification", {"hold_override": "qualification"}))
-        # Without it the hold refuses first, before any policy or row is read.
-        with registry_tests.counting_opens() as opened:
+        # Without it the hold (in force: imposed again, since RUN-SEARCH lifted it in production) refuses first,
+        # before any policy or row is read.
+        with impose_training_holds("pg"), registry_tests.counting_opens() as opened:
             code, errors, _ = self.run_patched(self.argv(seq, "--batch-scope", "qualification"))
         self.assertEqual(code, 1)
         self.assertIn("PG updates are held in gym-1.2.9", errors)

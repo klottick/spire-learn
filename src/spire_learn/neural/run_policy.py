@@ -64,13 +64,15 @@ TRAINERS = MappingProxyType({
     "round0_clone": "round-0 clone training",
     "v3_imitation": "run-policy imitation training",
 })
-# Rules epochs in which each run-policy trainer is held: PG updates (controller decision, 2026-12-04) and emerald
-# repair, round-0 clone and v3 imitation training (controller ruling FR-1, 2026-12-07). gym-1.2.9 has no training plan
-# yet; that plan defines the current-epoch references and Ruling 2's training truncation, and lifts a trainer's hold.
-# Holds are per trainer so a plan can lift one (RUN-SEARCH lifts only ``pg``) and leave the others held. The mapping is
-# read-only, and ``check_training_hold`` reads it at call time.
+# Rules epochs in which each run-policy trainer is held. PG updates were held in gym-1.2.9 (controller decision,
+# 2026-12-04) until RUN-SEARCH M1 (Task 10) lifted them: that plan defines the current-epoch reference
+# (``run_policy_pg.PG_REFERENCES``), Ruling 2's training truncation (``parse_rollout_chunks``) and native admission
+# (``native_registry.py``), and passed its qualification. Emerald repair, round-0 clone and v3 imitation training stay
+# held in gym-1.2.9 (controller ruling FR-1, 2026-12-07) until a training plan defines theirs. Holds are per trainer so
+# a plan lifts one and leaves the others held. The mapping is read-only, and ``check_training_hold`` reads it at call
+# time.
 TRAINING_HOLDS: Mapping[str, frozenset[str]] = MappingProxyType({
-    "pg": frozenset({"gym-1.2.9"}),
+    "pg": frozenset(),
     "emerald_repair": frozenset({"gym-1.2.9"}),
     "round0_clone": frozenset({"gym-1.2.9"}),
     "v3_imitation": frozenset({"gym-1.2.9"}),

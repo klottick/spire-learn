@@ -42,7 +42,7 @@ from spire_learn.neural.gym_contracts import (
     GYM_V1_2_5_CONTRACT, GYM_V1_2_8_CONTRACT, GYM_V1_2_9_CONTRACT, LEGACY_RUN_POLICY_EPOCH,
     PINNED_CONTRACT, EpochMismatchError, epoch_of_revision, require_epoch,
 )
-from tests.support import lift_training_holds
+from tests.support import impose_training_holds, lift_training_holds
 from tests.unit import test_distill_label_runcases as labelling_tests
 from tests.unit import test_distill_revisions as revisions_tests
 from tests.unit import test_epoch_import as import_tests
@@ -367,16 +367,26 @@ class PolicyGradientEpochTests(unittest.TestCase):
         self.assertNotIn("EpochMismatchError", errors)
 
     def test_pg_hold(self):
-        self.assertEqual(pg_entry.PG_HOLD_EPOCHS, frozenset({NEW}))
-        self.assertIn(PINNED_CONTRACT.rules_epoch, pg_entry.PG_HOLD_EPOCHS)
+        """RUN-SEARCH M1 Task 10 lifted PG's gym-1.2.9 hold (C15): the pinned epoch is no longer held, so the registry
+        route gets past the hold to its config. The epoch refusal itself is kept: with a hold in force for the epoch,
+        the same command is refused before the config or anything else is read."""
+        self.assertEqual(pg_entry.PG_HOLD_EPOCHS, frozenset())
+        self.assertNotIn(PINNED_CONTRACT.rules_epoch, run_policy.TRAINING_HOLDS["pg"])
         argv = self.inputs(parent_epoch=NEW, reference_epoch=NEW, chunk_epochs=(NEW,))
-        # The registry route (an admitted batch), refused by the hold before the config or anything else is read.
+        # The registry route (an admitted batch).
         argv = [*argv[:argv.index("--rollouts")], *argv[argv.index("--config"):], "--batch-seq", "1",
                 "--search-identity", "none"]
         with patch.object(pg_entry, "parse_pg_config", side_effect=_fail("parse_pg_config")):
             status, errors = self.run_pg(argv)
         self.assertEqual(status, 1)
+        self.assertIn("parse_pg_config was called", errors)  # lifted: past the hold, to the config
+        self.assertNotIn("held", errors)
+        with impose_training_holds("pg", epoch=PINNED_CONTRACT.rules_epoch), \
+                patch.object(pg_entry, "parse_pg_config", side_effect=_fail("parse_pg_config")):
+            status, errors = self.run_pg(argv)
+        self.assertEqual(status, 1)
         self.assertIn("PG updates are held in gym-1.2.9 until the training plan defines a reference", errors)
+        self.assertNotIn("parse_pg_config was called", errors)
         self.assertNotIn("EpochMismatchError", errors)
 
     def test_rollout_rows_check_each_chunk(self):

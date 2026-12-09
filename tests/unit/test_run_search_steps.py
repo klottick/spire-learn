@@ -19,10 +19,13 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.neural import boss_rows_check
@@ -147,8 +150,24 @@ class FakeFacts:
         spent = self.spent.get(self.ledger_calls, 152.0) if isinstance(self.spent, dict) else self.spent
         return {"spent_core_h": spent, "cap_core_h": self.cap, "raised": self.raised}
 
-    def gate_means(self, path: Path) -> tuple[float, float]:
-        return self.means.get(Path(path).stem, (20.0, 20.0))
+    def gate_document(self, receipt: dict, code: int) -> dict:
+        """The document ``run_gates.py`` would write for this receipt and exit (means from ``self.means`` by the
+        output's stem)."""
+        return gate_document(receipt, code, self.means.get(Path(receipt["path"]).stem, (20.0, 20.0)))
+
+
+def gate_document(receipt: dict, code: int, means=(20.0, 20.0)) -> dict:
+    verdict = rss.GATE_VERDICTS[code]
+    arms = {name: arm for name, arm in receipt["arms"].items() if arm is not None}
+    admitted = {name: {"seq": seq, "policy_sha256": sha, "panel": "selection-256"} for name, (seq, sha) in arms.items()}
+    if receipt["kind"] == "stage2-round":
+        pairs = {"previous": {"verdict": {"PASS": "PASS", "FAIL": "FAIL", "STOP": "STOP"}[verdict]},
+                 "round0": {"verdict": "STOP" if verdict == "STOP" else "PASS"}}
+        return {"accepted": verdict == "PASS", "pairs": pairs, "admitted": admitted,
+                "candidate_round": receipt["round"]}
+    return {"gate": receipt["gate"], "verdict": verdict, "paired": "b" in arms,
+            "arms": {name: {"runs": 256, "mean_floors": mean} for name, mean in zip(("a", "b"), means) if name in arms},
+            "provenance": {"admitted": admitted}}
 
 
 @dataclass
@@ -158,8 +177,11 @@ class Entry:
     arms: dict  # the arm tuples after the step
 
 
-def drive(facts: FakeFacts, exits: dict | None = None, plan: rss.Plan = PLAN) -> tuple[list[Entry], rss.End]:
-    """Run the program to its end: every step exits 0 unless ``exits`` names it (``code`` or ``(code, command)``)."""
+def drive(facts: FakeFacts, exits: dict | None = None, plan: rss.Plan = PLAN, *,
+          damaged=()) -> tuple[list[Entry], rss.End]:
+    """Run the program to its end: every step exits 0 unless ``exits`` names it (``code`` or ``(code, command)``). A
+    gate step's receipt is checked (``rss.check_receipt``) on the document ``run_gates.py`` would write, or on no
+    document for the steps in ``damaged``."""
     exits = exits or {}
     ctx = rss.Ctx()
     gen = rss.M1(plan, facts, ctx).run()
@@ -178,7 +200,11 @@ def drive(facts: FakeFacts, exits: dict | None = None, plan: rss.Plan = PLAN) ->
                     facts.lane_ran(item.spec)
                 if any("set-cap" in command_ for command_ in item.commands):
                     facts.cap, facts.raised = plan.raised_cap, True
-            value = rss.Outcome(code, command)
+            evidence = None
+            if item.receipt is not None and command is None and code in rss.GATE_VERDICTS:
+                document = None if item.id in damaged else json.dumps(facts.gate_document(item.receipt, code)).encode()
+                evidence = rss.check_receipt(item.receipt, document, code)
+            value = rss.Outcome(code, command, evidence)
         following = gen.send(value)
         trace.append(Entry(item, value, copy.deepcopy(ctx.arms)))
         item = following
@@ -251,13 +277,21 @@ class StepGeneratorTests(unittest.TestCase):
                                                     + b_round_ids(k))]
         two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
 
-        def check(name, exits, expected, *, status="complete", facts=None, result=None):
+        def check(name, exits, expected, *, status="complete", facts=None, result=None, candidate=None):
             with self.subTest(name):
                 trace, end = drive(facts or FakeFacts(), exits)
                 self.assertEqual(ids(trace), expected)
                 self.assertEqual(end.status, status, end.reason)
+                if status == "complete":
+                    # Only a PASS path recommends (#1f); final-512's candidate is the result, or the all-FAIL fallback.
+                    self.assertEqual(end.closing, "all-fail" if end.result is None else "recommendation")
+                    if end.result is not None:
+                        self.assertEqual(end.final["candidate"], end.result)
                 if result is not None:
                     self.assertEqual({key: end.result[key] for key in result}, result)
+                if candidate is not None:
+                    self.assertIsNone(end.result)
+                    self.assertEqual({key: end.final["candidate"][key] for key in candidate}, candidate)
                 return trace, end
 
         # A pass (both PASS; the tie on gate mean floors goes to A1), continuation PASS, paired final.
@@ -302,17 +336,27 @@ class StepGeneratorTests(unittest.TestCase):
                                + gate_ids("t15.b") + final_ids(), facts=FakeFacts(spent=spent, c_b=60.0),
                                result={"arm": "b", "policy_round": rounds[-1]})
             self.assertEqual(step(trace, f"t15.fund.r{j}").value["verdict"], "short")
-        # B FAIL: every gate failed; the highest gate mean floors, a tie to the later stage (B).
-        check("B FAIL, tie to B", {**two_fails, "t15.b.gate": rss.GATE_FAIL},
-              a_fail + b_prefix() + b_rounds + gate_ids("t15.b") + final_ids(), result={"arm": "b"})
+        # B FAIL: every gate failed, so M1 keeps its all-FAIL closing state (no recommendation); final-512 reports the
+        # gated candidate with the highest gate mean floors, a tie to the later stage (B), then A1 (P18).
+        trace, end = check("B FAIL, tie to B", {**two_fails, "t15.b.gate": rss.GATE_FAIL},
+                           a_fail + b_prefix() + b_rounds + gate_ids("t15.b") + final_ids(),
+                           candidate={"arm": "b", "stage": "B"})
+        self.assertEqual(end.closing, "all-fail")
+        self.assertIn("every gate failed", end.reason)
         check("B FAIL, A2 highest", {**two_fails, "t15.b.gate": rss.GATE_FAIL},
               a_fail + b_prefix() + b_rounds + gate_ids("t15.b") + final_ids(),
               facts=FakeFacts(means={"a1": (19.0, 20.0), "a2": (21.0, 20.0), "b": (20.5, 20.0)}),
-              result={"arm": "a2", "stage": "A"})
-        # Final one-arm: the ledger refuses final-base (#4c).
-        trace, end = check("final one-arm", {"t16.final-base.admit-lane": cb.EXIT_REFUSED},
+              candidate={"arm": "a2", "stage": "A"})
+        check("B FAIL, A1 and A2 tie", {**two_fails, "t15.b.gate": rss.GATE_FAIL},
+              a_fail + b_prefix() + b_rounds + gate_ids("t15.b") + final_ids(),
+              facts=FakeFacts(means={"a1": (21.0, 20.0), "a2": (21.0, 20.0), "b": (20.5, 20.0)}),
+              candidate={"arm": "a1", "stage": "A"})
+        # Final one-arm: final-base is refused for reservation room alone (#4c).
+        trace, end = check("final one-arm", {"t16.final-base.admit-lane": rss.EXIT_NO_ROOM},
                            a_pass + continuation + cgate + final_ids(paired=False))
         self.assertFalse(end.final["paired"])
+        self.assertEqual(step(trace, "t16.final-base.admit-lane").item.commands[0][1:3],
+                         [str(REPO / "scripts/neural/run_search_steps.py"), "admit-final-base"])
         final = step(trace, "t16.final").item.commands[0]
         self.assertNotIn("--b-arm", final)
         self.assertNotIn("--b-policy-sha", final)
@@ -330,6 +374,7 @@ class StepGeneratorTests(unittest.TestCase):
             "B round C11 trip": ({**two_fails, "t15.b.r10.rollouts": (6, 1)}, "t15.b.r10.rollouts"),
             "B gate STOP": ({**two_fails, "t15.b.gate": 6}, "t15.b.gate"),
             "final-base admission error": ({"t16.final-base.admit-lane": 2}, "t16.final-base.admit-lane"),
+            "final-base refused for more than room": ({"t16.final-base.admit-lane": 6}, "t16.final-base.admit-lane"),
             "final STOP": ({"t16.final": 6}, "t16.final"),
         }
         for name, (exits, last) in stops.items():
@@ -340,6 +385,15 @@ class StepGeneratorTests(unittest.TestCase):
                 self.assertIn(last, end.reason)
                 if not last.startswith("t16"):
                     self.assertFalse(any(i.startswith("t16") for i in ids(trace)))
+        # A gate exit its document does not confirm (missing or damaged): the exit is kept, and M1 holds (I5).
+        for gate_step, exits in (("t12.a1.r9.acceptance", {}), ("t12.a2.r10.acceptance", {"t12.a2.r10.acceptance": 5}),
+                                 ("t13.a1.gate", {}), ("t14.a1.continuation.gate", {}),
+                                 ("t15.b.gate", two_fails), ("t16.final", {})):
+            with self.subTest(f"STOP: unconfirmed {gate_step}"):
+                trace, end = drive(FakeFacts(), exits, damaged={gate_step})
+                self.assertEqual((ids(trace)[-1], end.status), (gate_step, "hold"))
+                self.assertIn("does not confirm", end.reason)
+                self.assertFalse(trace[-1].value.evidence["valid"])
         for name, facts, last in (("smoke-a above 4.4 CPU-s per run", FakeFacts(c_a=4.41), "t11.smoke-a.measure"),
                                   ("B abandoned above 90 CPU-s per run", FakeFacts(c_b=90.5),
                                    "t15.smoke-b.measure")):
@@ -398,6 +452,8 @@ class StepGeneratorTests(unittest.TestCase):
                 self.assertEqual(len(jids), len(set(jids)), "a job ID is reused")
                 admitted = [c[c.index("--name") + 1] for e in trace if isinstance(e.item, rss.Step)
                             for c in e.item.commands if c[2] == "admit-lane"]
+                admitted += [rss.FINAL_BASE_LANE for e in trace if isinstance(e.item, rss.Step)
+                             for c in e.item.commands if c[2] == "admit-final-base"]
                 self.assertEqual(len(admitted), len(set(admitted)), "a lane name is reused")
                 for spec in specs:
                     lane, jobs = spec["lane"], spec["jobs"]
@@ -427,7 +483,12 @@ class StepGeneratorTests(unittest.TestCase):
                         self.assertEqual(spec["stop_censored_at"], 6)
                         self.assertEqual((jobs[0]["cpus"], jobs[0]["timeout"]),
                                          (8, 4500 if lane == "smoke-b" else 600))
-                    elif kinds <= {"selection-chunk", "final-chunk"} and lane != "smoke-a":
+                    elif kinds == {"selection-chunk"} and lane == "smoke-a-play":
+                        # The smoke play's own lane: no C11 stop rule (the 6-run stop is the rollout's, I1).
+                        self.assertEqual([j["label"] for j in jobs], ["play"])
+                        self.assertNotIn("stop_censored_at", spec)
+                        self.assertEqual((jobs[0]["cpus"], jobs[0]["timeout"], jobs[0]["scope"]), (8, 120, "smoke"))
+                    elif kinds <= {"selection-chunk", "final-chunk"}:
                         runs = 512 if kinds == {"final-chunk"} else 256
                         self.assertEqual([j["label"] for j in jobs], [f"c-{i:03d}" for i in range(runs // 8)])
                         self.assertEqual([j["args"][j["args"].index("--runs") + 1] for j in jobs],
@@ -449,10 +510,12 @@ class StepGeneratorTests(unittest.TestCase):
                         self.assertEqual({(j["cpus"], j["timeout"]) for j in jobs}, {(4, 3600)})
                         self.assertEqual(spec["parallel"], 1)
                 # The lanes' reservations (spec §8).
-                reservations = {c[c.index("--name") + 1]: float(c[c.index("--reservation") + 1])
+                reservations = {(c[c.index("--name") + 1] if c[2] == "admit-lane" else rss.FINAL_BASE_LANE):
+                                float(c[c.index("--reservation") + 1])
                                 for e in trace if isinstance(e.item, rss.Step) for c in e.item.commands
-                                if c[2] == "admit-lane"}
-                expected = {"checks": 6, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4, "r9": 24, "a1-u9": 4,
+                                if c[2] in ("admit-lane", "admit-final-base")}
+                expected = {"checks": 6, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4,
+                            "smoke-a-play": 0.933334, "r9": 24, "a1-u9": 4,
                             "a1-s9": 1.5, "a2-r12": 24, "a1-gate": 7.5, "final-cand": 12.5, "final-base": 12.5}
                 if name == "B":
                     expected.update({"smoke-b": 11, "b-gate": 7.5, "b-u9": 2.5, "b-s11": 1.5,
@@ -670,6 +733,62 @@ class RenderedCommandTests(unittest.TestCase):
         self.assertIsNone(cb.KINDS["boss-init"].entry)
 
 
+class HostCommandTests(unittest.TestCase):
+    """Every host command line the controller runs (fix round 1 C1) starts from a clean shell: no ``PYTHONPATH``, a
+    working directory outside the checkout."""
+
+    PARSERS = {"cpu_budget.py": cb._build_parser, "native_registry.py": nr.build_parser,
+               "run_gates.py": run_gates.build_parser, "run_search_steps.py": rss.build_parser}
+
+    def emitted(self) -> list[list[str]]:
+        """Every command the program emits on the A-pass and B paths (with a raise, a short B and a one-arm final),
+        plus the controller's own loop (``init``, ``next``, ``record``, ``status``)."""
+        commands = [PLAN.steps("init", "--g-run", "c" * 40), PLAN.steps("next"), PLAN.steps("status"),
+                    PLAN.steps("record", "--step", "t11.checks", "--exit", "0")]
+        two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
+        for exits, facts in (({}, FakeFacts()),
+                             ({**two_fails, "t16.final-base.admit-lane": rss.EXIT_NO_ROOM},
+                              FakeFacts(c_b=69.0, c_meas={9: 69.0, 10: 69.0})),
+                             (two_fails, FakeFacts(spent={1: 152.0, 3: 690.0}))):
+            trace, end = drive(facts, exits)
+            self.assertEqual(end.status, "complete", end.reason)
+            for entry in trace:
+                if isinstance(entry.item, rss.Step):
+                    described = rss.describe(entry.item, PLAN, rss.Ctx())
+                    self.assertEqual([shlex.split(line) for line in described["shell"]], described["commands"])
+                    commands += described["commands"]
+        return commands
+
+    def test_emitted_commands_parse_and_start_in_a_clean_shell(self):
+        commands = self.emitted()
+        verbs = {}
+        for command in commands:
+            self.assertEqual(command[0], "python3.12")
+            script = Path(command[1])
+            self.assertTrue(script.is_absolute() and script.is_file(), script)
+            self.assertEqual(script.parent, REPO / "scripts/neural")
+            # The full argument vector parses with the script's own parser.
+            args = self.PARSERS[script.name]().parse_args(command[2:])
+            self.assertEqual(getattr(args, "command"), command[2])
+            verbs.setdefault((command[1], command[2]), command)
+        self.assertEqual({(Path(script).name, verb) for script, verb in verbs}, {
+            ("cpu_budget.py", verb) for verb in ("admit-lane", "lane", "close-lane", "set-stage-b-routed", "set-cap")
+        } | {("native_registry.py", verb) for verb in ("admit-arm", "admit-batch", "admit-policy")} | {
+            ("run_gates.py", "pair"), ("run_gates.py", "stage2-round")} | {
+            ("run_search_steps.py", verb) for verb in ("init", "next", "status", "record", "search-identity", "replay",
+                                                       "admit-final-base")})
+        with tempfile.TemporaryDirectory() as elsewhere:
+            env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+            for (script, verb), command in sorted(verbs.items()):
+                with self.subTest(script=Path(script).name, verb=verb):
+                    # Each distinct (script, verb) starts: its imports resolve and its verb's parser answers --help.
+                    shell = f"cd {shlex.quote(elsewhere)} && env -u PYTHONPATH {shlex.join(command[:3])} --help"
+                    done = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True, timeout=120)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("usage:", done.stdout)
+                    self.assertNotIn("Traceback", done.stderr)
+
+
 # -- the P11 determinism replay (C12) ---------------------------------------------------------------------------------
 
 def replay_rows(count: int = 8, changes: dict | None = None) -> list[dict]:
@@ -717,10 +836,257 @@ class ReplayTests(unittest.TestCase):
                         rss.replay(replay_rows(), replay_rows(), new, old)
 
 
+class ReplayProvenanceTests(unittest.TestCase):
+    """P11's inputs (fix round 1 I4): the archived re-baseline arms by their recorded provenance, not their directory
+    names, and the admitted arms by the history's G_RUN."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="run-search-replay-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.plan = rss.Plan(root=self.base / "root", state_dir=self.base / "state", g_run=G_RUN)
+
+    def admitted(self, seq: int, label: str, *, revision: str = G_RUN) -> SimpleNamespace:
+        rows = rss.load_rebaseline(self.plan, label)[0]["runs"]
+        identity = registry_tests.IDENTITY if label == "s1-search" else None
+        return SimpleNamespace(seq=seq, revision=revision, panel="selection-256", policy_sha256=PSHA,
+                               search_identity=identity, jobs=tuple(f"x.c-{i:03d}.a1" for i in range(32)), runs=rows)
+
+    def report(self, r0, base):
+        arms = {1: r0, 2: base}
+        with patch.object(nr, "load_admitted_arm", lambda seq, **_: arms[seq]):
+            return rss.replay_report(self.plan, 1, 2, self.base / "replay.json")
+
+    def test_replay_receipt_records_both_sides(self):
+        write_rebaseline(self.plan)
+        code, report = self.report(self.admitted(1, "s1"), self.admitted(2, "s1-search"))
+        self.assertEqual((code, report["status"]), (0, "PASS"))
+        inputs = json.loads((self.base / "replay.json").read_text())["inputs"]
+        self.assertEqual(inputs["g_run"]["revision"], G_RUN)
+        self.assertEqual((inputs["g_run"]["r0-sel"]["revision"], inputs["g_run"]["base-search"]["seq"]), (G_RUN, 2))
+        self.assertEqual(inputs["rebaseline"]["s1-search"]["search_identity_digest"],
+                         rb.search_identity_digest(registry_tests.IDENTITY))
+        self.assertEqual({inputs["rebaseline"][arm]["learner_revision"] for arm in ("s1", "s1-search")},
+                         {rss.REBASELINE_REVISION})
+
+    def test_swapped_archive_is_refused(self):
+        """A complete copy of s1-search under s1 joins on (index, seed), so its role is checked by provenance."""
+        write_rebaseline(self.plan, swap=True)
+        with self.assertRaisesRegex(rss.ReplayError, "records a search player"):
+            rss.load_rebaseline(self.plan, "s1")
+        with self.assertRaisesRegex(rss.ReplayError, "does not record the frozen search teacher"):
+            rss.load_rebaseline(self.plan, "s1-search")
+
+    def test_archive_provenance_is_checked(self):
+        write_rebaseline(self.plan)
+        directory = rss.rebaseline_dirs(self.plan, "s1")[5]
+        original = (directory / "summary.json").read_text()
+        for name, edit, pattern in (
+                ("learner", lambda p: p["learner"].update(revision=G_RUN), "not a clean 0fc27ef"),
+                ("dirty learner", lambda p: p["learner"].update(dirty=True), "not a clean 0fc27ef"),
+                ("Gym", lambda p: p.update(gym_revision="f" * 40), "Gym"),
+                ("panel", lambda p: p["panel"].update(name="final-512"), "panel"),
+                ("policy", lambda p: p["stage2"].update(policy_summary_sha256="b" * 64), "not PSHA"),
+                ("checkpoint", lambda p: p["checkpoint"].update(sha256="b" * 64), "not the S1 student"),
+                ("sampled", lambda p: p["noncombat_player"].update(sample=True), "non-argmax")):
+            with self.subTest(name):
+                summary = json.loads(original)
+                edit(summary["provenance"])
+                (directory / "summary.json").write_text(json.dumps(summary))
+                with self.assertRaisesRegex(rss.ReplayError, pattern):
+                    rss.load_rebaseline(self.plan, "s1")
+        (directory / "summary.json").write_text(original)
+        rss.load_rebaseline(self.plan, "s1")
+
+    def test_admitted_arms_at_g_run(self):
+        write_rebaseline(self.plan)
+        for name, r0, base in (("r0-sel", self.admitted(1, "s1", revision="d" * 40), self.admitted(2, "s1-search")),
+                               ("base-search", self.admitted(1, "s1"), self.admitted(2, "s1-search", revision="d" * 40))):
+            with self.subTest(name), self.assertRaisesRegex(rss.ReplayError, f"the {name} arm .* not the recorded G_RUN"):
+                self.report(r0, base)
+        self.assertFalse((self.base / "replay.json").exists())
+
+
+# -- gate receipts (I5) and the final-base admission (I2) ------------------------------------------------------------
+
+class ReceiptTests(unittest.TestCase):
+    def receipts(self) -> dict:
+        out = Path("/gates")
+        return {"pair": rss.pair_receipt(out / "a1.json", "RUN-SEARCH", (7, "b" * 64), (2, PSHA)),
+                "one-arm": rss.pair_receipt(out / "final.json", "RUN-SEARCH-FINAL", (9, "b" * 64), None),
+                "round": rss.round_receipt(out / "a1-r10.json", 10, (7, "b" * 64), (5, "c" * 64), (1, PSHA))}
+
+    def test_valid_receipts(self):
+        for name, receipt in self.receipts().items():
+            for code in (rss.GATE_PASS, rss.GATE_FAIL, rss.GATE_STOP):
+                with self.subTest(name, code=code):
+                    data = json.dumps(gate_document(receipt, code, (21.5, 20.25))).encode()
+                    evidence = rss.check_receipt(receipt, data, code)
+                    self.assertTrue(evidence["valid"], evidence)
+                    self.assertEqual((evidence["verdict"], evidence["sha256"]), (rss.GATE_VERDICTS[code], sha(data)))
+                    if receipt["kind"] == "pair":
+                        self.assertEqual(evidence["mean_floors"],
+                                         {"a": 21.5, "b": 20.25 if receipt["arms"]["b"] else None})
+
+    def test_invalid_receipts(self):
+        receipts = self.receipts()
+
+        def doc(name, code=rss.GATE_PASS):
+            return gate_document(receipts[name], code)
+
+        nan = doc("pair")
+        nan["arms"]["a"]["mean_floors"] = float("nan")
+        two_arms = doc("one-arm")
+        two_arms["arms"]["b"] = {"runs": 512, "mean_floors": 20.0}
+        two_arms["provenance"]["admitted"]["b"] = {"seq": 2, "policy_sha256": PSHA}
+        cases = {
+            "missing": ("pair", None, rss.GATE_PASS),
+            "damaged": ("pair", b"{not json", rss.GATE_PASS),
+            "not an object": ("pair", b"[]", rss.GATE_PASS),
+            "verdict": ("pair", doc("pair", rss.GATE_FAIL), rss.GATE_PASS),
+            "gate": ("pair", {**doc("pair"), "gate": "BOSS-SEARCH"}, rss.GATE_PASS),
+            "arm seq": ("pair", {**doc("pair"), "provenance": {"admitted": {
+                "a": {"seq": 8, "policy_sha256": "b" * 64}, "b": {"seq": 2, "policy_sha256": PSHA}}}}, rss.GATE_PASS),
+            "arm sha": ("pair", {**doc("pair"), "provenance": {"admitted": {
+                "a": {"seq": 7, "policy_sha256": "d" * 64}, "b": {"seq": 2, "policy_sha256": PSHA}}}}, rss.GATE_PASS),
+            "NaN mean": ("pair", nan, rss.GATE_PASS),
+            "string mean": ("pair", {**doc("pair"), "arms": {"a": {"mean_floors": "21"}, "b": {"mean_floors": 20}}},
+                            rss.GATE_PASS),
+            "unexpected arm b": ("one-arm", two_arms, rss.GATE_PASS),
+            "not a verdict exit": ("pair", doc("pair"), 2),
+            "round accepted": ("round", {**doc("round"), "accepted": False}, rss.GATE_PASS),
+            "round number": ("round", {**doc("round"), "candidate_round": 11}, rss.GATE_PASS),
+            "round STOP as FAIL": ("round", doc("round", rss.GATE_STOP), rss.GATE_FAIL),
+        }
+        for name, (kind, document, code) in cases.items():
+            with self.subTest(name):
+                data = document if document is None or isinstance(document, bytes) else json.dumps(document).encode()
+                evidence = rss.check_receipt(receipts[kind], data, code)
+                self.assertFalse(evidence["valid"], evidence)
+                self.assertIn("error", evidence)
+                if name == "unexpected arm b":
+                    self.assertIn("the command named none", evidence["error"])
+
+    def test_record_keeps_the_exit_of_an_unconfirmed_gate(self):
+        """``record`` stores the exit even when the gate document is missing; the evidence says why, and M1 holds."""
+        with tempfile.TemporaryDirectory(prefix="run-search-receipt-") as temporary:
+            plan = rss.Plan(root=Path(temporary), state_dir=Path(temporary) / "state", g_run="c" * 40)
+            facts = FakeFacts(plan)
+            driver = rss.Driver(plan, facts, [])
+            for _ in range(200):
+                driver.decide()
+                item = driver.item
+                if item.id == "t12.a1.r9.acceptance":
+                    break
+                if item.spec is not None:
+                    facts.lane_ran(item.spec)
+                driver.record(item.id, 0, None)
+            self.assertIsNotNone(item.receipt)
+            event, _ = driver.record(item.id, rss.GATE_PASS, None)
+            self.assertEqual(event["exit"], rss.GATE_PASS)
+            self.assertFalse(event["evidence"]["valid"])
+            self.assertEqual(driver.events[-1], event)
+            self.assertEqual(driver.item.status, "hold")
+            # Replaying the history (with the document now present) keeps the recorded evidence and the hold.
+            Path(item.receipt["path"]).parent.mkdir(parents=True)
+            Path(item.receipt["path"]).write_text(json.dumps(facts.gate_document(item.receipt, rss.GATE_PASS)))
+            replayed = rss.Driver(plan, facts, driver.events)
+            self.assertEqual((replayed.item.status, replayed.item.reason), (driver.item.status, driver.item.reason))
+
+
+class FinalBaseAdmissionTests(unittest.TestCase):
+    """``admit-final-base`` (fix round 1 I2) against a real ledger: exit 4 only for a refusal for room alone."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="run-search-final-base-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.state = base / "state"
+        self.state.mkdir()
+        self.enterContext(patch.object(ei, "_TEST_ROOT", base / "root"))
+        self.enterContext(patch.object(nr, "_TEST_STATE_DIR", self.state))
+        self.enterContext(patch.object(rss, "_TEST_IO", supervisor_tests.FakeIO(base)))
+
+    def init(self, cap: float = 700.0, *, committed: float = 0.0, halt: bool = False) -> None:
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=cap) as ledger:
+            ledger.init(profile=str(self.state.parent / "profile.json"), root=str(self.state.parent / "root"),
+                        authority="final-base test")
+            if committed:
+                ledger.admit_lane("filler", committed)
+            if halt:
+                ledger.halt("a supervision HALT")
+
+    def admit(self) -> tuple[int, dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rss.main(["admit-final-base", "--reservation", "12.5"])
+        return code, (json.loads(out.getvalue()) if out.getvalue() else {}), err.getvalue()
+
+    def lanes(self) -> dict:
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
+            return ledger.snapshot()["lanes"]
+
+    def test_admitted(self):
+        self.init(committed=680.0)
+        code, out, _ = self.admit()
+        self.assertEqual((code, out["admitted"]), (0, True))
+        self.assertEqual(self.lanes()["final-base"]["reservation_core_h"], 12.5)
+
+    def test_no_room_alone_is_one_arm(self):
+        self.init(committed=690.0)
+        code, out, err = self.admit()
+        self.assertEqual((code, out["codes"], out["room_only"]), (rss.EXIT_NO_ROOM, ["global_cap"], True))
+        self.assertIn("refused: global_cap", err)
+        self.assertNotIn("final-base", self.lanes())
+
+    def test_other_refusals_stop(self):
+        for name, kwargs, codes in (("HALT with room", {"halt": True}, ["halt"]),
+                                    ("HALT and no room", {"halt": True, "committed": 690.0}, ["halt", "global_cap"])):
+            with self.subTest(name):
+                for path in self.state.iterdir():
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+                self.init(**kwargs)
+                code, out, _ = self.admit()
+                self.assertEqual((code, out["codes"], out["room_only"]), (rss.EXIT_STOP, codes, False))
+                self.assertNotIn("final-base", self.lanes())
+        # cap_reached (a reconciled overrun) and a duplicate lane are not room either.
+        for path in self.state.iterdir():
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        self.init()
+        with patch.object(cb.Ledger, "cap_reached", new=property(lambda _self: True)):
+            code, out, _ = self.admit()
+        self.assertEqual((code, out["codes"]), (rss.EXIT_STOP, ["cap_reached"]))
+        self.assertEqual(self.admit()[0], 0)
+        code, out, _ = self.admit()
+        self.assertEqual((code, out["codes"]), (rss.EXIT_STOP, ["duplicate_lane"]))
+
+    def test_production_base_cap_is_700(self):
+        """M2: production refuses a ledger whose base cap is not the pre-registered 700 (the rehearsal scales it)."""
+        self.init(cap=699.0)
+        code, _, err = self.admit()
+        self.assertEqual(code, rss.EXIT_ERROR)
+        self.assertIn("not the pre-registered 700", err)
+        with patch.object(rss, "_TEST_SIZING", REHEARSAL_SIZING):
+            self.assertEqual(self.admit()[0], 0)
+
+
 # -- the controller rehearsal -------------------------------------------------------------------------------------
 
 # 8 CPUs -> 0.01 and 700 core-h -> 0.875 under the 1 core-h cap; two rollout chunks per round; evaluation panels in
 # 128-run chunks (admit-arm takes any tiling; the production 32 x 8 and 64 x 8 are tested above).
+def write_rebaseline(plan: rss.Plan, *, learner: str = rss.REBASELINE_REVISION, swap: bool = False) -> None:
+    """The archived re-baseline arms ``s1`` (no search) and ``s1-search``, 32 chunks of 8 runs each; ``swap`` places
+    each arm's chunks under the other's name."""
+    for arm, identity in (("s1", None), ("s1-search", registry_tests.IDENTITY)):
+        target = {"s1": "s1-search", "s1-search": "s1"}[arm] if swap else arm
+        for directory in rss.rebaseline_dirs(plan, target):
+            first = int(directory.parent.name.split("-")[1]) * 8
+            directory.mkdir(parents=True)
+            for name, data in registry_tests.arm_chunk_files(first, 8, panel="selection-256", policy=PSHA,
+                                                             identity=identity, learner=learner).items():
+                (directory / name).write_bytes(data)
+
+
 REHEARSAL_SIZING = rss.Sizing(scale=1 / 800, a_chunks=2, b_chunks=2, eval_chunk_runs=128)
 REHEARSAL_CAP = 1.0
 BETTER = {"floors": 30, "act": 3, "fights": [(1, "boss", "victory")]}
@@ -756,19 +1122,15 @@ class ControllerRehearsalTests(unittest.TestCase):
                         authority="run_search_steps rehearsal")
         self.plan = rss.Plan(root=self.root, state_dir=self.state, g_run=G_RUN, base_cap=REHEARSAL_CAP,
                              sizing=REHEARSAL_SIZING)
-        # The gym-1.2.9 re-baseline arms the P11 replay joins (equal to the G_RUN arms' fixtures).
-        for arm, identity in (("s1", None), ("s1-search", registry_tests.IDENTITY)):
-            for directory in rss.rebaseline_dirs(self.plan, arm):
-                first = int(directory.parent.name.split("-")[1]) * 8
-                directory.mkdir(parents=True)
-                for name, data in registry_tests.arm_chunk_files(first, 8, panel="selection-256", policy=PSHA,
-                                                                 identity=identity, learner=G_RUN).items():
-                    (directory / name).write_bytes(data)
+        # The gym-1.2.9 re-baseline arms the P11 replay joins (played at the re-baseline revision; their rows equal
+        # the G_RUN arms' fixtures).
+        write_rebaseline(self.plan)
         self.rounds = {PSHA: 8}  # policy SHA -> its round (an arm's policy_round)
         self.rewards = {name: tomllib.loads((REPO / path).read_text())["reward"]
                         for name, path in rss.CONFIGS.items()}
         self.config_names = {str(self.root / path): name for name, path in rss.CONFIGS.items()}
         self.stories: dict = {}
+        self.censored: dict = {}  # job ID -> its censored runs (the C11 stop rules read them)
         self.executed: list[list[str]] = []
 
     # -- execution -------------------------------------------------------------------------------------------
@@ -812,14 +1174,19 @@ class ControllerRehearsalTests(unittest.TestCase):
         outputs: dict = {}
         if job_["kind"] == "rollout-chunk":
             first, count = map(int, value("--runs").split(":"))
+            censored = self.censored.get(cb.job_id(lane, job_["label"]), 0)
             files = registry_tests.chunk_files(first, count, round_index=int(value("--round")),
-                                               parent=job_["expect"]["parent_sha256"], identity=search)
+                                               parent=job_["expect"]["parent_sha256"], identity=search,
+                                               censored=range(first, first + censored))
             summary = json.loads(files["summary.json"])
-            summary["aggregates"]["censored"] = {}  # the producer's censor histogram, read by the C11 stop rule
+            # The producer's censor histogram, read by the C11 stop rule.
+            summary["aggregates"]["censored"] = {"capacity": censored} if censored else {}
             files["summary.json"] = json.dumps(summary).encode()
             outputs = {f"run/{name}": data.decode() for name, data in files.items()}
         elif job_["kind"] in ("selection-chunk", "final-chunk") and value("--panel") == "smoke":
-            outputs = {"run/summary.json": {"aggregates": {"runs": 8, "censored": {}}}}
+            censored = self.censored.get(cb.job_id(lane, job_["label"]), 0)
+            outputs = {"run/summary.json": {"aggregates": {"runs": 8,
+                                                           "censored": {"turn_cap": censored} if censored else {}}}}
         elif job_["kind"] in ("selection-chunk", "final-chunk"):
             first, count = map(int, value("--runs").split(":"))
             policy = job_["expect"]["parent_sha256"]
@@ -841,13 +1208,16 @@ class ControllerRehearsalTests(unittest.TestCase):
             outputs = {f"policy/{path.name}": path.read_bytes().decode() for path in directory.iterdir()}
         return {"outputs": outputs or None, "run_s": 1.0, "cpu_rate": float(job_["cpus"]) * 0.5}
 
-    def rehearse(self) -> tuple[dict, list[str]]:
+    def rehearse(self, *, until: str | None = None) -> tuple[dict, list[str]]:
+        """Run M1 to its end (or until the pending step is ``until``: then ``(that pending step, order)``)."""
         self.steps("init", "--g-run", G_RUN)
         order = []
         for _ in range(500):
             pending = self.steps("next")
             if pending["step"] is None:
                 return pending["end"], order
+            if pending["step"] == until:
+                return pending, order
             order.append(pending["step"])
             if "lane_spec" in pending:
                 spec = pending["lane_spec"]
@@ -897,7 +1267,10 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertNotIn("t13.a2.gate", order)  # no candidate, no gate
         self.assertIn("t15.b.r11.admit-arm", order)
         self.assertEqual(order[-1], "t16.final")
-        self.assertEqual((end["result"]["arm"], end["result"]["stage"]), ("b", "B"))  # every gate failed: tie to B
+        # Every gate failed: M1 closes all-FAIL with no recommendation; final-512 reports the highest gate mean floors,
+        # a tie to the later stage (B).
+        self.assertEqual((end["closing"], end["result"]), ("all-fail", None))
+        self.assertEqual((end["final"]["candidate"]["arm"], end["final"]["candidate"]["stage"]), ("b", "B"))
         self.assertTrue(end["final"]["paired"])
         status = self.steps("status")
         self.assertFalse(status["arms"]["a2"]["accepted_in_stage"])
@@ -908,13 +1281,37 @@ class ControllerRehearsalTests(unittest.TestCase):
         decided = {event["step"]: event["decision"] for event in status["events"] if "decision" in event}
         self.assertEqual(decided["t15.fund.r1"]["verdict"], "pass")
         self.assertEqual(decided["t15.smoke-b.measure"]["T_B"], 300)
-        self.assertEqual(json.loads((self.plan.gates / "replay-p11.json").read_text())["status"], "PASS")
+        replay = json.loads((self.plan.gates / "replay-p11.json").read_text())
+        self.assertEqual(replay["status"], "PASS")
+        self.assertEqual({replay["inputs"]["g_run"][arm]["revision"] for arm in ("r0-sel", "base-search")}, {G_RUN})
+        self.assertEqual({replay["inputs"]["rebaseline"][arm]["learner_revision"] for arm in ("s1", "s1-search")},
+                         {rss.REBASELINE_REVISION})
+        self.assertIsNone(replay["inputs"]["rebaseline"]["s1"]["search_identity"])
+        self.assertTrue(replay["inputs"]["search_identity_equal"])
+        # The gate routing reads the receipts recorded in the history, never the files (I5).
+        recorded = {event["step"]: event["evidence"] for event in status["events"] if "evidence" in event}
+        self.assertEqual((recorded["t13.a1.gate"]["verdict"], recorded["t15.b.gate"]["verdict"]), ("FAIL", "FAIL"))
+        self.assertTrue(all(evidence["valid"] for evidence in recorded.values()))
         self.assertIn("RUN-SEARCH-FINAL", (self.plan.gates / "final.json").read_text())
         gate = json.loads((self.plan.gates / "b.json").read_text())
         self.assertEqual((gate["gate"], gate["verdict"]), ("RUN-SEARCH", "FAIL"))
         kinds = [entry["kind"] for entry in ei.registry_entries("gym-1.2.9")]
         self.assertEqual(kinds.count("batch"), 1 + 1 + 6 + 1 + 3)  # smoke-a, r9, a1/a2 x 3, smoke-b, B x 3
         self.assert_within_cap()
+        # Receipts edited after recording change nothing (I5): A1's mean below the baseline would route B to
+        # b-wins (#1e) and B's verdict PASS would make it a recommendation, if replay reread the files.
+        self.assertEqual(decided["t15.smoke-b.measure"]["verdict"], "pass")
+        self.assertIn("run-search-b-floors.toml", " ".join(
+            json.loads((self.state / "state/specs/t15.b.r9.update.json").read_text())["jobs"][0]["args"]))
+        for name, edit in (("a1", lambda doc: doc["arms"]["a"].update(mean_floors=0.0)),
+                           ("b", lambda doc: doc.update(verdict="PASS"))):
+            path = self.plan.gates / f"{name}.json"
+            document = json.loads(path.read_text())
+            edit(document)
+            path.write_text(json.dumps(document))
+        (self.plan.gates / "final.json").unlink()
+        self.assertEqual(self.steps("status"), status)
+        self.assertEqual(self.steps("next")["end"], end)
 
     def test_history_guards(self):
         """``record`` takes only the pending step's outcome; the history is never restarted; spec files are written
@@ -941,6 +1338,28 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertEqual((record["next"], record["end"]["status"]), (None, "hold"))
         self.assertIsNone(self.steps("next")["step"])
 
+    def test_smoke_a_censor_rule_is_the_rollouts(self):
+        """Five censored rollout runs and one censored play run: no STOP (I1). The 6-run stop counts the 256-run
+        rollout alone (lane smoke-a); the 8-run play has its own lane without a stop rule and exits 0."""
+        self.censored.update({"smoke-a.rollout.a1": 5, "smoke-a-play.play.a1": 1})
+        pending, order = self.rehearse(until="t12.r9.rollouts")
+        self.assertEqual(order[-3:], ["t11.smoke-a.update", "t11.smoke-a.admit-policy", "t11.smoke-a.play"])
+        self.assertFalse((self.state / cb.HALT_NAME).exists())
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=REHEARSAL_CAP) as ledger:
+            lanes = ledger.snapshot()["lanes"]
+        self.assertEqual((lanes["smoke-a"]["stop_censored_at"], lanes["smoke-a"]["status"]), (6, "closed"))
+        self.assertEqual((lanes["smoke-a-play"]["stop_censored_at"], lanes["smoke-a-play"]["status"]), (None, "closed"))
+        decided = {event["step"]: event["decision"] for event in self.steps("status")["events"] if "decision" in event}
+        self.assertEqual(decided["t11.smoke-a.measure"]["censored"], 5)
+
+    def test_smoke_a_rollout_stop_at_six(self):
+        """Six censored runs in the smoke rollout: the supervisor's C11 STOP, and M1 holds before stage A."""
+        self.censored["smoke-a.rollout.a1"] = 6
+        self.expected_nonzero = frozenset({"t11.smoke-a.rollout"})
+        end, order = self.rehearse()
+        self.assertEqual((order[-1], end["status"]), ("t11.smoke-a.rollout", "hold"))
+        self.assertIn("exited 6", end["reason"])
+
     def test_controller_rehearsal_a_pass(self):
         """A pass: A1's gate PASSes, A2's FAILs; the continuation's gate PASSes; paired final-512."""
         self.stories.update({"a1-gate": BETTER, "a1-cgate": BEST})
@@ -949,6 +1368,7 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertEqual(end["status"], "complete", end)
         self.assertEqual((end["result"]["arm"], end["result"]["stage"], end["result"]["policy_round"]),
                          ("a1", "continuation", 16))
+        self.assertEqual((end["closing"], end["final"]["candidate"]), ("recommendation", end["result"]))
         self.assertTrue(end["final"]["paired"])
         self.assertLess(order.index("t14.final-cand.admit-lane"), order.index("t14.a1.r13.rollouts"))
         self.assertFalse(any(step_.startswith("t15") for step_ in order))

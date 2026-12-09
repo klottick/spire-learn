@@ -30,8 +30,19 @@ python3.12 $G/scripts/neural/run_search_steps.py record --step ID --exit N [--co
   censored runs; B 164 and 90 CPU-s per completed run; each smoke 6).
 
 Helpers the steps call: ``search-identity`` (C7: writes ``$FR/search-identity.json`` from ``base-search``'s
-provenance, checked against ``SCFG``) and ``replay`` (C12: the P11 determinism replay). ``status`` prints the history
-and arm states. Public information only: every input is a job's own output, an admitted registry entry or the ledger.
+provenance, checked against ``SCFG``), ``replay`` (C12: the P11 determinism replay, which also checks both sides'
+revisions and input identities) and ``admit-final-base`` (#4c: exit 4 only for a refusal for reservation room alone).
+``status`` prints the history and arm states. Public information only: every input is a job's own output, an admitted
+registry entry or the ledger.
+
+- **Gate receipts.** A gate step names the document its command writes (``receipt``). ``record`` checks it once
+  against the completed command (verdict, admitted arms, finite means) and keeps the evidence in the history with the
+  exit; routing (acceptance, the stage-A, continuation and B gates, #1e) reads only that recorded copy. A missing or
+  damaged document is recorded as invalid evidence, and M1 holds.
+- **The end.** ``complete`` with ``closing`` ``recommendation`` (a stage-A or continuation candidate, or a B PASS:
+  ``result``) or ``all-fail`` (no ``result``; ``final.candidate`` is the report-only fallback, P18); or ``hold``.
+- **Commands** are absolute ``python3.12 $G/scripts/neural/<script>.py`` lines that run from any directory without
+  ``PYTHONPATH`` (each script puts its checkout on ``sys.path`` when run as a script).
 
 ``_TEST_SIZING`` and ``_TEST_IO`` are the unit tests' private overrides (a synthetic cap rehearsal); production never
 sets them. Importing this module has no side effects.
@@ -60,6 +71,7 @@ from scripts.neural import native_registry as nr  # noqa: E402
 from scripts.neural import repin_determinism as completeness  # noqa: E402
 from spire_learn.neural import epoch_import as ei  # noqa: E402
 from spire_learn.neural import rollout_batch as rb  # noqa: E402
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT  # noqa: E402
 
 # -- pinned constants (plan "Pinned constants"; spec §4, §5, §6, §8) -------------------------------------------------
 
@@ -74,6 +86,7 @@ START_ROUND = 8  # the imported stage-2 policy's round (P0 = $P, PSHA: Task 3 ga
 ROLLOUT_CHUNK_RUNS = 256
 SMOKE_PLAY_RUNS = 8
 SELECTION_PANEL, FINAL_PANEL = "selection-256", "final-512"
+FINAL_BASE_LANE = "final-base"
 PANEL_RUNS = {SELECTION_PANEL: 256, FINAL_PANEL: 512}
 PANEL_SEEDS = {SELECTION_PANEL: SELECTION_SEED, FINAL_PANEL: FINAL_SEED}
 PANEL_KINDS = {SELECTION_PANEL: "selection-chunk", FINAL_PANEL: "final-chunk"}
@@ -86,6 +99,8 @@ SEARCH_KINDS = "elite,boss"
 CONFIGS = {name: Path(f"configs/neural/run-decisions/run-search-{name}.toml")
            for name in ("a1", "a2", "b-floors", "b-wins", "smoke")}
 BOSS_CHECK_ROUND0 = Path("run-decisions/s2-round0/train/summary.json")  # under $A (plan Task 3 Step 6)
+# The gym-1.2.9 re-baseline (docs/neural-gym-1.2.9-rebaseline.md): every arm the P11 replay joins was played at it.
+REBASELINE_REVISION = "0fc27ef2f8505b84cc54e1f75fb00ed5e4b430ff"
 BOSS_CHECK_CHUNKS = 16
 
 # Job sizes (spec §8 "Job timeouts"): (cpus, timeout s).
@@ -116,7 +131,9 @@ M1_SCHEMA = "spire-learn-run-search-m1-v1"
 REPLAY_SCHEMA = "spire-learn-run-search-replay-v1"
 REPLAY_FIELDS = ("floors_reached", "terminal_reason", "censored", "censor_reason", "censor_detail", "censor_fight")
 EXIT_OK, EXIT_ERROR, EXIT_STOP = 0, 2, 6
+EXIT_NO_ROOM = cb.EXIT_REFUSED  # admit-final-base: refused for reservation room alone (#4c: a one-arm final)
 GATE_PASS, GATE_FAIL, GATE_STOP, GATE_INPUT = 0, 5, 6, 2
+GATE_VERDICTS = {GATE_PASS: "PASS", GATE_FAIL: "FAIL", GATE_STOP: "STOP"}
 
 
 @dataclass(frozen=True)
@@ -424,9 +441,9 @@ def _chunk_summary(rec: dict) -> dict:
 
 
 class HostFacts:
-    """The host evidence the program reads: supervisor job records (validated), the canonical registry, the ledger
-    and the gate documents. Every lookup is of evidence that never changes once written, except ``ledger``, which only
-    ``Decision``s read (and record)."""
+    """The host evidence the program reads: supervisor job records (validated), the canonical registry and the
+    ledger. Every lookup is of evidence that never changes once written, except ``ledger``, which only ``Decision``s
+    read (and record). Gate documents are read once, at ``record``, into the history (``check_receipt``)."""
 
     def __init__(self, plan: Plan):
         self.plan = plan
@@ -517,16 +534,6 @@ class HostFacts:
             spent = (ledger.reconciled_cpu_s() + ledger.running_exposure_cpu_s()) / cb.CORE_H_CPU_S
             return {"spent_core_h": spent, "cap_core_h": ledger.cap_core_h, "raised": snap["cap_raise"] is not None}
 
-    def gate_means(self, path: Path) -> tuple[float, float | None]:
-        """A RUN-SEARCH document's candidate and baseline mean floors."""
-        try:
-            document = json.loads(Path(path).read_text())
-            arms = document["arms"]
-            return float(arms["a"]["mean_floors"]), (None if arms.get("b") is None
-                                                     else float(arms["b"]["mean_floors"]))
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise StepsError(f"gate document {path}: {error}") from None
-
 
 # -- the program ---------------------------------------------------------------------------------------------------
 
@@ -543,6 +550,7 @@ class Step:
     spec: dict | None = None
     spec_file: Path | None = None
     lane: dict | None = None  # {name, reservation_core_h, stop_censored_at, abandon_cpu_s_per_run} when admitted here
+    receipt: dict | None = None  # a gate step: the document its command writes and what it must say (``check_receipt``)
 
 
 @dataclass
@@ -559,14 +567,16 @@ class Decision:
 class End:
     status: str  # "complete" | "hold"
     reason: str
-    result: dict | None = None
-    final: dict | None = None
+    result: dict | None = None  # the M1 recommendation (#1f); None when every gate failed or M1 held
+    final: dict | None = None  # final-512's report, with its "candidate" (the result, or the all-FAIL fallback)
+    closing: str | None = None  # "recommendation" | "all-fail" (complete), None (hold)
 
 
 @dataclass(frozen=True)
 class Outcome:
     exit: int
     command: int | None = None  # the index of the command that exited nonzero (None: all ran; ``exit`` is the last's)
+    evidence: dict | None = None  # a gate step's checked receipt, recorded with the exit (``check_receipt``)
 
     @property
     def ok(self) -> bool:
@@ -603,6 +613,102 @@ STOP_ALWAYS = "any other exit, at any command: STOP (hold for the user; no final
 def _describe(outcome: Outcome, step: Step) -> str:
     where = f"command {outcome.command}" if outcome.command is not None else "its last command"
     return f"{step.id}: {where} exited {outcome.exit}"
+
+
+# -- gate receipts (I5): checked once, at record, and kept in the history ---------------------------------------------
+
+def pair_receipt(out: Path, gate: str, a: tuple[int, str], b: tuple[int, str] | None) -> dict:
+    """What a ``run_gates.py pair`` RUN-SEARCH(-FINAL) document must say: its gate, and the admitted arms
+    (``[seq, policy sha]``) it read; arm b None for a one-arm final."""
+    return {"path": str(out), "kind": "pair", "gate": gate, "arms": {"a": list(a), "b": None if b is None else list(b)}}
+
+
+def round_receipt(out: Path, k: int, candidate: tuple[int, str], previous: tuple[int, str],
+                  round0: tuple[int, str]) -> dict:
+    """What a ``run_gates.py stage2-round`` document on admitted arms must say."""
+    return {"path": str(out), "kind": "stage2-round", "round": k,
+            "arms": {"candidate": list(candidate), "previous": list(previous), "round0": list(round0)}}
+
+
+def _finite(value, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{what} is not a finite number ({value!r})")
+    return float(value)
+
+
+def _admitted_matches(admitted, name: str, expected: list) -> None:
+    entry = admitted.get(name) if isinstance(admitted, dict) else None
+    if not isinstance(entry, dict):
+        raise ValueError(f"it records no admitted arm {name}")
+    seq, sha = entry.get("seq"), entry.get("policy_sha256")
+    if type(seq) is not int or [seq, sha] != list(expected):
+        raise ValueError(f"its arm {name} is registry seq {seq!r} of policy {sha!r}, not the command's "
+                         f"{expected[0]} of {expected[1]}")
+
+
+def check_receipt(receipt: dict, data: bytes | None, exit_code: int) -> dict:
+    """A gate step's evidence: its document (``data``, None if unreadable) checked against the completed command (the
+    verdict its exit code means, the admitted arms the command named, finite means). Never raises: a missing or
+    damaged document is evidence ``{"valid": false, "error": ...}``, recorded with the exit, and the program holds.
+    The program routes on this recorded evidence alone, never on the file, which may change after recording."""
+    try:
+        verdict = GATE_VERDICTS.get(exit_code)
+        if verdict is None:
+            raise ValueError(f"exit {exit_code} is not a gate verdict")
+        if data is None:
+            raise ValueError("the gate document is missing or unreadable")
+        document = json.loads(data)
+        if not isinstance(document, dict):
+            raise ValueError("the gate document is not a JSON object")
+        if receipt["kind"] == "pair":
+            if document.get("gate") != receipt["gate"]:
+                raise ValueError(f"it is a {document.get('gate')!r} document, not {receipt['gate']}")
+            if document.get("verdict") != verdict:
+                raise ValueError(f"its verdict {document.get('verdict')!r} is not the exit's {verdict}")
+            admitted = (document.get("provenance") or {}).get("admitted")
+            arms = document.get("arms")
+            if not isinstance(arms, dict):
+                raise ValueError("it has no arms object")
+            means = {}
+            for name, expected in receipt["arms"].items():
+                if expected is None:
+                    if arms.get(name) is not None or (isinstance(admitted, dict) and name in admitted):
+                        raise ValueError(f"it has an arm {name}, but the command named none")
+                    means[name] = None
+                    continue
+                _admitted_matches(admitted, name, expected)
+                means[name] = _finite((arms.get(name) or {}).get("mean_floors"), f"arm {name}'s mean_floors")
+            found = {"gate": receipt["gate"], "verdict": verdict, "mean_floors": means}
+        elif receipt["kind"] == "stage2-round":
+            pairs = document.get("pairs")
+            verdicts = {name: (pairs.get(name) or {}).get("verdict") if isinstance(pairs, dict) else None
+                        for name in ("previous", "round0")}
+            if not all(value in ("PASS", "FAIL", "STOP") for value in verdicts.values()):
+                raise ValueError(f"its pair verdicts {verdicts} are not PASS, FAIL or STOP")
+            accepted = document.get("accepted")
+            derived = ("STOP" if "STOP" in verdicts.values() else
+                       "PASS" if set(verdicts.values()) == {"PASS"} else "FAIL")
+            if type(accepted) is not bool or accepted != (set(verdicts.values()) == {"PASS"}) or derived != verdict:
+                raise ValueError(f"accepted {accepted!r} with pair verdicts {verdicts} is not the exit's {verdict}")
+            for name, expected in receipt["arms"].items():
+                _admitted_matches(document.get("admitted"), name, expected)
+            if document.get("candidate_round") != receipt["round"]:
+                raise ValueError(f"its candidate round {document.get('candidate_round')!r} is not {receipt['round']}")
+            found = {"verdict": verdict, "accepted": accepted, "pairs": verdicts}
+        else:
+            raise ValueError(f"unknown receipt kind {receipt['kind']!r}")
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeDecodeError) as error:
+        return {"valid": False, "path": receipt.get("path"), "error": str(error)}
+    return {"valid": True, "path": receipt["path"], "sha256": _sha256(data), **found}
+
+
+def read_receipt(receipt: dict, exit_code: int) -> dict:
+    """``check_receipt`` on the document as it is now (at record time)."""
+    try:
+        data = Path(receipt["path"]).read_bytes()
+    except OSError:
+        data = None
+    return check_receipt(receipt, data, exit_code)
 
 
 class M1:
@@ -713,22 +819,40 @@ class M1:
     def run(self):
         try:
             result, final = yield from self.m1()
-            end = End("complete", "M1 ended (a recommendation only, #1f)", result=result, final=final)
+            if result is not None:
+                end = End("complete", "M1 ended with a recommendation only (#1f)", result=result, final=final,
+                          closing="recommendation")
+            else:
+                end = End("complete", "every gate failed (B FAIL): M1 closes with no recommendation and no "
+                          "retuning; the next project is self-play (spire-5ir). final-512 reports the gated candidate "
+                          "with the highest gate mean floors (P18)", final=final, closing="all-fail")
         except Hold as hold:
             end = End("hold", hold.reason)
         while True:
             yield end
 
     def m1(self):
+        """Returns ``(result, final)``: ``result`` the recommendation (a stage-A or continuation candidate, or a B
+        PASS), None when every gate failed; ``final`` the final-512 report, whose ``candidate`` is the result or, when
+        every gate failed, the gated candidate with the highest gate mean floors."""
         yield from self.task11()
         candidates = yield from self.task12()
         gates = yield from self.task13(candidates)
         if any(verdict == "PASS" for verdict, _ in gates.values()):
             result, gated = yield from self.task14(candidates, gates)
+            candidate = result
         else:
-            result, gated = yield from self.task15(candidates, gates)
-        final = yield from self.task16(result, gated)
+            result, gated, candidate = yield from self.task15(candidates, gates)
+        final = yield from self.task16(candidate, gated)
         return result, final
+
+    def gate_evidence(self, outcome: Outcome, step: Step) -> dict:
+        """A gate step's recorded receipt; a PASS or FAIL its document does not confirm is a STOP (I5)."""
+        evidence = outcome.evidence
+        if not isinstance(evidence, dict) or evidence.get("valid") is not True:
+            why = evidence.get("error") if isinstance(evidence, dict) else "no receipt was recorded"
+            raise Hold(f"{_describe(outcome, step)}, but its gate document does not confirm it: {why}")
+        return evidence
 
     # Task 11 ------------------------------------------------------------------------------------------------
 
@@ -794,18 +918,23 @@ class M1:
         update = pg_job(plan, parent_dir=p_dir, parent_sha=p_sha, batch_seq=batch, config="smoke",
                         config_sha=self.facts.config_sha("smoke"), round_index=SMOKE_A_ROUND, search=None,
                         timeout=PG_A[1], scope="smoke")
-        yield from self.lane("t11.smoke-a.update", 11, "the smoke update (run-search-smoke.toml, rollout_runs 0)",
-                             lane_spec("smoke-a", [update], parallel=1), reservation=None, close=False)
+        yield from self.lane("t11.smoke-a.update", 11, "the smoke update (run-search-smoke.toml, rollout_runs 0); "
+                             "then close smoke-a", lane_spec("smoke-a", [update], parallel=1), reservation=None,
+                             close=True)
         policy = yield from self.admit_policy("t11.smoke-a.admit-policy", 11, cb.job_id("smoke-a", "update"),
                                               batch_seq=batch, config="smoke", scope="smoke")
         cpus, timeout = S1_EVAL
-        play = job("play", "selection-chunk", self.sizing.cpus(cpus), timeout, "full_run_entry.py",
+        cpus = self.sizing.cpus(cpus)
+        play = job("play", "selection-chunk", cpus, timeout, "full_run_entry.py",
                    ["--panel", "smoke", "--runs", f"0:{SMOKE_PLAY_RUNS}", "--seed", str(SELECTION_SEED),
                     "--combat-player", f"student:{plan.s1}", "--noncombat-player",
                     f"stage2:{policy.path},sha={policy.sha}", "--policy-scope", "smoke", "--parallel", PARALLEL,
                     "--output", f"{cb.JOB_DIR_TOKEN}/run"], scope="smoke", expect={"parent_sha256": policy.sha})
+        # Its own lane (fix round 1 I1): the 6-run stop is the 256-run rollout's (plan Task 11 Step 5.2); a lane's C11
+        # rules count every gameplay job in it, so the play, which must only exit 0, never shares smoke-a's rule.
         yield from self.lane("t11.smoke-a.play", 11, "play the admitted smoke policy for 8 runs (must exit 0)",
-                             lane_spec("smoke-a", [play], parallel=1), reservation=None, close=True)
+                             lane_spec("smoke-a-play", [play], parallel=1),
+                             reservation=ceil_core_h(bound_core_h(cpus, timeout)))
 
     # Task 12 ------------------------------------------------------------------------------------------------
 
@@ -872,14 +1001,17 @@ class M1:
                              "5": f"rejected: the round is discarded; {arm} keeps its last accepted policy (#1a)",
                              "6": "STOP: a censor margin of 3 or more", "2": "STOP: an input error",
                              "other": STOP_ALWAYS})
+        step.receipt = round_receipt(out, k, (selection.seq, policy.sha), (state["sel_arm_seq"], state["policy_sha"]),
+                                     (self.r0.seq, PSHA))
         outcome = yield step
+        if outcome.exit not in (GATE_PASS, GATE_FAIL) or outcome.command is not None:
+            raise Hold(_describe(outcome, step))
+        self.gate_evidence(outcome, step)
         if outcome.exit == GATE_PASS:
             self.ctx.set_arm(arm, policy_path=policy.path, policy_sha=policy.sha, policy_round=k,
                              sel_arm_seq=selection.seq, accepted=True, why=f"{arm} round {k} accepted")
-        elif outcome.exit == GATE_FAIL and outcome.command is None:
-            self.ctx.log.append(f"{arm} round {k} rejected: discarded")
         else:
-            raise Hold(_describe(outcome, step))
+            self.ctx.log.append(f"{arm} round {k} rejected: discarded")
 
     # Task 13 ------------------------------------------------------------------------------------------------
 
@@ -894,17 +1026,18 @@ class M1:
 
     def run_search_gate(self, step_id: str, task: int, *, a_arm: Arm, a_sha: str, b_arm: Arm, b_sha: str,
                         alpha: str, out: Path, what: str):
+        """A RUN-SEARCH gate: ``(verdict, mean floors {a, b})`` from its recorded receipt (I5)."""
         step = self.command(step_id, task, f"gate RUN-SEARCH: {what}, alpha {alpha}", [self.plan.gate(
             "pair", "--gate", "RUN-SEARCH", "--a-arm", a_arm.seq, "--b-arm", b_arm.seq, "--checkpoint", S1CK,
             "--a-policy-sha", a_sha, "--b-policy-sha", b_sha, "--search-config-sha", SCFG, "--alpha", alpha,
             "--out", out)], {"0": "PASS", "5": "FAIL", "6": "STOP: a censor margin of 3 or more (#2b): hold",
                              "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
+        step.receipt = pair_receipt(out, "RUN-SEARCH", (a_arm.seq, a_sha), (b_arm.seq, b_sha))
         outcome = yield step
-        if outcome.exit == GATE_PASS and outcome.command is None:
-            return "PASS"
-        if outcome.exit == GATE_FAIL and outcome.command is None:
-            return "FAIL"
-        raise Hold(_describe(outcome, step))
+        if outcome.exit not in (GATE_PASS, GATE_FAIL) or outcome.command is not None:
+            raise Hold(_describe(outcome, step))
+        evidence = self.gate_evidence(outcome, step)
+        return evidence["verdict"], evidence["mean_floors"]
 
     def task13(self, candidates: dict):
         """The stage-A gates, for each arm with a candidate, at 0.025 against ``base-search``. Returns
@@ -920,10 +1053,10 @@ class M1:
                                             candidate["policy_sha"],
                                             reservation=self.sizing.core_h(RESERVATIONS["gate"]))
             out = self.plan.gates / f"{arm}.json"
-            verdict = yield from self.run_search_gate(f"t13.{arm}.gate", 13, a_arm=gate, a_sha=candidate["policy_sha"],
-                                                      b_arm=self.base, b_sha=PSHA, alpha="0.025", out=out,
-                                                      what=f"{arm}'s candidate against base-search")
-            mean, baseline = self.facts.gate_means(out)
+            verdict, means = yield from self.run_search_gate(
+                f"t13.{arm}.gate", 13, a_arm=gate, a_sha=candidate["policy_sha"], b_arm=self.base, b_sha=PSHA,
+                alpha="0.025", out=out, what=f"{arm}'s candidate against base-search")
+            mean, baseline = means["a"], means["b"]
             gates[arm] = (verdict, {"arm": arm, "seq": gate.seq, "sha": candidate["policy_sha"],
                                     "path": candidate["policy_path"], "round": candidate["policy_round"],
                                     "mean": mean, "baseline_mean": baseline, "stage": "A"})
@@ -955,12 +1088,12 @@ class M1:
         gate = yield from self.gate_arm(f"t14.{arm}.continuation", 14, f"{arm}-cgate", state["policy_path"],
                                         state["policy_sha"], reservation=self.sizing.core_h(RESERVATIONS["gate"]))
         out = self.plan.gates / f"{arm}-continuation.json"
-        verdict = yield from self.run_search_gate(
+        verdict, means = yield from self.run_search_gate(
             f"t14.{arm}.continuation.gate", 14, a_arm=gate, a_sha=state["policy_sha"],
             b_arm=Arm(stage_a["seq"], stage_a["sha"], stage_a["round"]), b_sha=stage_a["sha"], alpha="0.025",
             out=out, what=f"{arm}'s continuation candidate against the stage-A candidate's gate arm")
         if verdict == "PASS":
-            mean, _ = self.facts.gate_means(out)
+            mean = means["a"]
             cont = {"arm": arm, "seq": gate.seq, "sha": state["policy_sha"], "path": state["policy_path"],
                     "round": state["policy_round"], "mean": mean, "stage": "continuation"}
             return self.result(cont, "the continuation candidate (continuation gate PASS)"), gated
@@ -1050,22 +1183,24 @@ class M1:
                                         reservation=None)
         out = plan.gates / "b.json"
         label = "round 3" if candidate_round == B_ROUNDS[-1] else f"short B, round {candidate_round}"
-        verdict = yield from self.run_search_gate("t15.b.gate", 15, a_arm=gate, a_sha=state["policy_sha"],
-                                                  b_arm=self.base, b_sha=PSHA, alpha="0.05", out=out,
-                                                  what=f"the B candidate ({label}) against base-search")
-        mean, _ = self.facts.gate_means(out)
+        verdict, means = yield from self.run_search_gate("t15.b.gate", 15, a_arm=gate, a_sha=state["policy_sha"],
+                                                         b_arm=self.base, b_sha=PSHA, alpha="0.05", out=out,
+                                                         what=f"the B candidate ({label}) against base-search")
         b_gate = {"arm": "b", "seq": gate.seq, "sha": state["policy_sha"], "path": state["policy_path"],
-                  "round": state["policy_round"], "mean": mean, "stage": "B"}
+                  "round": state["policy_round"], "mean": means["a"], "stage": "B"}
         gated = {a: gates[a][1] for a in ("a1", "a2") if gates[a][1] is not None}
         gated["b"] = b_gate
         if verdict == "PASS":
-            return self.result(b_gate, f"the B candidate ({label}; B gate PASS, no continuation #1f)"), gated
-        self.ctx.log.append("B FAIL: M1 closes with no retuning; the next project is self-play (spire-5ir)")
-        # Every gate failed: the gated candidate with the highest gate mean floors; a tie goes to the later stage,
-        # then to A1 (P18).
+            result = self.result(b_gate, f"the B candidate ({label}; B gate PASS, no continuation #1f)")
+            return result, gated, result
+        self.ctx.log.append("B FAIL: every gate failed; M1 closes with no recommendation and no retuning; the next "
+                            "project is self-play (spire-5ir)")
+        # final-512's candidate only (never a recommendation): the gated candidate with the highest gate mean floors;
+        # a tie goes to the later stage, then to A1 (P18).
         order = {"b": 2, "a1": 1, "a2": 0}
         best = max(gated.values(), key=lambda g: (g["mean"], order[g["arm"]]))
-        return self.result(best, "every gate failed: the gated candidate with the highest gate mean floors"), gated
+        return None, gated, self.result(best, "every gate failed: final-512's report-only candidate, the gated "
+                                              "candidate with the highest gate mean floors (P18)")
 
     def funding(self, j: int, c_b: float, timeout_b: int):
         """The funded-path check before B round ``j`` (#4a, RS-C1, C1), decided once and recorded."""
@@ -1082,10 +1217,11 @@ class M1:
                     cpu, runs = cpu + lane_cpu, runs + lane_runs
                 c = cpu / runs
             r = r_b(c, timeout_b, sizing)
-            need = funding_need(ledger["spent_core_h"], j, r, sizing)
+            booked = ceil_core_h(r)  # the reservation the lane books, also the amount checked (fix round 1 M1)
+            need = funding_need(ledger["spent_core_h"], j, booked, sizing)
             verdict = funding_verdict(need, cap=ledger["cap_core_h"], raised=ledger["raised"],
                                       raised_cap=self.plan.raised_cap, j=j)
-            return {"verdict": verdict, "c": c, "R_B": r, "reservation_core_h": ceil_core_h(r), "need_core_h": need,
+            return {"verdict": verdict, "c": c, "R_B": r, "reservation_core_h": booked, "need_core_h": need,
                     "spent_core_h": ledger["spent_core_h"], "cap_core_h": ledger["cap_core_h"],
                     "raised": ledger["raised"], "T_B": timeout_b}
 
@@ -1132,22 +1268,25 @@ class M1:
 
     # Task 16 ------------------------------------------------------------------------------------------------
 
-    def task16(self, result: dict, gated: dict):
-        """``final-512`` (#4b, #4c): the candidate in the up-front ``final-cand`` lane, then the import if the ledger
-        admits ``final-base``, then RUN-SEARCH-FINAL (report-only)."""
+    def task16(self, candidate: dict, gated: dict):
+        """``final-512`` (#4b, #4c): the candidate (the M1 result, or the all-FAIL fallback) in the up-front
+        ``final-cand`` lane, then the import if the ledger has room for ``final-base``, then RUN-SEARCH-FINAL
+        (report-only)."""
         plan, sizing = self.plan, self.sizing
         identity = self.facts.identity_digest()
-        sha, path = result["policy_sha"], Path(result["policy_path"])
+        sha, path = candidate["policy_sha"], Path(candidate["policy_path"])
         yield from self.lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with search)",
                              eval_spec(plan, "final-cand", panel=FINAL_PANEL, policy_dir=path, policy_sha=sha,
                                        search=identity), reservation=None)
         cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, "final-cand", panel=FINAL_PANEL,
                                          policy_sha=sha, search=True)
         step = self.command("t16.final-base.admit-lane", 16, "try to admit final-base for the import (#4c)",
-                            [plan.budget("admit-lane", "--name", "final-base", "--reservation",
-                                         _fmt(sizing.core_h(RESERVATIONS["final"])))],
+                            [plan.steps("admit-final-base", "--reservation",
+                                        _fmt(sizing.core_h(RESERVATIONS["final"])))],
                             {"0": "admitted: play and admit the import's final-512 arm; the final is paired",
-                             str(cb.EXIT_REFUSED): "not admitted by the ledger: the final is one-arm (#4c)",
+                             str(EXIT_NO_ROOM): "refused for reservation room alone (global_cap and no other "
+                                                "refusal): the final is one-arm (#4c)",
+                             "6": "STOP: refused for anything else (HALT, cap_reached, an out-of-range total, ...)",
                              "other": STOP_ALWAYS})
         outcome = yield step
         base = None
@@ -1157,19 +1296,23 @@ class M1:
                                            search=identity), reservation=None)
             base = yield from self.admit_arm("t16.final-base.admit-arm", 16, "final-base", panel=FINAL_PANEL,
                                              policy_sha=PSHA, search=True)
-        elif outcome.exit != cb.EXIT_REFUSED:
+        elif outcome.exit != EXIT_NO_ROOM or outcome.command is not None:
             raise Hold(_describe(outcome, step))
         pair = ["--b-arm", base.seq, "--b-policy-sha", PSHA] if base is not None else []
+        out = plan.gates / "final.json"
         step = self.command("t16.final", 16, "RUN-SEARCH-FINAL (report-only: PASS unless STOP)", [plan.gate(
             "pair", "--gate", "RUN-SEARCH-FINAL", "--a-arm", cand.seq, *pair, "--checkpoint", S1CK,
-            "--a-policy-sha", sha, "--search-config-sha", SCFG, "--out", plan.gates / "final.json")],
+            "--a-policy-sha", sha, "--search-config-sha", SCFG, "--out", out)],
             {"0": "PASS (report-only): M1 complete", "6": "STOP: a censor margin of 3 or more: hold",
              "2": "STOP: an input error: hold", "other": STOP_ALWAYS})
+        step.receipt = pair_receipt(out, "RUN-SEARCH-FINAL", (cand.seq, sha),
+                                    None if base is None else (base.seq, PSHA))
         outcome = yield step
         if not outcome.ok:
             raise Hold(_describe(outcome, step))
-        return {"candidate_arm": cand.seq, "baseline_arm": None if base is None else base.seq,
-                "paired": base is not None, "gated": gated}
+        evidence = self.gate_evidence(outcome, step)
+        return {"candidate": candidate, "candidate_arm": cand.seq, "baseline_arm": None if base is None else base.seq,
+                "paired": base is not None, "mean_floors": evidence["mean_floors"], "gated": gated}
 
 
 # -- the driver: history, replay, next and record ------------------------------------------------------------------
@@ -1226,7 +1369,7 @@ class Driver:
         else:
             if "exit" not in event:
                 raise StepsError(f"{item.id} is a step; the history records no exit for it")
-            value = Outcome(event["exit"], event.get("command"))
+            value = Outcome(event["exit"], event.get("command"), event.get("evidence"))
         before = len(self.ctx.log)
         self.item = self.gen.send(value)
         return self.ctx.log[before:]
@@ -1255,6 +1398,10 @@ class Driver:
         if command is not None and exit_code == 0:
             raise StepsError("--command names the command that exited nonzero; it cannot have exited 0")
         event = {"step": step_id, "exit": exit_code, **({"command": command} if command is not None else {})}
+        if self.item.receipt is not None and command is None and exit_code in GATE_VERDICTS:
+            # The gate's document, checked against the completed command now and kept with its exit (I5): replay
+            # routes on this copy, never on the file. A missing or damaged document still records the exit.
+            event["evidence"] = read_receipt(self.item.receipt, exit_code)
         log = self._feed(event)
         self.events.append(event)
         return event, log
@@ -1269,6 +1416,10 @@ def _plan_from_state(history: dict | None = None) -> Plan:
         base_cap = json.loads(ledger.read_text())["header"]["cap_core_h"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise StepsError(f"the ledger {ledger} has no readable header ({error})") from None
+    if _TEST_SIZING is None and base_cap != BASE_CAP:
+        # The funding verdicts and the C1 raise are pre-registered at 700 -> 750 (fix round 1 M2); only the
+        # rehearsal's synthetic sizing scales the cap.
+        raise StepsError(f"the ledger's base cap is {base_cap} core-h, not the pre-registered {_fmt(BASE_CAP)}")
     g_run = history["g_run"] if history is not None else ""
     return Plan(root=root, state_dir=state_dir, g_run=g_run, base_cap=float(base_cap), sizing=sizing)
 
@@ -1296,8 +1447,8 @@ def _shell(command: list[str]) -> str:
 
 def describe(item, plan: Plan, ctx: Ctx) -> dict:
     if isinstance(item, End):
-        return {"step": None, "end": {"status": item.status, "reason": item.reason, "result": item.result,
-                                      "final": item.final}, "arms": ctx.arms}
+        return {"step": None, "end": {"status": item.status, "closing": item.closing, "reason": item.reason,
+                                      "result": item.result, "final": item.final}, "arms": ctx.arms}
     out = {"step": item.id, "task": item.task, "title": item.title,
            "commands": [[str(part) for part in command] for command in item.commands],
            "shell": [_shell(command) for command in item.commands], "transitions": item.transitions,
@@ -1308,6 +1459,8 @@ def describe(item, plan: Plan, ctx: Ctx) -> dict:
         out["lane_spec"] = item.spec
     if item.lane is not None:
         out["lane"] = item.lane
+    if item.receipt is not None:
+        out["receipt"] = item.receipt
     return out
 
 
@@ -1446,8 +1599,77 @@ class ReplayError(StepsError):
 
 
 def rebaseline_dirs(plan: Plan, arm: str) -> list[Path]:
-    """The gym-1.2.9 re-baseline arm (``s1`` or ``s1-search``, played at ``0fc27ef``): 32 chunks of 8 runs."""
+    """The gym-1.2.9 re-baseline arm (``s1`` or ``s1-search``, played at ``REBASELINE_REVISION``): 32 chunks of 8
+    runs."""
     return [plan.a / f"full-run/gym-1.2.9/{arm}/chunk-{i}/run" for i in range(PANEL_RUNS[SELECTION_PANEL] // 8)]
+
+
+REBASELINE_ROLES = {"s1": False, "s1-search": True}  # each archived arm's search role
+
+
+def check_rebaseline(label: str, loaded: dict) -> dict:
+    """The provenance that makes an archived re-baseline arm the one P11 compares (fix round 1 I4), from every chunk
+    summary ``completeness.load_arm`` read: played at ``REBASELINE_REVISION`` on a clean tree, on the pinned Gym (a
+    clean build) in its epoch, on ``selection-256`` (its seed), with the S1 student (``S1CK``) and the imported policy
+    (``PSHA``) at argmax, and in the arm's search role: ``s1`` records no ``search_*`` key; ``s1-search`` one search
+    identity, the frozen teacher (``SCFG``), in every chunk. Returns the identity the replay receipt records."""
+    search = REBASELINE_ROLES[label]
+    found = set()
+    identity = None
+    for directory, summary in loaded["summaries"]:
+        where = f"the re-baseline arm {label}, chunk {directory}"
+        p = summary["provenance"]
+        learner, build = p.get("learner") or {}, p.get("gym_build") or {}
+        stage2, checkpoint = p.get("stage2") or {}, p.get("checkpoint") or {}
+        noncombat, panel = p.get("noncombat_player") or {}, p.get("panel") or {}
+        checks = (
+            (learner.get("revision") == REBASELINE_REVISION and learner.get("dirty") is False,
+             f"learner {learner.get('revision')!r} (dirty {learner.get('dirty')!r}), not a clean "
+             f"{REBASELINE_REVISION}"),
+            (p.get("gym_revision") == PINNED_CONTRACT.source_revision and build.get("dirty") is False,
+             f"Gym {p.get('gym_revision')!r} (build dirty {build.get('dirty')!r}), not a clean "
+             f"{PINNED_CONTRACT.source_revision}"),
+            (p.get("rules_epoch") == EPOCH, f"rules epoch {p.get('rules_epoch')!r}, not {EPOCH}"),
+            (panel.get("name") == SELECTION_PANEL and p.get("seed") == SELECTION_SEED,
+             f"panel {panel.get('name')!r} with seed {p.get('seed')!r}, not {SELECTION_PANEL} ({SELECTION_SEED})"),
+            (stage2.get("policy_summary_sha256") == PSHA, f"policy {stage2.get('policy_summary_sha256')!r}, not PSHA"),
+            (noncombat.get("kind") == "stage2" and noncombat.get("sample") is False and stage2.get("sample") is False,
+             "a non-argmax or non-stage-2 non-combat player"),
+            (p.get("combat_player") == "student" and checkpoint.get("sha256") == S1CK,
+             f"combat {p.get('combat_player')!r} with checkpoint {checkpoint.get('sha256')!r}, not the S1 student"),
+        )
+        for ok, why in checks:
+            if not ok:
+                raise ReplayError(f"{where} records {why}")
+        try:
+            chunk_identity = rb.chunk_search_identity(p)
+        except ValueError as error:
+            raise ReplayError(f"{where}: {error}") from None
+        if not search and chunk_identity is not None:
+            raise ReplayError(f"{where} records a search player ({chunk_identity.get('search_player')!r}); {label} "
+                              "is the arm without search")
+        if search and (chunk_identity is None or chunk_identity["search_config_sha256"] != SCFG):
+            raise ReplayError(f"{where} does not record the frozen search teacher (SCFG {SCFG}); {label} is the arm "
+                              "with search")
+        found.add(rb.canonical_json(chunk_identity) if chunk_identity is not None else None)
+        identity = chunk_identity
+    if len(found) != 1:
+        raise ReplayError(f"the re-baseline arm {label}'s chunks record {len(found)} search identities, not one")
+    return {"learner_revision": REBASELINE_REVISION, "gym_revision": PINNED_CONTRACT.source_revision,
+            "rules_epoch": EPOCH, "panel": SELECTION_PANEL, "policy_sha256": PSHA, "checkpoint_sha256": S1CK,
+            "search_identity": identity,
+            "search_identity_digest": None if identity is None else rb.search_identity_digest(identity),
+            "chunks": len(loaded["summaries"])}
+
+
+def load_rebaseline(plan: Plan, label: str) -> tuple[dict, dict]:
+    """An archived re-baseline arm: its rows (seeded ``load_arm``: ownership, coverage and seeds) and its checked
+    identity (``check_rebaseline``)."""
+    try:
+        loaded = completeness.load_arm(label, rebaseline_dirs(plan, label), seeds=True)
+    except (completeness.DeterminismError, OSError, ValueError) as error:
+        raise ReplayError(f"the re-baseline arm {label}: {error}") from None
+    return loaded, check_rebaseline(label, loaded)
 
 
 def replay_join(label: str, new_runs, old_runs) -> dict:
@@ -1488,7 +1710,22 @@ def replay(r0_new, r0_old, base_new, base_old) -> tuple[int, dict]:
 
 
 def run_replay(r0_seq: int, base_seq: int, out: Path | None) -> tuple[int, dict]:
-    plan = _plan_from_state()
+    history = load_history(nr.state_directory())
+    return replay_report(_plan_from_state(history), r0_seq, base_seq, out)
+
+
+def _admitted_identity(arm) -> dict:
+    identity = arm.search_identity
+    return {"seq": arm.seq, "revision": arm.revision, "panel": arm.panel, "policy_sha256": arm.policy_sha256,
+            "search_identity": identity,
+            "search_identity_digest": None if identity is None else rb.search_identity_digest(identity),
+            "jobs": len(arm.jobs)}
+
+
+def replay_report(plan: Plan, r0_seq: int, base_seq: int, out: Path | None) -> tuple[int, dict]:
+    """P11 (C12): the admitted ``r0-sel`` and ``base-search`` arms, each played at the history's ``G_RUN``, joined to
+    the archived re-baseline arms ``s1`` and ``s1-search`` (``load_rebaseline``). The receipt records both sides'
+    revisions and input identities."""
     try:
         r0 = nr.load_admitted_arm(r0_seq, panel=SELECTION_PANEL, policy_sha=PSHA)
         base = nr.load_admitted_arm(base_seq, panel=SELECTION_PANEL, policy_sha=PSHA)
@@ -1496,19 +1733,49 @@ def run_replay(r0_seq: int, base_seq: int, out: Path | None) -> tuple[int, dict]
         raise ReplayError(str(error)) from None
     if r0.search_identity is not None or base.search_identity is None:
         raise ReplayError("--r0-sel-arm must be the arm without search and --base-search-arm the arm with search")
-    try:
-        old_r0 = completeness.load_arm("s1", rebaseline_dirs(plan, "s1"), seeds=True)
-        old_base = completeness.load_arm("s1-search", rebaseline_dirs(plan, "s1-search"), seeds=True)
-    except (completeness.DeterminismError, OSError, ValueError) as error:
-        raise ReplayError(f"the re-baseline arms: {error}") from None
+    if base.search_identity["search_config_sha256"] != SCFG:
+        raise ReplayError(f"--base-search-arm plays search config {base.search_identity['search_config_sha256']}, "
+                          f"not SCFG {SCFG}")
+    for name, arm in (("r0-sel", r0), ("base-search", base)):
+        if arm.revision != plan.g_run:
+            raise ReplayError(f"the {name} arm (registry seq {arm.seq}) was played at learner {arm.revision}, not "
+                              f"the recorded G_RUN {plan.g_run}")
+    old_r0, old_r0_identity = load_rebaseline(plan, "s1")
+    old_base, old_base_identity = load_rebaseline(plan, "s1-search")
     code, report = replay(r0.runs, old_r0["runs"], base.runs, old_base["runs"])
     report["arms"] = {"r0-sel": r0_seq, "base-search": base_seq}
+    report["inputs"] = {
+        "g_run": {"revision": plan.g_run, "r0-sel": _admitted_identity(r0), "base-search": _admitted_identity(base)},
+        "rebaseline": {"s1": old_r0_identity, "s1-search": old_base_identity},
+        "search_identity_equal": old_base_identity["search_identity"] == base.search_identity,
+    }
     path = out if out is not None else plan.gates / "replay-p11.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x") as handle:
         handle.write(json.dumps(report, indent=1, sort_keys=True) + "\n")
     report["report"] = str(path)
     return code, report
+
+
+# -- #4c: the optional final-base admission --------------------------------------------------------------------------
+
+def admit_final_base(reservation: float) -> tuple[int, dict]:
+    """Admit lane ``final-base`` as ``cpu_budget.py admit-lane`` does (under the ledger lock, a crash-left trip
+    published first), keeping the refusal's codes (fix round 1 I2): exit 0 admitted; ``EXIT_NO_ROOM`` refused for
+    reservation room alone (``global_cap`` and no other code: a one-arm final, #4c); ``EXIT_STOP`` any other refusal
+    (HALT, cap_reached, an out-of-range total, a pending end, ...), which is never read as room."""
+    plan = _plan_from_state()
+    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
+    try:
+        with cb.Ledger.open(plan.state_dir / cb.LEDGER_NAME, cap_core_h=plan.base_cap) as ledger:
+            cb.Supervisor(plan.state_dir, cap_core_h=plan.base_cap, io=io)._settle_ended(ledger)
+            ledger.admit_lane(FINAL_BASE_LANE, reservation)
+    except cb.BudgetRefused as refusal:
+        room = refusal.codes == ["global_cap"]
+        return (EXIT_NO_ROOM if room else EXIT_STOP), {
+            "lane": FINAL_BASE_LANE, "admitted": False, "codes": list(refusal.codes), "room_only": room,
+            "refusal": str(refusal)}
+    return EXIT_OK, {"lane": FINAL_BASE_LANE, "admitted": True, "reservation_core_h": reservation}
 
 
 # -- CLI -------------------------------------------------------------------------------------------------------------
@@ -1531,6 +1798,9 @@ def build_parser() -> argparse.ArgumentParser:
     replay_parser.add_argument("--r0-sel-arm", type=int, required=True)
     replay_parser.add_argument("--base-search-arm", type=int, required=True)
     replay_parser.add_argument("--out", type=Path)
+    final_base = sub.add_parser("admit-final-base", help="admit lane final-base, or say why not (#4c): exit 0 "
+                                "admitted, 4 no room alone (one-arm final), 6 any other refusal (STOP)")
+    final_base.add_argument("--reservation", type=float, required=True, help="core-h")
     return parser
 
 
@@ -1547,6 +1817,10 @@ def main(argv=None) -> int:
             out, code = cmd_status(), EXIT_OK
         elif args.command == "search-identity":
             out, code = write_search_identity(args.lane), EXIT_OK
+        elif args.command == "admit-final-base":
+            code, out = admit_final_base(args.reservation)
+            if code != EXIT_OK:
+                print(f"refused: {out['refusal']}", file=sys.stderr)
         else:
             code, out = run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
     except IdentityStop as stop:

@@ -110,7 +110,11 @@ import re
 import sys
 from pathlib import Path
 
-from scripts.neural.standard_results import mcnemar_exact
+if __package__ in (None, ""):  # run as a script (python3.12 /path/to/run_gates.py) from any directory
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path[:0] = [str(_repo / "src"), str(_repo)]
+
+from scripts.neural.standard_results import mcnemar_exact  # noqa: E402
 
 R2_SEED = 2026112901
 R2_ALPHA = 0.05
@@ -1235,7 +1239,7 @@ def _round_arms(args) -> dict | None:
     return arms
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
     r2 = sub.add_parser("r2")
@@ -1270,7 +1274,11 @@ def main(argv: list[str] | None = None) -> int:
     round_gate.add_argument("--candidate-sha", help="with the arms: the candidate policy's summary SHA-256")
     round_gate.add_argument("--candidate-round", type=int, help="with the arms: the candidate policy's round")
     round_gate.add_argument("--out", type=Path, required=True)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     try:
         if args.command == "pair":
             pins = {name: getattr(args, name) for name in PIN_NAMES}

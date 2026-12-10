@@ -53,8 +53,9 @@ registry entry or the ledger.
   (a job failed or timed out; HALT) holds as a ``Held`` end. ``rule`` records a user ruling on it, and the step reopens
   as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``, as three ``reopen`` phases, each safe to run
   again: ``open`` closes the held lane, clears its HALT with the ruling's reason and admits the new lane at the
-  current reservation; ``lane`` runs the gated ``cpu_budget.py lane`` on the same jobs at the current constants (or
-  reports their outcome if they ran); ``close`` closes it. Every other hold, and any other step's failure, stays a
+  current reservation; ``lane`` runs the gated ``cpu_budget.py lane`` on the same jobs at the current constants,
+  under the attempt's non-blocking lane lock, and keeps its exit and result in a strictly read receipt (without one,
+  only a proven all-success continues; anything else is exit 2); ``close`` closes it. A crash in a phase is exit 2. Every other hold, and any other step's failure, stays a
   STOP.
 - **The gated checkout and the history lock.** ``init`` starts the history at the ledger header's checkout;
   ``next``, ``rule`` and ``reopen`` refuse (exit 2, nothing emitted) unless the history's root is that checkout and it
@@ -2011,66 +2012,112 @@ def _run_gated(command: list[str]) -> tuple[int, str]:
     return done.returncode, done.stdout
 
 
+def lane_lock_path(plan: Plan, step_id: str) -> Path:
+    """The reopened attempt's lane ownership lock (fix round 3), beside its receipt."""
+    return plan.state_dir / "state" / "reopen" / f"{step_id}.lane.lock"
+
+
+@contextlib.contextmanager
+def _lane_owner(plan: Plan, step_id: str):
+    """Own the attempt's lane phase: an exclusive non-blocking ``flock`` held across the receipt check, the gated
+    child and the receipt's publication. A caller that cannot take it is busy: exit 2, and it writes nothing."""
+    path = lane_lock_path(plan, step_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StepsError(f"busy: another lane phase of {step_id} holds {path}; it writes the receipt") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+RECEIPT_FIELDS = frozenset({"step", "lane", "argv", "exit", "result"})
+
+
+def _read_receipt(receipt: Path, item: Step, lane: str, command: list[str]) -> dict:
+    """The attempt's receipt, strictly: a JSON object of exactly the fields written, for this step, lane and argv,
+    with an int exit. Anything else is a named input error (exit 2), never an uncaught exception."""
+    def invalid(why: str) -> StepsError:
+        return StepsError(f"invalid lane receipt {receipt}: {why}; hold for the controller")
+    try:
+        recorded = json.loads(receipt.read_text())
+    except (OSError, ValueError) as error:
+        raise invalid(f"unreadable ({error})") from None
+    if not isinstance(recorded, dict):
+        raise invalid(f"not a JSON object but {type(recorded).__name__}")
+    if set(recorded) != RECEIPT_FIELDS:
+        raise invalid(f"fields {sorted(recorded)}, not {sorted(RECEIPT_FIELDS)}")
+    if recorded["step"] != item.id or recorded["lane"] != lane:
+        raise invalid(f"step {recorded['step']!r} lane {recorded['lane']!r}, not {item.id!r} {lane!r}")
+    if recorded["argv"] != command:
+        raise invalid(f"argv {recorded['argv']!r}, not this phase's {command!r}")
+    if type(recorded["exit"]) is not int:
+        raise invalid(f"exit {recorded['exit']!r} is not an int")
+    return recorded
+
+
 def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
     """Run the gated lane once and keep its exit and JSON result in a durable receipt (fix round 2); a rerun returns
-    the receipt. Without a receipt but with the lane's jobs booked (the process stopped before writing it), only a
-    disposition the ledger proves is returned: 0 when every job succeeded and no HALT was raised after the lane
-    started; 1 for one verified job failure (that job's own HALT and nothing else). Anything else (a refused or
-    not-launched job, a supervision HALT, live jobs, a partial run, conflicting evidence) is an input error, exit 2:
-    an unrulable hold."""
+    the receipt. The attempt's lane lock covers the receipt check, the child and the receipt's publication (fix
+    round 3), so one invocation owns the run and its receipt. Without a receipt but with the lane's jobs booked (the
+    process stopped before writing it), the only disposition returned is a proven all-success: 0 when the lane's
+    full job set succeeded, no HALT was logged after the lane started and none is present. Every other state (a
+    failure, a refused or not-launched job, a supervision HALT, live jobs, a partial run) is an input error, exit 2:
+    an unrulable hold. A failure is rulable only through a receipt that records exit 1."""
     lane, command = item.reopen["lane"], item.reopen["applies"]["lane"][0]
     receipt = lane_receipt_path(plan, item.id)
     out = {"phase": "lane", "lane": lane, "ran": command, "receipt": str(receipt)}
-    if receipt.exists():
-        recorded = json.loads(receipt.read_text())
-        if recorded.get("step") != item.id or recorded.get("lane") != lane or type(recorded.get("exit")) is not int:
-            raise StepsError(f"{receipt} is not this attempt's lane receipt")
-        return recorded["exit"], {**out, "from_receipt": True, "exit": recorded["exit"], "result": recorded["result"]}
-    with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
-        snap = ledger.snapshot()
-    booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
-    if not booked:
-        if (plan.state_dir / cb.HALT_NAME).exists():
-            raise ReopenStop("a HALT is in force: run the open phase first")
-        code, stdout = _run_gated(command)
-        try:
-            result = json.loads(stdout)
-        except ValueError:
-            result = {"unparsed_stdout": stdout}
-        receipt.parent.mkdir(parents=True, exist_ok=True)
-        cb._write_exclusive(receipt, json.dumps({"step": item.id, "lane": lane, "argv": command, "exit": code,
-                                                 "result": result}, indent=1, sort_keys=True) + "\n")
-        return code, {**out, "from_receipt": False, "exit": code, "result": result}
-    code, why = _lane_disposition(plan, item, snap, booked)
-    if code is None:
-        raise StepsError(f"lane {lane} ran without a receipt, and the ledger does not prove its outcome: {why}; "
-                         "hold for the controller (run cpu_budget.py recover if a job is live)")
-    return code, {**out, "from_receipt": False, "exit": code, "derived": why}
+    with _lane_owner(plan, item.id):
+        if receipt.exists():
+            recorded = _read_receipt(receipt, item, lane, command)
+            return recorded["exit"], {**out, "from_receipt": True, "exit": recorded["exit"],
+                                      "result": recorded["result"]}
+        with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+            snap = ledger.snapshot()
+        booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
+        if not booked:
+            if (plan.state_dir / cb.HALT_NAME).exists():
+                raise ReopenStop("a HALT is in force: run the open phase first")
+            code, stdout = _run_gated(command)
+            try:
+                result = json.loads(stdout)
+            except ValueError:
+                result = {"unparsed_stdout": stdout}
+            cb._write_exclusive(receipt, json.dumps({"step": item.id, "lane": lane, "argv": command, "exit": code,
+                                                     "result": result}, indent=1, sort_keys=True) + "\n")
+            return code, {**out, "from_receipt": False, "exit": code, "result": result}
+        why = _lane_all_success(plan, item, snap, booked)
+        if why is not None:
+            raise StepsError(f"lane {lane} ran without a receipt, and the ledger does not prove an all-success "
+                             f"completion: {why}; hold for the controller (run cpu_budget.py recover if a job is "
+                             "live)")
+        return EXIT_OK, {**out, "from_receipt": False, "exit": EXIT_OK,
+                         "derived": "the lane's full job set succeeded, and no HALT was logged after it started"}
 
 
-def _lane_disposition(plan: Plan, item: Step, snap: dict, booked: dict) -> tuple[int | None, str]:
+def _lane_all_success(plan: Plan, item: Step, snap: dict, booked: dict) -> str | None:
+    """``None`` when the ledger proves the lane completed with every job successful; otherwise why not."""
     lane = item.reopen["lane"]
     live = sorted(jid for jid, job in booked.items() if job["status"] != cb.RECONCILED)
     if live:
-        return None, f"jobs {live} are not reconciled"
+        return f"jobs {live} are not reconciled"
     log = snap["log"]
     started = min(i for i, e in enumerate(log) if e.get("event") == "start_job" and e.get("lane") == lane)
     halts = _halts_since(log, started)
     halted = (plan.state_dir / cb.HALT_NAME).exists()
     ended = {e["job_id"]: e["status"] for e in log if e.get("event") == "end_job" and e.get("lane") == lane}
     expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"]}
-    if not set(ended) <= expected:
-        return None, f"jobs outside the spec ended: {sorted(set(ended) - expected)}"
-    failed = sorted(jid for jid, status in ended.items() if status != "success")
-    if not failed:
-        if set(ended) == expected and not halts and not halted:
-            return EXIT_OK, "every job succeeded, and no HALT was raised after the lane started"
-        return None, (f"{len(ended)} of {len(expected)} jobs ended, all successful, with HALTs {halts} "
-                      f"(HALT present: {halted})")
-    if len(failed) == 1 and ended[failed[0]] == "failed" and halted and len(halts) == 1 \
-            and halts[0].startswith(f"lane {lane}: job {failed[0]} failed ("):
-        return cb.EXIT_JOB_FAILED, f"job {failed[0]} failed, and its HALT is the only one since the lane started"
-    return None, f"failures {[(jid, ended[jid]) for jid in failed]} with HALTs {halts} (HALT present: {halted})"
+    if set(booked) != expected or set(ended) != expected:
+        return f"{len(ended)} of {len(expected)} jobs ended ({len(booked)} booked)"
+    failed = sorted((jid, status) for jid, status in ended.items() if status != "success")
+    if failed:
+        return f"jobs did not succeed: {failed}"
+    if halts or halted:
+        return f"HALTs {halts} since the lane started (HALT present: {halted})"
+    return None
 
 
 def cmd_status() -> dict:
@@ -2406,7 +2453,13 @@ def _command(args) -> tuple[int, dict]:
     if args.command == "status":
         return EXIT_OK, cmd_status()
     if args.command == "reopen":
-        return cmd_reopen(args.step, args.phase)
+        try:
+            return cmd_reopen(args.step, args.phase)
+        except (StepsError, cb.BudgetRefused):
+            raise
+        except Exception as error:  # noqa: BLE001 - a crash is exit 2, never the rulable exit 1 (fix round 3)
+            raise StepsError(f"the reopen {args.phase} phase failed unexpectedly: "
+                             f"{type(error).__name__}: {error}") from error
     if args.command == "search-identity":
         return EXIT_OK, write_search_identity(args.lane)
     if args.command == "admit-final-base":

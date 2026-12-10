@@ -276,8 +276,8 @@ The KL anchor and the gate baseline stay `PSHA`.
 - **Smoke.** One 256-run chunk at round 61, with the search flags, from `P0`. It measures `c_B` (reconciled CPU-s per run) and `w_B` (chunk wall time), and fixes the B chunk timeout `T_B = ceil(2 × w_B / 300) × 300`.
 - **Abandon.** `c_B` > 90 abandons B, as does a cumulative reconciled CPU-s per completed run > 90 at any later chunk boundary. The smoke stops at 6 censored runs, and a round at its 164th.
 - **Round reservation.** `R_B(c) = max(1.1 × 8192 × c / 3600, 31 × 256 × c / 3600 + 2 × bound_B)` core-h, where `bound_B = 8 × (T_B + 300) / 3600`. The second term is the last launch after a failure: 31 successful chunks, the failed job at its bound, and the next job's bound. At `c` = 69 and `T_B` = 4,500 it is 173.4.
-- **Funded-path check** (Ruled, #4a, with RS-C1's figures). The per-round non-rollout reserve is `U = 2.5 + 1.5` (the update and the diagnostic selection). The ring-fenced reserve is `F = 7.5 + 12.5` (the gate arm and the `final-512` candidate). Once the round-1 check passes, `F` is protected by admitting the `b-gate` and `final-cand` lanes before any B rollout lane, so the ledger's admission invariant keeps it from B work.
-  - **Before round 1:** `reconciled + 3 × (R_B(c_B) + U) + F ≤ 700`, which equals reconciled + 3 R_B + 19.5 + 12.5. If it fails: STOP before B (a budget STOP, so no `final-512`), report stage A, and ask the user.
+- **Funded-path check** (Ruled, #4a, with RS-C1's figures). The per-round non-rollout reserve is `U = 2.5 + 1.5` (the update and the diagnostic selection). The ring-fenced reserve is `F = 16 + 22 = 38` (the gate arm and the `final-512` candidate, as resized by the 2026-12-10 ruling in Calls; it was `7.5 + 12.5`). Once the round-1 check passes, `F` is protected by admitting the `b-gate` and `final-cand` lanes before any B rollout lane, so the ledger's admission invariant keeps it from B work.
+  - **Before round 1:** `reconciled + 3 × (R_B(c_B) + U) + F ≤ 700`, which equals reconciled + 3 R_B + 12 + 38. If it fails: STOP before B (a budget STOP, so no `final-512`), report stage A, and ask the user.
   - **Before round j ∈ {2, 3}:** `reconciled + (4 − j) × (R_B(c_meas) + U) + F ≤ 700`, where `c_meas` is the reconciled B rollout CPU ÷ completed B rollout runs. `reconciled` already includes every finished lane and the reconciled exposure of open ones. If it fails, B ends: the gate plays round j − 1, labelled "short B", from the ring-fenced `F`.
 - **Rounds.** These chain with no rejection (#1b): each round's parent is the previous round's admitted policy. Each round's S1 `selection-256` arm is played, admitted and reported as a flagged diagnostic. The candidate is round 3, or the short-B round.
 - **Gate.** p < 0.05. Transitions are in §6b.
@@ -425,7 +425,7 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 |---|---:|---:|---:|---|
 | S1 selection or smoke-play chunk (8 runs) | 8 | 120 | 0.93 | max measured wall 8 s |
 | S1 rollout chunk (256 runs; qualification 8 runs) | 8 | 600 | 2.00 | max 74 s |
-| Search selection or final chunk (8 runs) | 8 | 780 | 2.40 | max 301 s |
+| Search selection or final chunk (8 runs) | 8 | 3,600 (780 until the 2026-12-10 ruling; `base-search` was played at 780 and keeps it) | 8.67 | max 301 s on the import; a1's round-12 policy took 91–346 s, then timed out at 781 s (Calls) |
 | Search rollout chunk (256 runs) | 8 | `T_B`; 4,500 for the smoke | `8 × (T_B + 300) / 3600`; 10.67 at 4,500 | B smoke wall |
 | PG update: A, qualification / B | 8 | 1,200 / 600 | 3.33 / 2.00 | 337–411 s measured on 16,384 runs |
 | `boss-init` write | 2 | 1,800 | 1.17 | — |
@@ -438,6 +438,7 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 - **"Max"** is the reservation: the most the ledger lets the lane charge before HALT, apart from an RS-C2 overrun.
 - **Last launch.** In a lane with a replacement (the rollout rounds), the last launch must fit after the successful chunks, the failed job at its bound and the next job's bound. Other lanes have no replacement (a failure is a STOP), so they need only the expected spend before the last job plus its bound.
 - **Stage-A rounds** are sized to P14's 4.4 s smoke threshold: `63 × 256 × 4.4 / 3600 + 2 × 2.00 = 23.71`, giving 24.
+- **Search gate and final lanes** (the user's ruling of 2026-12-10, Calls) are sized by the last-launch rule at 90 CPU-s per search run (measured: 72.9 on `a1-gate`'s 11 completed chunks, 73.1 on `base-search`) and the 3,600 s chunk bound of 8.67: gate `31 × 8 × 90 / 3600 + 8.67 = 14.87`, giving 16; final `63 × 8 × 90 / 3600 + 8.67 = 21.27`, giving 22. `base-search`, already played, stays 7.5 at its 780 s.
 
 | Lane | Expected | Max |
 |---|---:|---:|
@@ -448,30 +449,30 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 | `boss-init`: write and selection (conditional) | 0.6 | 2.5 |
 | Stage-A rollout rounds (7: shared round 9, then 3 per arm) | 7 × 17.1 = 119.7 | 7 × 24 = 168 |
 | Stage-A updates (8); selections (8) | 4; 4 | 8 × 4 = 32; 8 × 1.5 = 12 |
-| Stage-A gate arms (2) | 10.2 | 15 |
-| **Stage A (without conditional lanes)** | **≈ 147** | **258.5** |
-| Continuation: 4 rounds, 4 updates, 4 selections, 1 gate arm | 77.5 | 96 + 16 + 6 + 7.5 = 125.5 |
-| `final-512` candidate; baseline if admitted | 9.8; 9.8 | 12.5; 12.5 |
+| Stage-A gate arms (2) | 10.2 | 2 × 16 = 32 |
+| **Stage A (without conditional lanes)** | **≈ 147** | **275.5** |
+| Continuation: 4 rounds, 4 updates, 4 selections, 1 gate arm | 77.5 | 96 + 16 + 6 + 16 = 134 |
+| `final-512` candidate; baseline if admitted | 9.8; 9.8 | 22; 22 |
 | B smoke | 4.9 | 11 |
 | B round (3) | 157 at `c_B` = 69 | `R_B(c_B)` = 173.4 at 69, `T_B` 4,500 |
-| B per-round update and diagnostic (3); gate arm | 3 × 0.8; 5.1 | 3 × 4 = 12; 7.5 (RS-C1: 19.5 in all) |
+| B per-round update and diagnostic (3); gate arm | 3 × 0.8; 5.1 | 3 × 4 = 12; 16 (RS-C1's 19.5 in all, 28 after the 2026-12-10 ruling) |
 
 **Every branch** (core-h; "max" is the sum of the admitted reservations, plus 7.5 if the conditional lanes run).
 
 | Branch | Expected | Max admitted |
 |---|---:|---:|
-| An A pass, continuation, paired `final-512` | 147 + 77.5 + 19.6 = **244** | 258.5 + 125.5 + 25 = **409** |
-| An A pass, `final-512` candidate only | 234 | 396.5 |
+| An A pass, continuation, paired `final-512` | 147 + 77.5 + 19.6 = **244** | 275.5 + 134 + 44 = **453.5** |
+| An A pass, `final-512` candidate only | 234 | 431.5 |
 | Two A FAILs, B fully funded, paired `final-512` | 147 + 4.9 + 471 + 2.4 + 5.1 + 19.6 = **650** | ≤ 700, enforced by the funded-path checks and the ledger |
-| Two A FAILs, B unfunded (a budget STOP, no `final-512`) | 152 | 269.5 |
+| Two A FAILs, B unfunded (a budget STOP, no `final-512`) | 152 | 286.5 |
 | Two A FAILs, short B after round 1 or 2, gate and `final-512` (paired if admitted) | ≈ 335 or ≈ 493 | ≤ 700 |
 | Any STOP | spend to the STOP | ≤ 700, or the measured overrun under RS-C2 |
 | Contingency: a fresh gated lane after a `pre-gated` or `checks` lane exhausts its reservation (§8) | its selectors' spend | adds up to that lane's reservation to the branch max above, still under the 700 cap |
 
-**Stage-B threshold.** With RS-C1's figures, the round-1 check passes for `R_B ≤ (700 − reconciled − 3 × 4 − 20) / 3`.
+**Stage-B threshold.** With RS-C1's figures and the 2026-12-10 ruling's `F` = 38, the round-1 check passes for `R_B ≤ (700 − reconciled − 3 × 4 − 38) / 3`.
 These cutoffs assume the smoke gives `T_B` = 4,500 s; a longer `T_B` lowers them.
-- At the decision-basis reconciled spend of about 152, that is `R_B ≤ 172`. The last-launch term binds, so `c_B ≤ 68.3 s` per run.
-- At the measured gym-1.2.9 stage-A rate (reconciled about 102), `R_B ≤ 188.7`. The 10% term binds, so `c_B ≤ 75.4`.
+- At the decision-basis reconciled spend of about 152, that is `R_B ≤ 166`. The last-launch term binds, so `c_B ≤ 65.6 s` per run (72.9 with C1's raise to 750).
+- At the measured gym-1.2.9 stage-A rate (reconciled about 102), `R_B ≤ 182.7`. The 10% term binds, so `c_B ≤ 72.9`.
 
 The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticipates. The 90 s abandon rule is separate from the cap.
 
@@ -557,6 +558,13 @@ The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticip
 | RS-C1 | Stage B's update, diagnostic and gate reserve is 19.5 core-h and its final candidate reserve 12.5, not #4a's 13 and 12 (§5, §8) |
 | RS-C2 | The conditional accounting bound `cpus × (timeout + 300 s)`: kill by ID at the deadline, orphans hold their slot and exposure until absence is proven, an explicit HALT clear, and overruns charged as measured, after which the cap is reached (§8) |
 | RS-C3 | The charge is measured cgroup CPU plus the unobserved tail × quota whenever the poll evidence is reliable; elapsed × quota only as the fallback; uncertain removals run to confirmed absence; overruns kept; RS-C2's exposure, deadline and HALT unchanged (§8) |
+
+**Ruled (user, 2026-12-10): the search chunk timeout.**
+
+- **What happened.** At Task 13 the first step, `t13.a1.gate-arm` (lane `a1-gate`, 32 × 8 search selection chunks of A1's round-12 policy), recorded exit 1: job `a1-gate.c-007.a1` timed out at the 780 s search-chunk timeout. It was not a hang. One run was still playing in Act 2 under search: the trained policy goes deeper than the import the timeout was sized from (re-baseline max 301 s). The completed chunks took 91–346 s; c-007 ran to 781 s. The supervisor wrote HALT; the lane stayed open (7.5 core-h, 7,774 CPU-s reconciled), and M1 held.
+- **The ruling.** Raise the search selection and final chunk timeout to 3,600 s (bound 8.67 core-h) and resume. Gate lanes reserve 16 and final lanes 22 core-h, by the last-launch rule at 90 CPU-s per search run (measured 72.9 on `a1-gate`'s 11 completed chunks, 73.1 on `base-search`); `F` follows (38) and so do the stage-B funding checks (§5, §8). `base-search`, already played, keeps 7.5 core-h and its 780 s.
+- **Unchanged.** Gate statistics, thresholds, alpha, panels, pins, every other timeout, reservation, stop rule, cap and seed. The gate had not been played.
+- **Resuming.** `run_search_steps.py rule --step t13.a1.gate-arm --reason TEXT` records the ruling in M1's history. The step reopens as `t13.a1.gate-arm.r2` in the fresh lane `a1-gate-2`: close `a1-gate` (releasing its unused reservation), clear the HALT with the ruling's reason, admit `a1-gate-2` at 16, run the same 32 jobs at 3,600 s, and close it. The arm is admitted from `a1-gate-2`'s jobs alone. The amended generator runs from the main checkout; `$G` stays at `G_RUN`, and every container and admission command still calls `$G`'s scripts.
 
 **Proposed (controller calls).**
 

@@ -22,6 +22,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -188,16 +189,24 @@ class Entry:
 
 
 def drive(facts: FakeFacts, exits: dict | None = None, plan: rss.Plan = PLAN, *,
-          damaged=()) -> tuple[list[Entry], rss.End]:
+          damaged=(), rulings: dict | None = None) -> tuple[list[Entry], rss.End]:
     """Run the program to its end: every step exits 0 unless ``exits`` names it (``code`` or ``(code, command)``). A
     gate step's receipt is checked (``rss.check_receipt``) on the document ``run_gates.py`` would write, or on no
-    document for the steps in ``damaged``."""
+    document for the steps in ``damaged``. A ``Held`` hold whose step ``rulings`` names is lifted by that ruling (its
+    reason), once."""
     exits = exits or {}
+    rulings = dict(rulings or {})
     ctx = rss.Ctx()
     gen = rss.M1(plan, facts, ctx).run()
     item = next(gen)
     trace = []
     for _ in range(20000):
+        if isinstance(item, rss.Held) and item.step in rulings:
+            value = {"reason": rulings.pop(item.step)}
+            following = gen.send(value)
+            trace.append(Entry(item, value, copy.deepcopy(ctx.arms)))
+            item = following
+            continue
         if isinstance(item, rss.End):
             return trace, item
         if isinstance(item, rss.Decision):
@@ -222,7 +231,7 @@ def drive(facts: FakeFacts, exits: dict | None = None, plan: rss.Plan = PLAN, *,
 
 
 def ids(trace) -> list[str]:
-    return [entry.item.id for entry in trace]
+    return [entry.item.id for entry in trace if not isinstance(entry.item, rss.End)]
 
 
 def round_ids(task: int, arm: str, k: int, *, rollouts: bool) -> list[str]:
@@ -269,7 +278,7 @@ def reject_all(arm: str, task: int = 12, rounds=rss.A_ROUNDS) -> dict:
 
 
 def step(trace, step_id: str) -> Entry:
-    return next(entry for entry in trace if entry.item.id == step_id)
+    return next(entry for entry in trace if getattr(entry.item, "id", None) == step_id)
 
 
 def lane_specs(trace) -> list[dict]:
@@ -510,7 +519,10 @@ class StepGeneratorTests(unittest.TestCase):
                         self.assertEqual([j["label"] for j in jobs], [f"c-{i:03d}" for i in range(runs // 8)])
                         self.assertEqual([j["args"][j["args"].index("--runs") + 1] for j in jobs],
                                          [f"{8 * i}:8" for i in range(runs // 8)])
-                        self.assertEqual({(j["cpus"], j["timeout"]) for j in jobs}, {(8, 780 if search else 120)})
+                        # Search chunks at the 2026-12-10 ruling's 3600 s; base-search keeps its as-played 780 s.
+                        search_timeout = rss.BASE_SEARCH_TIMEOUT if lane == "base-search" else 3600
+                        self.assertEqual({(j["cpus"], j["timeout"]) for j in jobs},
+                                         {(8, search_timeout if search else 120)})
                         self.assertTrue(all(j["expect"].get("round") is None for j in jobs))  # Task 9
                         self.assertNotIn("sample=on", " ".join(jobs[0]["args"]))  # argmax
                         if lane != "base-search":
@@ -533,12 +545,12 @@ class StepGeneratorTests(unittest.TestCase):
                                 if c[2] in ("admit-lane", "admit-final-base")}
                 expected = {"checks": 6, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4,
                             "smoke-a-play": 0.933334, "r9": 24, "a1-u9": 4,
-                            "a1-s9": 1.5, "a2-r12": 24, "a1-gate": 7.5, "final-cand": 12.5, "final-base": 12.5}
+                            "a1-s9": 1.5, "a2-r12": 24, "a1-gate": 16, "final-cand": 22, "final-base": 22}
                 if name == "B":
-                    expected.update({"smoke-b": 11, "b-gate": 7.5, "b-u9": 2.5, "b-s11": 1.5,
+                    expected.update({"smoke-b": 11, "b-gate": 16, "b-u9": 2.5, "b-s11": 1.5,
                                      "b-r9": rss.ceil_core_h(rss.r_b(60.0, rss.t_b(2100.0)))})
                 else:
-                    expected.update({"a1-r16": 24, "a1-cgate": 7.5})
+                    expected.update({"a1-r16": 24, "a1-cgate": 16})
                 self.assertEqual({lane: reservations[lane] for lane in expected}, expected)
         # A failed chunk's spare: the admission names the replacement and keeps the batch to the schedule.
         facts = FakeFacts(failures={("a1-r10", "c-007")})
@@ -551,6 +563,297 @@ class StepGeneratorTests(unittest.TestCase):
         self.assertNotIn("a1-r10.c-007.a1", jobs)
         self.assertIn("a1-r10.c-064.a1", jobs)
         self.assertEqual(admit[admit.index("--scheduled") + 1], "0:16384")
+
+
+# -- Task 13a: the 2026-12-10 search-chunk timeout ruling --------------------------------------------------------------
+
+RULING = "user ruling 2026-12-10: the search chunk timeout is 3600 s; resume the held gate arm"
+# The real history's 69 steps at the hold (written by 3319f3d): Task 11, Task 12 with every round accepted, then
+# t13.a1.gate-arm, whose lane command exited 1 (job a1-gate.c-007.a1 timed out at 780 s).
+PRE_AMENDMENT_ORDER = TASK11 + task12_ids() + ["t13.a1.gate-arm"]
+
+
+def pre_amendment_events(plan: rss.Plan = PLAN, hold: dict | None = None) -> list[dict]:
+    """A history shaped like the real ``state/m1.json`` at the hold: every step exit 0, the two smoke decisions, each
+    acceptance a recorded PASS receipt, and ``hold`` (default: t13.a1.gate-arm's lane command exiting 1) last."""
+    events = []
+    for sid in PRE_AMENDMENT_ORDER[:-1]:
+        if sid == "t11.smoke-a.measure":
+            events.append({"step": sid, "decision": {
+                "verdict": "pass", "c_A": 2.2, "censored": 0, "charged_cpu_s": 563.2, "job": "smoke-a.rollout.a1",
+                "runs": 256, "status": "success", "wall_s": 75.5}})
+        elif sid == "t11.smoke-a.envelope":
+            events.append({"step": sid, "decision": {
+                "verdict": "pass", "envelope_core_h": 4.0, "play_reservation_core_h": 0.933334,
+                "smoke_a_spent_core_h": 0.6, "total_core_h": 1.533334}})
+        elif sid.endswith(".acceptance"):
+            arm, k = sid.split(".")[1:3]
+            events.append({"step": sid, "exit": 0, "evidence": {
+                "accepted": True, "pairs": {"previous": "PASS", "round0": "PASS"},
+                "path": str(plan.gates / f"{arm}-{k}-acceptance.json"), "sha256": "0" * 64, "valid": True,
+                "verdict": "PASS"}})
+        else:
+            events.append({"exit": 0, "step": sid})
+    events.append(hold or {"command": 1, "exit": 1, "step": "t13.a1.gate-arm"})
+    return events
+
+
+class RecordingDriver(rss.Driver):
+    """``rss.Driver`` that tells the fake facts which lanes ran (as the supervisor's job records would) and keeps
+    every item it replayed."""
+
+    def _feed(self, event: dict):
+        item = self.item
+        self.__dict__.setdefault("seen", []).append(item)
+        if isinstance(item, rss.Step) and item.spec is not None and event.get("exit") == 0:
+            self.facts.lane_ran(item.spec)
+        return super()._feed(event)
+
+
+def g_run_constants():
+    """The constants 3319f3d (G_RUN) rendered with: 780 s search chunks, gate 7.5 and final 12.5 core-h."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.object(rss, "SEARCH_EVAL", (8, 780)))
+    stack.enter_context(patch.dict(rss.RESERVATIONS, {"gate": 7.5, "final": 12.5}))
+    return stack
+
+
+class RulingTests(unittest.TestCase):
+    """The ruling's constants, ``rule`` and the reopened attempt, on the pure program (fake host evidence)."""
+
+    maxDiff = None
+
+    def test_ruling_constants(self):
+        """SEARCH_EVAL (8, 3600): bound 8.666667 core-h. Gate 16 and final 22 by §8's last-launch rule at 90 CPU-s per
+        search run; F = 38 derived; every other timeout and reservation unchanged; base-search keeps 7.5 and its
+        as-played 780 s."""
+        self.assertEqual(rss.SEARCH_EVAL, (8, 3600))
+        self.assertAlmostEqual(rss.bound_core_h(*rss.SEARCH_EVAL), 8.666667, places=6)
+        self.assertEqual(rss.RESERVATIONS, {
+            "checks": 6.0, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4.0, "a-round": 24.0, "a-update": 4.0,
+            "selection": 1.5, "gate": 16.0, "final": 22.0, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5})
+        self.assertEqual((rss.F, rss.U), (38.0, 4.0))
+        self.assertEqual((rss.S1_EVAL, rss.S1_ROLLOUT, rss.SMOKE_B_TIMEOUT, rss.PG_A, rss.PG_B, rss.SELECTOR,
+                          rss.BOSS_CHECK, rss.BOSS_INIT),
+                         ((8, 120), (8, 600), 4500, (8, 1200), (8, 600), (4, 3600), (2, 3600), (2, 1800)))
+        self.assertEqual((rss.A_STOP_CENSORED, rss.B_STOP_CENSORED, rss.SMOKE_STOP_CENSORED,
+                          rss.B_ABANDON_CPU_S_PER_RUN, rss.SMOKE_A_MAX_CPU_S_PER_RUN), (328, 164, 6, 90.0, 4.4))
+        self.assertEqual(rss.BASE_SEARCH_TIMEOUT, 780)
+        self.assertGreater(rss.bound_core_h(*rss.SEARCH_EVAL), rss.RESERVATIONS["base-search"])
+        # The last-launch rule at 90 CPU-s per run: the other chunks' expected spend, then the last chunk's bound.
+        bound = rss.bound_core_h(*rss.SEARCH_EVAL)
+        self.assertAlmostEqual(31 * 8 * 90 / 3600 + bound, 14.866667, places=6)
+        self.assertAlmostEqual(63 * 8 * 90 / 3600 + bound, 21.266667, places=6)
+        for lane, chunks in (("gate", 32), ("final", 64)):
+            with self.subTest(lane):
+                self.assertTrue(self.lane_completes(rss.RESERVATIONS[lane], chunks=chunks))
+                self.assertFalse(self.lane_completes((chunks - 1) * 8 * 90 / 3600 + bound - 0.01, chunks=chunks))
+        # The B funding check follows: F = 38 in the round-1 need.
+        self.assertAlmostEqual(rss.funding_need(152.0, 1, 172.0), 152 + 3 * (172 + 4) + 38)
+
+    def lane_completes(self, reservation: float, *, chunks: int) -> bool:
+        """Book an evaluation lane on the real ledger, serially, each search chunk charged 8 x 90 CPU-s."""
+        with tempfile.TemporaryDirectory() as state:
+            clock = supervisor_tests.FakeClock()
+            with cb.Ledger.open(Path(state) / cb.LEDGER_NAME, cap_core_h=700.0, clock=clock) as ledger:
+                ledger.init(profile="/p", root="/r", authority="test")
+                ledger.admit_lane("gate", reservation)
+                for i in range(chunks):
+                    jid = cb.job_id("gate", f"c-{i:03d}")
+                    try:
+                        ledger.start_job("gate", jid, *rss.SEARCH_EVAL)
+                    except cb.BudgetRefused:
+                        return False
+                    ledger.end_job("gate", jid, 8 * 90.0, "success")
+        return True
+
+    def test_pre_amendment_history_replays_to_the_same_hold(self):
+        """A history shaped like the real one replays to the same steps, decisions and hold; the steps are those the
+        G_RUN constants rendered, except the held step's search timeout and gate reservation (the ruling's)."""
+        events = pre_amendment_events()
+        self.assertEqual(len(events), 69)
+        driver = RecordingDriver(PLAN, FakeFacts(), events)
+        self.assertEqual([item.id for item in driver.seen], PRE_AMENDMENT_ORDER)
+        held = driver.item
+        self.assertIsInstance(held, rss.Held)
+        self.assertEqual((held.status, held.reason, held.step, held.lane, held.closing, held.result),
+                         ("hold", "t13.a1.gate-arm: command 1 exited 1", "t13.a1.gate-arm", "a1-gate", None, None))
+        self.assertEqual(driver.decide(), [])  # nothing is re-decided
+        self.assertEqual(driver.events, events)
+        self.assertEqual({arm: (state["policy_round"], state["accepted_in_stage"])
+                          for arm, state in driver.ctx.arms.items()}, {"a1": (12, True), "a2": (12, True)})
+        end = rss.describe(held, PLAN, driver.ctx)["end"]
+        self.assertEqual((end["status"], end["reason"]), ("hold", held.reason))
+        self.assertEqual(shlex.split(end["ruling"]["command"]),
+                         ["python3.12", str(rss.GENERATOR), "rule", "--step", "t13.a1.gate-arm", "--reason", "TEXT"])
+        # The same replay under G_RUN's constants: every step and spec equal but the held one's.
+        with g_run_constants():
+            old = RecordingDriver(PLAN, FakeFacts(), events)
+        self.assertEqual((old.item.status, old.item.reason), (held.status, held.reason))
+        self.assertEqual([item.id for item in old.seen], PRE_AMENDMENT_ORDER)
+        for before, after in zip(old.seen, driver.seen):
+            with self.subTest(before.id):
+                if isinstance(before, rss.Decision):
+                    continue
+                if before.id != "t13.a1.gate-arm":
+                    self.assertEqual((before.commands, before.spec, before.lane, before.receipt),
+                                     (after.commands, after.spec, after.lane, after.receipt))
+                    continue
+                self.assertEqual({job["timeout"] for job in before.spec["jobs"]}, {780})
+                self.assertEqual({job["timeout"] for job in after.spec["jobs"]}, {3600})
+                self.assertEqual([{**job, "timeout": 780} for job in after.spec["jobs"]], before.spec["jobs"])
+                self.assertEqual((before.lane["reservation_core_h"], after.lane["reservation_core_h"]), (7.5, 16.0))
+                self.assertEqual(before.commands[1:], after.commands[1:])
+
+    def test_rule_reopens_the_held_gate_arm(self):
+        """``rule`` reopens t13.a1.gate-arm as t13.a1.gate-arm.r2 in lane a1-gate-2: close the held lane, clear the
+        HALT with the ruling's reason, admit 16 core-h, the same 32 jobs at 3600 s, close; the arm is admitted from
+        the new lane alone, and M1 continues to the gate with the ruling's constants."""
+        driver = RecordingDriver(PLAN, FakeFacts(), pre_amendment_events())
+        original = driver.seen[-1]
+        event, log = driver.rule("t13.a1.gate-arm", RULING)
+        self.assertEqual(event, {"step": "t13.a1.gate-arm", "ruling": {"reason": RULING}})
+        self.assertEqual(driver.events[-1], event)
+        self.assertIn("t13.a1.gate-arm.r2 in lane a1-gate-2", log[0])
+        step = driver.item
+        self.assertEqual(step.id, "t13.a1.gate-arm.r2")
+        budget = PLAN.budget
+        self.assertEqual(step.commands, [
+            budget("close-lane", "--name", "a1-gate"), budget("clear-halt", "--reason", RULING),
+            budget("admit-lane", "--name", "a1-gate-2", "--reservation", "16"),
+            budget("lane", "--spec", PLAN.spec_file("t13.a1.gate-arm.r2")),
+            budget("close-lane", "--name", "a1-gate-2")])
+        self.assertEqual(step.lane, {"name": "a1-gate-2", "reservation_core_h": 16.0, "stop_censored_at": None,
+                                     "abandon_cpu_s_per_run": None})
+        self.assertEqual(step.spec_file, PLAN.spec_file("t13.a1.gate-arm.r2"))
+        self.assertEqual(step.spec["lane"], "a1-gate-2")
+        self.assertEqual({key: value for key, value in step.spec.items() if key != "lane"},
+                         {key: value for key, value in original.spec.items() if key != "lane"})
+        self.assertEqual([job["label"] for job in step.spec["jobs"]], [f"c-{i:03d}" for i in range(32)])
+        self.assertEqual({(job["cpus"], job["timeout"]) for job in step.spec["jobs"]}, {(8, 3600)})
+        self.assertIn("rule --step t13.a1.gate-arm.r2", step.transitions["1"])
+        driver.record(step.id, 0, None)
+        admit = driver.item.commands[0]
+        self.assertEqual(driver.item.id, "t13.a1.gate-arm.admit-arm")
+        self.assertEqual(admit[admit.index("--jobs") + 1:admit.index("--g-run")],
+                         [f"a1-gate-2.c-{i:03d}.a1" for i in range(32)])
+        driver.record(driver.item.id, 0, None)
+        self.assertEqual(driver.item.id, "t13.a1.gate")
+        gate = driver.item.commands[0]
+        self.assertEqual(gate[gate.index("--a-arm") + 1], str(driver.facts.arm("a1-gate-2").seq))
+        # The history with its ruling replays to the same place.
+        replayed = RecordingDriver(PLAN, FakeFacts(), driver.events)
+        self.assertEqual(replayed.item.id, "t13.a1.gate")
+        self.assertEqual([getattr(item, "id", None) or f"held at {item.step}" for item in replayed.seen][-4:],
+                         ["t13.a1.gate-arm", "held at t13.a1.gate-arm", "t13.a1.gate-arm.r2",
+                          "t13.a1.gate-arm.admit-arm"])
+        # To the end: a2's gate arm and the continuation's run at the ruling's constants; final-512 at 22 core-h.
+        trace, end = drive(FakeFacts(), {"t13.a1.gate-arm": (1, 1)}, rulings={"t13.a1.gate-arm": RULING})
+        self.assertEqual((end.status, end.closing), ("complete", "recommendation"))
+        order = ids(trace)
+        self.assertEqual(order[order.index("t13.a1.gate-arm"):order.index("t13.a1.gate") + 1],
+                         ["t13.a1.gate-arm", "t13.a1.gate-arm.r2", "t13.a1.gate-arm.admit-arm", "t13.a1.gate"])
+        for sid, lane, reservation in (("t13.a2.gate-arm", "a2-gate", "16"),
+                                       ("t14.a1.continuation.gate-arm", "a1-cgate", "16")):
+            item = step_of(trace, sid)
+            self.assertEqual(item.commands[0][item.commands[0].index("--name") + 1:], [lane, "--reservation",
+                                                                                       reservation])
+            self.assertEqual({job["timeout"] for job in item.spec["jobs"]}, {3600})
+        self.assertEqual({job["timeout"] for job in step_of(trace, "t16.final-cand").spec["jobs"]}, {3600})
+        # Without a ruling the hold stays.
+        trace, end = drive(FakeFacts(), {"t13.a1.gate-arm": (1, 1)})
+        self.assertIsInstance(end, rss.Held)
+        self.assertEqual(ids(trace)[-1], "t13.a1.gate-arm")
+
+    def test_later_attempts_and_other_arm_lanes(self):
+        """A second ruling reopens .r2 as .r3 (closing a1-gate-2); a pre-admitted lane (b-gate, final-cand) is
+        admitted afresh at its reservation; a selection lane reopens at its own."""
+        budget = PLAN.budget
+        trace, end = drive(FakeFacts(), {"t13.a1.gate-arm": (1, 1), "t13.a1.gate-arm.r2": (1, 3)},
+                           rulings={"t13.a1.gate-arm": RULING, "t13.a1.gate-arm.r2": "again"})
+        self.assertEqual(end.status, "complete")
+        third = step_of(trace, "t13.a1.gate-arm.r3")
+        self.assertEqual(third.commands[:3], [budget("close-lane", "--name", "a1-gate-2"),
+                                              budget("clear-halt", "--reason", "again"),
+                                              budget("admit-lane", "--name", "a1-gate-3", "--reservation", "16")])
+        admit = step_of(trace, "t13.a1.gate-arm.admit-arm").commands[0]
+        self.assertTrue(all(jid.startswith("a1-gate-3.") for jid in admit[admit.index("--jobs") + 1:-2]))
+        two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
+        trace, end = drive(FakeFacts(), {**two_fails, "t15.b.gate-arm": (1, 0), "t16.final-cand": (1, 0),
+                                         "t12.a2.r10.selection": (1, 1)},
+                           rulings={"t15.b.gate-arm": RULING, "t16.final-cand": RULING,
+                                    "t12.a2.r10.selection": RULING})
+        self.assertEqual(end.status, "complete", end.reason)
+        for sid, old, new, reservation in (("t15.b.gate-arm.r2", "b-gate", "b-gate-2", "16"),
+                                           ("t16.final-cand.r2", "final-cand", "final-cand-2", "22"),
+                                           ("t12.a2.r10.selection.r2", "a2-s10", "a2-s10-2", "1.5")):
+            with self.subTest(sid):
+                item = step_of(trace, sid)
+                self.assertEqual(item.commands, [
+                    budget("close-lane", "--name", old), budget("clear-halt", "--reason", RULING),
+                    budget("admit-lane", "--name", new, "--reservation", reservation),
+                    budget("lane", "--spec", PLAN.spec_file(sid)), budget("close-lane", "--name", new)])
+
+    def held(self, hold: dict | None = None, *, upto: str | None = None) -> RecordingDriver:
+        events = pre_amendment_events(hold=hold)
+        if upto is not None:
+            events = events[:PRE_AMENDMENT_ORDER.index(upto)] + [hold]
+        return RecordingDriver(PLAN, FakeFacts(), events)
+
+    def test_rule_refusals(self):
+        """``rule`` refuses (an input error, exit 2, nothing recorded): no hold; a hold that is not a job failure at
+        the lane command (another exit, another command, a gate STOP, a non-arm lane); a wrong step ID; a second
+        ruling on the same attempt; a reason clear-halt could not take. A recorded ruling where M1 is not held is a
+        damaged history."""
+        cases = {
+            "no hold": (RecordingDriver(PLAN, FakeFacts(), pre_amendment_events()[:-1]), "t13.a1.gate-arm",
+                        "M1 is not held"),
+            "exit 3 at the lane": (self.held({"step": "t13.a1.gate-arm", "exit": 3, "command": 1}),
+                                   "t13.a1.gate-arm", "is not a job failure"),
+            "exit 1 at the admission": (self.held({"step": "t13.a1.gate-arm", "exit": 1, "command": 0}),
+                                        "t13.a1.gate-arm", "is not a job failure"),
+            "exit 1 at the close": (self.held({"step": "t13.a1.gate-arm", "exit": 1}), "t13.a1.gate-arm",
+                                    "is not a job failure"),
+            "a rollout lane": (self.held({"step": "t12.a1.r10.rollouts", "exit": 1, "command": 1},
+                                         upto="t12.a1.r10.rollouts"), "t12.a1.r10.rollouts", "is not a job failure"),
+            "an update lane": (self.held({"step": "t12.a1.r10.update", "exit": 1, "command": 1},
+                                         upto="t12.a1.r10.update"), "t12.a1.r10.update", "is not a job failure"),
+            "wrong step": (self.held(), "t13.a2.gate-arm", "is not the held step t13.a1.gate-arm"),
+            "another hold's step": (self.held({"step": "t12.a1.r10.rollouts", "exit": 1, "command": 1},
+                                              upto="t12.a1.r10.rollouts"), "t13.a1.gate-arm",
+                                    "is not the held step"),
+        }
+        for name, (driver, step_id, pattern) in cases.items():
+            with self.subTest(name):
+                before = list(driver.events)
+                with self.assertRaisesRegex(rss.StepsError, pattern):
+                    driver.rule(step_id, RULING)
+                self.assertEqual(driver.events, before)
+        driver = self.held()
+        for reason in ("", "   ", "-x"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(rss.StepsError, "--reason"):
+                driver.rule("t13.a1.gate-arm", reason)
+        driver.rule("t13.a1.gate-arm", RULING)
+        before = list(driver.events)
+        with self.assertRaisesRegex(rss.StepsError, "already recorded; it reopened the step as t13.a1.gate-arm.r2"):
+            driver.rule("t13.a1.gate-arm", RULING)
+        self.assertEqual(driver.events, before)
+        # A held .r2 is ruled under its own ID only.
+        driver.record("t13.a1.gate-arm.r2", 1, 3)
+        with self.assertRaisesRegex(rss.StepsError, "is not the held step t13.a1.gate-arm.r2"):
+            driver.rule("t13.a1.gate-arm", RULING)
+        # A ruling recorded where M1 is not held, or on another step, is a damaged history.
+        ruling = {"step": "t13.a1.gate-arm", "ruling": {"reason": RULING}}
+        for name, events in (("not held", pre_amendment_events()[:-1] + [ruling]),
+                             ("another step", pre_amendment_events() + [{**ruling, "step": "t13.a2.gate-arm"}]),
+                             ("after a STOP", pre_amendment_events(
+                                 hold={"step": "t13.a1.gate-arm", "exit": 3, "command": 1}) + [ruling])):
+            with self.subTest(name), self.assertRaises(rss.StepsError):
+                RecordingDriver(PLAN, FakeFacts(), events)
+
+
+def step_of(trace, step_id: str) -> rss.Step:
+    return step(trace, step_id).item
 
 
 # -- budget arithmetic -------------------------------------------------------------------------------------------------
@@ -598,37 +901,39 @@ class BudgetTests(unittest.TestCase):
         self.assertAlmostEqual(rss.bound_core_h(8, 4500), 10.6667, places=4)
 
     def test_b_funding_formulas(self):
-        """Spec §5 at T_B 4,500 and reconciled 152: c_B 68.3 passes the round-1 check at 700 and 68.4 does not (a STOP
-        without C1's raise; with it, a single raise to 750); at 750, 75.3 raises and 75.4 STOPs. The round-j check
-        gives short B; b-gate and final-cand are admitted before the first B rollout lane."""
+        """Spec §5 at T_B 4,500 and reconciled 152, with F = 16 + 22 = 38 (the 2026-12-10 ruling): c_B 65.6 passes the
+        round-1 check at 700 and 65.7 does not (a STOP without C1's raise; with it, a single raise to 750); at 750,
+        72.9 raises and 73.0 STOPs. The round-j check gives short B; b-gate and final-cand are admitted before the
+        first B rollout lane."""
         def verdict(c, *, spent=152.0, j=1, cap=700.0, raised=False, raised_cap=750.0):
             need = rss.funding_need(spent, j, rss.r_b(c, 4500), rss.PRODUCTION)
             return rss.funding_verdict(need, cap=cap, raised=raised, raised_cap=raised_cap, j=j)
 
-        self.assertAlmostEqual(rss.funding_need(152.0, 1, 172.0), 152 + 3 * 176 + 20)
-        self.assertEqual(verdict(68.3), "pass")
-        self.assertEqual(verdict(68.4, raised_cap=700.0), "stop")  # 700 only: a budget STOP
-        self.assertEqual(verdict(68.4), "raise")  # C1: fails at 700, passes at 750
-        self.assertEqual(verdict(68.4, cap=750.0, raised=True), "pass")
-        self.assertEqual(verdict(75.3), "raise")
-        self.assertEqual(verdict(75.4), "stop")
-        self.assertEqual(verdict(75.4, cap=750.0, raised=True), "stop")
-        # The last-launch term binds at 68.3; the 10% term above c = 71.44.
-        self.assertGreater(256 * 31 * 68.3 / 3600 + 2 * rss.bound_core_h(8, 4500), 1.1 * 8192 * 68.3 / 3600)
-        self.assertEqual(rss.r_b(75.4, 4500), 1.1 * 8192 * 75.4 / 3600)
+        self.assertEqual(rss.F, rss.RESERVATIONS["gate"] + rss.RESERVATIONS["final"])
+        self.assertAlmostEqual(rss.funding_need(152.0, 1, 172.0), 152 + 3 * 176 + 38)
+        self.assertEqual(verdict(65.6), "pass")
+        self.assertEqual(verdict(65.7, raised_cap=700.0), "stop")  # 700 only: a budget STOP
+        self.assertEqual(verdict(65.7), "raise")  # C1: fails at 700, passes at 750
+        self.assertEqual(verdict(65.7, cap=750.0, raised=True), "pass")
+        self.assertEqual(verdict(72.9), "raise")
+        self.assertEqual(verdict(73.0), "stop")
+        self.assertEqual(verdict(73.0, cap=750.0, raised=True), "stop")
+        # The last-launch term binds at 65.6; the 10% term above c = 71.44.
+        self.assertGreater(256 * 31 * 65.6 / 3600 + 2 * rss.bound_core_h(8, 4500), 1.1 * 8192 * 65.6 / 3600)
+        self.assertEqual(rss.r_b(73.0, 4500), 1.1 * 8192 * 73.0 / 3600)
         # Round j: (4 - j) rounds left; failing at both caps is short B, never a STOP.
-        self.assertEqual(verdict(69.0, spent=320.0, j=2), "pass")
+        self.assertEqual(verdict(69.0, spent=300.0, j=2), "pass")
         self.assertEqual(verdict(69.0, spent=400.0, j=2), "short")
         self.assertEqual(verdict(69.0, spent=560.0, j=3), "short")
-        self.assertEqual(verdict(69.0, spent=500.0, j=3), "pass")
-        self.assertEqual(verdict(69.0, spent=540.0, j=3), "raise")
-        self.assertEqual(verdict(69.0, spent=540.0, j=3, cap=750.0, raised=True), "pass")
+        self.assertEqual(verdict(69.0, spent=480.0, j=3), "pass")
+        self.assertEqual(verdict(69.0, spent=520.0, j=3), "raise")
+        self.assertEqual(verdict(69.0, spent=520.0, j=3, cap=750.0, raised=True), "pass")
         self.assertEqual(verdict(69.0, spent=600.0, j=3, cap=750.0, raised=True), "short")
         self.assertEqual(rss.t_b(2100.0), 4200)
         self.assertEqual(rss.t_b(2101.0), 4500)
         # Through the program: the ring-fence before the first B rollout lane; the recorded figures.
         two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
-        for c_b, expected in ((68.3, "pass"), (68.4, "raise"), (75.4, "stop")):
+        for c_b, expected in ((65.6, "pass"), (65.7, "raise"), (73.0, "stop")):
             with self.subTest(c_b=c_b):
                 trace, end = drive(FakeFacts(c_b=c_b, w_b=2250.0, spent=152.0), two_fails)
                 fund = step(trace, "t15.fund.r1").value
@@ -642,7 +947,7 @@ class BudgetTests(unittest.TestCase):
                 self.assertLess(order.index("t15.ring-fence"), order.index("t15.b.r9.rollouts"))
                 fence = step(trace, "t15.ring-fence").item.commands
                 self.assertEqual([c[c.index("--name") + 1] for c in fence], ["b-gate", "final-cand"])
-                self.assertEqual([c[c.index("--reservation") + 1] for c in fence], ["7.5", "12.5"])
+                self.assertEqual([c[c.index("--reservation") + 1] for c in fence], ["16", "22"])
                 self.assertEqual(("t15.fund.r1.set-cap" in order), expected == "raise")
                 if expected == "raise":
                     self.assertLess(order.index("t15.route"), order.index("t15.fund.r1.set-cap"))
@@ -757,23 +1062,27 @@ class HostCommandTests(unittest.TestCase):
     PARSERS = {"cpu_budget.py": cb._build_parser, "native_registry.py": nr.build_parser,
                "run_gates.py": run_gates.build_parser, "run_search_steps.py": rss.build_parser}
 
-    def emitted(self) -> list[list[str]]:
+    def emitted(self, plan: rss.Plan = PLAN) -> list[list[str]]:
         """Every command the program emits on the A-pass and B paths (with a raise, a short B and a one-arm final),
-        plus the controller's own loop (``init``, ``next``, ``record``, ``status``)."""
-        commands = [PLAN.steps("init", "--g-run", "c" * 40), PLAN.steps("next"), PLAN.steps("status"),
-                    PLAN.steps("record", "--step", "t11.checks", "--exit", "0")]
+        with the A-pass gate arm held and reopened under a ruling (Task 13a), plus the controller's own loop
+        (``init``, ``next``, ``record``, ``rule``, ``status``)."""
+        commands = [plan.steps("init", "--g-run", "c" * 40), plan.steps("next"), plan.steps("status"),
+                    plan.steps("record", "--step", "t11.checks", "--exit", "0"),
+                    plan.steps("rule", "--step", "t13.a1.gate-arm", "--reason", RULING)]
         two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
-        for exits, facts in (({}, FakeFacts()),
+        for exits, facts in (({"t13.a1.gate-arm": (1, 1)}, FakeFacts(plan)),
                              ({**two_fails, "t16.final-base.admit-lane": rss.EXIT_NO_ROOM},
-                              FakeFacts(c_b=69.0, c_meas={9: 69.0, 10: 69.0})),
-                             (two_fails, FakeFacts(spent={1: 152.0, 3: 690.0}))):
-            trace, end = drive(facts, exits)
+                              FakeFacts(plan, c_b=69.0, c_meas={9: 69.0, 10: 69.0})),
+                             (two_fails, FakeFacts(plan, spent={1: 152.0, 3: 690.0}))):
+            trace, end = drive(facts, exits, plan, rulings={"t13.a1.gate-arm": RULING})
             self.assertEqual(end.status, "complete", end.reason)
             for entry in trace:
                 if isinstance(entry.item, rss.Step):
-                    described = rss.describe(entry.item, PLAN, rss.Ctx())
+                    described = rss.describe(entry.item, plan, rss.Ctx())
                     self.assertEqual([shlex.split(line) for line in described["shell"]], described["commands"])
                     commands += described["commands"]
+                elif isinstance(entry.item, rss.Held):
+                    commands.append(shlex.split(rss.describe(entry.item, plan, rss.Ctx())["end"]["ruling"]["command"]))
         return commands
 
     def test_emitted_commands_parse_and_start_in_a_clean_shell(self):
@@ -789,11 +1098,12 @@ class HostCommandTests(unittest.TestCase):
             self.assertEqual(getattr(args, "command"), command[2])
             verbs.setdefault((command[1], command[2]), command)
         self.assertEqual({(Path(script).name, verb) for script, verb in verbs}, {
-            ("cpu_budget.py", verb) for verb in ("admit-lane", "lane", "close-lane", "set-stage-b-routed", "set-cap")
+            ("cpu_budget.py", verb) for verb in ("admit-lane", "lane", "close-lane", "set-stage-b-routed", "set-cap",
+                                                 "clear-halt")
         } | {("native_registry.py", verb) for verb in ("admit-arm", "admit-batch", "admit-policy")} | {
             ("run_gates.py", "pair"), ("run_gates.py", "stage2-round")} | {
-            ("run_search_steps.py", verb) for verb in ("init", "next", "status", "record", "search-identity", "replay",
-                                                       "admit-final-base")})
+            ("run_search_steps.py", verb) for verb in ("init", "next", "status", "record", "rule", "search-identity",
+                                                       "replay", "admit-final-base")})
         with tempfile.TemporaryDirectory() as elsewhere:
             env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
             for (script, verb), command in sorted(verbs.items()):
@@ -804,6 +1114,159 @@ class HostCommandTests(unittest.TestCase):
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertIn("usage:", done.stdout)
                     self.assertNotIn("Traceback", done.stderr)
+
+    def test_gated_scripts_and_the_running_generator(self):
+        """Task 13a: with the gated root elsewhere (``$G``), every container and admission command calls the gated
+        root's host scripts and every generator subcommand the running generator."""
+        gated = Path("/gated")
+        commands = self.emitted(rss.Plan(root=gated, state_dir=Path("/state"), g_run="c" * 40))
+        scripts = {}
+        for command in commands:
+            scripts.setdefault(Path(command[1]).name, set()).add(Path(command[1]))
+        self.assertEqual(scripts, {"cpu_budget.py": {gated / "scripts/neural/cpu_budget.py"},
+                                   "native_registry.py": {gated / "scripts/neural/native_registry.py"},
+                                   "run_gates.py": {gated / "scripts/neural/run_gates.py"},
+                                   "run_search_steps.py": {rss.GENERATOR}})
+
+
+# M1's G_RUN: $G stays detached here for the rest of M1, and its host scripts run every emitted command but the
+# generator's own (Task 13a).
+G_RUN_REVISION = "3319f3d52e72fe22d3188bb190afeba5327778a5"
+# Run inside G_RUN's export: its own cpu_budget, native_registry and run_gates parse every command, load and render
+# every lane spec (the ruling's 3600 s and 16/22 core-h included).
+G_RUN_CHECK = r"""
+import json, sys
+from pathlib import Path
+tree, commands = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text())
+sys.path[:0] = [str(tree / "src"), str(tree)]
+from scripts.neural import cpu_budget as cb, native_registry as nr, run_gates
+modules = (cb, nr, run_gates)
+assert all(Path(m.__file__).resolve().is_relative_to(tree) for m in modules), [m.__file__ for m in modules]
+parsers = {"cpu_budget.py": cb._build_parser, "native_registry.py": nr.build_parser,
+           "run_gates.py": run_gates.build_parser}
+header = {"root": str(tree), "profile": str(tree / "configs/neural/gym-1.2.9/runtime.json"), "authority": "check"}
+seen = {"verbs": set(), "timeouts": set(), "reservations": set(), "jobs": 0}
+for command in commands:
+    name = Path(command[1]).name
+    args = parsers[name]().parse_args(command[2:])
+    assert args.command == command[2], command
+    seen["verbs"].add(f"{name} {command[2]}")
+    if name == "cpu_budget.py" and command[2] == "admit-lane":
+        seen["reservations"].add(args.reservation)
+    if name == "cpu_budget.py" and command[2] == "lane":
+        lane, specs, spare, options = cb.load_lane_spec(args.spec, args.lane)
+        for spec in specs + ([spare] if spare else []):
+            prepared = cb.Prepared(spec, header)
+            assert prepared.runner_argv[prepared.runner_argv.index("--timeout") + 1] == cb._fmt(spec.timeout)
+            seen["timeouts"].add(spec.timeout)
+            seen["jobs"] += 1
+print(json.dumps({key: sorted(value) if isinstance(value, set) else value for key, value in seen.items()}))
+"""
+
+
+class GRunHostScriptsTests(unittest.TestCase):
+    """$G's G_RUN copies of the host scripts accept every command the amended generator emits (Task 13a): the
+    scripts are exported from the G_RUN commit's own objects (the test skips if the commit is not reachable), then
+    G_RUN's parsers and lane-spec loader take every emitted command and spec, and G_RUN's supervisor CLI runs the
+    reopened step's ledger commands in the emitted order after a lane failure."""
+
+    def export(self) -> Path:
+        git = shutil.which("git")
+        if git is None or subprocess.run([git, "-C", str(REPO), "cat-file", "-e", f"{G_RUN_REVISION}^{{commit}}"],
+                                         capture_output=True).returncode != 0:
+            self.skipTest(f"G_RUN {G_RUN_REVISION} is not reachable from {REPO}")
+        temporary = tempfile.TemporaryDirectory(prefix="run-search-g-run-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        tree = self.base / "g"
+        archive = subprocess.run([git, "-C", str(REPO), "archive", "--format=tar", G_RUN_REVISION, "scripts/neural",
+                                  "src"], capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(tree, filter="data")
+        return tree
+
+    def run_python(self, *argv, cwd: Path) -> subprocess.CompletedProcess:
+        env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        return subprocess.run(["python3.12", "-B", *map(str, argv)], cwd=cwd, env=env, capture_output=True,
+                              text=True, timeout=120)
+
+    def test_g_run_scripts_accept_the_emitted_commands(self):
+        tree = self.export()
+        state = self.base / "state"
+        plan = rss.Plan(root=tree, state_dir=state, g_run=G_RUN_REVISION)
+        identity = "e" * 64
+        two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
+        commands, reopened = [], {}
+        for exits, facts, rulings in (
+                ({"t13.a1.gate-arm": (1, 1)}, FakeFacts(plan), {"t13.a1.gate-arm": RULING}),
+                ({**two_fails, "t15.b.gate-arm": (1, 0), "t16.final-cand": (1, 0)},
+                 FakeFacts(plan, c_b=69.0, c_meas={9: 69.0, 10: 69.0}),
+                 {"t15.b.gate-arm": RULING, "t16.final-cand": RULING}),
+                ({**two_fails, "t16.final-base.admit-lane": rss.EXIT_NO_ROOM}, FakeFacts(plan), {})):
+            trace, end = drive(facts, exits, plan, rulings=rulings)
+            self.assertEqual(end.status, "complete", end.reason)
+            for entry in trace:
+                item = entry.item
+                if not isinstance(item, rss.Step):
+                    continue
+                if item.spec is not None:
+                    item.spec_file.parent.mkdir(parents=True, exist_ok=True)
+                    item.spec_file.write_text(json.dumps(item.spec))
+                if ".r2" in item.id:
+                    reopened[item.id] = item.commands
+                for command in item.commands:
+                    if Path(command[1]) == rss.GENERATOR:
+                        continue  # the running generator's own subcommand (tested against its own parser)
+                    self.assertTrue(Path(command[1]).is_relative_to(tree / "scripts/neural"), command)
+                    self.assertTrue(Path(command[1]).is_file(), command)
+                    commands.append(command)
+        self.assertEqual(sorted(reopened), ["t13.a1.gate-arm.r2", "t15.b.gate-arm.r2", "t16.final-cand.r2"])
+        listing = self.base / "commands.json"
+        listing.write_text(json.dumps(commands))
+        checker = self.base / "check" / "g_run_check.py"
+        checker.parent.mkdir()
+        checker.write_text(G_RUN_CHECK)
+        done = self.run_python(checker, tree, listing, cwd=self.base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        seen = json.loads(done.stdout)
+        self.assertEqual(set(seen["timeouts"]), {120.0, 600.0, 780.0, 1200.0, 3600.0, float(rss.t_b(2100.0)), 4500.0})
+        self.assertTrue({16.0, 22.0, 7.5} <= set(seen["reservations"]))
+        self.assertIn("cpu_budget.py clear-halt", seen["verbs"])
+        self.assertGreater(seen["jobs"], 1000)
+
+        # G_RUN's supervisor CLI after a gate lane's job failed (reconciled, HALT written): the reopened step's ledger
+        # commands as emitted, in order, then admission refused before the HALT is cleared (why that order).
+        script = tree / "scripts/neural/cpu_budget.py"
+        init = self.run_python(script, "init", "--state-dir", state, "--cap", "700", "--profile",
+                               tree / "configs/neural/gym-1.2.9/runtime.json", "--root", tree, "--authority",
+                               "Task 13a interface check", cwd=self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        failed = self.run_python("-c", (
+            "import sys; from pathlib import Path; sys.path[:0] = [sys.argv[1] + '/src', sys.argv[1]]\n"
+            "from scripts.neural import cpu_budget as cb\n"
+            "with cb.Ledger.open(Path(sys.argv[2]) / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:\n"
+            "    ledger.admit_lane('a1-gate', 7.5)\n"
+            "    ledger.start_job('a1-gate', 'a1-gate.c-007.a1', 8, 780)\n"
+            "    ledger.end_job('a1-gate', 'a1-gate.c-007.a1', 1363.1, 'failed',\n"
+            "                   halt_reason='a1-gate.c-007.a1 failed')\n"
+        ), tree, state, cwd=self.base)
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertTrue((state / cb.HALT_NAME).exists())
+        close_old, clear, admit, _lane, close_new = reopened["t13.a1.gate-arm.r2"]
+        refused = self.run_python(*admit[1:], cwd=self.base)
+        self.assertEqual(refused.returncode, cb.EXIT_REFUSED, refused.stderr)
+        self.assertIn("halt", refused.stderr)
+        for command in (close_old, clear, admit, close_new):
+            with self.subTest(command[2]):
+                done = self.run_python(*command[1:], cwd=self.base)
+                self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((state / cb.HALT_NAME).exists())
+        with cb.Ledger.open(state / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
+            snap = ledger.snapshot()
+        self.assertEqual({name: (lane["status"], lane["reservation_core_h"]) for name, lane in snap["lanes"].items()},
+                         {"a1-gate": ("closed", 7.5), "a1-gate-2": ("closed", 16.0)})
+        self.assertEqual([e["event"] for e in snap["log"]][-4:], ["close_lane", "clear_halt", "admit_lane",
+                                                                 "close_lane"])
 
 
 # -- the P11 determinism replay (C12) ---------------------------------------------------------------------------------
@@ -1216,7 +1679,10 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.stories: dict = {}
         self.censored: dict = {}  # job ID -> its censored runs (the C11 stop rules read them)
         self.charges: dict = {}  # job ID -> the CPU-s its container uses (default: half its CPUs for 1 s)
+        self.run_s: dict = {}  # job ID -> its container's run time (past its timeout: the runner times it out)
         self.executed: list[list[str]] = []
+        # Task 13a: the generator may run from another checkout than the gated root its history was started in.
+        self.elsewhere = False
 
     # -- execution -------------------------------------------------------------------------------------------
 
@@ -1229,21 +1695,35 @@ class ControllerRehearsalTests(unittest.TestCase):
                 code = exit.code
         return int(code or 0), out.getvalue(), err.getvalue()
 
+    def generator(self, argv) -> tuple[int, str, str]:
+        """The generator's own command. With ``self.elsewhere`` it runs as from another checkout than the gated root
+        (the amended generator in the main checkout, $G at G_RUN): epoch_import's test root is unset, so this
+        checkout is the running root and only the history's recorded root can point it at the gated evidence."""
+        if self.elsewhere:
+            with patch.object(ei, "_TEST_ROOT", None):
+                self.assertNotEqual(ei.repository_root(), self.root)
+                return self.call(rss.main, argv)
+        return self.call(rss.main, argv)
+
     def steps(self, *argv) -> dict:
-        code, out, err = self.call(rss.main, argv)
+        code, out, err = self.generator(argv)
         self.assertEqual(code, 0, err)
         return json.loads(out)
 
     def execute(self, command: list[str]) -> int:
         self.assertEqual(command[0], "python3.12")
         script, argv = Path(command[1]).name, command[2:]
-        self.assertEqual(Path(command[1]).parent, self.root / "scripts/neural")
+        # Container and admission commands call the gated root's host scripts; the generator's own subcommands call
+        # the generator that is running (Task 13a), here this checkout's.
+        self.assertEqual(Path(command[1]), rss.GENERATOR if script == "run_search_steps.py"
+                         else self.root / "scripts/neural" / script)
         self.executed.append(command)
         if script == "cpu_budget.py":
             code, out, err = self.call(cb.main, argv, io=self.io, poll_s=5.0, manifest_window_s=60.0)
+        elif script == "run_search_steps.py":
+            code, out, err = self.generator(argv)
         else:
-            main = {"native_registry.py": nr.main, "run_gates.py": run_gates.main,
-                    "run_search_steps.py": rss.main}[script]
+            main = {"native_registry.py": nr.main, "run_gates.py": run_gates.main}[script]
             code, out, err = self.call(main, argv)
         self.last = (command, code, out, err)
         return code
@@ -1291,6 +1771,9 @@ class ControllerRehearsalTests(unittest.TestCase):
                        else None))
             self.rounds[policy_sha] = expect["round"]
             outputs = {f"policy/{path.name}": path.read_bytes().decode() for path in directory.iterdir()}
+        run_s = self.run_s.get(cb.job_id(lane, job_["label"]))
+        if run_s is not None:
+            return {"outputs": outputs or None, "run_s": run_s, "cpu_rate": float(job_["cpus"]) * 0.5}
         used = self.charges.get(cb.job_id(lane, job_["label"]))
         if used is not None:
             # At least ``used`` CPU-s measured: the supervisor charges the last poll (every 5 s) plus the tail at the
@@ -1298,9 +1781,11 @@ class ControllerRehearsalTests(unittest.TestCase):
             return {"outputs": outputs or None, "run_s": 100.0, "cpu_rate": used / 95.0}
         return {"outputs": outputs or None, "run_s": 1.0, "cpu_rate": float(job_["cpus"]) * 0.5}
 
-    def rehearse(self, *, until: str | None = None) -> tuple[dict, list[str]]:
-        """Run M1 to its end (or until the pending step is ``until``: then ``(that pending step, order)``)."""
-        self.steps("init", "--g-run", G_RUN)
+    def rehearse(self, *, until: str | None = None, start: bool = True) -> tuple[dict, list[str]]:
+        """Run M1 to its end (or until the pending step is ``until``: then ``(that pending step, order)``), from
+        ``init`` when ``start``."""
+        if start:
+            self.steps("init", "--g-run", G_RUN)
         order = []
         for _ in range(500):
             pending = self.steps("next")
@@ -1494,6 +1979,111 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertEqual(json.loads((self.plan.gates / "a1-continuation.json").read_text())["verdict"], "PASS")
         self.assert_within_cap()
 
+
+    def ledger(self) -> dict:
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=REHEARSAL_CAP) as ledger:
+            return ledger.snapshot()
+
+    def test_gate_chunk_timeout_ruling(self):
+        """Task 13a, rehearsed: M1 to Task 13 under G_RUN's constants (780 s search chunks, gate 7.5); a1-gate's chunk
+        c-001 runs 781 s and times out: exit 1, HALT, held. After the ruling (the amended constants, the generator
+        run from another checkout than the gated root): ``rule`` records it, t13.a1.gate-arm.r2 closes a1-gate,
+        clears the HALT, admits a1-gate-2 (16 core-h, scaled), replays the same jobs at 3600 s (c-001's 781 s now
+        fits) and closes it; the arm is admitted from a1-gate-2's jobs only, and M1 runs on through the gates to
+        final-512. No spec file written before the hold is rewritten."""
+        scale = REHEARSAL_SIZING.scale
+        self.stories.update({"a1-gate-2": BETTER, "a1-cgate": BEST})
+        self.run_s.update({"a1-gate.c-001.a1": 781.0, "a1-gate-2.c-001.a1": 781.0})
+        self.steps("init", "--g-run", G_RUN)
+        self.elsewhere = True
+        artifacts = REPO / "artifacts/development"
+        existed = {name: (artifacts / name).exists() for name in ("run-search-registry", "neural-combat")}
+        self.expected_nonzero = frozenset({"t13.a1.gate-arm"})
+        with g_run_constants():
+            end, order = self.rehearse(start=False)
+        self.assertEqual((order[-1], end["status"], end["reason"]),
+                         ("t13.a1.gate-arm", "hold", "t13.a1.gate-arm: command 1 exited 1"))
+        self.assertEqual((end["ruling"]["step"], end["ruling"]["lane"]), ("t13.a1.gate-arm", "a1-gate"))
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+        snap = self.ledger()
+        self.assertEqual((snap["lanes"]["a1-gate"]["status"], snap["lanes"]["a1-gate"]["reservation_core_h"]),
+                         ("open", 7.5 * scale))
+        ended = {e["job_id"]: e["status"] for e in snap["log"] if e["event"] == "end_job" and e["lane"] == "a1-gate"}
+        self.assertEqual(ended["a1-gate.c-001.a1"], "failed")
+        specs = self.state / "state/specs"
+        written = {path.name: (path.read_bytes(), path.stat().st_ino) for path in specs.iterdir()}
+        held_spec = json.loads((specs / "t13.a1.gate-arm.json").read_text())
+        self.assertEqual({job["timeout"] for job in held_spec["jobs"]}, {780})
+
+        # The ruling: refusals first (exit 2, nothing recorded), then the ruling itself, once.
+        events = len(self.steps("status")["events"])
+        for argv, pattern in ((["rule", "--step", "t13.a2.gate-arm", "--reason", RULING], "is not the held step"),
+                              (["rule", "--step", "t13.a1.gate-arm", "--reason", " "], "--reason"),
+                              (["record", "--step", "t13.a1.gate-arm", "--exit", "0"], "no step is pending")):
+            code, _, err = self.generator(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(pattern, err)
+        self.assertEqual(len(self.steps("status")["events"]), events)
+        # Without the history's root binding, a generator elsewhere would not find the gated evidence.
+        with patch.object(rss, "history_root", contextlib.nullcontext):
+            code, _, err = self.generator(["next"])
+        self.assertEqual(code, 2)
+        self.assertIn("not this checkout", err)
+        ruled = self.steps("rule", "--step", "t13.a1.gate-arm", "--reason", RULING)
+        self.assertEqual((ruled["ruled"], ruled["next"]),
+                         ({"step": "t13.a1.gate-arm", "ruling": {"reason": RULING}}, "t13.a1.gate-arm.r2"))
+        code, _, err = self.generator(["rule", "--step", "t13.a1.gate-arm", "--reason", RULING])
+        self.assertEqual(code, 2)
+        self.assertIn("already recorded", err)
+        self.assertTrue((self.state / cb.HALT_NAME).exists())  # cleared by the reopened step, not by rule
+
+        self.expected_nonzero = frozenset({"t13.a2.gate"})
+        executed = len(self.executed)
+        end, order = self.rehearse(start=False)
+        self.assertEqual((end["status"], end["closing"]), ("complete", "recommendation"), end)
+        self.assertEqual((end["result"]["arm"], end["result"]["stage"]), ("a1", "continuation"))
+        self.assertEqual(order[:4], ["t13.a1.gate-arm.r2", "t13.a1.gate-arm.admit-arm", "t13.a1.gate",
+                                     "t13.a2.gate-arm"])
+        self.assertEqual(order[-1], "t16.final")
+        # The reopened step's commands, as run: the gated root's supervisor, in the order that works.
+        budget = [command for command in self.executed[executed:executed + 5]]
+        self.assertTrue(all(Path(command[1]) == self.root / "scripts/neural/cpu_budget.py" for command in budget))
+        self.assertEqual([command[2:3] + command[7:] for command in budget], [
+            ["close-lane", "--name", "a1-gate"], ["clear-halt", "--reason", RULING],
+            ["admit-lane", "--name", "a1-gate-2", "--reservation", rss._fmt(16.0 * scale)],
+            ["lane", "--spec", str(specs / "t13.a1.gate-arm.r2.json")], ["close-lane", "--name", "a1-gate-2"]])
+        admit = self.executed[executed + 5]
+        self.assertEqual((Path(admit[1]).name, admit[2]), ("native_registry.py", "admit-arm"))
+        self.assertEqual(admit[admit.index("--jobs") + 1:admit.index("--g-run")],
+                         ["a1-gate-2.c-000.a1", "a1-gate-2.c-001.a1"])
+        snap = self.ledger()
+        log = [(e["event"], e.get("lane")) for e in snap["log"]]
+        self.assertLess(log.index(("halt", None)), log.index(("close_lane", "a1-gate")))
+        self.assertLess(log.index(("close_lane", "a1-gate")), log.index(("clear_halt", None)))
+        self.assertLess(log.index(("clear_halt", None)), log.index(("admit_lane", "a1-gate-2")))
+        self.assertEqual(next(e for e in snap["log"] if e["event"] == "clear_halt")["reason"], RULING)
+        self.assertEqual((snap["lanes"]["a1-gate"]["status"], snap["lanes"]["a1-gate-2"]["status"]),
+                         ("closed", "closed"))
+        self.assertEqual(snap["lanes"]["a1-gate-2"]["reservation_core_h"], 16.0 * scale)
+        self.assertEqual(snap["lanes"]["a2-gate"]["reservation_core_h"], 16.0 * scale)
+        self.assertEqual(snap["lanes"]["final-cand"]["reservation_core_h"], 22.0 * scale)
+        ended = {e["job_id"]: e["status"] for e in snap["log"] if e["event"] == "end_job"}
+        self.assertEqual(ended["a1-gate-2.c-001.a1"], "success")
+        self.assert_within_cap()  # also: no HALT
+        # Specs: the held step's and every earlier one untouched; the reopened one the same jobs at 3600 s.
+        for name, (data, inode) in written.items():
+            self.assertEqual(((specs / name).read_bytes(), (specs / name).stat().st_ino), (data, inode), name)
+        reopened = json.loads((specs / "t13.a1.gate-arm.r2.json").read_text())
+        self.assertEqual(reopened["lane"], "a1-gate-2")
+        self.assertEqual([{**job, "timeout": 780} for job in reopened["jobs"]], held_spec["jobs"])
+        self.assertEqual({job["timeout"] for job in json.loads((specs / "t13.a2.gate-arm.json").read_text())["jobs"]},
+                         {3600})
+        status = self.steps("status")
+        self.assertEqual([e for e in status["events"] if "ruling" in e],
+                         [{"step": "t13.a1.gate-arm", "ruling": {"reason": RULING}}])
+        self.assertEqual(self.steps("next")["end"], end)
+        # The generator ran from this checkout throughout and wrote nothing under it.
+        self.assertEqual({name: (artifacts / name).exists() for name in existed}, existed)
 
 if __name__ == "__main__":
     unittest.main()

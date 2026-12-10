@@ -2,14 +2,22 @@
 """RUN-SEARCH M1 controller steps (plan Tasks 11-16; spec §6b, §5 and §8): every lane spec, admission, gate command and
 state transition the controller runs after ``G_RUN``.
 
-The controller drives M1 as a loop of three host commands, run from the gated checkout ``$G`` at ``G_RUN``:
+The controller drives M1 as a loop of three host commands. ``init`` ran once from the gated checkout ``$G`` at
+``G_RUN`` (it checks that its checkout is the clean ``G_RUN`` head, and records that root in the history). Since Task
+13a the generator itself runs from the main checkout ``$M`` while ``$G`` stays at ``G_RUN``:
 
 ```sh
-python3.12 $G/scripts/neural/run_search_steps.py init --g-run G_RUN       # once
-python3.12 $G/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
+python3.12 $G/scripts/neural/run_search_steps.py init --g-run G_RUN       # once (done)
+python3.12 $M/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
 #   ... run the step's "commands" in order; stop at the first nonzero exit ...
-python3.12 $G/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
+python3.12 $M/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
+python3.12 $M/scripts/neural/run_search_steps.py rule --step ID --reason TEXT   # only under a user ruling
 ```
+
+Every command after ``init`` reads the evidence (registry, job outputs, policies) of the history's recorded root,
+whichever checkout the generator runs from (``history_root``). Emitted container and admission commands call the
+gated root's host scripts (``cpu_budget.py``, ``native_registry.py``, ``run_gates.py``); the generator's own
+subcommands call the generator that is running (``GENERATOR``).
 
 - **The program.** ``M1.run`` is the whole of Tasks 11-16 as one generator, in plan order: the gated selectors, the
   baseline arms and the P11 replay, the stage-A smoke, stage A (round 9 shared, then the two arms round by round),
@@ -41,12 +49,17 @@ registry entry or the ledger.
   means) and keeps the evidence in the history with the exit; routing (acceptance, the stage-A, continuation and B
   gates, #1e) reads only that recorded copy. The check never raises: a missing, damaged or mismatched document is
   recorded as invalid evidence with the exit, and M1 holds.
+- **Rulings (Task 13a).** An evaluation arm's lane step (the lanes ``admit-arm`` admits) whose ``lane`` command exits 1
+  (a job failed or timed out; HALT) holds as a ``Held`` end. ``rule`` records a user ruling on it, and the step reopens
+  as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``: close the held lane, clear the HALT with the
+  ruling's reason, admit the new lane at the current reservation, run the same jobs at the current constants, close
+  it. Every other hold, and any other step's failure, stays a STOP.
 - **Smoke A's envelope.** The play runs in lane ``smoke-a-play`` (the 6-run stop is the rollout's), booked at its
   full job bound only if closed ``smoke-a``'s reconciled spend plus that bound fits 4 core-h; otherwise a STOP.
 - **The end.** ``complete`` with ``closing`` ``recommendation`` (a stage-A or continuation candidate, or a B PASS:
   ``result``) or ``all-fail`` (no ``result``; ``final.candidate`` is the report-only fallback, P18); or ``hold``.
-- **Commands** are absolute ``python3.12 $G/scripts/neural/<script>.py`` lines that run from any directory without
-  ``PYTHONPATH`` (each script puts its checkout on ``sys.path`` when run as a script).
+- **Commands** are absolute ``python3.12 <checkout>/scripts/neural/<script>.py`` lines that run from any directory
+  without ``PYTHONPATH`` (each script puts its checkout on ``sys.path`` when run as a script).
 
 ``_TEST_SIZING`` and ``_TEST_IO`` are the unit tests' private overrides (a synthetic cap rehearsal); production never
 sets them. Importing this module has no side effects.
@@ -55,6 +68,7 @@ sets them. Importing this module has no side effects.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 import hashlib
@@ -110,7 +124,13 @@ BOSS_CHECK_CHUNKS = 16
 # Job sizes (spec §8 "Job timeouts"): (cpus, timeout s).
 S1_EVAL = (8, 120)  # an S1 selection or smoke-play chunk of 8 runs
 S1_ROLLOUT = (8, 600)  # an S1 rollout chunk of 256 runs
-SEARCH_EVAL = (8, 780)  # a search selection or final chunk of 8 runs
+# A search selection or final chunk of 8 runs. The user's ruling of 2026-12-10 (spec §8 "Calls") raised it from 780 s
+# after job a1-gate.c-007.a1 timed out at Task 13: the trained policy plays deeper under search than the import the
+# 780 s was sized from. Bound 8 x (3600 + 300) / 3600 = 8.666667 core-h. Gate statistics are unchanged.
+SEARCH_EVAL = (8, 3600)
+# base-search keeps the timeout it was played with at Task 11 (before the ruling), as it keeps its 7.5 core-h: a
+# 3600 s chunk's bound (8.67 core-h) would not fit that lane at all.
+BASE_SEARCH_TIMEOUT = 780
 SMOKE_B_TIMEOUT = 4500  # the B smoke's search rollout chunk; B rounds use T_B from it
 PG_A = (8, 1200)  # a PG update on 16,384 runs (and the smoke's)
 PG_B = (8, 600)  # a PG update on 8,192 runs
@@ -119,11 +139,14 @@ BOSS_CHECK = (2, 3600)
 BOSS_INIT = (2, 1800)
 GAMEPLAY_CPUS = 8
 
-# Lane reservations in core-h (spec §8 "Reservations"; RS-C1).
+# Lane reservations in core-h (spec §8 "Reservations"; RS-C1). The 2026-12-10 ruling resized the search gate and
+# final lanes by §8's last-launch rule at 90 CPU-s per search run (measured 72.9 on a1-gate, 73.1 on base-search) and
+# the new search-chunk bound: gate 31 x 8 x 90 / 3600 + 8.67 = 14.87 -> 16; final 63 x 8 x 90 / 3600 + 8.67 = 21.27
+# -> 22. base-search (already played) stays 7.5.
 RESERVATIONS = {"checks": 6.0, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4.0, "a-round": 24.0, "a-update": 4.0,
-                "selection": 1.5, "gate": 7.5, "final": 12.5, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5}
+                "selection": 1.5, "gate": 16.0, "final": 22.0, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5}
 U = RESERVATIONS["b-update"] + RESERVATIONS["b-selection"]  # 4: the per-round non-rollout reserve of stage B
-F = RESERVATIONS["gate"] + RESERVATIONS["final"]  # 20: the ring-fenced B gate arm and final-512 candidate
+F = RESERVATIONS["gate"] + RESERVATIONS["final"]  # 38: the ring-fenced B gate arm and final-512 candidate
 BASE_CAP, RAISED_CAP = 700.0, 750.0  # C1: the raise to 750 only if stage B is reached and its rounds need it
 
 # Stop rules (C11; spec §1 "The 2% rule", §4 P14/P15, §5).
@@ -160,6 +183,10 @@ class Sizing:
 
 
 PRODUCTION = Sizing()
+# The generator actually running: its own subcommands (``record``, ``rule``, ``search-identity``, ``replay``,
+# ``admit-final-base``) are emitted with this path, which may be another checkout than the gated root whose host
+# scripts every container and admission command calls (Task 13a: M1 keeps $G at G_RUN).
+GENERATOR = Path(__file__).resolve()
 _TEST_SIZING: Sizing | None = None  # test-only: the rehearsal's synthetic sizing
 _TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for init's revision check
 
@@ -276,7 +303,8 @@ class Plan:
         return ["python3.12", self.script("run_gates.py"), verb, *map(str, args)]
 
     def steps(self, verb: str, *args) -> list[str]:
-        return ["python3.12", self.script("run_search_steps.py"), verb, *map(str, args)]
+        """A call of the running generator (``GENERATOR``), not of the gated root's copy."""
+        return ["python3.12", str(GENERATOR), verb, *map(str, args)]
 
     def spec_file(self, step_id: str) -> Path:
         return self.state_dir / "state/specs" / f"{step_id}.json"
@@ -340,12 +368,14 @@ def rollout_spec(plan: Plan, name: str, *, round_index: int, parent_dir: Path, p
 
 
 def eval_spec(plan: Plan, name: str, *, panel: str, policy_dir: Path, policy_sha: str, search: str | None,
-              expect_identity: bool = True) -> dict:
+              expect_identity: bool = True, timeout: int | None = None) -> dict:
     """An evaluation arm's lane: the panel in 8-run chunks (``selection-256`` 32 × 8, ``final-512`` 64 × 8), argmax
     stage-2 play of the pinned policy with S1 combat, plus the search player iff ``search``. ``expect`` binds the
     policy (``parent_sha256``) and, unless ``expect_identity`` is false (``base-search``, whose identity is derived from
-    its own chunks), the search identity; ``round`` is never set (Task 9)."""
-    cpus, timeout = SEARCH_EVAL if search is not None else S1_EVAL
+    its own chunks), the search identity; ``round`` is never set (Task 9). ``timeout`` overrides the chunk timeout
+    (``base-search``'s, as played)."""
+    cpus, default_timeout = SEARCH_EVAL if search is not None else S1_EVAL
+    timeout = default_timeout if timeout is None else timeout
     cpus = plan.sizing.cpus(cpus)
     expect = {"parent_sha256": policy_sha}
     if expect_identity:
@@ -585,6 +615,16 @@ class End:
     closing: str | None = None  # "recommendation" | "all-fail" (complete), None (hold)
 
 
+@dataclass
+class Held(End):
+    """A hold a user ruling may lift (Task 13a): an evaluation arm's lane step whose ``lane`` command exited 1 (a job
+    failed or timed out; the supervisor wrote HALT). Without a ruling it is the same hold as ever; ``rule`` records
+    the ruling, and the program reopens the step as a new attempt in a fresh lane."""
+
+    step: str = ""  # the held attempt's step ID
+    lane: str = ""  # the held attempt's lane
+
+
 @dataclass(frozen=True)
 class Outcome:
     exit: int
@@ -800,12 +840,12 @@ class M1:
         return Step(step_id, task, title, commands,
                     transitions or {"0": "continue", "other": STOP_ALWAYS})
 
-    def lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
-             close: bool = True):
-        """Run a lane spec: admit the lane first when ``reservation`` is given (with the spec's C11 limits), and close
-        it after when ``close``. Any nonzero exit is a STOP."""
+    def lane_step(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
+                  close: bool = True, prelude: list[list[str]] = ()) -> Step:
+        """A lane step: ``prelude`` (a reopened attempt's commands), then the lane's admission when ``reservation`` is
+        given (with the spec's C11 limits), the lane itself, and its close when ``close``."""
         name = spec["lane"]
-        commands, lane = [], None
+        commands, lane = list(prelude), None
         if reservation is not None:
             limits = []
             if spec.get("stop_censored_at") is not None:
@@ -824,11 +864,49 @@ class M1:
         transitions = {"0": "every job succeeded (a failed rollout chunk replaced once by its spare): continue"}
         transitions.update({str(code): f"STOP: {text}" for code, text in LANE_EXITS.items()})
         transitions["other"] = STOP_ALWAYS
-        step = Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane)
+        return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane)
+
+    def lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
+             close: bool = True):
+        """Run a lane spec (``lane_step``). Any nonzero exit is a STOP."""
+        step = self.lane_step(step_id, task, title, spec, reservation=reservation, close=close)
         outcome = yield step
         if not outcome.ok:
             raise Hold(_describe(outcome, step))
         return outcome
+
+    def arm_lane(self, step_id: str, task: int, title: str, make_spec: Callable[[str], dict], lane: str, *,
+                 reservation: float | None, reopen: float):
+        """An evaluation arm's lane (the lane ``admit-arm`` admits next), run as ``lane``; returns the lane that
+        played. Its job failing (the ``lane`` command's exit 1: a failed or timed-out job; HALT) is a ``Held`` hold
+        that a user ruling may lift (Task 13a). Each ruling reopens the step as attempt ``n`` = 2, 3, ...: step
+        ``<step_id>.r<n>`` in the fresh lane ``<lane>-<n>`` (lane names are never reused), with a fresh spec of the
+        same jobs at the current constants. Its commands first close the held lane (its unused reservation is
+        released; ``close-lane`` has no HALT gate and the failed job is already reconciled), then clear the HALT with
+        the ruling's reason (admission needs it cleared), then admit the new lane at ``reopen`` core-h, run it and
+        close it."""
+        attempt, sid, name, prelude = 1, step_id, lane, []
+        while True:
+            booked = reservation if attempt == 1 else reopen
+            step = self.lane_step(sid, task, title if attempt == 1 else f"{title} (attempt {attempt}, under a ruling)",
+                                  make_spec(name), reservation=booked, prelude=prelude)
+            step.transitions[str(cb.EXIT_JOB_FAILED)] += (f"; a user ruling may reopen it (run_search_steps.py rule "
+                                                          f"--step {sid} --reason TEXT)")
+            outcome = yield step
+            if outcome.ok:
+                return name
+            lane_command = len(prelude) + (1 if booked is not None else 0)
+            if outcome.exit != cb.EXIT_JOB_FAILED or outcome.command != lane_command:
+                raise Hold(_describe(outcome, step))
+            ruling = yield Held("hold", _describe(outcome, step), step=sid, lane=name)
+            if not isinstance(ruling, dict) or not isinstance(ruling.get("reason"), str):
+                raise StepsError(f"the ruling on {sid} is not an object with a reason")
+            attempt += 1
+            prelude = [self.plan.budget("close-lane", "--name", name),
+                       self.plan.budget("clear-halt", "--reason", ruling["reason"])]
+            self.ctx.log.append(f"{sid}: a ruling reopens it as {step_id}.r{attempt} in lane {lane}-{attempt} "
+                                f"({ruling['reason']})")
+            sid, name = f"{step_id}.r{attempt}", f"{lane}-{attempt}"
 
     def run_command(self, step_id: str, task: int, title: str, commands: list[list[str]]):
         step = self.command(step_id, task, title, commands)
@@ -932,20 +1010,26 @@ class M1:
         plan = self.plan
         yield from self.lane("t11.checks", 11, "the five gated selectors at G_RUN, serial (any failure is a STOP)",
                              selectors_spec(plan), reservation=self.sizing.core_h(RESERVATIONS["checks"]))
-        yield from self.lane("t11.r0-sel", 11, "r0-sel: the import with S1 on selection-256 (32 x 8, argmax)",
-                             eval_spec(plan, "r0-sel", panel=SELECTION_PANEL, policy_dir=plan.p, policy_sha=PSHA,
-                                       search=None),
-                             reservation=self.sizing.core_h(RESERVATIONS["r0-sel"]))
-        self.r0 = yield from self.admit_arm("t11.r0-sel.admit-arm", 11, "r0-sel", panel=SELECTION_PANEL,
+        r0_sel = self.sizing.core_h(RESERVATIONS["r0-sel"])
+        played = yield from self.arm_lane("t11.r0-sel", 11, "r0-sel: the import with S1 on selection-256 (32 x 8, "
+                                          "argmax)", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                            policy_dir=plan.p, policy_sha=PSHA,
+                                                                            search=None),
+                                          "r0-sel", reservation=r0_sel, reopen=r0_sel)
+        self.r0 = yield from self.admit_arm("t11.r0-sel.admit-arm", 11, played, panel=SELECTION_PANEL,
                                             policy_sha=PSHA, search=False)
-        yield from self.lane("t11.base-search", 11, "base-search: the import with S1 and search at elites and bosses",
-                             eval_spec(plan, "base-search", panel=SELECTION_PANEL, policy_dir=plan.p,
-                                       policy_sha=PSHA, search="identity", expect_identity=False),
-                             reservation=self.sizing.core_h(RESERVATIONS["base-search"]))
+        base_search = self.sizing.core_h(RESERVATIONS["base-search"])
+        played = yield from self.arm_lane("t11.base-search", 11, "base-search: the import with S1 and search at elites "
+                                          "and bosses", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                               policy_dir=plan.p, policy_sha=PSHA,
+                                                                               search="identity",
+                                                                               expect_identity=False,
+                                                                               timeout=BASE_SEARCH_TIMEOUT),
+                                          "base-search", reservation=base_search, reopen=base_search)
         yield from self.run_command("t11.search-identity", 11, "write $FR/search-identity.json from base-search's "
                                     "provenance and check it against SCFG (C7)",
-                                    [plan.steps("search-identity", "--lane", "base-search")])
-        self.base = yield from self.admit_arm("t11.base-search.admit-arm", 11, "base-search", panel=SELECTION_PANEL,
+                                    [plan.steps("search-identity", "--lane", played)])
+        self.base = yield from self.admit_arm("t11.base-search.admit-arm", 11, played, panel=SELECTION_PANEL,
                                               policy_sha=PSHA, search=True)
         step = self.command("t11.replay", 11, "the P11 determinism replay of r0-sel and base-search (C12)",
                             [plan.steps("replay", "--r0-sel-arm", self.r0.seq, "--base-search-arm",
@@ -1073,11 +1157,12 @@ class M1:
                              reservation=self.sizing.core_h(RESERVATIONS["a-update"]))
         policy = yield from self.admit_policy(f"{prefix}.admit-policy", task, cb.job_id(update_lane, "update"),
                                               batch_seq=batch_seq, config=arm)
-        sel_lane = f"{arm}-s{k}"
-        yield from self.lane(f"{prefix}.selection", task, f"{arm} round {k}: S1 selection-256 of the new policy",
-                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
-                                       policy_sha=policy.sha, search=None),
-                             reservation=self.sizing.core_h(RESERVATIONS["selection"]))
+        sel_reservation = self.sizing.core_h(RESERVATIONS["selection"])
+        sel_lane = yield from self.arm_lane(f"{prefix}.selection", task, f"{arm} round {k}: S1 selection-256 of the "
+                                            "new policy", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                                 policy_dir=policy.path,
+                                                                                 policy_sha=policy.sha, search=None),
+                                            f"{arm}-s{k}", reservation=sel_reservation, reopen=sel_reservation)
         selection = yield from self.admit_arm(f"{prefix}.admit-arm", task, sel_lane, panel=SELECTION_PANEL,
                                               policy_sha=policy.sha, search=False)
         out = plan.gates / f"{arm}-r{k}-acceptance.json"
@@ -1104,12 +1189,15 @@ class M1:
     # Task 13 ------------------------------------------------------------------------------------------------
 
     def gate_arm(self, prefix: str, task: int, lane: str, policy_dir, policy_sha: str, *, reservation):
-        """A search ``selection-256`` gate arm of the policy, admitted with the search identity."""
+        """A search ``selection-256`` gate arm of the policy, admitted with the search identity (from the lane that
+        played: a reopened attempt's, after a ruling)."""
         identity = self.facts.identity_digest()
-        yield from self.lane(f"{prefix}.gate-arm", task, f"the gate arm of {policy_sha[:12]} (32 x 8 with search)",
-                             eval_spec(self.plan, lane, panel=SELECTION_PANEL, policy_dir=Path(policy_dir),
-                                       policy_sha=policy_sha, search=identity), reservation=reservation)
-        return (yield from self.admit_arm(f"{prefix}.gate-arm.admit-arm", task, lane, panel=SELECTION_PANEL,
+        played = yield from self.arm_lane(
+            f"{prefix}.gate-arm", task, f"the gate arm of {policy_sha[:12]} (32 x 8 with search)",
+            lambda name: eval_spec(self.plan, name, panel=SELECTION_PANEL, policy_dir=Path(policy_dir),
+                                   policy_sha=policy_sha, search=identity),
+            lane, reservation=reservation, reopen=self.sizing.core_h(RESERVATIONS["gate"]))
+        return (yield from self.admit_arm(f"{prefix}.gate-arm.admit-arm", task, played, panel=SELECTION_PANEL,
                                           policy_sha=policy_sha, search=True))
 
     def run_search_gate(self, step_id: str, task: int, *, a_arm: Arm, a_sha: str, b_arm: Arm, b_sha: str,
@@ -1343,12 +1431,13 @@ class M1:
                              reservation=sizing.core_h(RESERVATIONS["b-update"]))
         policy = yield from self.admit_policy(f"{prefix}.admit-policy", 15, cb.job_id(update_lane, "update"),
                                               batch_seq=batch, config=variant)
-        sel_lane = f"b-s{k}"
-        yield from self.lane(f"{prefix}.selection", 15, f"B round {j}: the flagged diagnostic S1 selection-256 "
-                             "(no acceptance, #1b)",
-                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
-                                       policy_sha=policy.sha, search=None),
-                             reservation=sizing.core_h(RESERVATIONS["b-selection"]))
+        sel_reservation = sizing.core_h(RESERVATIONS["b-selection"])
+        sel_lane = yield from self.arm_lane(f"{prefix}.selection", 15, f"B round {j}: the flagged diagnostic S1 "
+                                            "selection-256 (no acceptance, #1b)",
+                                            lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                   policy_dir=policy.path, policy_sha=policy.sha,
+                                                                   search=None),
+                                            f"b-s{k}", reservation=sel_reservation, reopen=sel_reservation)
         selection = yield from self.admit_arm(f"{prefix}.admit-arm", 15, sel_lane, panel=SELECTION_PANEL,
                                               policy_sha=policy.sha, search=False)
         self.ctx.set_arm("b", policy_path=policy.path, policy_sha=policy.sha, policy_round=k,
@@ -1363,10 +1452,13 @@ class M1:
         plan, sizing = self.plan, self.sizing
         identity = self.facts.identity_digest()
         sha, path = candidate["policy_sha"], Path(candidate["policy_path"])
-        yield from self.lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with search)",
-                             eval_spec(plan, "final-cand", panel=FINAL_PANEL, policy_dir=path, policy_sha=sha,
-                                       search=identity), reservation=None)
-        cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, "final-cand", panel=FINAL_PANEL,
+        final = sizing.core_h(RESERVATIONS["final"])
+        played = yield from self.arm_lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with "
+                                          "search)", lambda name: eval_spec(plan, name, panel=FINAL_PANEL,
+                                                                            policy_dir=path, policy_sha=sha,
+                                                                            search=identity),
+                                          "final-cand", reservation=None, reopen=final)
+        cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, played, panel=FINAL_PANEL,
                                          policy_sha=sha, search=True)
         step = self.command("t16.final-base.admit-lane", 16, "try to admit final-base for the import (#4c)",
                             [plan.steps("admit-final-base", "--reservation",
@@ -1379,10 +1471,11 @@ class M1:
         outcome = yield step
         base = None
         if outcome.ok:
-            yield from self.lane("t16.final-base", 16, "final-512 of the import with search",
-                                 eval_spec(plan, "final-base", panel=FINAL_PANEL, policy_dir=plan.p, policy_sha=PSHA,
-                                           search=identity), reservation=None)
-            base = yield from self.admit_arm("t16.final-base.admit-arm", 16, "final-base", panel=FINAL_PANEL,
+            played = yield from self.arm_lane("t16.final-base", 16, "final-512 of the import with search",
+                                              lambda name: eval_spec(plan, name, panel=FINAL_PANEL, policy_dir=plan.p,
+                                                                     policy_sha=PSHA, search=identity),
+                                              FINAL_BASE_LANE, reservation=None, reopen=final)
+            base = yield from self.admit_arm("t16.final-base.admit-arm", 16, played, panel=FINAL_PANEL,
                                              policy_sha=PSHA, search=True)
         elif outcome.exit != EXIT_NO_ROOM or outcome.command is not None:
             raise Hold(_describe(outcome, step))
@@ -1445,8 +1538,18 @@ class Driver:
 
     def _feed(self, event: dict):
         item = self.item
+        if isinstance(item, Held) and "ruling" in event:
+            # A user ruling on the held attempt (Task 13a): the program reopens it as the next attempt.
+            if event.get("step") != item.step:
+                raise StepsError(f"the history records a ruling on {event.get('step')!r} where M1 is held at "
+                                 f"{item.step!r}")
+            before = len(self.ctx.log)
+            self.item = self.gen.send(event["ruling"])
+            return self.ctx.log[before:]
         if isinstance(item, End):
             raise StepsError(f"the history continues after M1 ended ({event.get('step')})")
+        if "ruling" in event:
+            raise StepsError(f"the history records a ruling on {event.get('step')!r} where M1 is not held")
         if event.get("step") != item.id:
             raise StepsError(f"the history records {event.get('step')!r} where the program is at {item.id!r}")
         if isinstance(item, Decision):
@@ -1493,6 +1596,31 @@ class Driver:
         self.events.append(event)
         return event, log
 
+    def rule(self, step_id: str, reason: str) -> tuple[dict, list[str]]:
+        """Record a user ruling that lifts the hold of ``step_id`` (Task 13a): only when the history's last outcome is
+        that step's exit 1 at its ``lane`` command (a job failed or timed out) and the step runs an evaluation arm's
+        lane (a ``Held`` hold). The program then reopens it as its next attempt (``M1.arm_lane``)."""
+        item, last = self.item, (self.events[-1] if self.events else None)
+        if not isinstance(item, Held):
+            if isinstance(last, dict) and "ruling" in last and last.get("step") == step_id:
+                raise StepsError(f"a ruling on {step_id} is already recorded; it reopened the step as "
+                                 f"{getattr(item, 'id', None) or 'a later attempt'}")
+            if not isinstance(item, End) or item.status != "hold":
+                pending = item.id if not isinstance(item, End) else f"its end ({item.status})"
+                raise StepsError(f"M1 is not held (the program is at {pending}); a ruling lifts a hold only")
+            if isinstance(last, dict) and last.get("step") == step_id:
+                raise StepsError(f"the hold of {step_id} ({item.reason}) is not a job failure (exit 1 at the lane "
+                                 "command) of an evaluation arm's lane step: no ruling reopens it")
+            raise StepsError(f"--step {step_id} is not the held step: M1 holds at {item.reason}")
+        if step_id != item.step:
+            raise StepsError(f"--step {step_id} is not the held step {item.step}")
+        if not isinstance(reason, str) or not reason.strip() or reason.startswith("-"):
+            raise StepsError("--reason must be non-empty text not starting with '-' (it is the clear-halt reason)")
+        event = {"step": step_id, "ruling": {"reason": reason}}
+        log = self._feed(event)
+        self.events.append(event)
+        return event, log
+
 
 def _plan_from_state(history: dict | None = None) -> Plan:
     root = ei.repository_root()
@@ -1534,8 +1662,13 @@ def _shell(command: list[str]) -> str:
 
 def describe(item, plan: Plan, ctx: Ctx) -> dict:
     if isinstance(item, End):
-        return {"step": None, "end": {"status": item.status, "closing": item.closing, "reason": item.reason,
-                                      "result": item.result, "final": item.final}, "arms": ctx.arms}
+        end = {"status": item.status, "closing": item.closing, "reason": item.reason, "result": item.result,
+               "final": item.final}
+        if isinstance(item, Held):
+            # A hold a user ruling may lift (Task 13a): how to record one.
+            end["ruling"] = {"step": item.step, "lane": item.lane, "command": _shell(plan.steps(
+                "rule", "--step", item.step, "--reason", "TEXT"))}
+        return {"step": None, "end": end, "arms": ctx.arms}
     out = {"step": item.id, "task": item.task, "title": item.title,
            "commands": [[str(part) for part in command] for command in item.commands],
            "shell": [_shell(command) for command in item.commands], "transitions": item.transitions,
@@ -1619,6 +1752,17 @@ def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
     item = driver.item
     following = item.id if not isinstance(item, End) else None
     out = {"recorded": event, "transitions": log, "arm_writes": written, "arms": driver.ctx.arms, "next": following}
+    if isinstance(item, End):
+        out["end"] = describe(item, plan, driver.ctx)["end"]
+    return out
+
+
+def cmd_rule(step_id: str, reason: str) -> dict:
+    plan, history, driver = _driver()
+    event, log = driver.rule(step_id, reason)
+    _save_history(plan, history, driver.events)
+    item = driver.item
+    out = {"ruled": event, "transitions": log, "next": item.id if not isinstance(item, End) else None}
     if isinstance(item, End):
         out["end"] = describe(item, plan, driver.ctx)["end"]
     return out
@@ -1878,6 +2022,10 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--exit", type=int, required=True, dest="exit_code")
     record.add_argument("--command", type=int, dest="command_index",
                         help="the index of the command that exited nonzero (default: the last)")
+    rule = sub.add_parser("rule", help="record a user ruling that reopens a held evaluation lane step whose job "
+                          "failed or timed out (exit 1) as its next attempt in a fresh lane")
+    rule.add_argument("--step", required=True, help="the held step's ID")
+    rule.add_argument("--reason", required=True, help="the ruling (also the clear-halt reason)")
     sub.add_parser("status", help="print the history, the arm states and the pending step")
     identity = sub.add_parser("search-identity", help="write $FR/search-identity.json from a lane's chunks (C7)")
     identity.add_argument("--lane", default="base-search")
@@ -1891,25 +2039,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextlib.contextmanager
+def history_root():
+    """For one command after ``init``: read the evidence (the registry, job outputs and policies) of the checkout
+    M1's history was started in, the gated ``$G`` ``init`` verified at ``G_RUN``, whichever checkout this generator
+    runs from (Task 13a: the amended generator runs from the main checkout while $G stays at G_RUN). Without a history
+    (before ``init``) nothing is bound."""
+    state_dir = nr.state_directory()
+    if not m1_path(state_dir).exists():
+        yield
+        return
+    root = load_history(state_dir).get("root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise StepsError(f"the history records no absolute root ({root!r})")
+    if os.environ.get(ei.RUNNER_OUTPUT_ENV):
+        raise StepsError(f"the controller never runs inside a runner ({ei.RUNNER_OUTPUT_ENV} is set)")
+    saved = ei._HOST_ROOT
+    ei._HOST_ROOT = Path(root).resolve()
+    try:
+        yield
+    finally:
+        ei._HOST_ROOT = saved
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "init":
             out, code = cmd_init(args.g_run), EXIT_OK
-        elif args.command == "next":
-            out, code = cmd_next(), EXIT_OK
-        elif args.command == "record":
-            out, code = cmd_record(args.step, args.exit_code, args.command_index), EXIT_OK
-        elif args.command == "status":
-            out, code = cmd_status(), EXIT_OK
-        elif args.command == "search-identity":
-            out, code = write_search_identity(args.lane), EXIT_OK
-        elif args.command == "admit-final-base":
-            code, out = admit_final_base(args.reservation)
-            if code != EXIT_OK:
-                print(f"refused: {out['refusal']}", file=sys.stderr)
         else:
-            code, out = run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
+            with history_root():
+                code, out = _command(args)
     except IdentityStop as stop:
         print(f"STOP: {stop}", file=sys.stderr)
         return EXIT_STOP
@@ -1918,6 +2078,25 @@ def main(argv=None) -> int:
         return EXIT_ERROR
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
     return code
+
+
+def _command(args) -> tuple[int, dict]:
+    if args.command == "next":
+        return EXIT_OK, cmd_next()
+    if args.command == "record":
+        return EXIT_OK, cmd_record(args.step, args.exit_code, args.command_index)
+    if args.command == "rule":
+        return EXIT_OK, cmd_rule(args.step, args.reason)
+    if args.command == "status":
+        return EXIT_OK, cmd_status()
+    if args.command == "search-identity":
+        return EXIT_OK, write_search_identity(args.lane)
+    if args.command == "admit-final-base":
+        code, out = admit_final_base(args.reservation)
+        if code != EXIT_OK:
+            print(f"refused: {out['refusal']}", file=sys.stderr)
+        return code, out
+    return run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
 
 
 if __name__ == "__main__":

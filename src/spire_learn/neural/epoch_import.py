@@ -758,11 +758,18 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 # Test-only: the repository root the registry path and the policy path rule are derived from. Production code never
 # sets it, and no production CLI or function takes a registry path.
 _TEST_ROOT: Path | None = None
+# Host-only: the gated checkout a host controller reads when it runs from another checkout. Only
+# ``run_search_steps.py`` sets it, for one command, to its history's recorded root (the clean ``G_RUN`` checkout its
+# ``init`` verified), and never inside a runner.
+_HOST_ROOT: Path | None = None
 
 
 def repository_root() -> Path:
-    """The trusted repository root (this checkout's, or the test-only ``_TEST_ROOT``), resolved."""
-    return _ROOT if _TEST_ROOT is None else Path(_TEST_ROOT).resolve()
+    """The trusted repository root (this checkout's, a host controller's bound ``_HOST_ROOT``, or the test-only
+    ``_TEST_ROOT``), resolved."""
+    if _TEST_ROOT is not None:
+        return Path(_TEST_ROOT).resolve()
+    return _ROOT if _HOST_ROOT is None else _HOST_ROOT
 
 
 def _registry_epoch(epoch: object) -> str:

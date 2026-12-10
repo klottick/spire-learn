@@ -2,14 +2,22 @@
 """RUN-SEARCH M1 controller steps (plan Tasks 11-16; spec §6b, §5 and §8): every lane spec, admission, gate command and
 state transition the controller runs after ``G_RUN``.
 
-The controller drives M1 as a loop of three host commands, run from the gated checkout ``$G`` at ``G_RUN``:
+The controller drives M1 as a loop of three host commands. ``init`` ran once (it checks that the ledger header's
+checkout ``$G`` is clean at ``G_RUN``, and records that root in the history). Since Task 13a the generator itself runs
+from the main checkout ``$M`` while ``$G`` stays at ``G_RUN``:
 
 ```sh
-python3.12 $G/scripts/neural/run_search_steps.py init --g-run G_RUN       # once
-python3.12 $G/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
+python3.12 $M/scripts/neural/run_search_steps.py init --g-run G_RUN       # once (done, from $G)
+python3.12 $M/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
 #   ... run the step's "commands" in order; stop at the first nonzero exit ...
-python3.12 $G/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
+python3.12 $M/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
+python3.12 $M/scripts/neural/run_search_steps.py rule --step ID --reason TEXT   # only under a user ruling
 ```
+
+Every command after ``init`` reads the evidence (registry, job outputs, policies) of the history's recorded root,
+whichever checkout the generator runs from (``history_root``). Emitted container and admission commands call the
+gated root's host scripts (``cpu_budget.py``, ``native_registry.py``, ``run_gates.py``); the generator's own
+subcommands call the generator that is running (``GENERATOR``).
 
 - **The program.** ``M1.run`` is the whole of Tasks 11-16 as one generator, in plan order: the gated selectors, the
   baseline arms and the P11 replay, the stage-A smoke, stage A (round 9 shared, then the two arms round by round),
@@ -41,12 +49,26 @@ registry entry or the ledger.
   means) and keeps the evidence in the history with the exit; routing (acceptance, the stage-A, continuation and B
   gates, #1e) reads only that recorded copy. The check never raises: a missing, damaged or mismatched document is
   recorded as invalid evidence with the exit, and M1 holds.
+- **Rulings (Task 13a).** An evaluation arm's lane step (the lanes ``admit-arm`` admits) whose ``lane`` command exits 1
+  (a job failed or timed out; HALT) holds as a ``Held`` end. ``rule`` records a user ruling on it, and the step reopens
+  as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``, as three ``reopen`` phases, each safe to run
+  again: ``open`` closes the held lane, clears its HALT with the ruling's reason and admits the new lane at the
+  current reservation; ``lane`` runs the gated ``cpu_budget.py lane`` on the same jobs at the current constants,
+  under the attempt's non-blocking lane lock (inherited by the gated child, so it is held while the child lives),
+  and keeps its exit and result in a strictly checked receipt: exit 1 only for the supervisor's own report of a
+  single job failure, and any exit inconsistent with its result is published as exit 2 (without a receipt, only a
+  proven all-success continues; anything else is exit 2); ``close`` closes it. Any crash of the ``reopen`` command
+  is exit 2. Every other hold, and any other step's failure, stays a STOP.
+- **The gated checkout and the history lock.** ``init`` starts the history at the ledger header's checkout;
+  ``next``, ``rule`` and ``reopen`` refuse (exit 2, nothing emitted) unless the history's root is that checkout and it
+  is clean at ``G_RUN`` (read-only git queries); ``record`` stays available. ``state/m1.lock`` serializes every
+  history writer's load, transition and save.
 - **Smoke A's envelope.** The play runs in lane ``smoke-a-play`` (the 6-run stop is the rollout's), booked at its
   full job bound only if closed ``smoke-a``'s reconciled spend plus that bound fits 4 core-h; otherwise a STOP.
 - **The end.** ``complete`` with ``closing`` ``recommendation`` (a stage-A or continuation candidate, or a B PASS:
   ``result``) or ``all-fail`` (no ``result``; ``final.candidate`` is the report-only fallback, P18); or ``hold``.
-- **Commands** are absolute ``python3.12 $G/scripts/neural/<script>.py`` lines that run from any directory without
-  ``PYTHONPATH`` (each script puts its checkout on ``sys.path`` when run as a script).
+- **Commands** are absolute ``python3.12 <checkout>/scripts/neural/<script>.py`` lines that run from any directory
+  without ``PYTHONPATH`` (each script puts its checkout on ``sys.path`` when run as a script).
 
 ``_TEST_SIZING`` and ``_TEST_IO`` are the unit tests' private overrides (a synthetic cap rehearsal); production never
 sets them. Importing this module has no side effects.
@@ -55,14 +77,17 @@ sets them. Importing this module has no side effects.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 import hashlib
 import json
 import math
+import fcntl
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 from typing import Callable
 
@@ -110,7 +135,13 @@ BOSS_CHECK_CHUNKS = 16
 # Job sizes (spec §8 "Job timeouts"): (cpus, timeout s).
 S1_EVAL = (8, 120)  # an S1 selection or smoke-play chunk of 8 runs
 S1_ROLLOUT = (8, 600)  # an S1 rollout chunk of 256 runs
-SEARCH_EVAL = (8, 780)  # a search selection or final chunk of 8 runs
+# A search selection or final chunk of 8 runs. The user's ruling of 2026-12-10 (spec §8 "Calls") raised it from 780 s
+# after job a1-gate.c-007.a1 timed out at Task 13: the trained policy plays deeper under search than the import the
+# 780 s was sized from. Bound 8 x (3600 + 300) / 3600 = 8.666667 core-h. Gate statistics are unchanged.
+SEARCH_EVAL = (8, 3600)
+# base-search keeps the timeout it was played with at Task 11 (before the ruling), as it keeps its 7.5 core-h: a
+# 3600 s chunk's bound (8.67 core-h) would not fit that lane at all.
+BASE_SEARCH_TIMEOUT = 780
 SMOKE_B_TIMEOUT = 4500  # the B smoke's search rollout chunk; B rounds use T_B from it
 PG_A = (8, 1200)  # a PG update on 16,384 runs (and the smoke's)
 PG_B = (8, 600)  # a PG update on 8,192 runs
@@ -119,11 +150,14 @@ BOSS_CHECK = (2, 3600)
 BOSS_INIT = (2, 1800)
 GAMEPLAY_CPUS = 8
 
-# Lane reservations in core-h (spec §8 "Reservations"; RS-C1).
+# Lane reservations in core-h (spec §8 "Reservations"; RS-C1). The 2026-12-10 ruling resized the search gate and
+# final lanes by §8's last-launch rule at 90 CPU-s per search run (measured 72.9 on a1-gate, 73.1 on base-search) and
+# the new search-chunk bound: gate 31 x 8 x 90 / 3600 + 8.67 = 14.87 -> 16; final 63 x 8 x 90 / 3600 + 8.67 = 21.27
+# -> 22. base-search (already played) stays 7.5.
 RESERVATIONS = {"checks": 6.0, "r0-sel": 1.5, "base-search": 7.5, "smoke-a": 4.0, "a-round": 24.0, "a-update": 4.0,
-                "selection": 1.5, "gate": 7.5, "final": 12.5, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5}
+                "selection": 1.5, "gate": 16.0, "final": 22.0, "smoke-b": 11.0, "b-update": 2.5, "b-selection": 1.5}
 U = RESERVATIONS["b-update"] + RESERVATIONS["b-selection"]  # 4: the per-round non-rollout reserve of stage B
-F = RESERVATIONS["gate"] + RESERVATIONS["final"]  # 20: the ring-fenced B gate arm and final-512 candidate
+F = RESERVATIONS["gate"] + RESERVATIONS["final"]  # 38: the ring-fenced B gate arm and final-512 candidate
 BASE_CAP, RAISED_CAP = 700.0, 750.0  # C1: the raise to 750 only if stage B is reached and its rounds need it
 
 # Stop rules (C11; spec §1 "The 2% rule", §4 P14/P15, §5).
@@ -160,8 +194,17 @@ class Sizing:
 
 
 PRODUCTION = Sizing()
+# The generator actually running: its own subcommands (``record``, ``rule``, ``search-identity``, ``replay``,
+# ``admit-final-base``) are emitted with this path, which may be another checkout than the gated root whose host
+# scripts every container and admission command calls (Task 13a: M1 keeps $G at G_RUN).
+GENERATOR = Path(__file__).resolve()
 _TEST_SIZING: Sizing | None = None  # test-only: the rehearsal's synthetic sizing
-_TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for init's revision check
+_TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for the gated root's revision check
+# Test-only: runs a reopened lane's gated ``cpu_budget.py lane`` command in place of a subprocess (the fake runner).
+_TEST_RUN_GATED: Callable[[list[str]], tuple[int, str]] | None = None  # -> (exit, stdout)
+REOPEN_PHASES = ("open", "lane", "close")
+# Test-only: reads a tracked file as pinned at a revision (the rehearsal's gated root is not a git checkout).
+_TEST_PINNED_READ: Callable[[Path, str, Path], bytes] | None = None
 
 
 class StepsError(Exception):
@@ -276,7 +319,8 @@ class Plan:
         return ["python3.12", self.script("run_gates.py"), verb, *map(str, args)]
 
     def steps(self, verb: str, *args) -> list[str]:
-        return ["python3.12", self.script("run_search_steps.py"), verb, *map(str, args)]
+        """A call of the running generator (``GENERATOR``), not of the gated root's copy."""
+        return ["python3.12", str(GENERATOR), verb, *map(str, args)]
 
     def spec_file(self, step_id: str) -> Path:
         return self.state_dir / "state/specs" / f"{step_id}.json"
@@ -340,12 +384,14 @@ def rollout_spec(plan: Plan, name: str, *, round_index: int, parent_dir: Path, p
 
 
 def eval_spec(plan: Plan, name: str, *, panel: str, policy_dir: Path, policy_sha: str, search: str | None,
-              expect_identity: bool = True) -> dict:
+              expect_identity: bool = True, timeout: int | None = None) -> dict:
     """An evaluation arm's lane: the panel in 8-run chunks (``selection-256`` 32 × 8, ``final-512`` 64 × 8), argmax
     stage-2 play of the pinned policy with S1 combat, plus the search player iff ``search``. ``expect`` binds the
     policy (``parent_sha256``) and, unless ``expect_identity`` is false (``base-search``, whose identity is derived from
-    its own chunks), the search identity; ``round`` is never set (Task 9)."""
-    cpus, timeout = SEARCH_EVAL if search is not None else S1_EVAL
+    its own chunks), the search identity; ``round`` is never set (Task 9). ``timeout`` overrides the chunk timeout
+    (``base-search``'s, as played)."""
+    cpus, default_timeout = SEARCH_EVAL if search is not None else S1_EVAL
+    timeout = default_timeout if timeout is None else timeout
     cpus = plan.sizing.cpus(cpus)
     expect = {"parent_sha256": policy_sha}
     if expect_identity:
@@ -505,7 +551,9 @@ class HostFacts:
         return rb.search_identity_digest(identity)
 
     def config_sha(self, name: str) -> str:
-        return _sha256(self.plan.config(name).read_bytes())
+        """The config's SHA-256 as pinned at ``G_RUN`` (its git object in the gated checkout), never the live file:
+        a completed step replays the same whatever the working tree holds later (fix round 2)."""
+        return _sha256(pinned_blob(self.plan.root, self.plan.g_run, CONFIGS[name]))
 
     def chunk(self, jid: str) -> dict:
         """A finished gameplay job's measurement: charged CPU-s, runs, censored runs and wall time."""
@@ -564,6 +612,7 @@ class Step:
     spec_file: Path | None = None
     lane: dict | None = None  # {name, reservation_core_h, stop_censored_at, abandon_cpu_s_per_run} when admitted here
     receipt: dict | None = None  # a gate step: the document its command writes and what it must say (``check_receipt``)
+    reopen: dict | None = None  # a reopened attempt (Task 13a): {held_lane, lane, reservation_core_h, reason, ...}
 
 
 @dataclass
@@ -583,6 +632,16 @@ class End:
     result: dict | None = None  # the M1 recommendation (#1f); None when every gate failed or M1 held
     final: dict | None = None  # final-512's report, with its "candidate" (the result, or the all-FAIL fallback)
     closing: str | None = None  # "recommendation" | "all-fail" (complete), None (hold)
+
+
+@dataclass
+class Held(End):
+    """A hold a user ruling may lift (Task 13a): an evaluation arm's lane step whose ``lane`` command exited 1 (a job
+    failed or timed out; the supervisor wrote HALT). Without a ruling it is the same hold as ever; ``rule`` records
+    the ruling, and the program reopens the step as a new attempt in a fresh lane."""
+
+    step: str = ""  # the held attempt's step ID
+    lane: str = ""  # the held attempt's lane
 
 
 @dataclass(frozen=True)
@@ -800,10 +859,10 @@ class M1:
         return Step(step_id, task, title, commands,
                     transitions or {"0": "continue", "other": STOP_ALWAYS})
 
-    def lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
-             close: bool = True):
-        """Run a lane spec: admit the lane first when ``reservation`` is given (with the spec's C11 limits), and close
-        it after when ``close``. Any nonzero exit is a STOP."""
+    def lane_step(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
+                  close: bool = True) -> Step:
+        """A lane step: the lane's admission when ``reservation`` is given (with the spec's C11 limits), the lane
+        itself, and its close when ``close``."""
         name = spec["lane"]
         commands, lane = [], None
         if reservation is not None:
@@ -824,11 +883,81 @@ class M1:
         transitions = {"0": "every job succeeded (a failed rollout chunk replaced once by its spare): continue"}
         transitions.update({str(code): f"STOP: {text}" for code, text in LANE_EXITS.items()})
         transitions["other"] = STOP_ALWAYS
-        step = Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane)
+        return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane)
+
+    def lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
+             close: bool = True):
+        """Run a lane spec (``lane_step``). Any nonzero exit is a STOP."""
+        step = self.lane_step(step_id, task, title, spec, reservation=reservation, close=close)
         outcome = yield step
         if not outcome.ok:
             raise Hold(_describe(outcome, step))
         return outcome
+
+    def arm_lane(self, step_id: str, task: int, title: str, make_spec: Callable[[str], dict], lane: str, *,
+                 reservation: float | None, reopen: float):
+        """An evaluation arm's lane (the lane ``admit-arm`` admits next), run as ``lane``; returns the lane that
+        played. Its job failing (the ``lane`` command's exit 1: a failed or timed-out job; HALT) is a ``Held`` hold
+        that a user ruling may lift (Task 13a). Each ruling reopens the step as attempt ``n`` = 2, 3, ...: step
+        ``<step_id>.r<n>`` in the fresh lane ``<lane>-<n>`` (lane names are never reused), with a fresh spec of the
+        same jobs at the current constants, run as a ``reopen_step`` (resumable phases): close the held lane (its
+        unused reservation is released; ``close-lane`` has no HALT gate and the failed job is already reconciled),
+        clear the HALT with the ruling's reason (admission needs it cleared), admit the new lane at ``reopen`` core-h,
+        run it and close it. A reopened attempt is ruled on again only for exit 1 at its ``lane`` phase."""
+        attempt, sid, name, held, reason = 1, step_id, lane, None, None
+        while True:
+            if attempt == 1:
+                step = self.lane_step(sid, task, title, make_spec(name), reservation=reservation)
+                lane_command = 1 if reservation is not None else 0
+            else:
+                step = self.reopen_step(sid, task, f"{title} (attempt {attempt}, under a ruling)", make_spec(name),
+                                        held_lane=held, reservation=reopen, reason=reason)
+                lane_command = REOPEN_PHASES.index("lane")
+            step.transitions[str(cb.EXIT_JOB_FAILED)] += (f"; a user ruling may reopen it (run_search_steps.py rule "
+                                                          f"--step {sid} --reason TEXT)")
+            outcome = yield step
+            if outcome.ok:
+                return name
+            if outcome.exit != cb.EXIT_JOB_FAILED or outcome.command != lane_command:
+                raise Hold(_describe(outcome, step))
+            ruling = yield Held("hold", _describe(outcome, step), step=sid, lane=name)
+            if not isinstance(ruling, dict) or not isinstance(ruling.get("reason"), str):
+                raise StepsError(f"the ruling on {sid} is not an object with a reason")
+            attempt += 1
+            held, reason = name, ruling["reason"]
+            self.ctx.log.append(f"{sid}: a ruling reopens it as {step_id}.r{attempt} in lane {lane}-{attempt} "
+                                f"({reason})")
+            sid, name = f"{step_id}.r{attempt}", f"{lane}-{attempt}"
+
+    def reopen_step(self, step_id: str, task: int, title: str, spec: dict, *, held_lane: str, reservation: float,
+                    reason: str) -> Step:
+        """A reopened attempt (Task 13a): three phases of ``run_search_steps.py reopen``, each safe to run again
+        after an interruption (it checks the ledger and skips what is done). ``open``, under the ledger lock: close
+        the held lane, clear the HALT with the ruling's reason (only a HALT of the held lane's failed job), admit the
+        new lane. ``lane``: run the gated ``cpu_budget.py lane`` once (if the new lane's jobs already ran, their
+        outcome instead). ``close``: close the new lane."""
+        name = spec["lane"]
+        spec_file = self.plan.spec_file(step_id)
+        commands = [self.plan.steps("reopen", "--step", step_id, "--phase", phase) for phase in REOPEN_PHASES]
+        reopen = {"held_lane": held_lane, "lane": name, "reservation_core_h": reservation, "reason": reason,
+                  "applies": {"open": [self.plan.budget("close-lane", "--name", held_lane),
+                                       self.plan.budget("clear-halt", "--reason", reason),
+                                       self.plan.budget("admit-lane", "--name", name, "--reservation",
+                                                        _fmt(reservation))],
+                              "lane": [self.plan.budget("lane", "--spec", spec_file)],
+                              "close": [self.plan.budget("close-lane", "--name", name)]}}
+        transitions = {"0": "every job succeeded: continue",
+                       f"{EXIT_ERROR} at open, lane or close": "STOP: an input error, $G off G_RUN, or the new lane's "
+                                                                "jobs only partly run (see recover)",
+                       f"{cb.EXIT_REFUSED} at open or close": "STOP: a ledger refusal (the held lane busy, no room)",
+                       f"{EXIT_STOP} at open": "STOP: the ledger is not in the state this ruling left (an unrelated "
+                                               "HALT, a manual clear, another reservation)"}
+        transitions.update({str(code): f"STOP at lane: {text}" for code, text in LANE_EXITS.items()})
+        transitions["other"] = STOP_ALWAYS
+        lane = {"name": name, "reservation_core_h": reservation, "stop_censored_at": spec.get("stop_censored_at"),
+                "abandon_cpu_s_per_run": spec.get("abandon_cpu_s_per_run")}
+        return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane,
+                    reopen=reopen)
 
     def run_command(self, step_id: str, task: int, title: str, commands: list[list[str]]):
         step = self.command(step_id, task, title, commands)
@@ -932,20 +1061,26 @@ class M1:
         plan = self.plan
         yield from self.lane("t11.checks", 11, "the five gated selectors at G_RUN, serial (any failure is a STOP)",
                              selectors_spec(plan), reservation=self.sizing.core_h(RESERVATIONS["checks"]))
-        yield from self.lane("t11.r0-sel", 11, "r0-sel: the import with S1 on selection-256 (32 x 8, argmax)",
-                             eval_spec(plan, "r0-sel", panel=SELECTION_PANEL, policy_dir=plan.p, policy_sha=PSHA,
-                                       search=None),
-                             reservation=self.sizing.core_h(RESERVATIONS["r0-sel"]))
-        self.r0 = yield from self.admit_arm("t11.r0-sel.admit-arm", 11, "r0-sel", panel=SELECTION_PANEL,
+        r0_sel = self.sizing.core_h(RESERVATIONS["r0-sel"])
+        played = yield from self.arm_lane("t11.r0-sel", 11, "r0-sel: the import with S1 on selection-256 (32 x 8, "
+                                          "argmax)", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                            policy_dir=plan.p, policy_sha=PSHA,
+                                                                            search=None),
+                                          "r0-sel", reservation=r0_sel, reopen=r0_sel)
+        self.r0 = yield from self.admit_arm("t11.r0-sel.admit-arm", 11, played, panel=SELECTION_PANEL,
                                             policy_sha=PSHA, search=False)
-        yield from self.lane("t11.base-search", 11, "base-search: the import with S1 and search at elites and bosses",
-                             eval_spec(plan, "base-search", panel=SELECTION_PANEL, policy_dir=plan.p,
-                                       policy_sha=PSHA, search="identity", expect_identity=False),
-                             reservation=self.sizing.core_h(RESERVATIONS["base-search"]))
+        base_search = self.sizing.core_h(RESERVATIONS["base-search"])
+        played = yield from self.arm_lane("t11.base-search", 11, "base-search: the import with S1 and search at elites "
+                                          "and bosses", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                               policy_dir=plan.p, policy_sha=PSHA,
+                                                                               search="identity",
+                                                                               expect_identity=False,
+                                                                               timeout=BASE_SEARCH_TIMEOUT),
+                                          "base-search", reservation=base_search, reopen=base_search)
         yield from self.run_command("t11.search-identity", 11, "write $FR/search-identity.json from base-search's "
                                     "provenance and check it against SCFG (C7)",
-                                    [plan.steps("search-identity", "--lane", "base-search")])
-        self.base = yield from self.admit_arm("t11.base-search.admit-arm", 11, "base-search", panel=SELECTION_PANEL,
+                                    [plan.steps("search-identity", "--lane", played)])
+        self.base = yield from self.admit_arm("t11.base-search.admit-arm", 11, played, panel=SELECTION_PANEL,
                                               policy_sha=PSHA, search=True)
         step = self.command("t11.replay", 11, "the P11 determinism replay of r0-sel and base-search (C12)",
                             [plan.steps("replay", "--r0-sel-arm", self.r0.seq, "--base-search-arm",
@@ -1073,11 +1208,12 @@ class M1:
                              reservation=self.sizing.core_h(RESERVATIONS["a-update"]))
         policy = yield from self.admit_policy(f"{prefix}.admit-policy", task, cb.job_id(update_lane, "update"),
                                               batch_seq=batch_seq, config=arm)
-        sel_lane = f"{arm}-s{k}"
-        yield from self.lane(f"{prefix}.selection", task, f"{arm} round {k}: S1 selection-256 of the new policy",
-                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
-                                       policy_sha=policy.sha, search=None),
-                             reservation=self.sizing.core_h(RESERVATIONS["selection"]))
+        sel_reservation = self.sizing.core_h(RESERVATIONS["selection"])
+        sel_lane = yield from self.arm_lane(f"{prefix}.selection", task, f"{arm} round {k}: S1 selection-256 of the "
+                                            "new policy", lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                                 policy_dir=policy.path,
+                                                                                 policy_sha=policy.sha, search=None),
+                                            f"{arm}-s{k}", reservation=sel_reservation, reopen=sel_reservation)
         selection = yield from self.admit_arm(f"{prefix}.admit-arm", task, sel_lane, panel=SELECTION_PANEL,
                                               policy_sha=policy.sha, search=False)
         out = plan.gates / f"{arm}-r{k}-acceptance.json"
@@ -1104,12 +1240,15 @@ class M1:
     # Task 13 ------------------------------------------------------------------------------------------------
 
     def gate_arm(self, prefix: str, task: int, lane: str, policy_dir, policy_sha: str, *, reservation):
-        """A search ``selection-256`` gate arm of the policy, admitted with the search identity."""
+        """A search ``selection-256`` gate arm of the policy, admitted with the search identity (from the lane that
+        played: a reopened attempt's, after a ruling)."""
         identity = self.facts.identity_digest()
-        yield from self.lane(f"{prefix}.gate-arm", task, f"the gate arm of {policy_sha[:12]} (32 x 8 with search)",
-                             eval_spec(self.plan, lane, panel=SELECTION_PANEL, policy_dir=Path(policy_dir),
-                                       policy_sha=policy_sha, search=identity), reservation=reservation)
-        return (yield from self.admit_arm(f"{prefix}.gate-arm.admit-arm", task, lane, panel=SELECTION_PANEL,
+        played = yield from self.arm_lane(
+            f"{prefix}.gate-arm", task, f"the gate arm of {policy_sha[:12]} (32 x 8 with search)",
+            lambda name: eval_spec(self.plan, name, panel=SELECTION_PANEL, policy_dir=Path(policy_dir),
+                                   policy_sha=policy_sha, search=identity),
+            lane, reservation=reservation, reopen=self.sizing.core_h(RESERVATIONS["gate"]))
+        return (yield from self.admit_arm(f"{prefix}.gate-arm.admit-arm", task, played, panel=SELECTION_PANEL,
                                           policy_sha=policy_sha, search=True))
 
     def run_search_gate(self, step_id: str, task: int, *, a_arm: Arm, a_sha: str, b_arm: Arm, b_sha: str,
@@ -1343,12 +1482,13 @@ class M1:
                              reservation=sizing.core_h(RESERVATIONS["b-update"]))
         policy = yield from self.admit_policy(f"{prefix}.admit-policy", 15, cb.job_id(update_lane, "update"),
                                               batch_seq=batch, config=variant)
-        sel_lane = f"b-s{k}"
-        yield from self.lane(f"{prefix}.selection", 15, f"B round {j}: the flagged diagnostic S1 selection-256 "
-                             "(no acceptance, #1b)",
-                             eval_spec(plan, sel_lane, panel=SELECTION_PANEL, policy_dir=policy.path,
-                                       policy_sha=policy.sha, search=None),
-                             reservation=sizing.core_h(RESERVATIONS["b-selection"]))
+        sel_reservation = sizing.core_h(RESERVATIONS["b-selection"])
+        sel_lane = yield from self.arm_lane(f"{prefix}.selection", 15, f"B round {j}: the flagged diagnostic S1 "
+                                            "selection-256 (no acceptance, #1b)",
+                                            lambda name: eval_spec(plan, name, panel=SELECTION_PANEL,
+                                                                   policy_dir=policy.path, policy_sha=policy.sha,
+                                                                   search=None),
+                                            f"b-s{k}", reservation=sel_reservation, reopen=sel_reservation)
         selection = yield from self.admit_arm(f"{prefix}.admit-arm", 15, sel_lane, panel=SELECTION_PANEL,
                                               policy_sha=policy.sha, search=False)
         self.ctx.set_arm("b", policy_path=policy.path, policy_sha=policy.sha, policy_round=k,
@@ -1363,10 +1503,13 @@ class M1:
         plan, sizing = self.plan, self.sizing
         identity = self.facts.identity_digest()
         sha, path = candidate["policy_sha"], Path(candidate["policy_path"])
-        yield from self.lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with search)",
-                             eval_spec(plan, "final-cand", panel=FINAL_PANEL, policy_dir=path, policy_sha=sha,
-                                       search=identity), reservation=None)
-        cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, "final-cand", panel=FINAL_PANEL,
+        final = sizing.core_h(RESERVATIONS["final"])
+        played = yield from self.arm_lane("t16.final-cand", 16, f"final-512 of the M1 result {sha[:12]} (64 x 8 with "
+                                          "search)", lambda name: eval_spec(plan, name, panel=FINAL_PANEL,
+                                                                            policy_dir=path, policy_sha=sha,
+                                                                            search=identity),
+                                          "final-cand", reservation=None, reopen=final)
+        cand = yield from self.admit_arm("t16.final-cand.admit-arm", 16, played, panel=FINAL_PANEL,
                                          policy_sha=sha, search=True)
         step = self.command("t16.final-base.admit-lane", 16, "try to admit final-base for the import (#4c)",
                             [plan.steps("admit-final-base", "--reservation",
@@ -1379,10 +1522,11 @@ class M1:
         outcome = yield step
         base = None
         if outcome.ok:
-            yield from self.lane("t16.final-base", 16, "final-512 of the import with search",
-                                 eval_spec(plan, "final-base", panel=FINAL_PANEL, policy_dir=plan.p, policy_sha=PSHA,
-                                           search=identity), reservation=None)
-            base = yield from self.admit_arm("t16.final-base.admit-arm", 16, "final-base", panel=FINAL_PANEL,
+            played = yield from self.arm_lane("t16.final-base", 16, "final-512 of the import with search",
+                                              lambda name: eval_spec(plan, name, panel=FINAL_PANEL, policy_dir=plan.p,
+                                                                     policy_sha=PSHA, search=identity),
+                                              FINAL_BASE_LANE, reservation=None, reopen=final)
+            base = yield from self.admit_arm("t16.final-base.admit-arm", 16, played, panel=FINAL_PANEL,
                                              policy_sha=PSHA, search=True)
         elif outcome.exit != EXIT_NO_ROOM or outcome.command is not None:
             raise Hold(_describe(outcome, step))
@@ -1445,8 +1589,18 @@ class Driver:
 
     def _feed(self, event: dict):
         item = self.item
+        if isinstance(item, Held) and "ruling" in event:
+            # A user ruling on the held attempt (Task 13a): the program reopens it as the next attempt.
+            if event.get("step") != item.step:
+                raise StepsError(f"the history records a ruling on {event.get('step')!r} where M1 is held at "
+                                 f"{item.step!r}")
+            before = len(self.ctx.log)
+            self.item = self.gen.send(event["ruling"])
+            return self.ctx.log[before:]
         if isinstance(item, End):
             raise StepsError(f"the history continues after M1 ended ({event.get('step')})")
+        if "ruling" in event:
+            raise StepsError(f"the history records a ruling on {event.get('step')!r} where M1 is not held")
         if event.get("step") != item.id:
             raise StepsError(f"the history records {event.get('step')!r} where the program is at {item.id!r}")
         if isinstance(item, Decision):
@@ -1493,6 +1647,31 @@ class Driver:
         self.events.append(event)
         return event, log
 
+    def rule(self, step_id: str, reason: str) -> tuple[dict, list[str]]:
+        """Record a user ruling that lifts the hold of ``step_id`` (Task 13a): only when the history's last outcome is
+        that step's exit 1 at its ``lane`` command (a job failed or timed out) and the step runs an evaluation arm's
+        lane (a ``Held`` hold). The program then reopens it as its next attempt (``M1.arm_lane``)."""
+        item, last = self.item, (self.events[-1] if self.events else None)
+        if not isinstance(item, Held):
+            if isinstance(last, dict) and "ruling" in last and last.get("step") == step_id:
+                raise StepsError(f"a ruling on {step_id} is already recorded; it reopened the step as "
+                                 f"{getattr(item, 'id', None) or 'a later attempt'}")
+            if not isinstance(item, End) or item.status != "hold":
+                pending = item.id if not isinstance(item, End) else f"its end ({item.status})"
+                raise StepsError(f"M1 is not held (the program is at {pending}); a ruling lifts a hold only")
+            if isinstance(last, dict) and last.get("step") == step_id:
+                raise StepsError(f"the hold of {step_id} ({item.reason}) is not a job failure (exit 1 at the lane "
+                                 "command) of an evaluation arm's lane step: no ruling reopens it")
+            raise StepsError(f"--step {step_id} is not the held step: M1 holds at {item.reason}")
+        if step_id != item.step:
+            raise StepsError(f"--step {step_id} is not the held step {item.step}")
+        if not isinstance(reason, str) or not reason.strip() or reason.startswith("-"):
+            raise StepsError("--reason must be non-empty text not starting with '-' (it is the clear-halt reason)")
+        event = {"step": step_id, "ruling": {"reason": reason}}
+        log = self._feed(event)
+        self.events.append(event)
+        return event, log
+
 
 def _plan_from_state(history: dict | None = None) -> Plan:
     root = ei.repository_root()
@@ -1534,8 +1713,13 @@ def _shell(command: list[str]) -> str:
 
 def describe(item, plan: Plan, ctx: Ctx) -> dict:
     if isinstance(item, End):
-        return {"step": None, "end": {"status": item.status, "closing": item.closing, "reason": item.reason,
-                                      "result": item.result, "final": item.final}, "arms": ctx.arms}
+        end = {"status": item.status, "closing": item.closing, "reason": item.reason, "result": item.result,
+               "final": item.final}
+        if isinstance(item, Held):
+            # A hold a user ruling may lift (Task 13a): how to record one.
+            end["ruling"] = {"step": item.step, "lane": item.lane, "command": _shell(plan.steps(
+                "rule", "--step", item.step, "--reason", "TEXT"))}
+        return {"step": None, "end": end, "arms": ctx.arms}
     out = {"step": item.id, "task": item.task, "title": item.title,
            "commands": [[str(part) for part in command] for command in item.commands],
            "shell": [_shell(command) for command in item.commands], "transitions": item.transitions,
@@ -1548,6 +1732,8 @@ def describe(item, plan: Plan, ctx: Ctx) -> dict:
         out["lane"] = item.lane
     if item.receipt is not None:
         out["receipt"] = item.receipt
+    if item.reopen is not None:
+        out["reopen"] = item.reopen
     return out
 
 
@@ -1568,20 +1754,93 @@ def _write_spec(item: Step) -> None:
         temporary.unlink()
 
 
+# -- the gated checkout and the history lock (Task 13a fix round 1) --------------------------------------------------
+
+def ledger_root(state_dir: Path) -> Path:
+    """The checkout the ledger header names (``cpu_budget.py init --root``): the gated ``$G`` every job runs."""
+    ledger = state_dir / cb.LEDGER_NAME
+    try:
+        root = json.loads(ledger.read_text())["header"]["root"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StepsError(f"the ledger {ledger} names no checkout root ({error})") from None
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise StepsError(f"the ledger {ledger} names no absolute checkout root ({root!r})")
+    return Path(root)
+
+
+def gated_state(root: Path) -> dict:
+    """``{head, dirty}`` of the gated checkout, read only: ``git rev-parse HEAD`` and ``git status --porcelain`` with
+    optional locks off, so not even the index's stat cache is written."""
+    if _TEST_IO is not None:
+        return _TEST_IO.git_state(str(root))
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        head = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True, env=env).stdout.strip()
+        dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain"],
+                               capture_output=True, text=True, check=True, env=env).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise StepsError(f"cannot read the gated checkout {root}'s revision ({error})") from None
+    return {"head": head, "dirty": dirty}
+
+
+def pinned_blob(root: Path, revision: str, path: Path) -> bytes:
+    """A tracked file's bytes at ``revision`` from the checkout's object store (``git cat-file blob REV:PATH``,
+    optional locks off): read only, and independent of the working tree."""
+    if _TEST_PINNED_READ is not None:
+        return _TEST_PINNED_READ(root, revision, path)
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(root), "cat-file", "blob",
+                               f"{revision}:{Path(path).as_posix()}"], capture_output=True, check=True, env=env).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise StepsError(f"cannot read {path} at {revision} in {root} ({error})") from None
+
+
+def check_gated(plan: Plan, history: dict) -> None:
+    """Before anything runs gameplay or reopens a lane (fix round 1 I1): the history's root is the checkout the
+    ledger header names, and it is clean at ``G_RUN``. Otherwise M1 holds (an input error, exit 2) and nothing
+    executable is emitted; ``record`` of a command already run stays available."""
+    gated = ledger_root(plan.state_dir)
+    if Path(history.get("root") or "") != gated:
+        raise StepsError(f"M1 holds: the history's root {history.get('root')} is not the ledger's checkout {gated}")
+    state = gated_state(gated)
+    if state.get("head") != history["g_run"] or state.get("dirty"):
+        raise StepsError(f"M1 holds: the gated checkout {gated} is not clean at G_RUN {history['g_run']} ({state}); "
+                         "nothing is emitted until it is")
+
+
+@contextlib.contextmanager
+def history_lock(state_dir: Path):
+    """Serialize every history writer's load, transition and save (fix round 1 I3): ``flock`` on
+    ``state/m1.lock`` beside the history."""
+    path = state_dir / "state" / "m1.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_init(g_run: str) -> dict:
+    """Start M1's history at the ledger header's checkout (``$G``), which must be clean at ``g_run``, whichever
+    checkout runs this generator."""
     if not isinstance(g_run, str) or len(g_run) != 40 or any(ch not in "0123456789abcdef" for ch in g_run):
         raise StepsError("--g-run must be a 40-hex revision")
-    plan = _plan_from_state({"g_run": g_run})
-    path = m1_path(plan.state_dir)
-    if path.exists():
-        raise StepsError(f"{path} exists; M1's history is never restarted")
-    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
-    learner = io.git_state(str(plan.root))
-    if learner.get("head") != g_run or learner.get("dirty"):
-        raise StepsError(f"--g-run {g_run} is not the checkout's clean head ({learner})")
-    history = {"schema": M1_SCHEMA, "g_run": g_run, "root": str(plan.root), "events": []}
-    _save_history(plan, history, [])
-    return {"init": str(path), "g_run": g_run}
+    state_dir = nr.state_directory()
+    with history_lock(state_dir), bind_root(ledger_root(state_dir)):
+        plan = _plan_from_state({"g_run": g_run})
+        path = m1_path(plan.state_dir)
+        if path.exists():
+            raise StepsError(f"{path} exists; M1's history is never restarted")
+        learner = gated_state(plan.root)
+        if learner.get("head") != g_run or learner.get("dirty"):
+            raise StepsError(f"--g-run {g_run} is not the gated checkout {plan.root}'s clean head ({learner})")
+        history = {"schema": M1_SCHEMA, "g_run": g_run, "root": str(plan.root), "events": []}
+        _save_history(plan, history, [])
+    return {"init": str(path), "g_run": g_run, "root": str(plan.root)}
 
 
 def _driver() -> tuple[Plan, dict, Driver]:
@@ -1593,7 +1852,14 @@ def _driver() -> tuple[Plan, dict, Driver]:
 
 
 def cmd_next() -> dict:
+    with history_lock(nr.state_directory()):
+        return _next()
+
+
+def _next() -> dict:
     plan, history, driver = _driver()
+    if not isinstance(driver.item, End):
+        check_gated(plan, history)
     added = driver.decide()
     if added:
         _save_history(plan, history, driver.events)
@@ -1610,6 +1876,11 @@ def cmd_next() -> dict:
 
 
 def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
+    with history_lock(nr.state_directory()):
+        return _record(step_id, exit_code, command)
+
+
+def _record(step_id: str, exit_code: int, command: int | None) -> dict:
     plan, history, driver = _driver()
     if isinstance(driver.item, Decision):
         raise StepsError(f"decision {driver.item.id} is pending: run next first")
@@ -1622,6 +1893,337 @@ def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
     if isinstance(item, End):
         out["end"] = describe(item, plan, driver.ctx)["end"]
     return out
+
+
+def cmd_rule(step_id: str, reason: str) -> dict:
+    with history_lock(nr.state_directory()):
+        return _rule(step_id, reason)
+
+
+def _rule(step_id: str, reason: str) -> dict:
+    plan, history, driver = _driver()
+    check_gated(plan, history)
+    event, log = driver.rule(step_id, reason)
+    _save_history(plan, history, driver.events)
+    item = driver.item
+    out = {"ruled": event, "transitions": log, "next": item.id if not isinstance(item, End) else None}
+    if isinstance(item, End):
+        out["end"] = describe(item, plan, driver.ctx)["end"]
+    return out
+
+
+class ReopenStop(StepsError):
+    """The ledger is not in a state this ruling's reopen left or can continue from: a STOP (exit 6)."""
+
+
+def cmd_reopen(step_id: str, phase: str) -> tuple[int, dict]:
+    """One phase of the pending reopened attempt (fix round 1 I2), safe to run again after an interruption: each
+    checks the ledger and skips what is already done."""
+    plan, history, driver = _driver()
+    check_gated(plan, history)
+    item = driver.item
+    if not isinstance(item, Step) or item.id != step_id or item.reopen is None:
+        raise StepsError(f"--step {step_id} is not the pending reopened attempt "
+                         f"({getattr(item, 'id', None) or 'M1 is at its end'})")
+    _write_spec(item)  # written by next; identical or refused
+    try:
+        return _reopen_phase(plan, item, phase)
+    except cb.BudgetRefused as refusal:  # the held lane busy, no room, ...: a ledger refusal (exit 4)
+        print(f"refused: {refusal}", file=sys.stderr)
+        return cb.EXIT_REFUSED, {"phase": phase, "refused": list(refusal.codes), "reason": str(refusal)}
+
+
+def _reopen_phase(plan: Plan, item: Step, phase: str) -> tuple[int, dict]:
+    reopen = item.reopen
+    path = plan.state_dir / cb.LEDGER_NAME
+    if phase == "open":
+        return _reopen_open(plan, reopen, path)
+    if phase == "close":
+        with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+            record = ledger.snapshot()["lanes"].get(reopen["lane"])
+            if record is None:
+                raise ReopenStop(f"lane {reopen['lane']} was never admitted")
+            if record["status"] == "closed":
+                return EXIT_OK, {"phase": "close", "lane": reopen["lane"], "done": "already closed"}
+            ledger.close_lane(reopen["lane"])
+        return EXIT_OK, {"phase": "close", "lane": reopen["lane"], "done": "closed"}
+    return _reopen_lane(plan, item, path)
+
+
+def _halts_since(log: list, start: int) -> list[str]:
+    return [event.get("reason", "") for event in log[start:] if event.get("event") == "halt"]
+
+
+def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:
+    held, lane, reason = reopen["held_lane"], reopen["lane"], reopen["reason"]
+    done = []
+    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
+    with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+        lanes = ledger.snapshot()["lanes"]
+        if held not in lanes:
+            raise ReopenStop(f"the held lane {held} was never admitted")
+        if lanes[held]["status"] == "open":
+            ledger.close_lane(held)  # refused (exit 4) while a job of it is not reconciled
+            done.append(f"closed {held}")
+        log = ledger.snapshot()["log"]
+        closed_at = max(i for i, e in enumerate(log) if e.get("event") == "close_lane" and e.get("lane") == held)
+        cleared_at = next((i for i, e in enumerate(log) if i > closed_at and e.get("event") == "clear_halt"
+                           and e.get("reason") == reason), None)
+        halted = (plan.state_dir / cb.HALT_NAME).exists()
+        if cleared_at is None:
+            last_clear = max((i for i, e in enumerate(log) if e.get("event") == "clear_halt"), default=-1)
+            halts = _halts_since(log, last_clear + 1)
+            if not halted or not halts or any(not text.startswith(f"lane {held}: job ") for text in halts):
+                raise ReopenStop(f"the HALT is not the held lane {held}'s job failure alone (HALT present: {halted}; "
+                                 f"halts since the last clear: {halts}); an unrelated HALT stays in force")
+            ledger.clear_halt(reason)
+            done.append("cleared the HALT")
+        elif halted:
+            halt_path = plan.state_dir / cb.HALT_NAME
+            later = _halts_since(log, cleared_at + 1)
+            if not later and halt_path.read_text() == log[cleared_at].get("halt_text"):
+                # This ruling's clear was logged, but the process stopped before HALT was removed (Ledger.clear_halt
+                # logs first): the active HALT is the one it cleared, with no HALT since. Finish the clear.
+                halt_path.unlink()
+                cb._fsync_directory(plan.state_dir)
+                done.append("completed the interrupted clear")
+            elif not later or any(not text.startswith(f"lane {lane}: ") for text in later):
+                raise ReopenStop(f"a HALT is in force that this ruling's clear did not leave and that is not lane "
+                                 f"{lane}'s own: {later or halt_path.read_text()}; it stays in force")
+        record = ledger.snapshot()["lanes"].get(lane)
+        if record is None:
+            cb.Supervisor(plan.state_dir, cap_core_h=plan.base_cap, io=io)._settle_ended(ledger)
+            ledger.admit_lane(lane, reopen["reservation_core_h"])
+            done.append(f"admitted {lane}")
+        elif record["reservation_core_h"] != reopen["reservation_core_h"]:
+            raise ReopenStop(f"lane {lane} was admitted at {record['reservation_core_h']} core-h, not "
+                             f"{reopen['reservation_core_h']}")
+    return EXIT_OK, {"phase": "open", "lane": lane, "done": done or ["nothing: already open"]}
+
+
+def lane_receipt_path(plan: Plan, step_id: str) -> Path:
+    """The durable receipt of a reopened attempt's gated lane run, keyed by step (the attempt is in the ID)."""
+    return plan.state_dir / "state" / "reopen" / f"{step_id}.lane.json"
+
+
+def _run_gated(command: list[str], lock_fd: int | None = None) -> tuple[int, str]:
+    """The gated ``cpu_budget.py lane``: its stdout captured (one JSON document), its stderr passed through. The
+    attempt's lane lock descriptor ``lock_fd`` is inherited by the child (fix round 4): the ``flock`` belongs to the
+    open file description, so the child holds the attempt's lock for its whole life, even if this wrapper dies."""
+    if _TEST_RUN_GATED is not None:
+        return _TEST_RUN_GATED(command)
+    done = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+                          pass_fds=() if lock_fd is None else (lock_fd,))
+    return done.returncode, done.stdout
+
+
+def lane_lock_path(plan: Plan, step_id: str) -> Path:
+    """The reopened attempt's lane ownership lock (fix round 3), beside its receipt."""
+    return plan.state_dir / "state" / "reopen" / f"{step_id}.lane.lock"
+
+
+@contextlib.contextmanager
+def _lane_owner(plan: Plan, step_id: str):
+    """Own the attempt's lane phase: an exclusive non-blocking ``flock`` held across the receipt check, the gated
+    child and the receipt's publication. Yields the descriptor, which the gated child inherits (fix round 4), so the
+    lock is held while this wrapper or that child lives. A caller that cannot take it is busy: exit 2, and it writes
+    nothing."""
+    path = lane_lock_path(plan, step_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StepsError(f"busy: another lane phase of {step_id}, or its gated child, holds {path}; it writes "
+                             "the receipt") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+RECEIPT_FIELDS = frozenset({"step", "lane", "argv", "child_exit", "exit", "result", "invalid"})
+# The gated supervisor's documented lane exits (cpu_budget.py ``EXIT_*``; G_RUN's ``lane`` CLI returns only these).
+SUPERVISOR_LANE_EXITS = frozenset({cb.EXIT_OK, cb.EXIT_JOB_FAILED, cb.EXIT_USAGE, cb.EXIT_LANE_EXHAUSTED,
+                                   cb.EXIT_REFUSED, cb.EXIT_HALTED, cb.EXIT_LIMIT_TRIP})
+# The fields of the supervisor's ``run_lane`` result (``{lane, exit, stop, jobs}``, plus ``halted`` once it ran).
+LANE_RESULT_FIELDS = frozenset({"lane", "exit", "stop", "jobs"})
+# Exits the gated ``lane`` CLI can return without printing a lane result, and then with empty stdout (fix round 5):
+# its argument and spec errors (usage) and a budget refusal raised outside ``run_lane``.
+EXITS_WITHOUT_RESULT = frozenset({cb.EXIT_USAGE, cb.EXIT_REFUSED})
+# The receipt's ``result`` for a child stdout that is not one JSON document: the raw text. Empty stdout is
+# ``{"unparsed_stdout": ""}`` and nothing else is (a child printing that very object is kept as raw text).
+NO_REPORT = {"unparsed_stdout": ""}
+
+
+def _lane_result_problem(item: Step, child_exit, result) -> str | None:
+    """``None`` when the child's exit is a documented supervisor lane exit consistent with its own nested lane
+    result; otherwise why not (fix round 4). Exit 1, the only exit a ruling can lift, needs the supervisor's own
+    report of a single job failure: its lane, exit 1, HALT present, the spec's full job set listed, exactly one job
+    ``failed``, every other job ``success`` or ``not_started``, and ``stop`` naming that job's failure. Exit 0 needs
+    every job ``success`` and no stop. Exits 2 and 4 may come without a result (the CLI's usage error or refusal);
+    every other exit needs one, and any result present must carry the same exit and lane."""
+    lane = item.reopen["lane"]
+    if type(child_exit) is not int or child_exit not in SUPERVISOR_LANE_EXITS:
+        return f"exit {child_exit!r} is not one of the gated supervisor's lane exits {sorted(SUPERVISOR_LANE_EXITS)}"
+    if isinstance(result, dict) and set(result) == {"unparsed_stdout"}:
+        if child_exit in EXITS_WITHOUT_RESULT and result == NO_REPORT:
+            return None  # a reportless usage error or refusal: only with empty stdout (fix round 5)
+        stdout = str(result["unparsed_stdout"])[:200]
+        return f"exit {child_exit} without the supervisor's lane result (stdout {stdout!r})"
+    if not isinstance(result, dict) or not LANE_RESULT_FIELDS <= set(result):
+        return f"exit {child_exit} with a result that is not the supervisor's lane result ({str(result)[:200]})"
+    if type(result["exit"]) is not int or result["exit"] != child_exit:
+        return f"exit {child_exit}, but the supervisor's result says exit {result['exit']!r}"
+    if result["lane"] != lane:
+        return f"the supervisor's result is for lane {result['lane']!r}, not {lane!r}"
+    jobs = result["jobs"]
+    if not isinstance(jobs, list) or any(not isinstance(job, dict) or not isinstance(job.get("job_id"), str)
+                                         or not isinstance(job.get("outcome"), str) for job in jobs):
+        return "the supervisor's result has malformed jobs"
+    outcomes = {job["job_id"]: job["outcome"] for job in jobs}
+    if len(outcomes) != len(jobs):
+        return "the supervisor's result lists a job twice"
+    if child_exit not in (cb.EXIT_OK, cb.EXIT_JOB_FAILED):
+        return None
+    spare = item.spec.get("spare")
+    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"] if job["label"] != spare}
+    if set(outcomes) != expected:
+        return f"the supervisor's result lists {len(outcomes)} jobs, not the spec's {len(expected)}"
+    if child_exit == cb.EXIT_OK:
+        unsuccessful = sorted((jid, o) for jid, o in outcomes.items() if o != "success")
+        if unsuccessful or result["stop"] is not None:
+            return f"exit 0, but the supervisor's result has {unsuccessful} and stop {result['stop']!r}"
+        if result.get("halted") is not False:  # the HALT is sampled after the exit is chosen (fix round 5)
+            return f"exit 0, but the supervisor's result reports halted {result.get('halted', 'missing')!r}"
+        return None
+    failed = sorted(jid for jid, outcome in outcomes.items() if outcome == "failed")
+    others = sorted((jid, o) for jid, o in outcomes.items() if o not in ("failed", "success", "not_started"))
+    if len(failed) != 1 or others:
+        return f"exit 1, but the supervisor's result is not a single job failure (failed {failed}, other {others})"
+    if result["stop"] != f"lane {lane}: job {failed[0]} failed (failed)":
+        return f"exit 1, but the supervisor's stop {result['stop']!r} is not job {failed[0]}'s failure"
+    if result.get("halted") is not True:
+        return "exit 1, but the supervisor's result does not report its HALT"
+    return None
+
+
+def _read_receipt(receipt: Path, item: Step, lane: str, command: list[str]) -> dict:
+    """The attempt's receipt, strictly: a JSON object of exactly the fields written, for this step, lane and argv,
+    with int exits; ``exit`` is the child's exit when it is consistent with its result (``invalid`` null), and 2 with
+    the reason in ``invalid`` otherwise, rechecked here. Anything else is a named input error (exit 2), never an
+    uncaught exception, and never a rulable exit 1."""
+    def invalid(why: str) -> StepsError:
+        return StepsError(f"invalid lane receipt {receipt}: {why}; hold for the controller")
+    try:
+        recorded = json.loads(receipt.read_text())
+    except (OSError, ValueError) as error:
+        raise invalid(f"unreadable ({error})") from None
+    if not isinstance(recorded, dict):
+        raise invalid(f"not a JSON object but {type(recorded).__name__}")
+    if set(recorded) != RECEIPT_FIELDS:
+        raise invalid(f"fields {sorted(recorded)}, not {sorted(RECEIPT_FIELDS)}")
+    if recorded["step"] != item.id or recorded["lane"] != lane:
+        raise invalid(f"step {recorded['step']!r} lane {recorded['lane']!r}, not {item.id!r} {lane!r}")
+    if recorded["argv"] != command:
+        raise invalid(f"argv {recorded['argv']!r}, not this phase's {command!r}")
+    for key in ("child_exit", "exit"):
+        if type(recorded[key]) is not int:
+            raise invalid(f"{key} {recorded[key]!r} is not an int")
+    problem = _lane_result_problem(item, recorded["child_exit"], recorded["result"])
+    if problem is None:
+        if recorded["exit"] != recorded["child_exit"] or recorded["invalid"] is not None:
+            raise invalid(f"exit {recorded['exit']} and invalid {recorded['invalid']!r} for a consistent child exit "
+                          f"{recorded['child_exit']}")
+    elif recorded["exit"] != EXIT_ERROR or not isinstance(recorded["invalid"], str) or not recorded["invalid"]:
+        raise invalid(f"exit {recorded['exit']} for an invalid child result ({problem})")
+    return recorded
+
+
+def _publish_receipt(receipt: Path, item: Step, lane: str, command: list[str], child_exit: int,
+                     stdout: str) -> dict:
+    """Write the attempt's receipt once (exclusive create, fsynced). The child's result is checked first, exactly as
+    a later read checks it: an exit or result that is not a consistent supervisor lane report (an unsupported exit,
+    exit 1 with empty, unparsable or contradictory stdout) is published normalized to exit 2 with the reason in
+    ``invalid``, so neither this run nor any rerun can surface it as the rulable exit 1."""
+    try:
+        result = json.loads(stdout)
+    except ValueError:
+        result = {"unparsed_stdout": stdout}
+    if isinstance(result, dict) and set(result) == {"unparsed_stdout"}:
+        result = {"unparsed_stdout": stdout}  # the raw text: only empty stdout is NO_REPORT
+    problem = _lane_result_problem(item, child_exit, result)
+    recorded = {"step": item.id, "lane": lane, "argv": command, "child_exit": child_exit,
+                "exit": child_exit if problem is None else EXIT_ERROR, "result": result, "invalid": problem}
+    cb._write_exclusive(receipt, json.dumps(recorded, indent=1, sort_keys=True) + "\n")
+    return recorded
+
+
+def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
+    """Run the gated lane once and keep its exit and JSON result in a durable receipt (fix round 2); a rerun returns
+    the receipt. The attempt's lane lock covers the receipt check, the child and the receipt's publication (fix
+    round 3); the gated child inherits it (fix round 4), so a second invocation is busy while any child of the
+    attempt lives, even after its wrapper died. Both the published and the reread receipt are checked against the
+    supervisor's own lane result (fix round 4): exit 1 surfaces only for its report of a single job failure, and an
+    inconsistent child exit is published as exit 2. Without a receipt but with the lane's jobs booked (the
+    process stopped before writing it), the only disposition returned is a proven all-success: 0 when the lane's
+    full job set succeeded, no HALT was logged after the lane started and none is present. Every other state (a
+    failure, a refused or not-launched job, a supervision HALT, live jobs, a partial run) is an input error, exit 2:
+    an unrulable hold. A failure is rulable only through a receipt that records exit 1."""
+    lane, command = item.reopen["lane"], item.reopen["applies"]["lane"][0]
+    receipt = lane_receipt_path(plan, item.id)
+    out = {"phase": "lane", "lane": lane, "ran": command, "receipt": str(receipt)}
+    with _lane_owner(plan, item.id) as lock_fd:
+        if receipt.exists():
+            recorded = _read_receipt(receipt, item, lane, command)
+            return _receipt_out(out, recorded, from_receipt=True)
+        with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+            snap = ledger.snapshot()
+        booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
+        if not booked:
+            if (plan.state_dir / cb.HALT_NAME).exists():
+                raise ReopenStop("a HALT is in force: run the open phase first")
+            child_exit, stdout = _run_gated(command, lock_fd)
+            recorded = _publish_receipt(receipt, item, lane, command, child_exit, stdout)
+            return _receipt_out(out, recorded, from_receipt=False)
+        why = _lane_all_success(plan, item, snap, booked)
+        if why is not None:
+            raise StepsError(f"lane {lane} ran without a receipt, and the ledger does not prove an all-success "
+                             f"completion: {why}; hold for the controller (run cpu_budget.py recover if a job is "
+                             "live)")
+        return EXIT_OK, {**out, "from_receipt": False, "exit": EXIT_OK,
+                         "derived": "the lane's full job set succeeded, and no HALT was logged after it started"}
+
+
+def _receipt_out(out: dict, recorded: dict, *, from_receipt: bool) -> tuple[int, dict]:
+    if recorded["invalid"] is not None:
+        print(f"error: the gated lane exited {recorded['child_exit']} without a consistent supervisor report "
+              f"({recorded['invalid']}): exit 2, hold for the controller", file=sys.stderr)
+    return recorded["exit"], {**out, "from_receipt": from_receipt, "exit": recorded["exit"],
+                              "child_exit": recorded["child_exit"], "invalid": recorded["invalid"],
+                              "result": recorded["result"]}
+
+
+def _lane_all_success(plan: Plan, item: Step, snap: dict, booked: dict) -> str | None:
+    """``None`` when the ledger proves the lane completed with every job successful; otherwise why not."""
+    lane = item.reopen["lane"]
+    live = sorted(jid for jid, job in booked.items() if job["status"] != cb.RECONCILED)
+    if live:
+        return f"jobs {live} are not reconciled"
+    log = snap["log"]
+    started = min(i for i, e in enumerate(log) if e.get("event") == "start_job" and e.get("lane") == lane)
+    halts = _halts_since(log, started)
+    halted = (plan.state_dir / cb.HALT_NAME).exists()
+    ended = {e["job_id"]: e["status"] for e in log if e.get("event") == "end_job" and e.get("lane") == lane}
+    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"]}
+    if set(booked) != expected or set(ended) != expected:
+        return f"{len(ended)} of {len(expected)} jobs ended ({len(booked)} booked)"
+    failed = sorted((jid, status) for jid, status in ended.items() if status != "success")
+    if failed:
+        return f"jobs did not succeed: {failed}"
+    if halts or halted:
+        return f"HALTs {halts} since the lane started (HALT present: {halted})"
+    return None
 
 
 def cmd_status() -> dict:
@@ -1878,6 +2480,14 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--exit", type=int, required=True, dest="exit_code")
     record.add_argument("--command", type=int, dest="command_index",
                         help="the index of the command that exited nonzero (default: the last)")
+    rule = sub.add_parser("rule", help="record a user ruling that reopens a held evaluation lane step whose job "
+                          "failed or timed out (exit 1) as its next attempt in a fresh lane")
+    rule.add_argument("--step", required=True, help="the held step's ID")
+    rule.add_argument("--reason", required=True, help="the ruling (also the clear-halt reason)")
+    reopen = sub.add_parser("reopen", help="one phase of the pending reopened attempt (open, lane, close); safe to "
+                            "run again after an interruption")
+    reopen.add_argument("--step", required=True)
+    reopen.add_argument("--phase", required=True, choices=REOPEN_PHASES)
     sub.add_parser("status", help="print the history, the arm states and the pending step")
     identity = sub.add_parser("search-identity", help="write $FR/search-identity.json from a lane's chunks (C7)")
     identity.add_argument("--lane", default="base-search")
@@ -1891,26 +2501,47 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextlib.contextmanager
+def bind_root(root: Path):
+    """Read the evidence under ``root`` for the rest of this command (``epoch_import._HOST_ROOT``)."""
+    if os.environ.get(ei.RUNNER_OUTPUT_ENV):
+        raise StepsError(f"the controller never runs inside a runner ({ei.RUNNER_OUTPUT_ENV} is set)")
+    saved = ei._HOST_ROOT
+    ei._HOST_ROOT = Path(root).resolve()
+    try:
+        yield
+    finally:
+        ei._HOST_ROOT = saved
+
+
+@contextlib.contextmanager
+def history_root():
+    """For one command after ``init``: read the evidence (the registry, job outputs and policies) of the checkout
+    M1's history was started in, the gated ``$G`` ``init`` verified at ``G_RUN``, whichever checkout this generator
+    runs from (Task 13a: the amended generator runs from the main checkout while $G stays at G_RUN). Without a history
+    (before ``init``) nothing is bound."""
+    state_dir = nr.state_directory()
+    if not m1_path(state_dir).exists():
+        yield
+        return
+    root = load_history(state_dir).get("root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise StepsError(f"the history records no absolute root ({root!r})")
+    with bind_root(Path(root)):
+        yield
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "reopen":
+        return _main_reopen(args)
     try:
         if args.command == "init":
             out, code = cmd_init(args.g_run), EXIT_OK
-        elif args.command == "next":
-            out, code = cmd_next(), EXIT_OK
-        elif args.command == "record":
-            out, code = cmd_record(args.step, args.exit_code, args.command_index), EXIT_OK
-        elif args.command == "status":
-            out, code = cmd_status(), EXIT_OK
-        elif args.command == "search-identity":
-            out, code = write_search_identity(args.lane), EXIT_OK
-        elif args.command == "admit-final-base":
-            code, out = admit_final_base(args.reservation)
-            if code != EXIT_OK:
-                print(f"refused: {out['refusal']}", file=sys.stderr)
         else:
-            code, out = run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
-    except IdentityStop as stop:
+            with history_root():
+                code, out = _command(args)
+    except (IdentityStop, ReopenStop) as stop:
         print(f"STOP: {stop}", file=sys.stderr)
         return EXIT_STOP
     except (StepsError, cb.BudgetRefused, OSError, ValueError) as error:
@@ -1918,6 +2549,51 @@ def main(argv=None) -> int:
         return EXIT_ERROR
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
     return code
+
+
+def _main_reopen(args) -> int:
+    """The whole ``reopen`` command after parsing (fix round 4): the history's root binding, the phase and its
+    output. ``open`` and ``close`` exit 0, 2, 4 (a ledger refusal) or 6 (``ReopenStop``); ``lane`` exits with its
+    validated receipt's exit, any supervisor lane exit 0-6 (fix round 5: 3 and 5 too, with the one JSON document and
+    the nested result), of which only 1 can be ruled on. Any unexpected exception, or any other exit, is exit 2, never
+    the rulable exit 1."""
+    try:
+        with history_root():
+            code, out = cmd_reopen(args.step, args.phase)
+        allowed = SUPERVISOR_LANE_EXITS if args.phase == "lane" else (EXIT_OK, EXIT_ERROR, cb.EXIT_REFUSED, EXIT_STOP)
+        if type(code) is not int or code not in allowed:  # the lane phase: every validated supervisor exit (round 5)
+            raise StepsError(f"the reopen {args.phase} phase returned exit {code!r}")
+        print(json.dumps(out, indent=1, sort_keys=True, default=str))
+        return code
+    except (IdentityStop, ReopenStop) as stop:
+        print(f"STOP: {stop}", file=sys.stderr)
+        return EXIT_STOP
+    except (StepsError, cb.BudgetRefused, OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as error:  # noqa: BLE001 - a crash is exit 2, never the rulable exit 1 (fix rounds 3-4)
+        print(f"error: the reopen {args.phase} phase failed unexpectedly: {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _command(args) -> tuple[int, dict]:
+    if args.command == "next":
+        return EXIT_OK, cmd_next()
+    if args.command == "record":
+        return EXIT_OK, cmd_record(args.step, args.exit_code, args.command_index)
+    if args.command == "rule":
+        return EXIT_OK, cmd_rule(args.step, args.reason)
+    if args.command == "status":
+        return EXIT_OK, cmd_status()
+    if args.command == "search-identity":
+        return EXIT_OK, write_search_identity(args.lane)
+    if args.command == "admit-final-base":
+        code, out = admit_final_base(args.reservation)
+        if code != EXIT_OK:
+            print(f"refused: {out['refusal']}", file=sys.stderr)
+        return code, out
+    return run_replay(args.r0_sel_arm, args.base_search_arm, args.out)
 
 
 if __name__ == "__main__":

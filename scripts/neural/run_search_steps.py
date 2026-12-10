@@ -198,8 +198,10 @@ GENERATOR = Path(__file__).resolve()
 _TEST_SIZING: Sizing | None = None  # test-only: the rehearsal's synthetic sizing
 _TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for the gated root's revision check
 # Test-only: runs a reopened lane's gated ``cpu_budget.py lane`` command in place of a subprocess (the fake runner).
-_TEST_RUN_GATED: Callable[[list[str]], int] | None = None
+_TEST_RUN_GATED: Callable[[list[str]], tuple[int, str]] | None = None  # -> (exit, stdout)
 REOPEN_PHASES = ("open", "lane", "close")
+# Test-only: reads a tracked file as pinned at a revision (the rehearsal's gated root is not a git checkout).
+_TEST_PINNED_READ: Callable[[Path, str, Path], bytes] | None = None
 
 
 class StepsError(Exception):
@@ -546,7 +548,9 @@ class HostFacts:
         return rb.search_identity_digest(identity)
 
     def config_sha(self, name: str) -> str:
-        return _sha256(self.plan.config(name).read_bytes())
+        """The config's SHA-256 as pinned at ``G_RUN`` (its git object in the gated checkout), never the live file:
+        a completed step replays the same whatever the working tree holds later (fix round 2)."""
+        return _sha256(pinned_blob(self.plan.root, self.plan.g_run, CONFIGS[name]))
 
     def chunk(self, jid: str) -> dict:
         """A finished gameplay job's measurement: charged CPU-s, runs, censored runs and wall time."""
@@ -1777,6 +1781,19 @@ def gated_state(root: Path) -> dict:
     return {"head": head, "dirty": dirty}
 
 
+def pinned_blob(root: Path, revision: str, path: Path) -> bytes:
+    """A tracked file's bytes at ``revision`` from the checkout's object store (``git cat-file blob REV:PATH``,
+    optional locks off): read only, and independent of the working tree."""
+    if _TEST_PINNED_READ is not None:
+        return _TEST_PINNED_READ(root, revision, path)
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(root), "cat-file", "blob",
+                               f"{revision}:{Path(path).as_posix()}"], capture_output=True, check=True, env=env).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise StepsError(f"cannot read {path} at {revision} in {root} ({error})") from None
+
+
 def check_gated(plan: Plan, history: dict) -> None:
     """Before anything runs gameplay or reopens a lane (fix round 1 I1): the history's root is the checkout the
     ledger header names, and it is clean at ``G_RUN``. Otherwise M1 holds (an input error, exit 2) and nothing
@@ -1958,9 +1975,18 @@ def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:
                                  f"halts since the last clear: {halts}); an unrelated HALT stays in force")
             ledger.clear_halt(reason)
             done.append("cleared the HALT")
-        elif halted and any(not text.startswith(f"lane {lane}: ") for text in _halts_since(log, cleared_at + 1)):
-            raise ReopenStop(f"a HALT raised after this ruling's clear is not lane {lane}'s: "
-                             f"{_halts_since(log, cleared_at + 1)}; it stays in force")
+        elif halted:
+            halt_path = plan.state_dir / cb.HALT_NAME
+            later = _halts_since(log, cleared_at + 1)
+            if not later and halt_path.read_text() == log[cleared_at].get("halt_text"):
+                # This ruling's clear was logged, but the process stopped before HALT was removed (Ledger.clear_halt
+                # logs first): the active HALT is the one it cleared, with no HALT since. Finish the clear.
+                halt_path.unlink()
+                cb._fsync_directory(plan.state_dir)
+                done.append("completed the interrupted clear")
+            elif not later or any(not text.startswith(f"lane {lane}: ") for text in later):
+                raise ReopenStop(f"a HALT is in force that this ruling's clear did not leave and that is not lane "
+                                 f"{lane}'s own: {later or halt_path.read_text()}; it stays in force")
         record = ledger.snapshot()["lanes"].get(lane)
         if record is None:
             cb.Supervisor(plan.state_dir, cap_core_h=plan.base_cap, io=io)._settle_ended(ledger)
@@ -1972,31 +1998,79 @@ def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:
     return EXIT_OK, {"phase": "open", "lane": lane, "done": done or ["nothing: already open"]}
 
 
+def lane_receipt_path(plan: Plan, step_id: str) -> Path:
+    """The durable receipt of a reopened attempt's gated lane run, keyed by step (the attempt is in the ID)."""
+    return plan.state_dir / "state" / "reopen" / f"{step_id}.lane.json"
+
+
+def _run_gated(command: list[str]) -> tuple[int, str]:
+    """The gated ``cpu_budget.py lane``: its stdout captured (one JSON document), its stderr passed through."""
+    if _TEST_RUN_GATED is not None:
+        return _TEST_RUN_GATED(command)
+    done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    return done.returncode, done.stdout
+
+
 def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
-    """Run the gated lane once; if its jobs already ran (an interruption before ``record``), their outcome: 0 every
-    job succeeded, 1 a job failed (the supervisor's own exit for it); jobs still live or only partly run are an
-    input error (``recover``, then the controller decides)."""
-    lane = item.reopen["lane"]
+    """Run the gated lane once and keep its exit and JSON result in a durable receipt (fix round 2); a rerun returns
+    the receipt. Without a receipt but with the lane's jobs booked (the process stopped before writing it), only a
+    disposition the ledger proves is returned: 0 when every job succeeded and no HALT was raised after the lane
+    started; 1 for one verified job failure (that job's own HALT and nothing else). Anything else (a refused or
+    not-launched job, a supervision HALT, live jobs, a partial run, conflicting evidence) is an input error, exit 2:
+    an unrulable hold."""
+    lane, command = item.reopen["lane"], item.reopen["applies"]["lane"][0]
+    receipt = lane_receipt_path(plan, item.id)
+    out = {"phase": "lane", "lane": lane, "ran": command, "receipt": str(receipt)}
+    if receipt.exists():
+        recorded = json.loads(receipt.read_text())
+        if recorded.get("step") != item.id or recorded.get("lane") != lane or type(recorded.get("exit")) is not int:
+            raise StepsError(f"{receipt} is not this attempt's lane receipt")
+        return recorded["exit"], {**out, "from_receipt": True, "exit": recorded["exit"], "result": recorded["result"]}
     with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
         snap = ledger.snapshot()
     booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
-    command = item.reopen["applies"]["lane"][0]
     if not booked:
         if (plan.state_dir / cb.HALT_NAME).exists():
             raise ReopenStop("a HALT is in force: run the open phase first")
-        code = _TEST_RUN_GATED(command) if _TEST_RUN_GATED is not None else subprocess.run(command).returncode
-        return code, {"phase": "lane", "lane": lane, "ran": command, "exit": code}
+        code, stdout = _run_gated(command)
+        try:
+            result = json.loads(stdout)
+        except ValueError:
+            result = {"unparsed_stdout": stdout}
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        cb._write_exclusive(receipt, json.dumps({"step": item.id, "lane": lane, "argv": command, "exit": code,
+                                                 "result": result}, indent=1, sort_keys=True) + "\n")
+        return code, {**out, "from_receipt": False, "exit": code, "result": result}
+    code, why = _lane_disposition(plan, item, snap, booked)
+    if code is None:
+        raise StepsError(f"lane {lane} ran without a receipt, and the ledger does not prove its outcome: {why}; "
+                         "hold for the controller (run cpu_budget.py recover if a job is live)")
+    return code, {**out, "from_receipt": False, "exit": code, "derived": why}
+
+
+def _lane_disposition(plan: Plan, item: Step, snap: dict, booked: dict) -> tuple[int | None, str]:
+    lane = item.reopen["lane"]
     live = sorted(jid for jid, job in booked.items() if job["status"] != cb.RECONCILED)
     if live:
-        raise StepsError(f"lane {lane}'s jobs {live} are not reconciled: run cpu_budget.py recover")
-    ended = {e["job_id"]: e["status"] for e in snap["log"] if e.get("event") == "end_job" and e.get("lane") == lane}
-    if any(status != "success" for status in ended.values()):
-        return cb.EXIT_JOB_FAILED, {"phase": "lane", "lane": lane, "already_ran": ended, "exit": cb.EXIT_JOB_FAILED}
+        return None, f"jobs {live} are not reconciled"
+    log = snap["log"]
+    started = min(i for i, e in enumerate(log) if e.get("event") == "start_job" and e.get("lane") == lane)
+    halts = _halts_since(log, started)
+    halted = (plan.state_dir / cb.HALT_NAME).exists()
+    ended = {e["job_id"]: e["status"] for e in log if e.get("event") == "end_job" and e.get("lane") == lane}
     expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"]}
-    if set(ended) != expected:
-        raise StepsError(f"lane {lane} ran {len(ended)} of its {len(expected)} jobs, all successful: the lane did not "
-                         "finish; the controller decides")
-    return EXIT_OK, {"phase": "lane", "lane": lane, "already_ran": ended, "exit": EXIT_OK}
+    if not set(ended) <= expected:
+        return None, f"jobs outside the spec ended: {sorted(set(ended) - expected)}"
+    failed = sorted(jid for jid, status in ended.items() if status != "success")
+    if not failed:
+        if set(ended) == expected and not halts and not halted:
+            return EXIT_OK, "every job succeeded, and no HALT was raised after the lane started"
+        return None, (f"{len(ended)} of {len(expected)} jobs ended, all successful, with HALTs {halts} "
+                      f"(HALT present: {halted})")
+    if len(failed) == 1 and ended[failed[0]] == "failed" and halted and len(halts) == 1 \
+            and halts[0].startswith(f"lane {lane}: job {failed[0]} failed ("):
+        return cb.EXIT_JOB_FAILED, f"job {failed[0]} failed, and its HALT is the only one since the lane started"
+    return None, f"failures {[(jid, ended[jid]) for jid in failed]} with HALTs {halts} (HALT present: {halted})"
 
 
 def cmd_status() -> dict:

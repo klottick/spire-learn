@@ -2048,9 +2048,12 @@ SUPERVISOR_LANE_EXITS = frozenset({cb.EXIT_OK, cb.EXIT_JOB_FAILED, cb.EXIT_USAGE
                                    cb.EXIT_REFUSED, cb.EXIT_HALTED, cb.EXIT_LIMIT_TRIP})
 # The fields of the supervisor's ``run_lane`` result (``{lane, exit, stop, jobs}``, plus ``halted`` once it ran).
 LANE_RESULT_FIELDS = frozenset({"lane", "exit", "stop", "jobs"})
-# Exits the gated ``lane`` CLI can return without printing a lane result: its argument and spec errors (usage) and a
-# budget refusal raised outside ``run_lane``.
+# Exits the gated ``lane`` CLI can return without printing a lane result, and then with empty stdout (fix round 5):
+# its argument and spec errors (usage) and a budget refusal raised outside ``run_lane``.
 EXITS_WITHOUT_RESULT = frozenset({cb.EXIT_USAGE, cb.EXIT_REFUSED})
+# The receipt's ``result`` for a child stdout that is not one JSON document: the raw text. Empty stdout is
+# ``{"unparsed_stdout": ""}`` and nothing else is (a child printing that very object is kept as raw text).
+NO_REPORT = {"unparsed_stdout": ""}
 
 
 def _lane_result_problem(item: Step, child_exit, result) -> str | None:
@@ -2064,8 +2067,8 @@ def _lane_result_problem(item: Step, child_exit, result) -> str | None:
     if type(child_exit) is not int or child_exit not in SUPERVISOR_LANE_EXITS:
         return f"exit {child_exit!r} is not one of the gated supervisor's lane exits {sorted(SUPERVISOR_LANE_EXITS)}"
     if isinstance(result, dict) and set(result) == {"unparsed_stdout"}:
-        if child_exit in EXITS_WITHOUT_RESULT and isinstance(result["unparsed_stdout"], str):
-            return None
+        if child_exit in EXITS_WITHOUT_RESULT and result == NO_REPORT:
+            return None  # a reportless usage error or refusal: only with empty stdout (fix round 5)
         stdout = str(result["unparsed_stdout"])[:200]
         return f"exit {child_exit} without the supervisor's lane result (stdout {stdout!r})"
     if not isinstance(result, dict) or not LANE_RESULT_FIELDS <= set(result):
@@ -2091,6 +2094,8 @@ def _lane_result_problem(item: Step, child_exit, result) -> str | None:
         unsuccessful = sorted((jid, o) for jid, o in outcomes.items() if o != "success")
         if unsuccessful or result["stop"] is not None:
             return f"exit 0, but the supervisor's result has {unsuccessful} and stop {result['stop']!r}"
+        if result.get("halted") is not False:  # the HALT is sampled after the exit is chosen (fix round 5)
+            return f"exit 0, but the supervisor's result reports halted {result.get('halted', 'missing')!r}"
         return None
     failed = sorted(jid for jid, outcome in outcomes.items() if outcome == "failed")
     others = sorted((jid, o) for jid, o in outcomes.items() if o not in ("failed", "success", "not_started"))
@@ -2145,6 +2150,8 @@ def _publish_receipt(receipt: Path, item: Step, lane: str, command: list[str], c
         result = json.loads(stdout)
     except ValueError:
         result = {"unparsed_stdout": stdout}
+    if isinstance(result, dict) and set(result) == {"unparsed_stdout"}:
+        result = {"unparsed_stdout": stdout}  # the raw text: only empty stdout is NO_REPORT
     problem = _lane_result_problem(item, child_exit, result)
     recorded = {"step": item.id, "lane": lane, "argv": command, "child_exit": child_exit,
                 "exit": child_exit if problem is None else EXIT_ERROR, "result": result, "invalid": problem}
@@ -2546,12 +2553,15 @@ def main(argv=None) -> int:
 
 def _main_reopen(args) -> int:
     """The whole ``reopen`` command after parsing (fix round 4): the history's root binding, the phase and its
-    output. Its exit is 0, 1 (only the lane phase's validated receipt), 2, 4 (a ledger refusal) or 6 (``ReopenStop``);
-    any unexpected exception, or any other exit, is exit 2, never the rulable exit 1."""
+    output. ``open`` and ``close`` exit 0, 2, 4 (a ledger refusal) or 6 (``ReopenStop``); ``lane`` exits with its
+    validated receipt's exit, any supervisor lane exit 0-6 (fix round 5: 3 and 5 too, with the one JSON document and
+    the nested result), of which only 1 can be ruled on. Any unexpected exception, or any other exit, is exit 2, never
+    the rulable exit 1."""
     try:
         with history_root():
             code, out = cmd_reopen(args.step, args.phase)
-        if type(code) is not int or code not in (EXIT_OK, cb.EXIT_JOB_FAILED, EXIT_ERROR, cb.EXIT_REFUSED, EXIT_STOP):
+        allowed = SUPERVISOR_LANE_EXITS if args.phase == "lane" else (EXIT_OK, EXIT_ERROR, cb.EXIT_REFUSED, EXIT_STOP)
+        if type(code) is not int or code not in allowed:  # the lane phase: every validated supervisor exit (round 5)
             raise StepsError(f"the reopen {args.phase} phase returned exit {code!r}")
         print(json.dumps(out, indent=1, sort_keys=True, default=str))
         return code

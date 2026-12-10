@@ -1240,6 +1240,87 @@ class ReopenLaneTests(unittest.TestCase):
                 with self.supervisor({}, code, stdout=""):
                     self.assertEqual(self.lane()[0], code)
                 self.assertEqual(self.lane()[0], code)
+                self.assertIsNone(json.loads(rss.lane_receipt_path(self.plan, self.SID).read_text())["invalid"])
+
+    def test_a_reportless_exit_4_needs_empty_stdout(self):
+        """Fix round 5: exit 4 passes without a report only with empty stdout. Non-empty stdout that is not the
+        supervisor's report (text, a JSON fragment, even the receipt's own empty-stdout marker) is published as 2."""
+        for stdout in ("refused: global_cap\n", "{", "null\n", '{"unparsed_stdout": ""}', " "):
+            with self.subTest(stdout=stdout):
+                self.fresh()
+                with self.supervisor({}, cb.EXIT_REFUSED, stdout=stdout):
+                    recorded = self.assert_published_as_2("exit 4 with|exit 4 without")
+                self.assertEqual((recorded["child_exit"], recorded["result"]), (cb.EXIT_REFUSED,
+                                 {"unparsed_stdout": stdout} if stdout != "null\n" else None))
+        self.fresh()
+        with self.supervisor({}, cb.EXIT_REFUSED, stdout=""):
+            self.assertEqual(self.lane()[0], cb.EXIT_REFUSED)
+        self.assertEqual(self.lane()[0], cb.EXIT_REFUSED)  # and from the receipt
+
+    def test_a_success_report_under_halt_is_2(self):
+        """Fix round 5: the supervisor samples HALT after choosing its exit, so a full success can report ``halted:
+        true`` (an unrelated HALT at the end). Exit 0 needs ``halted`` to be ``false`` exactly: a halted, missing or
+        non-bool ``halted`` is published as 2, and is 2 again on reread; a receipt edited to claim 0 for it is
+        invalid."""
+        everything = {"c-000": "success", "c-001": "success"}
+        for changes, pattern in ((None, "reports halted True"), ({"halted": None}, "reports halted None"),
+                                 ({"halted": 0}, "reports halted 0"), ({"halted": "false"}, "reports halted 'false'")):
+            with self.subTest(changes=changes):
+                self.fresh()
+                halt = "an unowned spire-learn-runtime container" if changes is None else None
+                with self.supervisor(everything, 0, halt=halt, result={"stop": None, **(changes or {})}):
+                    recorded = self.assert_published_as_2(pattern)
+                self.assertEqual(recorded["child_exit"], 0)
+        self.fresh()
+        with self.supervisor(everything, 0, result={"stop": None}):
+            code, out = self.lane()
+        self.assertEqual((code, out["result"]["halted"]), (0, False))
+        receipt = rss.lane_receipt_path(self.plan, self.SID)
+        published = json.loads(receipt.read_text())
+        report = dict(published["result"])
+        del report["halted"]
+        for result in ({**published["result"], "halted": True}, report):
+            receipt.write_text(json.dumps({**published, "result": result}))
+            self.assert_invalid("exit 0 for an invalid child result .*reports halted")
+
+    def main_lane(self, ends: dict, code: int, **kwargs) -> tuple[int, str, str]:
+        """``main(["reopen", ..., "--phase", "lane"])`` through ``cmd_reopen`` and the lane phase, with this test's
+        plan and reopened step as the pending item (the history, the gated check and the spec write stubbed)."""
+        out, err = io.StringIO(), io.StringIO()
+        driver = SimpleNamespace(item=self.item)
+        with self.supervisor(ends, code, **kwargs), \
+                patch.object(rss, "history_root", contextlib.nullcontext), \
+                patch.object(rss, "_driver", return_value=(self.plan, {}, driver)), \
+                patch.object(rss, "check_gated"), patch.object(rss, "_write_spec"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = rss.main(["reopen", "--step", self.SID, "--phase", "lane"])
+        return result, out.getvalue(), err.getvalue()
+
+    def test_the_command_keeps_validated_exits_3_and_5(self):
+        """Fix round 5: the full ``reopen --phase lane`` command returns the supervisor's validated exit 3 or 5 (holds
+        in the step table, not rulable) with its one JSON document and the nested result, and again from the
+        receipt."""
+        for code, ends, halt in ((cb.EXIT_LANE_EXHAUSTED, {"c-000": "success"}, "lane a1-gate-2 is at its "
+                                  "reservation"), (cb.EXIT_HALTED, {"c-000": "success", "c-001": "success"},
+                                                   "an unowned spire-learn-runtime container")):
+            with self.subTest(code=code):
+                self.fresh()
+                for again in (False, True):
+                    exit_code, stdout, err = self.main_lane(ends, code, halt=halt)
+                    self.assertEqual(exit_code, code, err)
+                    document = json.loads(stdout)
+                    self.assertEqual((document["phase"], document["exit"], document["child_exit"],
+                                      document["invalid"], document["from_receipt"]), ("lane", code, code, None, again))
+                    self.assertEqual((document["result"]["exit"], document["result"]["stop"]), (code, halt))
+                    self.assertEqual(document["result"], json.loads(rss.lane_receipt_path(
+                        self.plan, self.SID).read_text())["result"])
+        # Exit 1 and 0 pass the same way; an invalid child exit is 2 with its document.
+        self.fresh()
+        self.assertEqual(self.main_lane({"c-000": "success", "c-001": "failed"}, cb.EXIT_JOB_FAILED)[0],
+                         cb.EXIT_JOB_FAILED)
+        self.fresh()
+        exit_code, stdout, _ = self.main_lane({}, cb.EXIT_JOB_FAILED, stdout="")
+        self.assertEqual((exit_code, json.loads(stdout)["child_exit"]), (rss.EXIT_ERROR, cb.EXIT_JOB_FAILED))
 
     def test_a_tampered_receipt_cannot_become_1(self):
         """A receipt published as 2 stays 2: turning its exit into 1, with or without clearing its reason, is an

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fcntl
 from dataclasses import dataclass
 import hashlib
 import io
@@ -21,10 +22,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from types import SimpleNamespace
@@ -990,24 +993,36 @@ class ReopenLaneTests(unittest.TestCase):
             ledger.init(profile="/p", root=str(base / "root"), authority="lane receipt test")
             ledger.admit_lane(self.LANE, 16.0)
         self.runs = []
+        self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def supervisor(self, ends: dict, code: int, *, halt: str | None = None, during=None):
+    def supervisor(self, ends: dict, code: int, *, halt: str | None = None, during=None, stdout=None,
+                   result=None):
         """A stand-in for the gated ``cpu_budget.py lane``: books and ends the jobs as ``ends`` says, optionally
-        writes a HALT, prints its JSON result and exits ``code``. ``during`` runs while the child is running."""
+        writes a HALT, prints its JSON lane result (the supervisor's shape: ``{lane, exit, stop, jobs, halted}``,
+        updated by ``result``, or ``stdout`` verbatim) and exits ``code``. ``during`` runs while the child runs."""
         def run(command):
             self.runs.append(command)
             if during is not None:
                 during()
+            stop = halt
             with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
                 for label, status in ends.items():
                     jid = cb.job_id(self.LANE, label)
                     ledger.start_job(self.LANE, jid, 8, 3600)
                     reason = f"lane {self.LANE}: job {jid} failed (failed)" if status == "failed" else None
+                    stop = stop or reason
                     ledger.end_job(self.LANE, jid, 0.0 if status == "not_launched" else 500.0, status,
                                    halt_reason=reason)
                 if halt is not None:
                     ledger.halt(halt)
-            return code, json.dumps({"lane": self.LANE, "exit": code, "jobs": ends}) + "\n"
+            if stdout is not None:
+                return code, stdout
+            jobs = [{"label": label, "job_id": cb.job_id(self.LANE, label), "kind": "selection-chunk",
+                     "outcome": {None: "not_started"}.get(ends.get(label), ends.get(label)),
+                     "charge_cpu_s": None if label not in ends else 500.0} for label in ("c-000", "c-001")]
+            report = {"lane": self.LANE, "exit": code, "stop": stop, "jobs": jobs,
+                      "halted": (self.state / cb.HALT_NAME).exists(), **(result or {})}
+            return code, json.dumps(report) + "\n"
         return patch.object(rss, "_TEST_RUN_GATED", run)
 
     def lane(self) -> tuple[int, dict]:
@@ -1062,7 +1077,10 @@ class ReopenLaneTests(unittest.TestCase):
                 ledger.start_job(self.LANE, jid, 8, 3600)
                 ledger.end_job(self.LANE, jid, 500.0, "failed", halt_reason=f"lane {self.LANE}: job {jid} failed "
                                                                             "(failed)")
-            return cb.EXIT_REFUSED, json.dumps({"lane": self.LANE, "exit": cb.EXIT_REFUSED}) + "\n"
+            return cb.EXIT_REFUSED, json.dumps({
+                "lane": self.LANE, "exit": cb.EXIT_REFUSED, "stop": "refused: global_cap", "halted": True,
+                "jobs": [{"label": "c-000", "job_id": jid, "outcome": "failed"},
+                         {"label": "c-001", "job_id": cb.job_id(self.LANE, "c-001"), "outcome": "refused"}]}) + "\n"
         with patch.object(rss, "_TEST_RUN_GATED", run):
             self.assertEqual(self.lane()[0], cb.EXIT_REFUSED)
         self.assertEqual(self.lane()[0], cb.EXIT_REFUSED)  # the receipt keeps the real exit
@@ -1092,10 +1110,14 @@ class ReopenLaneTests(unittest.TestCase):
         self.assertEqual(json.loads(receipt.read_text())["exit"], 0)  # the owner's exit, published
         self.assertEqual(self.lane()[:1], (0,))  # the lock is released after publication
 
-    def receipt_now(self, text: str) -> None:
+    def receipt_now(self, text: str | None = None, **changes) -> dict:
+        """Run an all-success lane, then replace its receipt by ``text``, or by the receipt with ``changes``."""
         with self.supervisor({"c-000": "success", "c-001": "success"}, 0):
             self.lane()
-        rss.lane_receipt_path(self.plan, self.SID).write_text(text)
+        receipt = rss.lane_receipt_path(self.plan, self.SID)
+        recorded = {**json.loads(receipt.read_text()), **changes}
+        receipt.write_text(text if text is not None else json.dumps(recorded))
+        return recorded
 
     def assert_invalid(self, pattern: str):
         with self.assertRaisesRegex(rss.StepsError, "invalid lane receipt .*" + pattern) as raised:
@@ -1107,22 +1129,221 @@ class ReopenLaneTests(unittest.TestCase):
         self.assert_invalid("not a JSON object but list")
 
     def test_receipt_without_result(self):
-        self.receipt_now(json.dumps({"step": self.SID, "lane": self.LANE, "exit": 1,
-                                     "argv": self.item.reopen["applies"]["lane"][0]}))
+        recorded = self.receipt_now()
+        del recorded["result"]
+        rss.lane_receipt_path(self.plan, self.SID).write_text(json.dumps(recorded))
         self.assert_invalid("fields")
 
     def test_receipt_with_another_argv(self):
-        argv = [*self.item.reopen["applies"]["lane"][0], "--extra"]
-        self.receipt_now(json.dumps({"step": self.SID, "lane": self.LANE, "exit": 1, "argv": argv, "result": {}}))
+        self.receipt_now(argv=[*self.item.reopen["applies"]["lane"][0], "--extra"])
         self.assert_invalid("argv .* not this phase's")
 
     def test_receipt_unparseable_or_bad_exit(self):
-        self.receipt_now("{")
+        recorded = self.receipt_now("{")
         self.assert_invalid("unreadable")
-        rss.lane_receipt_path(self.plan, self.SID).write_text(json.dumps({
-            "step": self.SID, "lane": self.LANE, "exit": True, "result": {},
-            "argv": self.item.reopen["applies"]["lane"][0]}))
-        self.assert_invalid("is not an int")
+        rss.lane_receipt_path(self.plan, self.SID).write_text(json.dumps({**recorded, "exit": True}))
+        self.assert_invalid("exit True is not an int")
+        rss.lane_receipt_path(self.plan, self.SID).write_text(json.dumps({**recorded, "child_exit": 1.0}))
+        self.assert_invalid("child_exit 1.0 is not an int")
+
+    # -- fix round 4: the exit domain and the supervisor's own report ----------------------------------------------
+
+    def fresh(self):
+        """Back to an unrun lane: no receipt, no booking of the lane's jobs (a new ledger), no HALT."""
+        rss.lane_receipt_path(self.plan, self.SID).unlink(missing_ok=True)
+        (self.state / cb.HALT_NAME).unlink(missing_ok=True)
+        self.path.unlink()
+        for name in (cb.LEDGER_NAME + ".lock",):
+            (self.state / name).unlink(missing_ok=True)
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.init(profile="/p", root=str(self.plan.root), authority="lane receipt test")
+            ledger.admit_lane(self.LANE, 16.0)
+
+    def assert_published_as_2(self, pattern: str) -> dict:
+        """The child's exit is not a consistent supervisor report: the receipt is published with exit 2 and the
+        reason, the phase returns 2, and every rerun returns 2 from the receipt without running the child again."""
+        code, out = self.lane()
+        recorded = json.loads(rss.lane_receipt_path(self.plan, self.SID).read_text())
+        self.assertEqual((code, out["exit"], recorded["exit"]), (rss.EXIT_ERROR,) * 3)
+        self.assertRegex(recorded["invalid"], pattern)
+        self.assertEqual(out["invalid"], recorded["invalid"])
+        runs = len(self.runs)
+        with self.supervisor({}, 0):
+            again = self.lane()
+        self.assertEqual((again[0], again[1]["from_receipt"], len(self.runs)), (rss.EXIT_ERROR, True, runs))
+        return recorded
+
+    def test_an_exit_outside_the_supervisors_lane_exits_is_2(self):
+        """Exit 257 (the shell would see 1) or a signal's negative exit: published as 2."""
+        for code in (257, 7, -9):
+            with self.subTest(code=code):
+                self.fresh()
+                with self.supervisor({"c-000": "success", "c-001": "failed"}, code, result={"exit": code}):
+                    recorded = self.assert_published_as_2(r"exit -?\d+ is not one of the gated supervisor's lane "
+                                                          r"exits \[0, 1, 2, 3, 4, 5, 6\]")
+                self.assertEqual(recorded["child_exit"], code)
+
+    def test_exit_1_contradicted_by_the_supervisors_report_is_2(self):
+        jid = cb.job_id(self.LANE, "c-001")
+        cases = {
+            "nested exit 5": ({"exit": 5}, "says exit 5"),
+            "a supervision stop": ({"stop": "an unowned spire-learn-runtime container; " +
+                                    f"lane {self.LANE}: job {jid} failed (failed)"}, "is not job .* failure"),
+            "another lane": ({"lane": "a1-gate"}, "for lane 'a1-gate'"),
+            "no HALT reported": ({"halted": False}, "does not report its HALT"),
+            "two failures": ({"jobs": [{"label": label, "job_id": cb.job_id(self.LANE, label), "outcome": "failed"}
+                                       for label in ("c-000", "c-001")]}, "not a single job failure"),
+            "a held sibling": ({"jobs": [{"label": "c-000", "job_id": cb.job_id(self.LANE, "c-000"),
+                                          "outcome": "held"}, {"label": "c-001", "job_id": jid,
+                                                               "outcome": "failed"}]}, "not a single job failure"),
+            "a not-launched job": ({"stop": f"lane {self.LANE}: job {jid} failed (not_launched)",
+                                    "jobs": [{"label": "c-000", "job_id": cb.job_id(self.LANE, "c-000"),
+                                              "outcome": "success"}, {"label": "c-001", "job_id": jid,
+                                                                       "outcome": "not_launched"}]},
+                                   "not a single job failure"),
+            "a missing job": ({"jobs": [{"label": "c-001", "job_id": jid, "outcome": "failed"}]}, "lists 1 jobs"),
+            "no jobs field": ({"jobs": None}, "malformed jobs"),
+        }
+        for name, (changes, pattern) in cases.items():
+            with self.subTest(name):
+                self.fresh()
+                with self.supervisor({"c-000": "success", "c-001": "failed"}, cb.EXIT_JOB_FAILED, result=changes):
+                    self.assert_published_as_2(pattern)
+        # The consistent report of one failure is the rulable exit 1, from the run and from the receipt.
+        self.fresh()
+        with self.supervisor({"c-000": "success", "c-001": "failed"}, cb.EXIT_JOB_FAILED):
+            self.assertEqual(self.lane()[0], cb.EXIT_JOB_FAILED)
+        self.assertEqual(self.lane()[:1], (cb.EXIT_JOB_FAILED,))
+
+    def test_a_crashed_supervisor_exiting_1_is_2(self):
+        """A traceback (Python's exit 1) with empty, partial or non-object stdout: published as 2, never 1."""
+        for stdout in ("", '{"lane": "a1-gate-2", "exit": ', "[1]\n", '{"unparsed_stdout": ""}'):
+            with self.subTest(stdout=stdout):
+                self.fresh()
+                with self.supervisor({"c-000": "success"}, cb.EXIT_JOB_FAILED, stdout=stdout):
+                    self.assert_published_as_2("exit 1 with|exit 1 without")
+
+    def test_other_exits_must_match_their_report(self):
+        for code, ends, changes in ((0, {"c-000": "success", "c-001": "success"}, {"exit": 1}),
+                                    (0, {"c-000": "success", "c-001": "failed"}, {"stop": None}),
+                                    (cb.EXIT_HALTED, {"c-000": "success"}, {"exit": 0}),
+                                    (cb.EXIT_LANE_EXHAUSTED, {}, None)):
+            with self.subTest(code=code, changes=changes):
+                self.fresh()
+                stdout = "" if changes is None else None
+                with self.supervisor(ends, code, result=changes, stdout=stdout):
+                    self.assert_published_as_2(f"exit {code}")
+        # The gated CLI's usage error and budget refusal print no result: they are kept as they are (not rulable).
+        for code in (cb.EXIT_USAGE, cb.EXIT_REFUSED):
+            with self.subTest(code=code):
+                self.fresh()
+                with self.supervisor({}, code, stdout=""):
+                    self.assertEqual(self.lane()[0], code)
+                self.assertEqual(self.lane()[0], code)
+
+    def test_a_tampered_receipt_cannot_become_1(self):
+        """A receipt published as 2 stays 2: turning its exit into 1, with or without clearing its reason, is an
+        invalid receipt; so is a receipt whose exit 1 the supervisor's report contradicts, or exit 257."""
+        with self.supervisor({"c-000": "success"}, cb.EXIT_JOB_FAILED, stdout=""):
+            self.assertEqual(self.lane()[0], rss.EXIT_ERROR)
+        receipt = rss.lane_receipt_path(self.plan, self.SID)
+        published = json.loads(receipt.read_text())
+        for changes, pattern in (({"exit": 1}, "exit 1 for an invalid child result"),
+                                 ({"exit": 1, "invalid": None}, "exit 1 for an invalid child result")):
+            receipt.write_text(json.dumps({**published, **changes}))
+            self.assert_invalid(pattern)
+        report = {"lane": self.LANE, "exit": 5, "stop": "x", "jobs": [], "halted": True}
+        for changes, pattern in (({"child_exit": 1, "exit": 1, "invalid": None, "result": report},
+                                  "exit 1 for an invalid child result .*says exit 5"),
+                                 ({"child_exit": 257, "exit": 257, "invalid": None, "result": {**report, "exit": 257}},
+                                  "exit 257 for an invalid child result"),
+                                 ({"child_exit": 4, "exit": 2, "invalid": "x", "result": {"unparsed_stdout": ""}},
+                                  "exit 2 and invalid 'x' for a consistent child exit 4")):
+            receipt.write_text(json.dumps({**published, **changes}))
+            self.assert_invalid(pattern)
+
+    # -- fix round 4: the gated child holds the attempt's lock -----------------------------------------------------
+
+    WRAPPER = """if True:
+        import json, sys
+        from pathlib import Path
+        sys.path[:0] = json.loads(sys.argv[1])
+        from scripts.neural import cpu_budget as cb
+        from scripts.neural import run_search_steps as rss
+        state, sid, lane, child, g_run, inherit = (Path(sys.argv[2]), sys.argv[3], sys.argv[4],
+                                                   json.loads(sys.argv[5]), sys.argv[6], sys.argv[7])
+        if inherit == "no":  # the control: the pre-fix-4 spawn, without the lock descriptor
+            run_gated = rss._run_gated
+            rss._run_gated = lambda command, lock_fd=None: run_gated(command)
+        plan = rss.Plan(root=state.parent / "root", state_dir=state, g_run=g_run)
+        item = rss.Step(sid, 13, "wrapper", [], {}, spec={"lane": lane, "jobs": [{"label": "c-000"}]},
+                        reopen={"lane": lane, "applies": {"lane": [child]}})
+        rss._reopen_lane(plan, item, state / cb.LEDGER_NAME)
+    """
+    CHILD = ("import os, pathlib, sys, time\n"
+             "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+             "deadline = time.monotonic() + 60\n"
+             "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
+             "    time.sleep(0.02)\n")
+
+    def lock_free(self) -> bool:
+        fd = os.open(rss.lane_lock_path(self.plan, self.SID), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def kill_the_wrapper_while_its_child_runs(self, inherit: str) -> tuple[Path, int]:
+        """A wrapper runs the lane phase with a stand-in gated child that books nothing; the wrapper is SIGKILLed
+        once the child has started. Returns the child's release file and its pid."""
+        scratch = Path(tempfile.mkdtemp(prefix="lane-wrapper-", dir=self.state.parent))
+        started, release = scratch / "started", scratch / "release"
+        child = ["python3.12", "-c", self.CHILD, str(started), str(release)]
+        self.addCleanup(release.touch)
+        with open(scratch / "wrapper.err", "w") as err:
+            wrapper = subprocess.Popen(
+                ["python3.12", "-c", self.WRAPPER, json.dumps([str(REPO / "src"), str(REPO)]), str(self.state),
+                 self.SID, self.LANE, json.dumps(child), G_RUN, inherit], stdout=subprocess.DEVNULL, stderr=err)
+        deadline = time.monotonic() + 30
+        while not (started.exists() and started.read_text()) and wrapper.poll() is None:
+            self.assertLess(time.monotonic(), deadline, "the stand-in child never started")
+            time.sleep(0.02)
+        self.assertIsNone(wrapper.poll(), (scratch / "wrapper.err").read_text())
+        wrapper.kill()
+        self.assertEqual(wrapper.wait(timeout=30), -signal.SIGKILL)
+        pid = int(started.read_text())
+        os.kill(pid, 0)  # the child outlived its wrapper
+        return release, pid
+
+    def test_the_gated_child_holds_the_lock_after_its_wrapper_dies(self):
+        """The wrapper dies before its child booked anything: the attempt looks idle in the ledger, but a second
+        wrapper is busy (exit 2), runs nothing and writes nothing, while that child lives; once it exits, the lock
+        is free (no receipt: the next call runs the lane)."""
+        release, _ = self.kill_the_wrapper_while_its_child_runs("yes")
+        receipt = rss.lane_receipt_path(self.plan, self.SID)
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            self.assertEqual(ledger.snapshot()["jobs"], {})  # nothing booked: only the lock tells it is live
+        with self.supervisor({"c-000": "success", "c-001": "success"}, 0):
+            with self.assertRaisesRegex(rss.StepsError, "^busy: .*or its gated child") as raised:
+                self.lane()
+        self.assertIs(type(raised.exception), rss.StepsError)  # exit 2
+        self.assertEqual((self.runs, receipt.exists(), self.lock_free()), ([], False, False))
+        release.touch()
+        deadline = time.monotonic() + 30
+        while not self.lock_free():
+            self.assertLess(time.monotonic(), deadline, "the child never released the lock")
+            time.sleep(0.02)
+        with self.supervisor({"c-000": "success", "c-001": "success"}, 0):
+            self.assertEqual(self.lane()[0], 0)
+        self.assertEqual(len(self.runs), 1)
+
+    def test_without_the_inherited_lock_the_attempt_looks_idle(self):
+        """The control: a child spawned without the descriptor leaves the lock free once its wrapper dies."""
+        self.kill_the_wrapper_while_its_child_runs("no")
+        self.assertTrue(self.lock_free())
 
     def test_an_unexpected_crash_of_a_phase_is_exit_2(self):
         """Never the rulable exit 1: a crash in the reopen command is a named exit 2."""
@@ -1135,6 +1356,44 @@ class ReopenLaneTests(unittest.TestCase):
             code = rss.main(["reopen", "--step", self.SID, "--phase", "lane"])
         self.assertEqual(code, rss.EXIT_ERROR)
         self.assertIn("the reopen lane phase failed unexpectedly: KeyError", stderr.getvalue())
+
+    def test_the_whole_reopen_command_is_guarded(self):
+        """Fix round 4: the guard covers the history's root binding and everything after parsing. An unexpected
+        exception anywhere is exit 2; a ``ReopenStop`` stays 6, a ledger refusal 4, and an exit outside the phases'
+        own is 2."""
+        def run(*patches) -> tuple[int, str]:
+            stderr = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                for target in patches:
+                    stack.enter_context(target)
+                stack.enter_context(contextlib.redirect_stderr(stderr))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                code = rss.main(["reopen", "--step", self.SID, "--phase", "lane"])
+            return code, stderr.getvalue()
+        argv_seen = []
+        code, err = run(patch.object(nr, "state_directory", side_effect=RuntimeError("root lookup")),
+                        patch.object(rss, "cmd_reopen", side_effect=lambda *a: argv_seen.append(a)))
+        self.assertEqual((code, argv_seen), (rss.EXIT_ERROR, []))
+        self.assertIn("the reopen lane phase failed unexpectedly: RuntimeError: root lookup", err)
+        (self.state / "state").mkdir(exist_ok=True)
+        rss.m1_path(self.state).write_text("{}")
+        root = patch.object(nr, "_TEST_STATE_DIR", self.state)
+        code, err = run(root, patch.object(rss, "load_history", side_effect=RuntimeError("history")))
+        self.assertEqual(code, rss.EXIT_ERROR)
+        self.assertIn("RuntimeError: history", err)
+        code, err = run(root, patch.object(rss, "load_history", return_value={"root": str(self.plan.root)}),
+                        patch.object(rss, "bind_root", side_effect=TypeError("bind")))
+        self.assertEqual(code, rss.EXIT_ERROR)
+        self.assertIn("TypeError: bind", err)
+        free = patch.object(rss, "history_root", contextlib.nullcontext)
+        for effect, expected in ((rss.ReopenStop("an unrelated HALT"), rss.EXIT_STOP),
+                                 (lambda *a: (cb.EXIT_REFUSED, {"refused": ["halt"]}), cb.EXIT_REFUSED),
+                                 (lambda *a: (257, {}), rss.EXIT_ERROR),
+                                 (lambda *a: (True, {}), rss.EXIT_ERROR),
+                                 (lambda *a: (cb.EXIT_JOB_FAILED, {"exit": 1}), cb.EXIT_JOB_FAILED),
+                                 (KeyError("x"), rss.EXIT_ERROR)):
+            with self.subTest(effect=effect):
+                self.assertEqual(run(free, patch.object(rss, "cmd_reopen", side_effect=effect))[0], expected)
 
     def test_partial_success_holds(self):
         with self.supervisor({"c-000": "success"}, cb.EXIT_LANE_EXHAUSTED):
@@ -2479,6 +2738,13 @@ class ControllerRehearsalTests(unittest.TestCase):
         written = {path.name: (path.read_bytes(), path.stat().st_ino) for path in specs.iterdir()}
         held_spec = json.loads((specs / "t13.a1.gate-arm.json").read_text())
         self.assertEqual({job["timeout"] for job in held_spec["jobs"]}, {780})
+        # The real supervisor's report of that timeout is the single job failure a receipt may keep as exit 1 (fix
+        # round 4's check, applied to a1-gate as if it were a reopened lane).
+        command, code, out, _ = self.last
+        self.assertEqual((Path(command[1]).name, command[2], code), ("cpu_budget.py", "lane", 1))
+        as_reopened = rss.Step("t13.a1.gate-arm", 13, "held", [], {}, spec=held_spec, reopen={"lane": "a1-gate"})
+        self.assertIsNone(rss._lane_result_problem(as_reopened, code, json.loads(out)))
+        self.assertIsNotNone(rss._lane_result_problem(as_reopened, code, {**json.loads(out), "halted": False}))
 
         # The ruling: refusals first (exit 2, nothing recorded), then the ruling itself, once.
         events = len(self.steps("status")["events"])

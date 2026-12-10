@@ -54,9 +54,11 @@ registry entry or the ledger.
   as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``, as three ``reopen`` phases, each safe to run
   again: ``open`` closes the held lane, clears its HALT with the ruling's reason and admits the new lane at the
   current reservation; ``lane`` runs the gated ``cpu_budget.py lane`` on the same jobs at the current constants,
-  under the attempt's non-blocking lane lock, and keeps its exit and result in a strictly read receipt (without one,
-  only a proven all-success continues; anything else is exit 2); ``close`` closes it. A crash in a phase is exit 2. Every other hold, and any other step's failure, stays a
-  STOP.
+  under the attempt's non-blocking lane lock (inherited by the gated child, so it is held while the child lives),
+  and keeps its exit and result in a strictly checked receipt: exit 1 only for the supervisor's own report of a
+  single job failure, and any exit inconsistent with its result is published as exit 2 (without a receipt, only a
+  proven all-success continues; anything else is exit 2); ``close`` closes it. Any crash of the ``reopen`` command
+  is exit 2. Every other hold, and any other step's failure, stays a STOP.
 - **The gated checkout and the history lock.** ``init`` starts the history at the ledger header's checkout;
   ``next``, ``rule`` and ``reopen`` refuse (exit 2, nothing emitted) unless the history's root is that checkout and it
   is clean at ``G_RUN`` (read-only git queries); ``record`` stays available. ``state/m1.lock`` serializes every
@@ -2004,11 +2006,14 @@ def lane_receipt_path(plan: Plan, step_id: str) -> Path:
     return plan.state_dir / "state" / "reopen" / f"{step_id}.lane.json"
 
 
-def _run_gated(command: list[str]) -> tuple[int, str]:
-    """The gated ``cpu_budget.py lane``: its stdout captured (one JSON document), its stderr passed through."""
+def _run_gated(command: list[str], lock_fd: int | None = None) -> tuple[int, str]:
+    """The gated ``cpu_budget.py lane``: its stdout captured (one JSON document), its stderr passed through. The
+    attempt's lane lock descriptor ``lock_fd`` is inherited by the child (fix round 4): the ``flock`` belongs to the
+    open file description, so the child holds the attempt's lock for its whole life, even if this wrapper dies."""
     if _TEST_RUN_GATED is not None:
         return _TEST_RUN_GATED(command)
-    done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    done = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+                          pass_fds=() if lock_fd is None else (lock_fd,))
     return done.returncode, done.stdout
 
 
@@ -2020,7 +2025,9 @@ def lane_lock_path(plan: Plan, step_id: str) -> Path:
 @contextlib.contextmanager
 def _lane_owner(plan: Plan, step_id: str):
     """Own the attempt's lane phase: an exclusive non-blocking ``flock`` held across the receipt check, the gated
-    child and the receipt's publication. A caller that cannot take it is busy: exit 2, and it writes nothing."""
+    child and the receipt's publication. Yields the descriptor, which the gated child inherits (fix round 4), so the
+    lock is held while this wrapper or that child lives. A caller that cannot take it is busy: exit 2, and it writes
+    nothing."""
     path = lane_lock_path(plan, step_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -2028,18 +2035,79 @@ def _lane_owner(plan: Plan, step_id: str):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise StepsError(f"busy: another lane phase of {step_id} holds {path}; it writes the receipt") from None
-        yield
+            raise StepsError(f"busy: another lane phase of {step_id}, or its gated child, holds {path}; it writes "
+                             "the receipt") from None
+        yield fd
     finally:
         os.close(fd)
 
 
-RECEIPT_FIELDS = frozenset({"step", "lane", "argv", "exit", "result"})
+RECEIPT_FIELDS = frozenset({"step", "lane", "argv", "child_exit", "exit", "result", "invalid"})
+# The gated supervisor's documented lane exits (cpu_budget.py ``EXIT_*``; G_RUN's ``lane`` CLI returns only these).
+SUPERVISOR_LANE_EXITS = frozenset({cb.EXIT_OK, cb.EXIT_JOB_FAILED, cb.EXIT_USAGE, cb.EXIT_LANE_EXHAUSTED,
+                                   cb.EXIT_REFUSED, cb.EXIT_HALTED, cb.EXIT_LIMIT_TRIP})
+# The fields of the supervisor's ``run_lane`` result (``{lane, exit, stop, jobs}``, plus ``halted`` once it ran).
+LANE_RESULT_FIELDS = frozenset({"lane", "exit", "stop", "jobs"})
+# Exits the gated ``lane`` CLI can return without printing a lane result: its argument and spec errors (usage) and a
+# budget refusal raised outside ``run_lane``.
+EXITS_WITHOUT_RESULT = frozenset({cb.EXIT_USAGE, cb.EXIT_REFUSED})
+
+
+def _lane_result_problem(item: Step, child_exit, result) -> str | None:
+    """``None`` when the child's exit is a documented supervisor lane exit consistent with its own nested lane
+    result; otherwise why not (fix round 4). Exit 1, the only exit a ruling can lift, needs the supervisor's own
+    report of a single job failure: its lane, exit 1, HALT present, the spec's full job set listed, exactly one job
+    ``failed``, every other job ``success`` or ``not_started``, and ``stop`` naming that job's failure. Exit 0 needs
+    every job ``success`` and no stop. Exits 2 and 4 may come without a result (the CLI's usage error or refusal);
+    every other exit needs one, and any result present must carry the same exit and lane."""
+    lane = item.reopen["lane"]
+    if type(child_exit) is not int or child_exit not in SUPERVISOR_LANE_EXITS:
+        return f"exit {child_exit!r} is not one of the gated supervisor's lane exits {sorted(SUPERVISOR_LANE_EXITS)}"
+    if isinstance(result, dict) and set(result) == {"unparsed_stdout"}:
+        if child_exit in EXITS_WITHOUT_RESULT and isinstance(result["unparsed_stdout"], str):
+            return None
+        stdout = str(result["unparsed_stdout"])[:200]
+        return f"exit {child_exit} without the supervisor's lane result (stdout {stdout!r})"
+    if not isinstance(result, dict) or not LANE_RESULT_FIELDS <= set(result):
+        return f"exit {child_exit} with a result that is not the supervisor's lane result ({str(result)[:200]})"
+    if type(result["exit"]) is not int or result["exit"] != child_exit:
+        return f"exit {child_exit}, but the supervisor's result says exit {result['exit']!r}"
+    if result["lane"] != lane:
+        return f"the supervisor's result is for lane {result['lane']!r}, not {lane!r}"
+    jobs = result["jobs"]
+    if not isinstance(jobs, list) or any(not isinstance(job, dict) or not isinstance(job.get("job_id"), str)
+                                         or not isinstance(job.get("outcome"), str) for job in jobs):
+        return "the supervisor's result has malformed jobs"
+    outcomes = {job["job_id"]: job["outcome"] for job in jobs}
+    if len(outcomes) != len(jobs):
+        return "the supervisor's result lists a job twice"
+    if child_exit not in (cb.EXIT_OK, cb.EXIT_JOB_FAILED):
+        return None
+    spare = item.spec.get("spare")
+    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"] if job["label"] != spare}
+    if set(outcomes) != expected:
+        return f"the supervisor's result lists {len(outcomes)} jobs, not the spec's {len(expected)}"
+    if child_exit == cb.EXIT_OK:
+        unsuccessful = sorted((jid, o) for jid, o in outcomes.items() if o != "success")
+        if unsuccessful or result["stop"] is not None:
+            return f"exit 0, but the supervisor's result has {unsuccessful} and stop {result['stop']!r}"
+        return None
+    failed = sorted(jid for jid, outcome in outcomes.items() if outcome == "failed")
+    others = sorted((jid, o) for jid, o in outcomes.items() if o not in ("failed", "success", "not_started"))
+    if len(failed) != 1 or others:
+        return f"exit 1, but the supervisor's result is not a single job failure (failed {failed}, other {others})"
+    if result["stop"] != f"lane {lane}: job {failed[0]} failed (failed)":
+        return f"exit 1, but the supervisor's stop {result['stop']!r} is not job {failed[0]}'s failure"
+    if result.get("halted") is not True:
+        return "exit 1, but the supervisor's result does not report its HALT"
+    return None
 
 
 def _read_receipt(receipt: Path, item: Step, lane: str, command: list[str]) -> dict:
     """The attempt's receipt, strictly: a JSON object of exactly the fields written, for this step, lane and argv,
-    with an int exit. Anything else is a named input error (exit 2), never an uncaught exception."""
+    with int exits; ``exit`` is the child's exit when it is consistent with its result (``invalid`` null), and 2 with
+    the reason in ``invalid`` otherwise, rechecked here. Anything else is a named input error (exit 2), never an
+    uncaught exception, and never a rulable exit 1."""
     def invalid(why: str) -> StepsError:
         return StepsError(f"invalid lane receipt {receipt}: {why}; hold for the controller")
     try:
@@ -2054,15 +2122,43 @@ def _read_receipt(receipt: Path, item: Step, lane: str, command: list[str]) -> d
         raise invalid(f"step {recorded['step']!r} lane {recorded['lane']!r}, not {item.id!r} {lane!r}")
     if recorded["argv"] != command:
         raise invalid(f"argv {recorded['argv']!r}, not this phase's {command!r}")
-    if type(recorded["exit"]) is not int:
-        raise invalid(f"exit {recorded['exit']!r} is not an int")
+    for key in ("child_exit", "exit"):
+        if type(recorded[key]) is not int:
+            raise invalid(f"{key} {recorded[key]!r} is not an int")
+    problem = _lane_result_problem(item, recorded["child_exit"], recorded["result"])
+    if problem is None:
+        if recorded["exit"] != recorded["child_exit"] or recorded["invalid"] is not None:
+            raise invalid(f"exit {recorded['exit']} and invalid {recorded['invalid']!r} for a consistent child exit "
+                          f"{recorded['child_exit']}")
+    elif recorded["exit"] != EXIT_ERROR or not isinstance(recorded["invalid"], str) or not recorded["invalid"]:
+        raise invalid(f"exit {recorded['exit']} for an invalid child result ({problem})")
+    return recorded
+
+
+def _publish_receipt(receipt: Path, item: Step, lane: str, command: list[str], child_exit: int,
+                     stdout: str) -> dict:
+    """Write the attempt's receipt once (exclusive create, fsynced). The child's result is checked first, exactly as
+    a later read checks it: an exit or result that is not a consistent supervisor lane report (an unsupported exit,
+    exit 1 with empty, unparsable or contradictory stdout) is published normalized to exit 2 with the reason in
+    ``invalid``, so neither this run nor any rerun can surface it as the rulable exit 1."""
+    try:
+        result = json.loads(stdout)
+    except ValueError:
+        result = {"unparsed_stdout": stdout}
+    problem = _lane_result_problem(item, child_exit, result)
+    recorded = {"step": item.id, "lane": lane, "argv": command, "child_exit": child_exit,
+                "exit": child_exit if problem is None else EXIT_ERROR, "result": result, "invalid": problem}
+    cb._write_exclusive(receipt, json.dumps(recorded, indent=1, sort_keys=True) + "\n")
     return recorded
 
 
 def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
     """Run the gated lane once and keep its exit and JSON result in a durable receipt (fix round 2); a rerun returns
     the receipt. The attempt's lane lock covers the receipt check, the child and the receipt's publication (fix
-    round 3), so one invocation owns the run and its receipt. Without a receipt but with the lane's jobs booked (the
+    round 3); the gated child inherits it (fix round 4), so a second invocation is busy while any child of the
+    attempt lives, even after its wrapper died. Both the published and the reread receipt are checked against the
+    supervisor's own lane result (fix round 4): exit 1 surfaces only for its report of a single job failure, and an
+    inconsistent child exit is published as exit 2. Without a receipt but with the lane's jobs booked (the
     process stopped before writing it), the only disposition returned is a proven all-success: 0 when the lane's
     full job set succeeded, no HALT was logged after the lane started and none is present. Every other state (a
     failure, a refused or not-launched job, a supervision HALT, live jobs, a partial run) is an input error, exit 2:
@@ -2070,25 +2166,19 @@ def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
     lane, command = item.reopen["lane"], item.reopen["applies"]["lane"][0]
     receipt = lane_receipt_path(plan, item.id)
     out = {"phase": "lane", "lane": lane, "ran": command, "receipt": str(receipt)}
-    with _lane_owner(plan, item.id):
+    with _lane_owner(plan, item.id) as lock_fd:
         if receipt.exists():
             recorded = _read_receipt(receipt, item, lane, command)
-            return recorded["exit"], {**out, "from_receipt": True, "exit": recorded["exit"],
-                                      "result": recorded["result"]}
+            return _receipt_out(out, recorded, from_receipt=True)
         with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
             snap = ledger.snapshot()
         booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
         if not booked:
             if (plan.state_dir / cb.HALT_NAME).exists():
                 raise ReopenStop("a HALT is in force: run the open phase first")
-            code, stdout = _run_gated(command)
-            try:
-                result = json.loads(stdout)
-            except ValueError:
-                result = {"unparsed_stdout": stdout}
-            cb._write_exclusive(receipt, json.dumps({"step": item.id, "lane": lane, "argv": command, "exit": code,
-                                                     "result": result}, indent=1, sort_keys=True) + "\n")
-            return code, {**out, "from_receipt": False, "exit": code, "result": result}
+            child_exit, stdout = _run_gated(command, lock_fd)
+            recorded = _publish_receipt(receipt, item, lane, command, child_exit, stdout)
+            return _receipt_out(out, recorded, from_receipt=False)
         why = _lane_all_success(plan, item, snap, booked)
         if why is not None:
             raise StepsError(f"lane {lane} ran without a receipt, and the ledger does not prove an all-success "
@@ -2096,6 +2186,15 @@ def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
                              "live)")
         return EXIT_OK, {**out, "from_receipt": False, "exit": EXIT_OK,
                          "derived": "the lane's full job set succeeded, and no HALT was logged after it started"}
+
+
+def _receipt_out(out: dict, recorded: dict, *, from_receipt: bool) -> tuple[int, dict]:
+    if recorded["invalid"] is not None:
+        print(f"error: the gated lane exited {recorded['child_exit']} without a consistent supervisor report "
+              f"({recorded['invalid']}): exit 2, hold for the controller", file=sys.stderr)
+    return recorded["exit"], {**out, "from_receipt": from_receipt, "exit": recorded["exit"],
+                              "child_exit": recorded["child_exit"], "invalid": recorded["invalid"],
+                              "result": recorded["result"]}
 
 
 def _lane_all_success(plan: Plan, item: Step, snap: dict, booked: dict) -> str | None:
@@ -2427,6 +2526,8 @@ def history_root():
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "reopen":
+        return _main_reopen(args)
     try:
         if args.command == "init":
             out, code = cmd_init(args.g_run), EXIT_OK
@@ -2443,6 +2544,29 @@ def main(argv=None) -> int:
     return code
 
 
+def _main_reopen(args) -> int:
+    """The whole ``reopen`` command after parsing (fix round 4): the history's root binding, the phase and its
+    output. Its exit is 0, 1 (only the lane phase's validated receipt), 2, 4 (a ledger refusal) or 6 (``ReopenStop``);
+    any unexpected exception, or any other exit, is exit 2, never the rulable exit 1."""
+    try:
+        with history_root():
+            code, out = cmd_reopen(args.step, args.phase)
+        if type(code) is not int or code not in (EXIT_OK, cb.EXIT_JOB_FAILED, EXIT_ERROR, cb.EXIT_REFUSED, EXIT_STOP):
+            raise StepsError(f"the reopen {args.phase} phase returned exit {code!r}")
+        print(json.dumps(out, indent=1, sort_keys=True, default=str))
+        return code
+    except (IdentityStop, ReopenStop) as stop:
+        print(f"STOP: {stop}", file=sys.stderr)
+        return EXIT_STOP
+    except (StepsError, cb.BudgetRefused, OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as error:  # noqa: BLE001 - a crash is exit 2, never the rulable exit 1 (fix rounds 3-4)
+        print(f"error: the reopen {args.phase} phase failed unexpectedly: {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return EXIT_ERROR
+
+
 def _command(args) -> tuple[int, dict]:
     if args.command == "next":
         return EXIT_OK, cmd_next()
@@ -2452,14 +2576,6 @@ def _command(args) -> tuple[int, dict]:
         return EXIT_OK, cmd_rule(args.step, args.reason)
     if args.command == "status":
         return EXIT_OK, cmd_status()
-    if args.command == "reopen":
-        try:
-            return cmd_reopen(args.step, args.phase)
-        except (StepsError, cb.BudgetRefused):
-            raise
-        except Exception as error:  # noqa: BLE001 - a crash is exit 2, never the rulable exit 1 (fix round 3)
-            raise StepsError(f"the reopen {args.phase} phase failed unexpectedly: "
-                             f"{type(error).__name__}: {error}") from error
     if args.command == "search-identity":
         return EXIT_OK, write_search_identity(args.lane)
     if args.command == "admit-final-base":

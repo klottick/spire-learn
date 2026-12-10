@@ -2,12 +2,12 @@
 """RUN-SEARCH M1 controller steps (plan Tasks 11-16; spec §6b, §5 and §8): every lane spec, admission, gate command and
 state transition the controller runs after ``G_RUN``.
 
-The controller drives M1 as a loop of three host commands. ``init`` ran once from the gated checkout ``$G`` at
-``G_RUN`` (it checks that its checkout is the clean ``G_RUN`` head, and records that root in the history). Since Task
-13a the generator itself runs from the main checkout ``$M`` while ``$G`` stays at ``G_RUN``:
+The controller drives M1 as a loop of three host commands. ``init`` ran once (it checks that the ledger header's
+checkout ``$G`` is clean at ``G_RUN``, and records that root in the history). Since Task 13a the generator itself runs
+from the main checkout ``$M`` while ``$G`` stays at ``G_RUN``:
 
 ```sh
-python3.12 $G/scripts/neural/run_search_steps.py init --g-run G_RUN       # once (done)
+python3.12 $M/scripts/neural/run_search_steps.py init --g-run G_RUN       # once (done, from $G)
 python3.12 $M/scripts/neural/run_search_steps.py next                      # print the pending step (JSON)
 #   ... run the step's "commands" in order; stop at the first nonzero exit ...
 python3.12 $M/scripts/neural/run_search_steps.py record --step ID --exit N [--command I]
@@ -51,9 +51,15 @@ registry entry or the ledger.
   recorded as invalid evidence with the exit, and M1 holds.
 - **Rulings (Task 13a).** An evaluation arm's lane step (the lanes ``admit-arm`` admits) whose ``lane`` command exits 1
   (a job failed or timed out; HALT) holds as a ``Held`` end. ``rule`` records a user ruling on it, and the step reopens
-  as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``: close the held lane, clear the HALT with the
-  ruling's reason, admit the new lane at the current reservation, run the same jobs at the current constants, close
-  it. Every other hold, and any other step's failure, stays a STOP.
+  as ``<step>.r2`` (then ``.r3`` ...) in the fresh lane ``<lane>-2``, as three ``reopen`` phases, each safe to run
+  again: ``open`` closes the held lane, clears its HALT with the ruling's reason and admits the new lane at the
+  current reservation; ``lane`` runs the gated ``cpu_budget.py lane`` on the same jobs at the current constants (or
+  reports their outcome if they ran); ``close`` closes it. Every other hold, and any other step's failure, stays a
+  STOP.
+- **The gated checkout and the history lock.** ``init`` starts the history at the ledger header's checkout;
+  ``next``, ``rule`` and ``reopen`` refuse (exit 2, nothing emitted) unless the history's root is that checkout and it
+  is clean at ``G_RUN`` (read-only git queries); ``record`` stays available. ``state/m1.lock`` serializes every
+  history writer's load, transition and save.
 - **Smoke A's envelope.** The play runs in lane ``smoke-a-play`` (the 6-run stop is the rollout's), booked at its
   full job bound only if closed ``smoke-a``'s reconciled spend plus that bound fits 4 core-h; otherwise a STOP.
 - **The end.** ``complete`` with ``closing`` ``recommendation`` (a stage-A or continuation candidate, or a B PASS:
@@ -74,9 +80,11 @@ from decimal import ROUND_CEILING, Decimal
 import hashlib
 import json
 import math
+import fcntl
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 from typing import Callable
 
@@ -188,7 +196,10 @@ PRODUCTION = Sizing()
 # scripts every container and admission command calls (Task 13a: M1 keeps $G at G_RUN).
 GENERATOR = Path(__file__).resolve()
 _TEST_SIZING: Sizing | None = None  # test-only: the rehearsal's synthetic sizing
-_TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for init's revision check
+_TEST_IO: cb.HostIO | None = None  # test-only: the supervisor's host I/O, for the gated root's revision check
+# Test-only: runs a reopened lane's gated ``cpu_budget.py lane`` command in place of a subprocess (the fake runner).
+_TEST_RUN_GATED: Callable[[list[str]], int] | None = None
+REOPEN_PHASES = ("open", "lane", "close")
 
 
 class StepsError(Exception):
@@ -594,6 +605,7 @@ class Step:
     spec_file: Path | None = None
     lane: dict | None = None  # {name, reservation_core_h, stop_censored_at, abandon_cpu_s_per_run} when admitted here
     receipt: dict | None = None  # a gate step: the document its command writes and what it must say (``check_receipt``)
+    reopen: dict | None = None  # a reopened attempt (Task 13a): {held_lane, lane, reservation_core_h, reason, ...}
 
 
 @dataclass
@@ -841,11 +853,11 @@ class M1:
                     transitions or {"0": "continue", "other": STOP_ALWAYS})
 
     def lane_step(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float | None,
-                  close: bool = True, prelude: list[list[str]] = ()) -> Step:
-        """A lane step: ``prelude`` (a reopened attempt's commands), then the lane's admission when ``reservation`` is
-        given (with the spec's C11 limits), the lane itself, and its close when ``close``."""
+                  close: bool = True) -> Step:
+        """A lane step: the lane's admission when ``reservation`` is given (with the spec's C11 limits), the lane
+        itself, and its close when ``close``."""
         name = spec["lane"]
-        commands, lane = list(prelude), None
+        commands, lane = [], None
         if reservation is not None:
             limits = []
             if spec.get("stop_censored_at") is not None:
@@ -881,32 +893,64 @@ class M1:
         played. Its job failing (the ``lane`` command's exit 1: a failed or timed-out job; HALT) is a ``Held`` hold
         that a user ruling may lift (Task 13a). Each ruling reopens the step as attempt ``n`` = 2, 3, ...: step
         ``<step_id>.r<n>`` in the fresh lane ``<lane>-<n>`` (lane names are never reused), with a fresh spec of the
-        same jobs at the current constants. Its commands first close the held lane (its unused reservation is
-        released; ``close-lane`` has no HALT gate and the failed job is already reconciled), then clear the HALT with
-        the ruling's reason (admission needs it cleared), then admit the new lane at ``reopen`` core-h, run it and
-        close it."""
-        attempt, sid, name, prelude = 1, step_id, lane, []
+        same jobs at the current constants, run as a ``reopen_step`` (resumable phases): close the held lane (its
+        unused reservation is released; ``close-lane`` has no HALT gate and the failed job is already reconciled),
+        clear the HALT with the ruling's reason (admission needs it cleared), admit the new lane at ``reopen`` core-h,
+        run it and close it. A reopened attempt is ruled on again only for exit 1 at its ``lane`` phase."""
+        attempt, sid, name, held, reason = 1, step_id, lane, None, None
         while True:
-            booked = reservation if attempt == 1 else reopen
-            step = self.lane_step(sid, task, title if attempt == 1 else f"{title} (attempt {attempt}, under a ruling)",
-                                  make_spec(name), reservation=booked, prelude=prelude)
+            if attempt == 1:
+                step = self.lane_step(sid, task, title, make_spec(name), reservation=reservation)
+                lane_command = 1 if reservation is not None else 0
+            else:
+                step = self.reopen_step(sid, task, f"{title} (attempt {attempt}, under a ruling)", make_spec(name),
+                                        held_lane=held, reservation=reopen, reason=reason)
+                lane_command = REOPEN_PHASES.index("lane")
             step.transitions[str(cb.EXIT_JOB_FAILED)] += (f"; a user ruling may reopen it (run_search_steps.py rule "
                                                           f"--step {sid} --reason TEXT)")
             outcome = yield step
             if outcome.ok:
                 return name
-            lane_command = len(prelude) + (1 if booked is not None else 0)
             if outcome.exit != cb.EXIT_JOB_FAILED or outcome.command != lane_command:
                 raise Hold(_describe(outcome, step))
             ruling = yield Held("hold", _describe(outcome, step), step=sid, lane=name)
             if not isinstance(ruling, dict) or not isinstance(ruling.get("reason"), str):
                 raise StepsError(f"the ruling on {sid} is not an object with a reason")
             attempt += 1
-            prelude = [self.plan.budget("close-lane", "--name", name),
-                       self.plan.budget("clear-halt", "--reason", ruling["reason"])]
+            held, reason = name, ruling["reason"]
             self.ctx.log.append(f"{sid}: a ruling reopens it as {step_id}.r{attempt} in lane {lane}-{attempt} "
-                                f"({ruling['reason']})")
+                                f"({reason})")
             sid, name = f"{step_id}.r{attempt}", f"{lane}-{attempt}"
+
+    def reopen_step(self, step_id: str, task: int, title: str, spec: dict, *, held_lane: str, reservation: float,
+                    reason: str) -> Step:
+        """A reopened attempt (Task 13a): three phases of ``run_search_steps.py reopen``, each safe to run again
+        after an interruption (it checks the ledger and skips what is done). ``open``, under the ledger lock: close
+        the held lane, clear the HALT with the ruling's reason (only a HALT of the held lane's failed job), admit the
+        new lane. ``lane``: run the gated ``cpu_budget.py lane`` once (if the new lane's jobs already ran, their
+        outcome instead). ``close``: close the new lane."""
+        name = spec["lane"]
+        spec_file = self.plan.spec_file(step_id)
+        commands = [self.plan.steps("reopen", "--step", step_id, "--phase", phase) for phase in REOPEN_PHASES]
+        reopen = {"held_lane": held_lane, "lane": name, "reservation_core_h": reservation, "reason": reason,
+                  "applies": {"open": [self.plan.budget("close-lane", "--name", held_lane),
+                                       self.plan.budget("clear-halt", "--reason", reason),
+                                       self.plan.budget("admit-lane", "--name", name, "--reservation",
+                                                        _fmt(reservation))],
+                              "lane": [self.plan.budget("lane", "--spec", spec_file)],
+                              "close": [self.plan.budget("close-lane", "--name", name)]}}
+        transitions = {"0": "every job succeeded: continue",
+                       f"{EXIT_ERROR} at open, lane or close": "STOP: an input error, $G off G_RUN, or the new lane's "
+                                                                "jobs only partly run (see recover)",
+                       f"{cb.EXIT_REFUSED} at open or close": "STOP: a ledger refusal (the held lane busy, no room)",
+                       f"{EXIT_STOP} at open": "STOP: the ledger is not in the state this ruling left (an unrelated "
+                                               "HALT, a manual clear, another reservation)"}
+        transitions.update({str(code): f"STOP at lane: {text}" for code, text in LANE_EXITS.items()})
+        transitions["other"] = STOP_ALWAYS
+        lane = {"name": name, "reservation_core_h": reservation, "stop_censored_at": spec.get("stop_censored_at"),
+                "abandon_cpu_s_per_run": spec.get("abandon_cpu_s_per_run")}
+        return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane,
+                    reopen=reopen)
 
     def run_command(self, step_id: str, task: int, title: str, commands: list[list[str]]):
         step = self.command(step_id, task, title, commands)
@@ -1681,6 +1725,8 @@ def describe(item, plan: Plan, ctx: Ctx) -> dict:
         out["lane"] = item.lane
     if item.receipt is not None:
         out["receipt"] = item.receipt
+    if item.reopen is not None:
+        out["reopen"] = item.reopen
     return out
 
 
@@ -1701,20 +1747,80 @@ def _write_spec(item: Step) -> None:
         temporary.unlink()
 
 
+# -- the gated checkout and the history lock (Task 13a fix round 1) --------------------------------------------------
+
+def ledger_root(state_dir: Path) -> Path:
+    """The checkout the ledger header names (``cpu_budget.py init --root``): the gated ``$G`` every job runs."""
+    ledger = state_dir / cb.LEDGER_NAME
+    try:
+        root = json.loads(ledger.read_text())["header"]["root"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StepsError(f"the ledger {ledger} names no checkout root ({error})") from None
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise StepsError(f"the ledger {ledger} names no absolute checkout root ({root!r})")
+    return Path(root)
+
+
+def gated_state(root: Path) -> dict:
+    """``{head, dirty}`` of the gated checkout, read only: ``git rev-parse HEAD`` and ``git status --porcelain`` with
+    optional locks off, so not even the index's stat cache is written."""
+    if _TEST_IO is not None:
+        return _TEST_IO.git_state(str(root))
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        head = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True, env=env).stdout.strip()
+        dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain"],
+                               capture_output=True, text=True, check=True, env=env).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise StepsError(f"cannot read the gated checkout {root}'s revision ({error})") from None
+    return {"head": head, "dirty": dirty}
+
+
+def check_gated(plan: Plan, history: dict) -> None:
+    """Before anything runs gameplay or reopens a lane (fix round 1 I1): the history's root is the checkout the
+    ledger header names, and it is clean at ``G_RUN``. Otherwise M1 holds (an input error, exit 2) and nothing
+    executable is emitted; ``record`` of a command already run stays available."""
+    gated = ledger_root(plan.state_dir)
+    if Path(history.get("root") or "") != gated:
+        raise StepsError(f"M1 holds: the history's root {history.get('root')} is not the ledger's checkout {gated}")
+    state = gated_state(gated)
+    if state.get("head") != history["g_run"] or state.get("dirty"):
+        raise StepsError(f"M1 holds: the gated checkout {gated} is not clean at G_RUN {history['g_run']} ({state}); "
+                         "nothing is emitted until it is")
+
+
+@contextlib.contextmanager
+def history_lock(state_dir: Path):
+    """Serialize every history writer's load, transition and save (fix round 1 I3): ``flock`` on
+    ``state/m1.lock`` beside the history."""
+    path = state_dir / "state" / "m1.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_init(g_run: str) -> dict:
+    """Start M1's history at the ledger header's checkout (``$G``), which must be clean at ``g_run``, whichever
+    checkout runs this generator."""
     if not isinstance(g_run, str) or len(g_run) != 40 or any(ch not in "0123456789abcdef" for ch in g_run):
         raise StepsError("--g-run must be a 40-hex revision")
-    plan = _plan_from_state({"g_run": g_run})
-    path = m1_path(plan.state_dir)
-    if path.exists():
-        raise StepsError(f"{path} exists; M1's history is never restarted")
-    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
-    learner = io.git_state(str(plan.root))
-    if learner.get("head") != g_run or learner.get("dirty"):
-        raise StepsError(f"--g-run {g_run} is not the checkout's clean head ({learner})")
-    history = {"schema": M1_SCHEMA, "g_run": g_run, "root": str(plan.root), "events": []}
-    _save_history(plan, history, [])
-    return {"init": str(path), "g_run": g_run}
+    state_dir = nr.state_directory()
+    with history_lock(state_dir), bind_root(ledger_root(state_dir)):
+        plan = _plan_from_state({"g_run": g_run})
+        path = m1_path(plan.state_dir)
+        if path.exists():
+            raise StepsError(f"{path} exists; M1's history is never restarted")
+        learner = gated_state(plan.root)
+        if learner.get("head") != g_run or learner.get("dirty"):
+            raise StepsError(f"--g-run {g_run} is not the gated checkout {plan.root}'s clean head ({learner})")
+        history = {"schema": M1_SCHEMA, "g_run": g_run, "root": str(plan.root), "events": []}
+        _save_history(plan, history, [])
+    return {"init": str(path), "g_run": g_run, "root": str(plan.root)}
 
 
 def _driver() -> tuple[Plan, dict, Driver]:
@@ -1726,7 +1832,14 @@ def _driver() -> tuple[Plan, dict, Driver]:
 
 
 def cmd_next() -> dict:
+    with history_lock(nr.state_directory()):
+        return _next()
+
+
+def _next() -> dict:
     plan, history, driver = _driver()
+    if not isinstance(driver.item, End):
+        check_gated(plan, history)
     added = driver.decide()
     if added:
         _save_history(plan, history, driver.events)
@@ -1743,6 +1856,11 @@ def cmd_next() -> dict:
 
 
 def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
+    with history_lock(nr.state_directory()):
+        return _record(step_id, exit_code, command)
+
+
+def _record(step_id: str, exit_code: int, command: int | None) -> dict:
     plan, history, driver = _driver()
     if isinstance(driver.item, Decision):
         raise StepsError(f"decision {driver.item.id} is pending: run next first")
@@ -1758,7 +1876,13 @@ def cmd_record(step_id: str, exit_code: int, command: int | None) -> dict:
 
 
 def cmd_rule(step_id: str, reason: str) -> dict:
+    with history_lock(nr.state_directory()):
+        return _rule(step_id, reason)
+
+
+def _rule(step_id: str, reason: str) -> dict:
     plan, history, driver = _driver()
+    check_gated(plan, history)
     event, log = driver.rule(step_id, reason)
     _save_history(plan, history, driver.events)
     item = driver.item
@@ -1766,6 +1890,113 @@ def cmd_rule(step_id: str, reason: str) -> dict:
     if isinstance(item, End):
         out["end"] = describe(item, plan, driver.ctx)["end"]
     return out
+
+
+class ReopenStop(StepsError):
+    """The ledger is not in a state this ruling's reopen left or can continue from: a STOP (exit 6)."""
+
+
+def cmd_reopen(step_id: str, phase: str) -> tuple[int, dict]:
+    """One phase of the pending reopened attempt (fix round 1 I2), safe to run again after an interruption: each
+    checks the ledger and skips what is already done."""
+    plan, history, driver = _driver()
+    check_gated(plan, history)
+    item = driver.item
+    if not isinstance(item, Step) or item.id != step_id or item.reopen is None:
+        raise StepsError(f"--step {step_id} is not the pending reopened attempt "
+                         f"({getattr(item, 'id', None) or 'M1 is at its end'})")
+    _write_spec(item)  # written by next; identical or refused
+    try:
+        return _reopen_phase(plan, item, phase)
+    except cb.BudgetRefused as refusal:  # the held lane busy, no room, ...: a ledger refusal (exit 4)
+        print(f"refused: {refusal}", file=sys.stderr)
+        return cb.EXIT_REFUSED, {"phase": phase, "refused": list(refusal.codes), "reason": str(refusal)}
+
+
+def _reopen_phase(plan: Plan, item: Step, phase: str) -> tuple[int, dict]:
+    reopen = item.reopen
+    path = plan.state_dir / cb.LEDGER_NAME
+    if phase == "open":
+        return _reopen_open(plan, reopen, path)
+    if phase == "close":
+        with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+            record = ledger.snapshot()["lanes"].get(reopen["lane"])
+            if record is None:
+                raise ReopenStop(f"lane {reopen['lane']} was never admitted")
+            if record["status"] == "closed":
+                return EXIT_OK, {"phase": "close", "lane": reopen["lane"], "done": "already closed"}
+            ledger.close_lane(reopen["lane"])
+        return EXIT_OK, {"phase": "close", "lane": reopen["lane"], "done": "closed"}
+    return _reopen_lane(plan, item, path)
+
+
+def _halts_since(log: list, start: int) -> list[str]:
+    return [event.get("reason", "") for event in log[start:] if event.get("event") == "halt"]
+
+
+def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:
+    held, lane, reason = reopen["held_lane"], reopen["lane"], reopen["reason"]
+    done = []
+    io = _TEST_IO if _TEST_IO is not None else cb.HostIO()
+    with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+        lanes = ledger.snapshot()["lanes"]
+        if held not in lanes:
+            raise ReopenStop(f"the held lane {held} was never admitted")
+        if lanes[held]["status"] == "open":
+            ledger.close_lane(held)  # refused (exit 4) while a job of it is not reconciled
+            done.append(f"closed {held}")
+        log = ledger.snapshot()["log"]
+        closed_at = max(i for i, e in enumerate(log) if e.get("event") == "close_lane" and e.get("lane") == held)
+        cleared_at = next((i for i, e in enumerate(log) if i > closed_at and e.get("event") == "clear_halt"
+                           and e.get("reason") == reason), None)
+        halted = (plan.state_dir / cb.HALT_NAME).exists()
+        if cleared_at is None:
+            last_clear = max((i for i, e in enumerate(log) if e.get("event") == "clear_halt"), default=-1)
+            halts = _halts_since(log, last_clear + 1)
+            if not halted or not halts or any(not text.startswith(f"lane {held}: job ") for text in halts):
+                raise ReopenStop(f"the HALT is not the held lane {held}'s job failure alone (HALT present: {halted}; "
+                                 f"halts since the last clear: {halts}); an unrelated HALT stays in force")
+            ledger.clear_halt(reason)
+            done.append("cleared the HALT")
+        elif halted and any(not text.startswith(f"lane {lane}: ") for text in _halts_since(log, cleared_at + 1)):
+            raise ReopenStop(f"a HALT raised after this ruling's clear is not lane {lane}'s: "
+                             f"{_halts_since(log, cleared_at + 1)}; it stays in force")
+        record = ledger.snapshot()["lanes"].get(lane)
+        if record is None:
+            cb.Supervisor(plan.state_dir, cap_core_h=plan.base_cap, io=io)._settle_ended(ledger)
+            ledger.admit_lane(lane, reopen["reservation_core_h"])
+            done.append(f"admitted {lane}")
+        elif record["reservation_core_h"] != reopen["reservation_core_h"]:
+            raise ReopenStop(f"lane {lane} was admitted at {record['reservation_core_h']} core-h, not "
+                             f"{reopen['reservation_core_h']}")
+    return EXIT_OK, {"phase": "open", "lane": lane, "done": done or ["nothing: already open"]}
+
+
+def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
+    """Run the gated lane once; if its jobs already ran (an interruption before ``record``), their outcome: 0 every
+    job succeeded, 1 a job failed (the supervisor's own exit for it); jobs still live or only partly run are an
+    input error (``recover``, then the controller decides)."""
+    lane = item.reopen["lane"]
+    with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+        snap = ledger.snapshot()
+    booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
+    command = item.reopen["applies"]["lane"][0]
+    if not booked:
+        if (plan.state_dir / cb.HALT_NAME).exists():
+            raise ReopenStop("a HALT is in force: run the open phase first")
+        code = _TEST_RUN_GATED(command) if _TEST_RUN_GATED is not None else subprocess.run(command).returncode
+        return code, {"phase": "lane", "lane": lane, "ran": command, "exit": code}
+    live = sorted(jid for jid, job in booked.items() if job["status"] != cb.RECONCILED)
+    if live:
+        raise StepsError(f"lane {lane}'s jobs {live} are not reconciled: run cpu_budget.py recover")
+    ended = {e["job_id"]: e["status"] for e in snap["log"] if e.get("event") == "end_job" and e.get("lane") == lane}
+    if any(status != "success" for status in ended.values()):
+        return cb.EXIT_JOB_FAILED, {"phase": "lane", "lane": lane, "already_ran": ended, "exit": cb.EXIT_JOB_FAILED}
+    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"]}
+    if set(ended) != expected:
+        raise StepsError(f"lane {lane} ran {len(ended)} of its {len(expected)} jobs, all successful: the lane did not "
+                         "finish; the controller decides")
+    return EXIT_OK, {"phase": "lane", "lane": lane, "already_ran": ended, "exit": EXIT_OK}
 
 
 def cmd_status() -> dict:
@@ -2026,6 +2257,10 @@ def build_parser() -> argparse.ArgumentParser:
                           "failed or timed out (exit 1) as its next attempt in a fresh lane")
     rule.add_argument("--step", required=True, help="the held step's ID")
     rule.add_argument("--reason", required=True, help="the ruling (also the clear-halt reason)")
+    reopen = sub.add_parser("reopen", help="one phase of the pending reopened attempt (open, lane, close); safe to "
+                            "run again after an interruption")
+    reopen.add_argument("--step", required=True)
+    reopen.add_argument("--phase", required=True, choices=REOPEN_PHASES)
     sub.add_parser("status", help="print the history, the arm states and the pending step")
     identity = sub.add_parser("search-identity", help="write $FR/search-identity.json from a lane's chunks (C7)")
     identity.add_argument("--lane", default="base-search")
@@ -2037,6 +2272,19 @@ def build_parser() -> argparse.ArgumentParser:
                                 "admitted, 4 no room alone (one-arm final), 6 any other refusal (STOP)")
     final_base.add_argument("--reservation", type=float, required=True, help="core-h")
     return parser
+
+
+@contextlib.contextmanager
+def bind_root(root: Path):
+    """Read the evidence under ``root`` for the rest of this command (``epoch_import._HOST_ROOT``)."""
+    if os.environ.get(ei.RUNNER_OUTPUT_ENV):
+        raise StepsError(f"the controller never runs inside a runner ({ei.RUNNER_OUTPUT_ENV} is set)")
+    saved = ei._HOST_ROOT
+    ei._HOST_ROOT = Path(root).resolve()
+    try:
+        yield
+    finally:
+        ei._HOST_ROOT = saved
 
 
 @contextlib.contextmanager
@@ -2052,14 +2300,8 @@ def history_root():
     root = load_history(state_dir).get("root")
     if not isinstance(root, str) or not Path(root).is_absolute():
         raise StepsError(f"the history records no absolute root ({root!r})")
-    if os.environ.get(ei.RUNNER_OUTPUT_ENV):
-        raise StepsError(f"the controller never runs inside a runner ({ei.RUNNER_OUTPUT_ENV} is set)")
-    saved = ei._HOST_ROOT
-    ei._HOST_ROOT = Path(root).resolve()
-    try:
+    with bind_root(Path(root)):
         yield
-    finally:
-        ei._HOST_ROOT = saved
 
 
 def main(argv=None) -> int:
@@ -2070,7 +2312,7 @@ def main(argv=None) -> int:
         else:
             with history_root():
                 code, out = _command(args)
-    except IdentityStop as stop:
+    except (IdentityStop, ReopenStop) as stop:
         print(f"STOP: {stop}", file=sys.stderr)
         return EXIT_STOP
     except (StepsError, cb.BudgetRefused, OSError, ValueError) as error:
@@ -2089,6 +2331,8 @@ def _command(args) -> tuple[int, dict]:
         return EXIT_OK, cmd_rule(args.step, args.reason)
     if args.command == "status":
         return EXIT_OK, cmd_status()
+    if args.command == "reopen":
+        return cmd_reopen(args.step, args.phase)
     if args.command == "search-identity":
         return EXIT_OK, write_search_identity(args.lane)
     if args.command == "admit-final-base":

@@ -457,7 +457,9 @@ None. PG updates run on CPU (Ruled, #5b; the decision allows the CPU fallback).
 | B round (3) | 157 at `c_B` = 69 | `R_B(c_B)` = 173.4 at 69, `T_B` 4,500 |
 | B per-round update and diagnostic (3); gate arm | 3 × 0.8; 5.1 | 3 × 4 = 12; 16 (RS-C1's 19.5 in all, 28 after the 2026-12-10 ruling) |
 
-**Every branch** (core-h; "max" is the sum of the admitted reservations, plus 7.5 if the conditional lanes run).
+**Every branch** (core-h; "max" is the sum of the admitted reservations, plus 7.5 if the conditional lanes run). The figures are first-attempt totals: one booking per arm, at the 2026-12-10 ruling's reservations.
+
+- **Carried separately: the failed first `a1-gate` attempt** (Calls, 2026-12-10). Its lane reserved 7.5 core-h, released when the reopened attempt closes it. From then on it commits only its reconciled spend, 7,774 CPU-s (2.16 core-h). The resumed path's `a1-gate-2` is the A1 gate arm counted in the table.
 
 | Branch | Expected | Max admitted |
 |---|---:|---:|
@@ -564,7 +566,12 @@ The re-baseline measured 69 s, so a B STOP is a real possibility, as #4a anticip
 - **What happened.** At Task 13 the first step, `t13.a1.gate-arm` (lane `a1-gate`, 32 × 8 search selection chunks of A1's round-12 policy), recorded exit 1: job `a1-gate.c-007.a1` timed out at the 780 s search-chunk timeout. It was not a hang. One run was still playing in Act 2 under search: the trained policy goes deeper than the import the timeout was sized from (re-baseline max 301 s). The completed chunks took 91–346 s; c-007 ran to 781 s. The supervisor wrote HALT; the lane stayed open (7.5 core-h, 7,774 CPU-s reconciled), and M1 held.
 - **The ruling.** Raise the search selection and final chunk timeout to 3,600 s (bound 8.67 core-h) and resume. Gate lanes reserve 16 and final lanes 22 core-h, by the last-launch rule at 90 CPU-s per search run (measured 72.9 on `a1-gate`'s 11 completed chunks, 73.1 on `base-search`); `F` follows (38) and so do the stage-B funding checks (§5, §8). `base-search`, already played, keeps 7.5 core-h and its 780 s.
 - **Unchanged.** Gate statistics, thresholds, alpha, panels, pins, every other timeout, reservation, stop rule, cap and seed. The gate had not been played.
-- **Resuming.** `run_search_steps.py rule --step t13.a1.gate-arm --reason TEXT` records the ruling in M1's history. The step reopens as `t13.a1.gate-arm.r2` in the fresh lane `a1-gate-2`: close `a1-gate` (releasing its unused reservation), clear the HALT with the ruling's reason, admit `a1-gate-2` at 16, run the same 32 jobs at 3,600 s, and close it. The arm is admitted from `a1-gate-2`'s jobs alone. The amended generator runs from the main checkout; `$G` stays at `G_RUN`, and every container and admission command still calls `$G`'s scripts.
+- **Resuming.** `run_search_steps.py rule --step t13.a1.gate-arm --reason TEXT` records the ruling in M1's history. The step reopens as `t13.a1.gate-arm.r2` in the fresh lane `a1-gate-2`, as three phases of `run_search_steps.py reopen`, each safe to rerun after an interruption:
+  - `open`, under the ledger lock: close `a1-gate` (releasing its unused reservation), clear the HALT with the ruling's reason (only a HALT of `a1-gate`'s failed job; any other HALT stays and is a STOP), and admit `a1-gate-2` at 16;
+  - `lane`: run `$G`'s `cpu_budget.py lane` on the same 32 jobs at 3,600 s, or report their outcome if they already ran;
+  - `close`: close `a1-gate-2`.
+
+  The arm is admitted from `a1-gate-2`'s jobs alone. The amended generator runs from the main checkout; `$G` stays at `G_RUN`, and every container and admission command still calls `$G`'s scripts. `init`, `next`, `rule` and `reopen` confirm that the history's root is the ledger header's checkout and that it is clean at `G_RUN` (read-only git queries) before emitting or running anything; on drift M1 holds. `record` stays available. One lock serializes every history writer.
 
 **Proposed (controller calls).**
 

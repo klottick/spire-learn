@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import tomllib
 import unittest
 from types import SimpleNamespace
@@ -718,11 +719,16 @@ class RulingTests(unittest.TestCase):
         step = driver.item
         self.assertEqual(step.id, "t13.a1.gate-arm.r2")
         budget = PLAN.budget
-        self.assertEqual(step.commands, [
-            budget("close-lane", "--name", "a1-gate"), budget("clear-halt", "--reason", RULING),
-            budget("admit-lane", "--name", "a1-gate-2", "--reservation", "16"),
-            budget("lane", "--spec", PLAN.spec_file("t13.a1.gate-arm.r2")),
-            budget("close-lane", "--name", "a1-gate-2")])
+        # Three resumable phases of the running generator (fix round 1 I2), applying the gated supervisor's
+        # operations in this order.
+        self.assertEqual(step.commands, [PLAN.steps("reopen", "--step", "t13.a1.gate-arm.r2", "--phase", phase)
+                                         for phase in ("open", "lane", "close")])
+        self.assertEqual(step.reopen, {
+            "held_lane": "a1-gate", "lane": "a1-gate-2", "reservation_core_h": 16.0, "reason": RULING,
+            "applies": {"open": [budget("close-lane", "--name", "a1-gate"), budget("clear-halt", "--reason", RULING),
+                                 budget("admit-lane", "--name", "a1-gate-2", "--reservation", "16")],
+                        "lane": [budget("lane", "--spec", PLAN.spec_file("t13.a1.gate-arm.r2"))],
+                        "close": [budget("close-lane", "--name", "a1-gate-2")]}})
         self.assertEqual(step.lane, {"name": "a1-gate-2", "reservation_core_h": 16.0, "stop_censored_at": None,
                                      "abandon_cpu_s_per_run": None})
         self.assertEqual(step.spec_file, PLAN.spec_file("t13.a1.gate-arm.r2"))
@@ -769,13 +775,13 @@ class RulingTests(unittest.TestCase):
         """A second ruling reopens .r2 as .r3 (closing a1-gate-2); a pre-admitted lane (b-gate, final-cand) is
         admitted afresh at its reservation; a selection lane reopens at its own."""
         budget = PLAN.budget
-        trace, end = drive(FakeFacts(), {"t13.a1.gate-arm": (1, 1), "t13.a1.gate-arm.r2": (1, 3)},
+        trace, end = drive(FakeFacts(), {"t13.a1.gate-arm": (1, 1), "t13.a1.gate-arm.r2": (1, 1)},
                            rulings={"t13.a1.gate-arm": RULING, "t13.a1.gate-arm.r2": "again"})
         self.assertEqual(end.status, "complete")
         third = step_of(trace, "t13.a1.gate-arm.r3")
-        self.assertEqual(third.commands[:3], [budget("close-lane", "--name", "a1-gate-2"),
-                                              budget("clear-halt", "--reason", "again"),
-                                              budget("admit-lane", "--name", "a1-gate-3", "--reservation", "16")])
+        self.assertEqual(third.reopen["applies"]["open"], [
+            budget("close-lane", "--name", "a1-gate-2"), budget("clear-halt", "--reason", "again"),
+            budget("admit-lane", "--name", "a1-gate-3", "--reservation", "16")])
         admit = step_of(trace, "t13.a1.gate-arm.admit-arm").commands[0]
         self.assertTrue(all(jid.startswith("a1-gate-3.") for jid in admit[admit.index("--jobs") + 1:-2]))
         two_fails = {"t13.a1.gate": rss.GATE_FAIL, "t13.a2.gate": rss.GATE_FAIL}
@@ -789,10 +795,11 @@ class RulingTests(unittest.TestCase):
                                            ("t12.a2.r10.selection.r2", "a2-s10", "a2-s10-2", "1.5")):
             with self.subTest(sid):
                 item = step_of(trace, sid)
-                self.assertEqual(item.commands, [
-                    budget("close-lane", "--name", old), budget("clear-halt", "--reason", RULING),
-                    budget("admit-lane", "--name", new, "--reservation", reservation),
-                    budget("lane", "--spec", PLAN.spec_file(sid)), budget("close-lane", "--name", new)])
+                self.assertEqual(item.reopen["applies"], {
+                    "open": [budget("close-lane", "--name", old), budget("clear-halt", "--reason", RULING),
+                             budget("admit-lane", "--name", new, "--reservation", reservation)],
+                    "lane": [budget("lane", "--spec", PLAN.spec_file(sid))],
+                    "close": [budget("close-lane", "--name", new)]})
 
     def held(self, hold: dict | None = None, *, upto: str | None = None) -> RecordingDriver:
         events = pre_amendment_events(hold=hold)
@@ -839,7 +846,7 @@ class RulingTests(unittest.TestCase):
             driver.rule("t13.a1.gate-arm", RULING)
         self.assertEqual(driver.events, before)
         # A held .r2 is ruled under its own ID only.
-        driver.record("t13.a1.gate-arm.r2", 1, 3)
+        driver.record("t13.a1.gate-arm.r2", 1, 1)
         with self.assertRaisesRegex(rss.StepsError, "is not the held step t13.a1.gate-arm.r2"):
             driver.rule("t13.a1.gate-arm", RULING)
         # A ruling recorded where M1 is not held, or on another step, is a damaged history.
@@ -851,6 +858,151 @@ class RulingTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(rss.StepsError):
                 RecordingDriver(PLAN, FakeFacts(), events)
 
+
+
+class ReopenLedgerTests(unittest.TestCase):
+    """The open phase on a real ledger (fix round 1 I2): it clears only the held lane's job-failure HALT, keeps any
+    other HALT in force, and refuses a ledger the ruling did not leave."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="run-search-reopen-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.state = base / "state"
+        self.state.mkdir()
+        self.enterContext(patch.object(rss, "_TEST_IO", supervisor_tests.FakeIO(base)))
+        self.plan = rss.Plan(root=base / "root", state_dir=self.state, g_run=G_RUN)
+        self.path = self.state / cb.LEDGER_NAME
+        self.reopen = {"held_lane": "a1-gate", "lane": "a1-gate-2", "reservation_core_h": 16.0, "reason": RULING}
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.init(profile="/p", root=str(base / "root"), authority="reopen test")
+            ledger.admit_lane("a1-gate", 7.5)
+            ledger.start_job("a1-gate", "a1-gate.c-007.a1", 8, 780)
+            if "busy" in self._testMethodName:  # a sibling still running when c-007 fails
+                ledger.start_job("a1-gate", "a1-gate.c-008.a1", 8, 780)
+            ledger.end_job("a1-gate", "a1-gate.c-007.a1", 1363.1, "failed",
+                           halt_reason="lane a1-gate: job a1-gate.c-007.a1 failed (failed)")
+
+    def snapshot(self) -> dict:
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            return ledger.snapshot()
+
+    def test_held_lane_failure_is_cleared(self):
+        self.assertEqual(rss._reopen_open(self.plan, self.reopen, self.path)[1]["done"],
+                         ["closed a1-gate", "cleared the HALT", "admitted a1-gate-2"])
+        self.assertFalse((self.state / cb.HALT_NAME).exists())
+
+    def test_unrelated_halt_stays(self):
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.halt("a supervision HALT: an unowned container")
+        with self.assertRaisesRegex(rss.ReopenStop, "not the held lane a1-gate's job failure alone"):
+            rss._reopen_open(self.plan, self.reopen, self.path)
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+        self.assertNotIn("a1-gate-2", self.snapshot()["lanes"])
+
+    def test_manual_clear_is_refused(self):
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.clear_halt("someone else's clear")
+        with self.assertRaisesRegex(rss.ReopenStop, "HALT present: False"):
+            rss._reopen_open(self.plan, self.reopen, self.path)
+        self.assertNotIn("a1-gate-2", self.snapshot()["lanes"])
+
+    def test_halt_after_the_clear(self):
+        """After this ruling's clear, only the reopened lane's own HALT may stand (its lane phase then reports the
+        failure); any other HALT refuses and stays."""
+        rss._reopen_open(self.plan, self.reopen, self.path)
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.halt("lane a1-gate-2: job a1-gate-2.c-003.a1 failed (failed)")
+        self.assertEqual(rss._reopen_open(self.plan, self.reopen, self.path)[0], 0)
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.halt("lane a2-gate: job a2-gate.c-000.a1 failed (failed)")
+        with self.assertRaisesRegex(rss.ReopenStop, "is not lane a1-gate-2's"):
+            rss._reopen_open(self.plan, self.reopen, self.path)
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+
+    def test_busy_held_lane_and_other_reservation(self):
+        with self.assertRaises(cb.BudgetRefused) as refused:
+            rss._reopen_open(self.plan, self.reopen, self.path)
+        self.assertEqual(refused.exception.codes, ["lane_busy"])
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as ledger:
+            ledger.end_job("a1-gate", "a1-gate.c-008.a1", 10.0, "success")
+        rss._reopen_open(self.plan, self.reopen, self.path)
+        with self.assertRaisesRegex(rss.ReopenStop, "admitted at 16.0 core-h, not 22.0"):
+            rss._reopen_open(self.plan, {**self.reopen, "reservation_core_h": 22.0}, self.path)
+
+
+class ConcurrentRulingTests(unittest.TestCase):
+    """Two rulings on the same held attempt from two writers (fix round 1 I3): the history lock serializes load,
+    transition and save, so one is refused and the winner's reason stays."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="run-search-rulings-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.root, self.state = base / "root", base / "state"
+        self.root.mkdir()
+        self.state.mkdir()
+        self.enterContext(patch.object(ei, "_TEST_ROOT", self.root))
+        self.enterContext(patch.object(nr, "_TEST_STATE_DIR", self.state))
+        self.enterContext(patch.object(rss, "_TEST_IO", supervisor_tests.FakeIO(base)))
+        # The real driver and history; fake host evidence for the replay (no registry in this sandbox).
+        self.enterContext(patch.object(rss, "Driver", RecordingDriver))
+        self.enterContext(patch.object(rss, "HostFacts", FakeFacts))
+        with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
+            ledger.init(profile="/p", root=str(self.root), authority="concurrent rulings test")
+        plan = rss.Plan(root=self.root, state_dir=self.state, g_run=G_RUN)
+        rss._save_history(plan, {"schema": rss.M1_SCHEMA, "g_run": G_RUN, "root": str(self.root)},
+                          pre_amendment_events(plan))
+
+    def race(self) -> dict:
+        """Ruling A pauses between its transition and its save (up to 1 s, or until ruling B has finished); ruling B
+        starts while A is paused."""
+        a_saving, b_done = threading.Event(), threading.Event()
+        real_save = rss._save_history
+        results = {}
+
+        def save(plan, history, events):
+            if threading.current_thread().name == "A":
+                a_saving.set()
+                b_done.wait(1.0)
+            real_save(plan, history, events)
+
+        def rule(name, reason):
+            try:
+                results[name] = rss.cmd_rule("t13.a1.gate-arm", reason)
+            except rss.StepsError as error:
+                results[name] = error
+            finally:
+                if name == "B":
+                    b_done.set()
+
+        with patch.object(rss, "_save_history", save):
+            a = threading.Thread(target=rule, args=("A", "ruling A"), name="A")
+            a.start()
+            self.assertTrue(a_saving.wait(10))
+            b = threading.Thread(target=rule, args=("B", "ruling B"), name="B")
+            b.start()
+            a.join(10)
+            b.join(10)
+        return results
+
+    def rulings(self) -> list:
+        return [e for e in rss.load_history(self.state)["events"] if "ruling" in e]
+
+    def test_one_of_two_concurrent_rulings_is_refused(self):
+        results = self.race()
+        self.assertEqual(results["A"]["next"], "t13.a1.gate-arm.r2")
+        self.assertIsInstance(results["B"], rss.StepsError)
+        self.assertIn("already recorded", str(results["B"]))
+        self.assertEqual(self.rulings(), [{"step": "t13.a1.gate-arm", "ruling": {"reason": "ruling A"}}])
+
+    def test_without_the_lock_both_would_succeed(self):
+        """The control: with the lock removed the same race lets both succeed, and A's save loses B's reason."""
+        with patch.object(rss, "history_lock", lambda state_dir: contextlib.nullcontext()):
+            results = self.race()
+        self.assertEqual((results["A"]["next"], results["B"]["next"]), ("t13.a1.gate-arm.r2", "t13.a1.gate-arm.r2"))
+        self.assertEqual(self.rulings(), [{"step": "t13.a1.gate-arm", "ruling": {"reason": "ruling A"}}])
 
 def step_of(trace, step_id: str) -> rss.Step:
     return step(trace, step_id).item
@@ -1081,6 +1233,8 @@ class HostCommandTests(unittest.TestCase):
                     described = rss.describe(entry.item, plan, rss.Ctx())
                     self.assertEqual([shlex.split(line) for line in described["shell"]], described["commands"])
                     commands += described["commands"]
+                    if entry.item.reopen is not None:  # the gated operations its phases apply
+                        commands += [c for phase in entry.item.reopen["applies"].values() for c in phase]
                 elif isinstance(entry.item, rss.Held):
                     commands.append(shlex.split(rss.describe(entry.item, plan, rss.Ctx())["end"]["ruling"]["command"]))
         return commands
@@ -1102,8 +1256,8 @@ class HostCommandTests(unittest.TestCase):
                                                  "clear-halt")
         } | {("native_registry.py", verb) for verb in ("admit-arm", "admit-batch", "admit-policy")} | {
             ("run_gates.py", "pair"), ("run_gates.py", "stage2-round")} | {
-            ("run_search_steps.py", verb) for verb in ("init", "next", "status", "record", "rule", "search-identity",
-                                                       "replay", "admit-final-base")})
+            ("run_search_steps.py", verb) for verb in ("init", "next", "status", "record", "rule", "reopen",
+                                                       "search-identity", "replay", "admit-final-base")})
         with tempfile.TemporaryDirectory() as elsewhere:
             env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
             for (script, verb), command in sorted(verbs.items()):
@@ -1213,8 +1367,9 @@ class GRunHostScriptsTests(unittest.TestCase):
                     item.spec_file.parent.mkdir(parents=True, exist_ok=True)
                     item.spec_file.write_text(json.dumps(item.spec))
                 if ".r2" in item.id:
-                    reopened[item.id] = item.commands
-                for command in item.commands:
+                    reopened[item.id] = item.reopen["applies"]
+                for command in item.commands + [c for phase in (item.reopen or {}).get("applies", {}).values()
+                                                for c in phase]:
                     if Path(command[1]) == rss.GENERATOR:
                         continue  # the running generator's own subcommand (tested against its own parser)
                     self.assertTrue(Path(command[1]).is_relative_to(tree / "scripts/neural"), command)
@@ -1233,6 +1388,10 @@ class GRunHostScriptsTests(unittest.TestCase):
         self.assertTrue({16.0, 22.0, 7.5} <= set(seen["reservations"]))
         self.assertIn("cpu_budget.py clear-halt", seen["verbs"])
         self.assertGreater(seen["jobs"], 1000)
+        # The reopen phases apply the ledger operations in process, through the generator's own cpu_budget module: it is
+        # G_RUN's, byte for byte.
+        self.assertEqual((REPO / "scripts/neural/cpu_budget.py").read_bytes(),
+                         (tree / "scripts/neural/cpu_budget.py").read_bytes())
 
         # G_RUN's supervisor CLI after a gate lane's job failed (reconciled, HALT written): the reopened step's ledger
         # commands as emitted, in order, then admission refused before the HALT is cleared (why that order).
@@ -1252,7 +1411,8 @@ class GRunHostScriptsTests(unittest.TestCase):
         ), tree, state, cwd=self.base)
         self.assertEqual(failed.returncode, 0, failed.stderr)
         self.assertTrue((state / cb.HALT_NAME).exists())
-        close_old, clear, admit, _lane, close_new = reopened["t13.a1.gate-arm.r2"]
+        applies = reopened["t13.a1.gate-arm.r2"]
+        (close_old, clear, admit), (close_new,) = applies["open"], applies["close"]
         refused = self.run_python(*admit[1:], cwd=self.base)
         self.assertEqual(refused.returncode, cb.EXIT_REFUSED, refused.stderr)
         self.assertIn("halt", refused.stderr)
@@ -1659,6 +1819,8 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.enterContext(patch.object(run_gates, "BOOTSTRAP_RESAMPLES", 200))
         self.io = supervisor_tests.FakeIO(base)
         self.enterContext(patch.object(rss, "_TEST_IO", self.io))
+        # A reopened lane's gated `cpu_budget.py lane` runs through the harness (the real supervisor, the fake runner).
+        self.enterContext(patch.object(rss, "_TEST_RUN_GATED", self.run_gated))
         self.enterContext(patch.dict(os.environ))
         os.environ.pop(ei.RUNNER_OUTPUT_ENV, None)
         for path in rss.CONFIGS.values():
@@ -1704,6 +1866,10 @@ class ControllerRehearsalTests(unittest.TestCase):
                 self.assertNotEqual(ei.repository_root(), self.root)
                 return self.call(rss.main, argv)
         return self.call(rss.main, argv)
+
+    def run_gated(self, command: list[str]) -> int:
+        with patch.object(ei, "_TEST_ROOT", self.root):
+            return self.execute(command)
 
     def steps(self, *argv) -> dict:
         code, out, err = self.generator(argv)
@@ -1781,6 +1947,14 @@ class ControllerRehearsalTests(unittest.TestCase):
             return {"outputs": outputs or None, "run_s": 100.0, "cpu_rate": used / 95.0}
         return {"outputs": outputs or None, "run_s": 1.0, "cpu_rate": float(job_["cpus"]) * 0.5}
 
+    def stage(self, pending: dict) -> None:
+        """The fake runner's scenario for every job of a pending lane step (its spec file as emitted)."""
+        if "lane_spec" in pending:
+            spec = pending["lane_spec"]
+            self.assertEqual(json.loads(Path(pending["spec_file"]).read_text()), spec)
+            for job_ in spec["jobs"]:
+                self.io.scenarios[cb.job_id(spec["lane"], job_["label"])] = self.scenario(spec["lane"], job_)
+
     def rehearse(self, *, until: str | None = None, start: bool = True) -> tuple[dict, list[str]]:
         """Run M1 to its end (or until the pending step is ``until``: then ``(that pending step, order)``), from
         ``init`` when ``start``."""
@@ -1794,11 +1968,7 @@ class ControllerRehearsalTests(unittest.TestCase):
             if pending["step"] == until:
                 return pending, order
             order.append(pending["step"])
-            if "lane_spec" in pending:
-                spec = pending["lane_spec"]
-                self.assertEqual(json.loads(Path(pending["spec_file"]).read_text()), spec)
-                for job_ in spec["jobs"]:
-                    self.io.scenarios[cb.job_id(spec["lane"], job_["label"])] = self.scenario(spec["lane"], job_)
+            self.stage(pending)
             code, index = 0, None
             for index, command in enumerate(pending["commands"]):
                 code = self.execute(command)
@@ -1985,17 +2155,25 @@ class ControllerRehearsalTests(unittest.TestCase):
             return ledger.snapshot()
 
     def test_gate_chunk_timeout_ruling(self):
-        """Task 13a, rehearsed: M1 to Task 13 under G_RUN's constants (780 s search chunks, gate 7.5); a1-gate's chunk
-        c-001 runs 781 s and times out: exit 1, HALT, held. After the ruling (the amended constants, the generator
-        run from another checkout than the gated root): ``rule`` records it, t13.a1.gate-arm.r2 closes a1-gate,
-        clears the HALT, admits a1-gate-2 (16 core-h, scaled), replays the same jobs at 3600 s (c-001's 781 s now
-        fits) and closes it; the arm is admitted from a1-gate-2's jobs only, and M1 runs on through the gates to
-        final-512. No spec file written before the hold is rewritten."""
+        """Task 13a, rehearsed, with every generator call (init included) from another checkout than the gated root:
+        M1 to Task 13 under G_RUN's constants (780 s search chunks, gate 7.5); a1-gate's chunk c-001 runs 781 s and
+        times out: exit 1, HALT, held. After the ruling (the amended constants): ``rule`` records it; drift of the
+        gated checkout holds ``next`` and the reopen with nothing emitted; t13.a1.gate-arm.r2's three phases close
+        a1-gate, clear the HALT, admit a1-gate-2 (16 core-h, scaled), replay the same jobs at 3600 s (c-001's 781 s
+        now fits) and close it, each phase surviving an interruption and a rerun; ``record`` works under drift; the
+        arm is admitted from a1-gate-2's jobs only, and M1 runs on to final-512. No spec written before the hold is
+        rewritten."""
         scale = REHEARSAL_SIZING.scale
         self.stories.update({"a1-gate-2": BETTER, "a1-cgate": BEST})
         self.run_s.update({"a1-gate.c-001.a1": 781.0, "a1-gate-2.c-001.a1": 781.0})
-        self.steps("init", "--g-run", G_RUN)
         self.elsewhere = True
+        queried = []
+        git_state = self.io.git_state
+        self.io.git_state = lambda root: queried.append(root) or git_state(root)
+        init = self.steps("init", "--g-run", G_RUN)
+        # init checked the ledger header's checkout (the gated root), not the generator's own.
+        self.assertEqual((init["root"], set(queried)), (str(self.root), {str(self.root)}))
+        self.assertEqual(json.loads((self.state / "state/m1.json").read_text())["root"], str(self.root))
         artifacts = REPO / "artifacts/development"
         existed = {name: (artifacts / name).exists() for name in ("run-search-registry", "neural-combat")}
         self.expected_nonzero = frozenset({"t13.a1.gate-arm"})
@@ -2023,6 +2201,12 @@ class ControllerRehearsalTests(unittest.TestCase):
             code, _, err = self.generator(argv)
             self.assertEqual(code, 2, argv)
             self.assertIn(pattern, err)
+        # A drifted gated checkout refuses the ruling too.
+        self.io.head = "d" * 40
+        code, out, err = self.generator(["rule", "--step", "t13.a1.gate-arm", "--reason", RULING])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("is not clean at G_RUN", err)
+        self.io.head = G_RUN
         self.assertEqual(len(self.steps("status")["events"]), events)
         # Without the history's root binding, a generator elsewhere would not find the gated evidence.
         with patch.object(rss, "history_root", contextlib.nullcontext):
@@ -2037,27 +2221,80 @@ class ControllerRehearsalTests(unittest.TestCase):
         self.assertIn("already recorded", err)
         self.assertTrue((self.state / cb.HALT_NAME).exists())  # cleared by the reopened step, not by rule
 
+        # Drift between rule and next (I1): next and the reopen hold, exit 2, and emit nothing.
+        self.io.head = "d" * 40
+        for argv in (["next"], ["reopen", "--step", "t13.a1.gate-arm.r2", "--phase", "open"]):
+            code, out, err = self.generator(argv)
+            self.assertEqual((code, out), (2, ""), argv)
+            self.assertIn("M1 holds", err)
+        self.assertFalse((specs / "t13.a1.gate-arm.r2.json").exists())
+        self.assertNotIn("a1-gate-2", self.ledger()["lanes"])
+        self.io.head = G_RUN
+        pending = self.steps("next")
+        self.assertEqual(pending["step"], "t13.a1.gate-arm.r2")
+        self.stage(pending)
+        self.assertEqual(pending["commands"], [rss.Plan(self.root, self.state, G_RUN).steps(
+            "reopen", "--step", "t13.a1.gate-arm.r2", "--phase", phase) for phase in ("open", "lane", "close")])
+
+        def phase(name: str) -> tuple[int, dict]:
+            command = pending["commands"][("open", "lane", "close").index(name)]
+            code = self.execute(command)
+            return code, json.loads(self.last[2]) if self.last[2] else {}
+
+        # The open phase interrupted right after the held lane's durable close (I2): HALT still in force.
+        real_clear = cb.Ledger.clear_halt
+        with patch.object(cb.Ledger, "clear_halt", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                phase("open")
+        snap = self.ledger()
+        self.assertEqual(snap["lanes"]["a1-gate"]["status"], "closed")
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+        self.assertNotIn("a1-gate-2", snap["lanes"])
+        self.assertIs(cb.Ledger.clear_halt, real_clear)
+        # Run again: the close is skipped, the HALT cleared with the ruling's reason, a1-gate-2 admitted.
+        self.assertEqual(phase("open"), (0, {"phase": "open", "lane": "a1-gate-2",
+                                             "done": ["cleared the HALT", "admitted a1-gate-2"]}))
+        # Interrupted after the admission and run again: nothing left to do.
+        self.assertEqual(phase("open")[0], 0)
+        self.assertEqual(self.last[2].count("already open"), 1)
+        executed = len(self.executed)
+        self.assertEqual(phase("lane")[0], 0)
+        lane_run = self.executed[executed + 1]
+        self.assertEqual((Path(lane_run[1]), lane_run[2], lane_run[-1]),
+                         (self.root / "scripts/neural/cpu_budget.py", "lane", str(specs / "t13.a1.gate-arm.r2.json")))
+        # Interrupted after the lane ran, before its close: the lane phase reports its jobs' outcome, runs nothing.
+        executed, records = len(self.executed), sorted((self.state / cb.JOBS_SUBDIR).glob("a1-gate-2.*.json"))
+        code, out = phase("lane")
+        self.assertEqual((code, len(self.executed), sorted(out["already_ran"].values())),
+                         (0, executed + 1, ["success", "success"]))
+        self.assertEqual(sorted((self.state / cb.JOBS_SUBDIR).glob("a1-gate-2.*.json")), records)
+        self.assertEqual(phase("close"), (0, {"phase": "close", "lane": "a1-gate-2", "done": "closed"}))
+        self.assertEqual(phase("close"), (0, {"phase": "close", "lane": "a1-gate-2", "done": "already closed"}))
+        # record of a command already run stays available under drift; next does not.
+        self.io.head = "d" * 40
+        self.assertEqual(self.steps("record", "--step", "t13.a1.gate-arm.r2", "--exit", "0")["next"],
+                         "t13.a1.gate-arm.admit-arm")
+        code, out, _ = self.generator(["next"])
+        self.assertEqual((code, out), (2, ""))
+        self.io.head = G_RUN
+
         self.expected_nonzero = frozenset({"t13.a2.gate"})
         executed = len(self.executed)
         end, order = self.rehearse(start=False)
         self.assertEqual((end["status"], end["closing"]), ("complete", "recommendation"), end)
         self.assertEqual((end["result"]["arm"], end["result"]["stage"]), ("a1", "continuation"))
-        self.assertEqual(order[:4], ["t13.a1.gate-arm.r2", "t13.a1.gate-arm.admit-arm", "t13.a1.gate",
-                                     "t13.a2.gate-arm"])
+        self.assertEqual(order[:3], ["t13.a1.gate-arm.admit-arm", "t13.a1.gate", "t13.a2.gate-arm"])
         self.assertEqual(order[-1], "t16.final")
-        # The reopened step's commands, as run: the gated root's supervisor, in the order that works.
-        budget = [command for command in self.executed[executed:executed + 5]]
-        self.assertTrue(all(Path(command[1]) == self.root / "scripts/neural/cpu_budget.py" for command in budget))
-        self.assertEqual([command[2:3] + command[7:] for command in budget], [
-            ["close-lane", "--name", "a1-gate"], ["clear-halt", "--reason", RULING],
-            ["admit-lane", "--name", "a1-gate-2", "--reservation", rss._fmt(16.0 * scale)],
-            ["lane", "--spec", str(specs / "t13.a1.gate-arm.r2.json")], ["close-lane", "--name", "a1-gate-2"]])
-        admit = self.executed[executed + 5]
+        admit = self.executed[executed]
         self.assertEqual((Path(admit[1]).name, admit[2]), ("native_registry.py", "admit-arm"))
         self.assertEqual(admit[admit.index("--jobs") + 1:admit.index("--g-run")],
                          ["a1-gate-2.c-000.a1", "a1-gate-2.c-001.a1"])
         snap = self.ledger()
         log = [(e["event"], e.get("lane")) for e in snap["log"]]
+        self.assertEqual(log.count(("close_lane", "a1-gate")), 1)
+        self.assertEqual(log.count(("admit_lane", "a1-gate-2")), 1)
+        self.assertEqual(log.count(("close_lane", "a1-gate-2")), 1)
+        self.assertEqual(log.count(("clear_halt", None)), 1)
         self.assertLess(log.index(("halt", None)), log.index(("close_lane", "a1-gate")))
         self.assertLess(log.index(("close_lane", "a1-gate")), log.index(("clear_halt", None)))
         self.assertLess(log.index(("clear_halt", None)), log.index(("admit_lane", "a1-gate-2")))

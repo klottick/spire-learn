@@ -10,7 +10,7 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 
 ## Summary
 
-**M1 ended by the user's decision (2026-12-11) on a stage-B hold.** No candidate passed a gate, `final-512` was not played, and nothing deployed changes.
+**M1 ended by the user's decision (2026-12-11) on a stage-B hold.** No candidate passed the RUN-SEARCH gate (every S2-ROUND round acceptance passed), `final-512` was not played, and nothing deployed changes.
 
 - **Stage A** (two run-policy PG arms, S1 combat, 4 rounds of 16,384 runs each):
   - Every round was accepted in both arms. On `selection-256` without search, A1 (floors) reached 19.87 mean floors and A2 (floors plus an elite/boss bonus) 20.48, against 19.21 for the round-0 import.
@@ -25,7 +25,7 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 - **The recurring operational failure: limits sized on earlier policies' measurements.**
   - **The A1 gate arm.** Its 780 s search-chunk timeout was sized on the round-0 import's re-baseline walls (max 301 s). A1's round-12 policy had a chunk still playing Act 2 under search at 780 s. The timeout was raised to 3,600 s by ruling.
   - **Stage-B round 2.** Its chunk timeout `T_B` = 4,200 s was derived from the B smoke, played by the round-0 policy. Two chunks under the round-1 policy exceeded it.
-  - **Stage-B round 1's reservation.** It was sized at the smoke's 62.65 CPU-s per run, but the round cost 68.49. That exhausted the lane at its last chunk, and the round was extended by ruling.
+  - **Stage-B round 1's reservation.** It was sized at the smoke's 62.65 CPU-s per run, but its first 31 chunks cost 68.49 (the completed round: 68.13). That exhausted the lane at its last chunk, and the round was extended by ruling.
   - These limits failed on later policies' runs. Whether policy strength caused the longer, costlier runs is not separately established.
   - Future designs should use per-run limits, or rescale timeouts and reservations each round from the current policy's measured walls and rates.
 - **Spend.** 351.2 core-h reconciled, against a cap of 700 that was raised once to 750 (C1, stage B round 2's funding check).
@@ -130,7 +130,7 @@ Both arms failed, so the plan routed to stage B. Its reward follows the higher g
   - Round 1 passed at 700: 633.1 core-h needed, at c_B = 62.65.
   - Round 2 used `c = 1.15 × c_meas` (PR #199): c_meas = 68.13, c = 78.35, R_B = 196.1. It needed 702.6, so it took C1's one-time raise to 750.
 - **Round 1 (k = 9).**
-  - Lane `b-r9` exhausted its reservation, 158.1 core-h sized at c_B, after 31 of 32 chunks. The real rate was 68.49 CPU-s/run.
+  - Lane `b-r9` exhausted its reservation, 158.1 core-h sized at c_B, after 31 of 32 chunks. Those 31 chunks cost 68.49 CPU-s/run; the completed round (32 chunks) cost 68.13.
   - By the user's ruling of 2026-12-11 (PR #199), the lane was extended to 170.99 core-h, and only the missing chunk was played.
   - Rollouts: 8,192 runs, 19.29 mean floors, 0 censored.
   - The update `b-u9` and its diagnostic selection gave 19.37 mean floors, +0.16 over round 0's 19.21.
@@ -167,7 +167,7 @@ M1 did not play `final-512`. It queried `selection-256` with these arms:
 
 ## Budget (core-h)
 
-One row per ledger lane. Source: the supervisor ledger's `status`, saved after closure as `~/scratch/spire-learn/run-search/final-status.json` and archived with the ledger. "Expected" is spec §8's per-lane figure on the decision's bases: 3.75 CPU-s per S1 rollout run, 69 per search run and ≤ 6.9 per S1 selection run. The measured rates were 2.2–2.45 and 62.7–73. "Reserved" is the admitted reservation, with the rulings of 2026-12-10 and 2026-12-11. The 2026-12-10 ruling applies 3,600 s and 16 / 22 core-h to the search gate and final lanes.
+One row per ledger lane. Source: the supervisor ledger's `status`, saved after closure as `~/scratch/spire-learn/run-search/final-status.json` and archived with the ledger. "Expected" is spec §8's per-lane figure on the decision's bases: 3.75 CPU-s per S1 rollout run, 69 per search run and ≤ 6.9 per S1 selection run. Measured rates, per completed run from reconciled lane charges: S1 rollouts 2.18 (smoke A) to 2.49 (`a2-r12`); search rollouts 62.65 (smoke B) to 68.13 (`b-r9`); search selection arms 73.1 (`base-search`), 81.9 (`a1-gate-2`) and 83.0 (`a2-gate`). "Reserved" is the admitted reservation, with the rulings of 2026-12-10 and 2026-12-11. The 2026-12-10 ruling applies 3,600 s and 16 / 22 core-h to the search gate and final lanes.
 
 | Lane | Expected | Reserved | Reconciled | Note |
 | --- | ---: | ---: | ---: | --- |
@@ -216,7 +216,7 @@ One row per ledger lane. Source: the supervisor ledger's `status`, saved after c
 | `final-cand` | 9.8 | 22 | 0.00 | ring-fenced, unused |
 | **Total** | | | **351.2** | |
 
-The cap was 700, raised once to 750. The ledger status after closure shows no out-of-range totals, no record mismatches and `cap_reached` unset, so there was no RS-C2 overrun. Timed-out jobs were charged under RS-C3: measured cgroup CPU, with the ledger's fallback for any unobserved tail.
+The cap was 700, raised once to 750. The ledger status after closure shows no out-of-range totals, no record mismatches and `cap_reached` unset, so there was no RS-C2 overrun. Jobs were charged under RS-C3: with reliable poll evidence, the measured cgroup CPU at the last poll plus the unobserved tail at (end − last poll) × cpus; with unreliable evidence, elapsed × cpus as the fallback. The status snapshot records total charges, not which method each timed-out job used.
 
 ## Caveats
 

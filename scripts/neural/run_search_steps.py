@@ -58,7 +58,13 @@ registry entry or the ledger.
   and keeps its exit and result in a strictly checked receipt: exit 1 only for the supervisor's own report of a
   single job failure, and any exit inconsistent with its result is published as exit 2 (without a receipt, only a
   proven all-success continues; anything else is exit 2); ``close`` closes it. Any crash of the ``reopen`` command
-  is exit 2. Every other hold, and any other step's failure, stays a STOP.
+  is exit 2. **Task 15a:** a stage-B rollout lane step whose ``lane`` command exits 3 (its reservation exhausted;
+  HALT) is a ``Held`` hold too. ``rule`` accepts it only when the ledger shows that lane's exhaustion alone, and records
+  the extension with the ruling (``lane_extension``: reconciled spend plus the bounds of the unplayed chunks and the
+  spare). The step reopens as ``<step>.x2`` in the same lane with the same phases: ``open`` amends the reservation (an
+  ``amend_lane_reservation`` ledger commit; G_RUN's cpu_budget.py reads the lane record, never the log) and clears the
+  HALT; ``lane`` plays only the unplayed chunks; ``close`` closes the lane. Rounds 2 and 3 are sized at 1.15 x c_meas.
+  Every other hold, and any other step's failure, stays a STOP.
 - **The gated checkout and the history lock.** ``init`` starts the history at the ledger header's checkout;
   ``next``, ``rule`` and ``reopen`` refuse (exit 2, nothing emitted) unless the history's root is that checkout and it
   is clean at ``G_RUN`` (read-only git queries); ``record`` stays available. ``state/m1.lock`` serializes every
@@ -163,6 +169,12 @@ BASE_CAP, RAISED_CAP = 700.0, 750.0  # C1: the raise to 750 only if stage B is r
 # Stop rules (C11; spec §1 "The 2% rule", §4 P14/P15, §5).
 A_STOP_CENSORED, B_STOP_CENSORED, SMOKE_STOP_CENSORED = 328, 164, 6
 B_ABANDON_CPU_S_PER_RUN = 90.0
+# User ruling 2026-12-11 (Task 15a): rounds j >= 2 size R_B and the funding check from the measured cost with 15%
+# headroom, c = 1.15 x c_meas (round 1 measured 68.49 CPU-s per run against the smoke's c_B of 62.65).
+B_C_HEADROOM = 1.15
+# A ledger amendment of an exhausted rollout lane's reservation under a ruling (Task 15a): the lane record's
+# ``reservation_core_h`` and this log event, in one commit. G_RUN's cpu_budget.py reads the lane record, never the log.
+AMEND_EVENT = "amend_lane_reservation"
 SMOKE_A_MAX_CPU_S_PER_RUN = 4.4
 
 M1_SCHEMA = "spire-learn-run-search-m1-v1"
@@ -636,12 +648,16 @@ class End:
 
 @dataclass
 class Held(End):
-    """A hold a user ruling may lift (Task 13a): an evaluation arm's lane step whose ``lane`` command exited 1 (a job
-    failed or timed out; the supervisor wrote HALT). Without a ruling it is the same hold as ever; ``rule`` records
-    the ruling, and the program reopens the step as a new attempt in a fresh lane."""
+    """A hold a user ruling may lift. ``job-failure`` (Task 13a): an evaluation arm's lane step whose ``lane`` command
+    exited 1 (a job failed or timed out; the supervisor wrote HALT); the ruling reopens it as a new attempt in a fresh
+    lane. ``exhausted`` (Task 15a): a stage-B rollout lane step whose ``lane`` command exited 3 (the lane's reservation
+    no longer fits its next chunk; HALT); the ruling, which carries the ledger's extension (``lane_extension``),
+    extends the same lane and plays its unplayed chunks. Without a ruling it is the same hold as ever."""
 
     step: str = ""  # the held attempt's step ID
     lane: str = ""  # the held attempt's lane
+    kind: str = "job-failure"  # "job-failure" | "exhausted"
+    spec: dict | None = None  # the held lane step's spec (``exhausted``)
 
 
 @dataclass(frozen=True)
@@ -955,6 +971,67 @@ class M1:
         transitions.update({str(code): f"STOP at lane: {text}" for code, text in LANE_EXITS.items()})
         transitions["other"] = STOP_ALWAYS
         lane = {"name": name, "reservation_core_h": reservation, "stop_censored_at": spec.get("stop_censored_at"),
+                "abandon_cpu_s_per_run": spec.get("abandon_cpu_s_per_run")}
+        return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane,
+                    reopen=reopen)
+
+    def rollout_lane(self, step_id: str, task: int, title: str, spec: dict, *, reservation: float):
+        """A stage-B rollout lane, run as ``lane``. Its reservation running out (the ``lane`` command's exit 3; HALT)
+        is a ``Held`` hold a user ruling may lift once (Task 15a): ``rule`` checks the ledger and records the lane's
+        extension with the ruling, and the step reopens as ``<step_id>.x2`` in the same lane (``extend_step``). Any
+        other nonzero exit, and any nonzero exit of the extension, is a STOP."""
+        step = self.lane_step(step_id, task, title, spec, reservation=reservation)
+        step.transitions[str(cb.EXIT_LANE_EXHAUSTED)] += (
+            f"; if the HALT is this lane's reservation exhaustion alone, a user ruling may extend the lane "
+            f"(run_search_steps.py rule --step {step_id} --reason TEXT)")
+        outcome = yield step
+        if outcome.ok:
+            return
+        if outcome.exit != cb.EXIT_LANE_EXHAUSTED or outcome.command != 1:
+            raise Hold(_describe(outcome, step))
+        ruling = yield Held("hold", _describe(outcome, step), step=step_id, lane=spec["lane"], kind="exhausted",
+                            spec=spec)
+        extension = ruling.get("extension") if isinstance(ruling, dict) else None
+        if not isinstance(extension, dict) or not isinstance(ruling.get("reason"), str) or \
+                extension.get("lane") != spec["lane"]:
+            raise StepsError(f"the ruling on {step_id} is not an object with a reason and this lane's extension")
+        self.ctx.log.append(f"{step_id}: a ruling extends lane {spec['lane']} to {extension['to_core_h']} core-h and "
+                            f"reopens it as {step_id}.x2 for {extension['missing']} ({ruling['reason']})")
+        step = self.extend_step(f"{step_id}.x2", task, f"{title} (extended under a ruling)", spec, extension,
+                                ruling["reason"])
+        outcome = yield step
+        if not outcome.ok:
+            raise Hold(_describe(outcome, step))
+
+    def extend_step(self, step_id: str, task: int, title: str, spec: dict, extension: dict, reason: str) -> Step:
+        """The extension of an exhausted rollout lane (Task 15a), as ``reopen`` phases in the same lane: ``open``,
+        under the ledger lock, amends the lane's reservation to the recorded ``to_core_h`` (its reconciled spend plus
+        the bounds of its unplayed chunks and of the spare) and clears the HALT with the ruling's reason; ``lane``
+        plays only the unplayed chunks, with the spare as the spec had it; ``close`` closes the lane."""
+        name = spec["lane"]
+        missing = set(extension["missing"])
+        jobs = [job for job in spec["jobs"] if job["label"] in missing or job["label"] == spec.get("spare")]
+        if {job["label"] for job in jobs} - {spec.get("spare")} != missing:
+            raise StepsError(f"the extension of {name} names chunks {sorted(missing)} that are not its spec's")
+        schedule = [job["label"] for job in spec["jobs"] if job["label"] != spec.get("spare")]
+        spec = {**spec, "jobs": jobs}
+        spec_file = self.plan.spec_file(step_id)
+        commands = [self.plan.steps("reopen", "--step", step_id, "--phase", phase) for phase in REOPEN_PHASES]
+        reopen = {"kind": "extend", "held_lane": name, "lane": name, "reason": reason, "schedule": schedule, **{
+                      key: extension[key] for key in EXTENSION_KEYS if key != "lane"},
+                  "reservation_core_h": extension["to_core_h"],
+                  "applies": {"open": [self.plan.budget("clear-halt", "--reason", reason)],
+                              "lane": [self.plan.budget("lane", "--spec", spec_file)],
+                              "close": [self.plan.budget("close-lane", "--name", name)]}}
+        transitions = {"0": "the unplayed chunks succeeded (a failure replaced once by the spare): continue",
+                       f"{EXIT_ERROR} at open, lane or close": "STOP: an input error, $G off G_RUN, or the chunks "
+                                                                "only partly run (see recover)",
+                       f"{cb.EXIT_REFUSED} at open or close": "STOP: a ledger refusal (no room under the cap)",
+                       f"{EXIT_STOP} at open": "STOP: the ledger is not in the state the ruling was granted on"}
+        transitions.update({str(code): f"STOP at lane: {text}" for code, text in LANE_EXITS.items()})
+        transitions["other"] = STOP_ALWAYS
+        lane = {"name": name, "reservation_core_h": extension["to_core_h"],
+                "stop_censored_at": spec.get("stop_censored_at"),
                 "abandon_cpu_s_per_run": spec.get("abandon_cpu_s_per_run")}
         return Step(step_id, task, title, commands, transitions, spec=spec, spec_file=spec_file, lane=lane,
                     reopen=reopen)
@@ -1435,6 +1512,7 @@ class M1:
 
         def evaluate() -> dict:
             ledger = self.facts.ledger()
+            measured = {}
             if j == 1:
                 c = c_b
             else:
@@ -1442,7 +1520,9 @@ class M1:
                 for k in B_ROUNDS[:j - 1]:
                     lane_cpu, lane_runs = self.facts.lane_cost(f"b-r{k}")
                     cpu, runs = cpu + lane_cpu, runs + lane_runs
-                c = cpu / runs
+                # The 2026-12-11 ruling: 15% headroom over the measured cost, in R_B and the check alike.
+                measured = {"c_meas": cpu / runs, "headroom": B_C_HEADROOM}
+                c = B_C_HEADROOM * measured["c_meas"]
             r = r_b(c, timeout_b, sizing)
             booked = ceil_core_h(r)  # the reservation the lane books, also the amount checked (fix round 1 M1)
             need = funding_need(ledger["spent_core_h"], j, booked, sizing)
@@ -1450,9 +1530,9 @@ class M1:
                                       raised_cap=self.plan.raised_cap, j=j)
             return {"verdict": verdict, "c": c, "R_B": r, "reservation_core_h": booked, "need_core_h": need,
                     "spent_core_h": ledger["spent_core_h"], "cap_core_h": ledger["cap_core_h"],
-                    "raised": ledger["raised"], "T_B": timeout_b}
+                    "raised": ledger["raised"], "T_B": timeout_b, **measured}
 
-        what = "c_B" if j == 1 else "c_meas"
+        what = "c_B" if j == 1 else "1.15 x c_meas"
         title = (f"funded-path check before B round {j}: reconciled + {4 - j} x (R_B({what}) + U) + F <= cap; "
                  "fails at 700 but passes at 750: raise once (C1); else " + ("a budget STOP" if j == 1 else
                                                                                "short B"))
@@ -1463,13 +1543,13 @@ class M1:
         prefix = f"t15.b.r{k}"
         lane = f"b-r{k}"
         chunks = sizing.b_chunks
-        yield from self.lane(f"{prefix}.rollouts", 15, f"B round {j} (k = {k}): 32 search chunks and the spare c-032 "
-                             "(STOP at 164 censored; abandon above 90 CPU-s per completed run)",
-                             rollout_spec(plan, lane, round_index=k, parent_dir=Path(state["policy_path"]),
-                                          parent_sha=state["policy_sha"], search=identity, chunks=chunks,
-                                          timeout=timeout_b, stop_censored_at=B_STOP_CENSORED,
-                                          abandon=B_ABANDON_CPU_S_PER_RUN),
-                             reservation=reservation)
+        yield from self.rollout_lane(f"{prefix}.rollouts", 15, f"B round {j} (k = {k}): 32 search chunks and the "
+                                     "spare c-032 (STOP at 164 censored; abandon above 90 CPU-s per completed run)",
+                                     rollout_spec(plan, lane, round_index=k, parent_dir=Path(state["policy_path"]),
+                                                  parent_sha=state["policy_sha"], search=identity, chunks=chunks,
+                                                  timeout=timeout_b, stop_censored_at=B_STOP_CENSORED,
+                                                  abandon=B_ABANDON_CPU_S_PER_RUN),
+                                     reservation=reservation)
         batch = yield from self.admit_batch(f"{prefix}.admit-batch", 15, lane, scope="production", round_index=k,
                                             parent_sha=state["policy_sha"], chunks=chunks, spare=chunk_label(chunks),
                                             search=True)
@@ -1648,9 +1728,11 @@ class Driver:
         return event, log
 
     def rule(self, step_id: str, reason: str) -> tuple[dict, list[str]]:
-        """Record a user ruling that lifts the hold of ``step_id`` (Task 13a): only when the history's last outcome is
-        that step's exit 1 at its ``lane`` command (a job failed or timed out) and the step runs an evaluation arm's
-        lane (a ``Held`` hold). The program then reopens it as its next attempt (``M1.arm_lane``)."""
+        """Record a user ruling that lifts the hold of ``step_id``: only for a ``Held`` hold, the history's last outcome
+        being that step's exit 1 at its ``lane`` command in an evaluation arm's lane (Task 13a; the program reopens it
+        as its next attempt, ``M1.arm_lane``) or its exit 3 at the ``lane`` command of a stage-B rollout lane whose
+        ledger shows that lane's reservation exhaustion alone (Task 15a; ``lane_extension``, recorded with the
+        ruling; the program extends the lane, ``M1.rollout_lane``)."""
         item, last = self.item, (self.events[-1] if self.events else None)
         if not isinstance(item, Held):
             if isinstance(last, dict) and "ruling" in last and last.get("step") == step_id:
@@ -1661,13 +1743,19 @@ class Driver:
                 raise StepsError(f"M1 is not held (the program is at {pending}); a ruling lifts a hold only")
             if isinstance(last, dict) and last.get("step") == step_id:
                 raise StepsError(f"the hold of {step_id} ({item.reason}) is not a job failure (exit 1 at the lane "
-                                 "command) of an evaluation arm's lane step: no ruling reopens it")
+                                 "command) of an evaluation arm's lane step, nor the reservation exhaustion (exit 3 "
+                                 "at the lane command) of a stage-B rollout lane step: no ruling lifts it")
             raise StepsError(f"--step {step_id} is not the held step: M1 holds at {item.reason}")
         if step_id != item.step:
             raise StepsError(f"--step {step_id} is not the held step {item.step}")
         if not isinstance(reason, str) or not reason.strip() or reason.startswith("-"):
             raise StepsError("--reason must be non-empty text not starting with '-' (it is the clear-halt reason)")
-        event = {"step": step_id, "ruling": {"reason": reason}}
+        ruling = {"reason": reason}
+        if item.kind == "exhausted":
+            # Task 15a: only for this lane's reservation exhaustion alone, as the ledger shows it now; the extension
+            # is recorded with the ruling, so replay never rereads the ledger.
+            ruling["extension"] = lane_extension(self.plan, item.lane, item.spec)
+        event = {"step": step_id, "ruling": ruling}
         log = self._feed(event)
         self.events.append(event)
         return event, log
@@ -1937,6 +2025,8 @@ def _reopen_phase(plan: Plan, item: Step, phase: str) -> tuple[int, dict]:
     reopen = item.reopen
     path = plan.state_dir / cb.LEDGER_NAME
     if phase == "open":
+        if reopen.get("kind") == "extend":
+            return _extend_open(plan, item, path)
         return _reopen_open(plan, reopen, path)
     if phase == "close":
         with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
@@ -1952,6 +2042,147 @@ def _reopen_phase(plan: Plan, item: Step, phase: str) -> tuple[int, dict]:
 
 def _halts_since(log: list, start: int) -> list[str]:
     return [event.get("reason", "") for event in log[start:] if event.get("event") == "halt"]
+
+
+# -- extending an exhausted rollout lane (Task 15a) -------------------------------------------------------------------
+
+EXTENSION_KEYS = ("lane", "missing", "from_core_h", "to_core_h", "reconciled_cpu_s", "halt")
+
+
+def _halt_reason(path: Path) -> str | None:
+    """The reason in the ``HALT`` file (``{"at", "reason"}``), or None when it is absent or unreadable."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data.get("reason") if isinstance(data, dict) else None
+
+
+def exhaustion_reason(lane: str, label: str, job_: dict) -> str:
+    """The supervisor's exhaustion stop for ``label`` of ``lane`` (cpu_budget.py ``_run_lane``), its HALT reason."""
+    return (f"lane {lane} is at its reservation: job {cb.job_id(lane, label)} (bound "
+            f"{cb.job_bound(job_['cpus'], job_['timeout']):.0f} CPU-s) no longer fits after the lane's reconciled spend")
+
+
+def _extension(snap: dict, halt: str | None, lane: str, schedule: list[str], jobs: dict, spare: str | None) -> dict:
+    """The extension a ruling may grant an exhausted rollout lane, from a ledger snapshot and the HALT file's reason,
+    or a ``StepsError`` naming why the lane's hold is not its reservation exhaustion alone. ``schedule`` is the
+    lane's chunk labels in order (the spare excluded); ``jobs`` maps labels to their spec jobs (the unplayed chunks
+    and the spare at least). The lane must be open with every booked job a successful, reconciled chunk of the
+    schedule and the spare unplayed; the HALT, and the only halt logged since the lane's admission (with no clear or
+    amendment since), must be the exhaustion stop of the first unplayed chunk. The new reservation is the lane's
+    reconciled spend plus the bounds of the unplayed chunks and of the spare (the one-replacement rule), rounded up
+    to 1e-6 core-h."""
+    record = snap["lanes"].get(lane)
+    if record is None or record["status"] != "open":
+        raise StepsError(f"lane {lane} is not an open lane of the ledger")
+    booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
+    chunks = {cb.job_id(lane, label): label for label in schedule}
+    odd = sorted(jid for jid, job in booked.items() if jid not in chunks or job["status"] != cb.RECONCILED
+                 or job["end_status"] != "success")
+    if odd:
+        raise StepsError(f"lane {lane} has jobs that are not successful, reconciled chunks of its schedule: {odd}")
+    missing = [label for jid, label in chunks.items() if jid not in booked]
+    if not missing:
+        raise StepsError(f"lane {lane} has no unplayed chunk")
+    expected = exhaustion_reason(lane, missing[0], jobs[missing[0]])
+    log = snap["log"]
+    admitted = max(i for i, e in enumerate(log) if e.get("event") == "admit_lane" and e.get("lane") == lane)
+    since = log[admitted + 1:]
+    halts = _halts_since(log, admitted + 1)
+    other = sorted({e["event"] for e in since if e.get("event") in ("clear_halt", AMEND_EVENT)})
+    if halt != expected or halts != [expected] or other:
+        raise StepsError(f"the hold of lane {lane} is not its reservation exhaustion alone: HALT {halt!r}, halts "
+                         f"since its admission {halts}, {other or 'no'} clear or amendment since, expected "
+                         f"{expected!r}")
+    reconciled = cb._cpu_total(job["charge_cpu_s"] for job in booked.values())
+    need = reconciled + cb._cpu_total(cb.job_bound(jobs[label]["cpus"], jobs[label]["timeout"])
+                                      for label in [*missing, *([spare] if spare else [])])
+    to = ceil_core_h(need / cb.CORE_H_CPU_S)
+    while to * cb.CORE_H_CPU_S < need:
+        to = ceil_core_h(to + 1e-6)
+    return {"lane": lane, "missing": missing, "from_core_h": record["reservation_core_h"], "to_core_h": to,
+            "reconciled_cpu_s": reconciled, "halt": expected}
+
+
+def lane_extension(plan: Plan, lane: str, spec: dict) -> dict:
+    """``_extension`` for a held rollout lane step's spec, read from the ledger and HALT now (``rule``)."""
+    spare = spec.get("spare")
+    with cb.Ledger.open(plan.state_dir / cb.LEDGER_NAME, cap_core_h=plan.base_cap) as ledger:
+        snap = ledger.snapshot()
+        halt = _halt_reason(plan.state_dir / cb.HALT_NAME)
+    return _extension(snap, halt, lane, [job["label"] for job in spec["jobs"] if job["label"] != spare],
+                      {job["label"]: job for job in spec["jobs"]}, spare)
+
+
+def _extend_open(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
+    """The extension's ``open`` phase, under the ledger lock, safe to run again: amend the lane's reservation once to
+    the ruling's ``to_core_h`` (only on the ledger the ruling was granted on, and only within the cap: a refusal is
+    exit 4), then clear the HALT with the ruling's reason (finishing a clear interrupted after its log write)."""
+    reopen, spec = item.reopen, item.spec
+    lane, reason = reopen["lane"], reopen["reason"]
+    halt_path = plan.state_dir / cb.HALT_NAME
+    done = []
+    with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
+        snap = ledger.snapshot()
+        log = snap["log"]
+        amends = [i for i, e in enumerate(log) if e.get("event") == AMEND_EVENT and e.get("lane") == lane]
+        if not amends:
+            try:
+                found = _extension(snap, _halt_reason(halt_path), lane, reopen["schedule"],
+                                   {job["label"]: job for job in spec["jobs"]}, spec.get("spare"))
+            except StepsError as error:
+                raise ReopenStop(f"{error}; the ruling was granted on another ledger") from None
+            granted = {"lane": lane, **{key: reopen[key] for key in EXTENSION_KEYS if key != "lane"}}
+            if found != granted:
+                raise ReopenStop(f"the ledger now gives the extension {found}, not the ruling's {granted}")
+            old, new = reopen["from_core_h"], reopen["to_core_h"]
+            committed = (ledger.committed_cpu_s() - max(old * cb.CORE_H_CPU_S, found["reconciled_cpu_s"])
+                         + new * cb.CORE_H_CPU_S)
+            if committed > ledger.cap_core_h * cb.CORE_H_CPU_S:
+                raise cb._refuse("global_cap", f"lane {lane} at {new} core-h would commit "
+                                               f"{committed / cb.CORE_H_CPU_S:.4f} core-h against a "
+                                               f"{ledger.cap_core_h} core-h cap")
+
+            def mutate(state, _at):
+                state["lanes"][lane]["reservation_core_h"] = new
+                return {"event": AMEND_EVENT, "lane": lane, "from_core_h": old, "to_core_h": new, "reason": reason}
+
+            ledger._apply(mutate)
+            done.append(f"amended {lane} from {old} to {new} core-h")
+            log = ledger.snapshot()["log"]
+            amends = [len(log) - 1]
+        at = amends[-1]
+        event, record = log[at], ledger.snapshot()["lanes"][lane]
+        if len(amends) != 1 or (event.get("from_core_h"), event.get("to_core_h"), event.get("reason")) != (
+                reopen["from_core_h"], reopen["to_core_h"], reason) or record["reservation_core_h"] != \
+                reopen["to_core_h"] or record["status"] not in ("open", "closed"):
+            raise ReopenStop(f"lane {lane}'s amendments {[log[i] for i in amends]} or its record {record} are not "
+                             "this ruling's")
+        cleared = next((i for i, e in enumerate(log) if i > at and e.get("event") == "clear_halt"
+                        and e.get("reason") == reason), None)
+        # Fix round 1: rerun after the extension closed the lane (an interruption before ``record``): the same
+        # amendment and this ruling's completed clear are done; nothing changes, and a HALT in force still refuses.
+        closed = record["status"] == "closed"
+        if closed and cleared is None:
+            raise ReopenStop(f"lane {lane} was closed before this ruling's clear")
+        if cleared is None:
+            if _halt_reason(halt_path) != reopen["halt"] or _halts_since(log, at + 1):
+                raise ReopenStop(f"the HALT is not lane {lane}'s exhaustion alone (HALT {_halt_reason(halt_path)!r}, "
+                                 f"halts since the amendment {_halts_since(log, at + 1)}); it stays in force")
+            ledger.clear_halt(reason)
+            done.append("cleared the HALT")
+        elif halt_path.exists():
+            later = _halts_since(log, cleared + 1)
+            if not later and halt_path.read_text() == log[cleared].get("halt_text") and not closed:
+                halt_path.unlink()  # the clear was logged; the process stopped before HALT was removed
+                cb._fsync_directory(plan.state_dir)
+                done.append("completed the interrupted clear")
+            elif not later or closed or any(not text.startswith(f"lane {lane}") for text in later):
+                raise ReopenStop(f"a HALT is in force that this ruling's clear did not leave and that is not lane "
+                                 f"{lane}'s own: {later or halt_path.read_text()}; it stays in force")
+    nothing = "nothing: already extended, cleared and closed" if closed else "nothing: already extended"
+    return EXIT_OK, {"phase": "open", "lane": lane, "done": done or [nothing]}
 
 
 def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:
@@ -2088,10 +2319,17 @@ def _lane_result_problem(item: Step, child_exit, result) -> str | None:
         return None
     spare = item.spec.get("spare")
     expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"] if job["label"] != spare}
+    replaced = {}
+    if child_exit == cb.EXIT_OK and spare is not None and set(outcomes) == expected | {cb.job_id(lane, spare)}:
+        # A rollout lane's one replacement (Task 15a): exactly one chunk failed, and the spare played in its place.
+        replaced = {jid: o for jid, o in outcomes.items() if o == "failed"}
+        if len(replaced) != 1 or next(iter(replaced)) not in expected:
+            return f"exit 0, but the supervisor's result has failures {sorted(replaced)} with the spare played"
+        expected = expected | {cb.job_id(lane, spare)}
     if set(outcomes) != expected:
         return f"the supervisor's result lists {len(outcomes)} jobs, not the spec's {len(expected)}"
     if child_exit == cb.EXIT_OK:
-        unsuccessful = sorted((jid, o) for jid, o in outcomes.items() if o != "success")
+        unsuccessful = sorted((jid, o) for jid, o in outcomes.items() if o != "success" and jid not in replaced)
         if unsuccessful or result["stop"] is not None:
             return f"exit 0, but the supervisor's result has {unsuccessful} and stop {result['stop']!r}"
         if result.get("halted") is not False:  # the HALT is sampled after the exit is chosen (fix round 5)
@@ -2179,7 +2417,7 @@ def _reopen_lane(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
             return _receipt_out(out, recorded, from_receipt=True)
         with cb.Ledger.open(path, cap_core_h=plan.base_cap) as ledger:
             snap = ledger.snapshot()
-        booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane}
+        booked = {jid: job for jid, job in snap["jobs"].items() if job["lane"] == lane and _attempts(item, jid)}
         if not booked:
             if (plan.state_dir / cb.HALT_NAME).exists():
                 raise ReopenStop("a HALT is in force: run the open phase first")
@@ -2204,18 +2442,29 @@ def _receipt_out(out: dict, recorded: dict, *, from_receipt: bool) -> tuple[int,
                               "result": recorded["result"]}
 
 
+def _attempts(item: Step, jid: str) -> bool:
+    """Whether a job of the attempt's lane belongs to this attempt: every job of a fresh lane (Task 13a); in an
+    extended lane (Task 15a), only the jobs of its spec (the unplayed chunks and the spare), not the ones played
+    before the exhaustion."""
+    return item.reopen.get("kind") != "extend" or jid in {cb.job_id(item.reopen["lane"], job["label"])
+                                                           for job in item.spec["jobs"]}
+
+
 def _lane_all_success(plan: Plan, item: Step, snap: dict, booked: dict) -> str | None:
-    """``None`` when the ledger proves the lane completed with every job successful; otherwise why not."""
+    """``None`` when the ledger proves the attempt's lane jobs completed with every job successful (the spare
+    unplayed); otherwise why not."""
     lane = item.reopen["lane"]
     live = sorted(jid for jid, job in booked.items() if job["status"] != cb.RECONCILED)
     if live:
         return f"jobs {live} are not reconciled"
     log = snap["log"]
-    started = min(i for i, e in enumerate(log) if e.get("event") == "start_job" and e.get("lane") == lane)
+    started = min(i for i, e in enumerate(log) if e.get("event") == "start_job" and e.get("lane") == lane
+                  and _attempts(item, e.get("job_id")))
     halts = _halts_since(log, started)
     halted = (plan.state_dir / cb.HALT_NAME).exists()
-    ended = {e["job_id"]: e["status"] for e in log if e.get("event") == "end_job" and e.get("lane") == lane}
-    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"]}
+    ended = {e["job_id"]: e["status"] for e in log if e.get("event") == "end_job" and e.get("lane") == lane
+             and _attempts(item, e["job_id"])}
+    expected = {cb.job_id(lane, job["label"]) for job in item.spec["jobs"] if job["label"] != item.spec.get("spare")}
     if set(booked) != expected or set(ended) != expected:
         return f"{len(ended)} of {len(expected)} jobs ended ({len(booked)} booked)"
     failed = sorted((jid, status) for jid, status in ended.items() if status != "success")

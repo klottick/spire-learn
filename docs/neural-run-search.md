@@ -14,24 +14,31 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 
 - **Stage A** (two run-policy PG arms, S1 combat, 4 rounds of 16,384 runs each):
   - Every round was accepted in both arms. On `selection-256` without search, A1 (floors) reached 19.87 mean floors and A2 (floors plus an elite/boss bonus) 20.48, against 19.21 for the round-0 import.
-  - **Both arms FAILED the pre-registered RUN-SEARCH gate.** It is played with search against the search baseline (21.32).
+  - **Neither candidate passed the pre-registered RUN-SEARCH gate.** It is played with search against the search baseline (21.32).
     - A2: +1.30 floors (threshold met), p = 0.073 (needed < 0.025), Act 3 in 11/256 (needed 13).
     - A1: +0.73 floors, p = 0.27, Act 3 in 9/256.
-  - Both arms passed the Act 1 boss criterion (0.61 and 0.63 against a 0.53 threshold). Both beat the baseline on every measure, but not by the pre-registered margin.
+  - Both arms passed the Act 1 boss criterion (0.61 and 0.63 against a 0.53 threshold). Both were ahead of the baseline in mean floors, Act 3 reach and Act 1 boss win rate. Censors and Heart wins were tied, at zero. Neither was ahead by the pre-registered margin.
 - **Stage B** (search in the loop, the `b-wins` reward, 3 rounds of 8,192 runs planned):
-  - Round 1 completed. Its diagnostic selection gave 19.37 mean floors (+0.16 over round 0).
+  - Round 1 completed. Its diagnostic selection (S1 only, no search) gave 19.37 mean floors (+0.16 over round 0).
   - Round 2 stopped after 15 of 32 chunks: two chunks exceeded the 4,200 s timeout `T_B`, and a second failure halts a round.
   - The user closed M1 rather than raise `T_B` and replay the round. There is no B gate.
-- **The recurring operational failure: chunk timeouts sized on the untrained policy.**
-  - Twice, an improving policy played longer runs under search than the policy the timeouts were sized on: the A1 gate arm (780 s, then raised to 3,600 s by ruling) and stage-B round 2 (4,200 s).
-  - Rollout costs also rose with policy strength: stage B's smoke measured 62.7 CPU-s per run, its round 1 cost 68.5, and that exhausted its lane reservation. The round was extended by ruling.
-  - Future designs should size per-run limits, or rescale timeouts from the current policy's measured walls each round.
+- **The recurring operational failure: limits sized on earlier policies' measurements.**
+  - **The A1 gate arm.** Its 780 s search-chunk timeout was sized on the round-0 import's re-baseline walls (max 301 s). A1's round-12 policy had a chunk still playing Act 2 under search at 780 s. The timeout was raised to 3,600 s by ruling.
+  - **Stage-B round 2.** Its chunk timeout `T_B` = 4,200 s was derived from the B smoke, played by the round-0 policy. Two chunks under the round-1 policy exceeded it.
+  - **Stage-B round 1's reservation.** It was sized at the smoke's 62.65 CPU-s per run, but the round cost 68.49. That exhausted the lane at its last chunk, and the round was extended by ruling.
+  - These limits failed on later policies' runs. Whether policy strength caused the longer, costlier runs is not separately established.
+  - Future designs should use per-run limits, or rescale timeouts and reservations each round from the current policy's measured walls and rates.
 - **Spend.** 351.2 core-h reconciled, against a cap of 700 that was raised once to 750 (C1, stage B round 2's funding check).
 
 ## Identity
 
 - **Simulator.** Spire Gym v1.2.9, commit `7130cd19d52d5af6d19c87ed84bf268258029173`, clean, rules epoch `gym-1.2.9`.
-- **Learner.** Every container job ran at `G_RUN` = `3319f3d52e72fe22d3188bb190afeba5327778a5` (PR #197) in the clean detached checkout `spire-learn-gated`. After PR #198 and PR #199, the host step generator ran from a separate detached checkout. Container and admission commands kept calling `G_RUN`'s scripts, and every job's learner revision is `G_RUN`.
+- **Learner.**
+  - **M1 execution (Task 11 onward).** Every container job ran at `G_RUN` = `3319f3d52e72fe22d3188bb190afeba5327778a5` (PR #197) in the clean detached checkout `spire-learn-gated`. This covers the selectors, arms, rollouts, updates, gates and stage B. After PR #198 and PR #199, the host step generator ran from a separate detached checkout. Container and admission commands kept calling `G_RUN`'s scripts, and every M1 job's learner revision is `G_RUN`.
+  - **Prerequisite jobs ran at earlier revisions.**
+    - The boss-row check ran at `cd2e78a`.
+    - The native qualification ran at `G_Q` = `0125d75`.
+    - The per-task gated selectors (lanes `pre-gated` and `gated-t8`) ran at their tasks' branch heads.
 - **Pins.**
   - The round-0 policy is the imported stage-2 policy `PSHA` = `fa3ba784…4f39`.
   - Combat is the S1 student `S1CK` = `b67d1cd7…45da`, frozen.
@@ -79,6 +86,7 @@ Each round, the arm played its rollout batch, then a PG update and a 256-run arg
 | 11 | 18.29 | 19.61 | +0.39 | 18.28 | 20.32 | +1.10 |
 | 12 | 18.59 | 19.87 | +0.66 | 18.63 | 20.48 | +1.27 |
 
+- **Sources.** Rollout and selection means and the censor counts are aggregated from each lane's `runs.jsonl`. Acceptance deltas come from `$FR/gates/<arm>-r<k>-acceptance.json`.
 - **Acceptance.** Every round was accepted in both arms, with 0 censored selection runs.
 - **A1 round 11** was accepted at −0.30 against round 10. That is within the S2-ROUND tolerance, and the round-0 comparison held at +0.39.
 - **Rollout censors** (all `fight_cap`): r9 7; A1 5, 5, 9; A2 7, 9, 10. All are well under the 328 stop.
@@ -91,13 +99,15 @@ Each candidate (round 12) played `selection-256` with search on elites and bosse
 | Criterion | A1 | A2 | Threshold |
 | --- | --- | --- | --- |
 | Mean floors (candidate / baseline) | 22.05 / 21.32 | 22.62 / 21.32 | — |
-| Mean floor difference | +0.73 (sum 188) | +1.30 | ≥ +1.0 |
+| Mean floor difference (sum / pairs) | +0.73 (188 / 256) | +1.30 (333 / 256) | ≥ +1.0 |
 | Signs (higher / lower / ties) | 76 / 62 / 118 | 80 / 58 / 118 | — |
 | Exact sign test p | 0.268 | 0.0735 | < 0.025 |
 | Act 3 reached | 9 / 256 | 11 / 256 | ≥ 13 |
 | Act 1 boss won / entered | 144 / 237 = 0.608 | 149 / 237 = 0.629 | ≥ 0.53 |
-| Censored (candidate − baseline) | 0 | 0 | STOP at ≥ 3 |
+| Censored: candidate, baseline, margin | 0, 0, 0 | 0, 0, 0 | STOP at margin ≥ 3 |
 | **Verdict** | **FAIL** | **FAIL** | |
+
+The full reports are `$FR/gates/a1.json` and `a2.json`, with `FR=$A/full-run/gym-1.2.9/run-search`. They include the bootstrap interval, the settled-pair sensitivity (identical here: no censors) and the Act 2 assignment and unmatched counts. Their p-values and intervals are "an operational threshold on a reused panel, descriptive after selection" (#2c).
 
 **Act 2 boss wins** (won / fought; descriptive):
 
@@ -127,7 +137,7 @@ Both arms failed, so the plan routed to stage B. Its reward follows the higher g
 - **Round 2 (k = 10).**
   - Lane `b-r10` stopped with exit 1. Chunks `c-009` and `c-013` both timed out at T_B = 4,200 s. That is a second failure; the spare covers one.
   - Completed chunks took 1,947–3,008 s; round 1's slowest was 2,716 s.
-  - 15 chunks succeeded, with a partial rollout mean of 19.73. 16 were not started.
+  - 15 chunks succeeded and 16 were not started. The partial rollout mean is 19.75 over the 3,840 runs of the 15 successful chunks, aggregated from their `runs.jsonl` after the lane drained. Including the 124 rows the two timed-out chunks wrote gives 19.73 over 3,964. The ledger's in-flight 19.76 over 3,756 was an earlier snapshot.
   - The user closed M1 here (2026-12-11), with no B gate and no `final-512`.
 
 This is reported as "this search-in-the-loop configuration did not complete". It is not an isolated effect of search-played fights. B also differed in rounds, sample size and return.
@@ -138,7 +148,11 @@ Not played. M1 ended on a hold before Task 16.
 
 ## `selection-256` queries in M1
 
-The panel has been used before: stage 1, stage 2 (round selection), stage 3, boss-time search, and the gym-1.2.9 re-baseline arms `s1` and `s1-search`. `final-512` was last played report-only in the re-baseline (19.07). M1 queried `selection-256` with these arms:
+`selection-256` has been used before: stage 1, stage 2 (round selection), stage 3, boss-time search, and the gym-1.2.9 re-baseline arms `s1` and `s1-search`. `final-512` was played report-only twice before, in different epochs that are not pooled:
+- the gym-1.2.4 stage-2 round 8 vs stage-1 comparison ([stage 2](neural-run-decisions-stage2.md));
+- the gym-1.2.9 re-baseline's stage-2 policy (19.07).
+
+M1 did not play `final-512`. It queried `selection-256` with these arms:
 
 | Arm | Use | Mean floors |
 | --- | --- | ---: |
@@ -153,30 +167,56 @@ The panel has been used before: stage 1, stage 2 (round selection), stage 3, bos
 
 ## Budget (core-h)
 
-Reservations come from spec §8, with the rulings of 2026-12-10 and 2026-12-11. The expected bases were 3.75 CPU-s per S1 rollout run and 69 per search run. Measured: 2.2–2.45 and 62.7–73.
+One row per ledger lane. Source: the supervisor ledger's `status`, saved after closure as `~/scratch/spire-learn/run-search/final-status.json` and archived with the ledger. "Expected" is spec §8's per-lane figure on the decision's bases: 3.75 CPU-s per S1 rollout run, 69 per search run and ≤ 6.9 per S1 selection run. The measured rates were 2.2–2.45 and 62.7–73. "Reserved" is the admitted reservation, with the rulings of 2026-12-10 and 2026-12-11. The 2026-12-10 ruling applies 3,600 s and 16 / 22 core-h to the search gate and final lanes.
 
-| Lane(s) | Reserved | Reconciled |
-| --- | ---: | ---: |
-| Prerequisite lanes (boss-check, native-qual, pre-gated, gated-t8) | — | 0.05 |
-| `checks` | 6 | 0.46 |
-| `r0-sel` | 1.5 | 0.31 |
-| `base-search` | 7.5 | 5.20 |
-| `smoke-a` + `smoke-a-play` | 4 + 0.93 | 0.17 |
-| `r9` (shared rollouts) | 24 | 11.13 |
-| A1 rollouts r10–r12 | 3 × 24 | 33.17 |
-| A2 rollouts r10–r12 | 3 × 24 | 33.42 |
-| A1 + A2 updates (8) | 8 × 4 | 3.92 |
-| A1 + A2 selections (8) | 8 × 1.5 | 2.58 |
-| `a1-gate` (timed out, then closed) | 7.5 | 2.16 |
-| `a1-gate-2`, `a2-gate` | 16 + 16 | 11.72 |
-| `smoke-b` | 11 | 4.46 |
-| `b-r9` | 158.12 → 170.99 | 155.04 |
-| `b-u9`, `b-s9` | 2.5 + 1.5 | 0.60 |
-| `b-r10` | 196.13 | 86.77 |
-| `b-gate`, `final-cand` (ring-fenced, unused) | 16 + 22 | 0 |
-| **Total** | | **351.2** |
+| Lane | Expected | Reserved | Reconciled | Note |
+| --- | ---: | ---: | ---: | --- |
+| `boss-check` | 0.2 | 2.5 | 0.00 |  |
+| `pre-gated` | 0.6 | 6 | 0.02 |  |
+| `pre-gated-2` | — | 2 | 0.00 | admitted at 2, below one selector bound; closed unused (C-T8) |
+| `native-qual` | 0.3 | 4 | 0.02 |  |
+| `gated-t8` | — | 6 | 0.01 | C-T8 contingency for Tasks 8–10 gated runs |
+| `checks` | 1.5 | 6 | 0.46 |  |
+| `r0-sel` | 0.4 | 1.5 | 0.31 |  |
+| `base-search` | 5.1 | 7.5 | 5.20 |  |
+| `smoke-a` | 0.6 | 4 | 0.16 | smoke rollout and update; 4 core-h envelope |
+| `smoke-a-play` | — | 0.933334 | 0.01 | booked after smoke-a closed, inside the 4 core-h envelope (0.16 + 0.93 ≤ 4) |
+| `r9` | 17.1 | 24 | 11.13 |  |
+| `a1-u9` | 0.5 | 4 | 0.49 |  |
+| `a1-s9` | 0.5 | 1.5 | 0.31 |  |
+| `a2-u9` | 0.5 | 4 | 0.49 |  |
+| `a2-s9` | 0.5 | 1.5 | 0.33 |  |
+| `a1-r10` | 17.1 | 24 | 10.92 |  |
+| `a1-u10` | 0.5 | 4 | 0.48 |  |
+| `a1-s10` | 0.5 | 1.5 | 0.31 |  |
+| `a2-r10` | 17.1 | 24 | 10.99 |  |
+| `a2-u10` | 0.5 | 4 | 0.49 |  |
+| `a2-s10` | 0.5 | 1.5 | 0.32 |  |
+| `a1-r11` | 17.1 | 24 | 11.06 |  |
+| `a1-u11` | 0.5 | 4 | 0.49 |  |
+| `a1-s11` | 0.5 | 1.5 | 0.32 |  |
+| `a2-r11` | 17.1 | 24 | 11.11 |  |
+| `a2-u11` | 0.5 | 4 | 0.50 |  |
+| `a2-s11` | 0.5 | 1.5 | 0.33 |  |
+| `a1-r12` | 17.1 | 24 | 11.19 |  |
+| `a1-u12` | 0.5 | 4 | 0.48 |  |
+| `a1-s12` | 0.5 | 1.5 | 0.34 |  |
+| `a2-r12` | 17.1 | 24 | 11.32 |  |
+| `a2-u12` | 0.5 | 4 | 0.50 |  |
+| `a2-s12` | 0.5 | 1.5 | 0.32 |  |
+| `a1-gate` | 5.1 | 7.5 | 2.16 | timed out at 780 s; closed by the 2026-12-10 ruling |
+| `a1-gate-2` | (retry) | 16 | 5.82 |  |
+| `a2-gate` | 5.1 | 16 | 5.90 |  |
+| `smoke-b` | 4.9 | 11 | 4.46 |  |
+| `b-r9` | 157 | 170.99 | 155.04 | extended 158.115307 → 170.990285 by the 2026-12-11 ruling |
+| `b-u9` | 0.8 | 2.5 | 0.27 | expected 0.8 covers update and diagnostic |
+| `b-s9` | (in b-u9) | 1.5 | 0.33 |  |
+| `b-r10` | 157 | 196.129 | 86.77 | halted: second failure (two 4,200 s timeouts) |
+| `b-gate` | 5.1 | 16 | 0.00 | ring-fenced, unused |
+| `final-cand` | 9.8 | 22 | 0.00 | ring-fenced, unused |
+| **Total** | | | **351.2** | |
 
-The cap was 700, raised once to 750. No RS-C2 overrun occurred. Timed-out jobs were charged their measured CPU.
+The cap was 700, raised once to 750. The ledger status after closure shows no out-of-range totals, no record mismatches and `cap_reached` unset, so there was no RS-C2 overrun. Timed-out jobs were charged under RS-C3: measured cgroup CPU, with the ledger's fallback for any unobserved tail.
 
 ## Caveats
 
@@ -184,4 +224,4 @@ The cap was 700, raised once to 750. No RS-C2 overrun occurred. Timed-out jobs w
 - The #2c wording applies to every `selection-256` statistic above.
 - Rule D is UNCONFIRMED (M0).
 - The floor and win heads are stale, and the Champ and Collector rows are PG-stale.
-- "0 fault censors" refers to the lanes above. No Capacity or `issued_combat_cards` censor occurred.
+- The re-baseline's "0 fault censors in 4,096" refers to `stage2-r40` only. In M1, from the lanes' `runs.jsonl`, every censored run was a `fight_cap` censor. There were 54 in rollouts: smoke-a 1, r9 7, A1 5/5/9, A2 7/9/10, b-r10 1. Selection and gate arms had none. There were 0 fault, Capacity or `issued_combat_cards` censors.

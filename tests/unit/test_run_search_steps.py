@@ -1246,6 +1246,59 @@ class ExtendLedgerTests(unittest.TestCase):
         self.assertEqual(sorted(jid for jid, job in snap["jobs"].items() if job["lane"] == "b-r9"),
                          [cb.job_id("b-r9", rss.chunk_label(i)) for i in range(32)])
 
+    def reopen_command(self, item: rss.Step, phase: str) -> tuple[int, dict | None, str]:
+        """``main(["reopen", "--step", <.x2>, "--phase", phase])`` with this test's plan and ``item`` pending (the
+        history, the gated check and the spec write stubbed)."""
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rss, "history_root", contextlib.nullcontext), \
+                patch.object(rss, "_driver", return_value=(self.plan, {}, SimpleNamespace(item=item))), \
+                patch.object(rss, "check_gated"), patch.object(rss, "_write_spec"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rss.main(["reopen", "--step", self.SID, "--phase", phase])
+        return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+    def test_rerun_after_close_before_record(self):
+        """Fix round 1: the three phases succeeded and the controller stopped before ``record``; ``next`` emits them
+        again. Each exits 0 and changes nothing: open reports the amendment and clear done on the closed lane, lane
+        returns its receipt without running, close finds the lane closed. A HALT in force still refuses open."""
+        self.exhausted()
+        item = self.ruled()
+        with self.supervisor({"c-031": "success"}):
+            for phase in ("open", "lane", "close"):
+                self.assertEqual(self.reopen_command(item, phase)[0], 0, phase)
+            ledger, receipt = self.path.read_bytes(), rss.lane_receipt_path(self.plan, self.SID).read_bytes()
+            outs = {}
+            for phase in ("open", "lane", "close"):
+                code, outs[phase], err = self.reopen_command(item, phase)
+                self.assertEqual(code, 0, f"{phase}: {err}")
+        self.assertEqual(outs["open"]["done"], ["nothing: already extended, cleared and closed"])
+        self.assertEqual((outs["lane"]["from_receipt"], outs["lane"]["exit"]), (True, 0))
+        self.assertEqual(outs["close"]["done"], "already closed")
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual((self.path.read_bytes(), rss.lane_receipt_path(self.plan, self.SID).read_bytes()),
+                         (ledger, receipt))
+        self.assertFalse((self.state / cb.HALT_NAME).exists())
+        # A HALT in force after the close (an unrelated one, or the extension's own clear text again) refuses.
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as handle:
+            handle.halt("lane a2-gate: job a2-gate.c-000.a1 failed (failed)")
+        self.assertEqual(self.reopen_command(item, "open")[0], rss.EXIT_STOP)
+        (self.state / cb.HALT_NAME).write_text(json.dumps({"reason": B_HALT}))
+        self.assertEqual(self.reopen_command(item, "open")[0], rss.EXIT_STOP)
+        self.assertTrue((self.state / cb.HALT_NAME).exists())
+
+    def test_a_lane_closed_before_the_clear_is_refused(self):
+        self.exhausted()
+        item = self.ruled()
+        real = cb.Ledger.clear_halt
+        with patch.object(cb.Ledger, "clear_halt", side_effect=RuntimeError("stopped before the clear")), \
+                self.assertRaises(RuntimeError):
+            rss._reopen_phase(self.plan, item, "open")
+        self.assertIs(cb.Ledger.clear_halt, real)
+        with cb.Ledger.open(self.path, cap_core_h=700.0) as handle:
+            handle.close_lane("b-r9")
+        with self.assertRaisesRegex(rss.ReopenStop, "closed before this ruling's clear"):
+            rss._reopen_phase(self.plan, item, "open")
+
     def test_lane_keeps_one_replacement_by_the_spare(self):
         """c-031 fails and the spare c-032 plays in its place: the supervisor's exit 0, kept (the batch's
         one-replacement rule); without a receipt it is not proven (exit 2)."""

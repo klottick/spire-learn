@@ -2156,11 +2156,16 @@ def _extend_open(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
         event, record = log[at], ledger.snapshot()["lanes"][lane]
         if len(amends) != 1 or (event.get("from_core_h"), event.get("to_core_h"), event.get("reason")) != (
                 reopen["from_core_h"], reopen["to_core_h"], reason) or record["reservation_core_h"] != \
-                reopen["to_core_h"] or record["status"] != "open":
+                reopen["to_core_h"] or record["status"] not in ("open", "closed"):
             raise ReopenStop(f"lane {lane}'s amendments {[log[i] for i in amends]} or its record {record} are not "
                              "this ruling's")
         cleared = next((i for i, e in enumerate(log) if i > at and e.get("event") == "clear_halt"
                         and e.get("reason") == reason), None)
+        # Fix round 1: rerun after the extension closed the lane (an interruption before ``record``): the same
+        # amendment and this ruling's completed clear are done; nothing changes, and a HALT in force still refuses.
+        closed = record["status"] == "closed"
+        if closed and cleared is None:
+            raise ReopenStop(f"lane {lane} was closed before this ruling's clear")
         if cleared is None:
             if _halt_reason(halt_path) != reopen["halt"] or _halts_since(log, at + 1):
                 raise ReopenStop(f"the HALT is not lane {lane}'s exhaustion alone (HALT {_halt_reason(halt_path)!r}, "
@@ -2169,14 +2174,15 @@ def _extend_open(plan: Plan, item: Step, path: Path) -> tuple[int, dict]:
             done.append("cleared the HALT")
         elif halt_path.exists():
             later = _halts_since(log, cleared + 1)
-            if not later and halt_path.read_text() == log[cleared].get("halt_text"):
+            if not later and halt_path.read_text() == log[cleared].get("halt_text") and not closed:
                 halt_path.unlink()  # the clear was logged; the process stopped before HALT was removed
                 cb._fsync_directory(plan.state_dir)
                 done.append("completed the interrupted clear")
-            elif not later or any(not text.startswith(f"lane {lane}") for text in later):
+            elif not later or closed or any(not text.startswith(f"lane {lane}") for text in later):
                 raise ReopenStop(f"a HALT is in force that this ruling's clear did not leave and that is not lane "
                                  f"{lane}'s own: {later or halt_path.read_text()}; it stays in force")
-    return EXIT_OK, {"phase": "open", "lane": lane, "done": done or ["nothing: already extended"]}
+    nothing = "nothing: already extended, cleared and closed" if closed else "nothing: already extended"
+    return EXIT_OK, {"phase": "open", "lane": lane, "done": done or [nothing]}
 
 
 def _reopen_open(plan: Plan, reopen: dict, path: Path) -> tuple[int, dict]:

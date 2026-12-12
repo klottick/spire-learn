@@ -39,7 +39,7 @@ PSHA = rss.PSHA
 # -- the gate (pure arithmetic) ----------------------------------------------------------------------------------------
 
 def batch(*, n: int = 1000, floors: int = 18, extra: int = 0, act3: int = 0, act1=(0, 0), censored: int = 0,
-          lane: str = "pl-r13", round_index: int = 13) -> dict:
+          lane: str = "pl-r13", round_index: int = 13, parent: str = R12) -> dict:
     """A batch's run and fight rows: every run reaches ``floors`` (``extra`` runs one more), the first ``act3`` reach
     Act 3, the first ``act1[1]`` enter the Act 1 boss and the first ``act1[0]`` of those win it, the last ``censored``
     are censored at the turn cap."""
@@ -52,11 +52,17 @@ def batch(*, n: int = 1000, floors: int = 18, extra: int = 0, act3: int = 0, act
         fights[index] = [{"act": 1, "kind": "hallway", "outcome": "victory"}]
         if index < entered:
             fights[index].append({"act": 1, "kind": "boss", "outcome": "victory" if index < won else "death"})
-    return {"lane": lane, "seq": 1, "round": round_index, "parent_sha256": R12, "rows": rows, "fights": fights}
+        if rows[-1]["censored"]:
+            fights[index].append({"act": 1, "kind": "hallway", "outcome": "censored", "censor_reason": "turn_cap"})
+    return {"lane": lane, "seq": 1, "round": round_index, "parent_sha256": parent,
+            "scheduled": {"first": 0, "count": n}, "rows": rows, "fights": fights}
 
 
 B0 = dict(floors=18, act3=100, act1=(400, 1000), censored=5)
 B8 = dict(floors=19, extra=200, act3=160, act1=(400, 1000), censored=5)  # +1.2 floors, 1.6 x Act 3, equal rate
+# The same thresholds on the approved 16,384-run batches (3,277 extra floors: 19.2000488 >= 18 + 1.2).
+B0_FULL = dict(n=16384, floors=18, act3=100, act1=(400, 1000), censored=5)
+B8_FULL = dict(n=16384, floors=19, extra=3277, act3=160, act1=(400, 1000), censored=5)
 
 
 def verdict(b0: dict, b8: dict) -> tuple[str, dict]:
@@ -111,6 +117,19 @@ class GateArithmeticTests(unittest.TestCase):
         bad["rows"][-1]["censor_reason"] = "mystery"
         with self.assertRaises(rss.StepsError):
             pl.evaluate_gate(batch(**B0), bad)
+        # Censor consistency and the producer's fight labels (native_registry's checks).
+        cases = {"uncensored with a reason": lambda b: b["rows"][3].update(censor_reason="fight_cap"),
+                 "censored without its fight": lambda b: b["fights"][999].pop(),
+                 "a boss fight without an outcome": lambda b: b["fights"][3][1].pop("outcome"),
+                 "an unknown fight kind": lambda b: b["fights"][3][0].update(kind="shop"),
+                 "a fight act out of range": lambda b: b["fights"][3][0].update(act=5),
+                 "act_reached out of range": lambda b: b["rows"][3].update(act_reached=0)}
+        for name, damage in cases.items():
+            with self.subTest(name):
+                bad = batch(**B8)
+                damage(bad)
+                with self.assertRaises(rss.StepsError):
+                    pl.evaluate_gate(batch(**B0), bad)
         with self.assertRaises(rss.StepsError):
             pl.evaluate_gate(batch(**B0), {**batch(**B8), "rows": []})
 
@@ -118,17 +137,24 @@ class GateArithmeticTests(unittest.TestCase):
 # -- the gate (admitted evidence) -----------------------------------------------------------------------------------
 
 class GateEvidenceTests(registry_tests._Registry):
-    """``gate`` reads each lane's admitted batch: the registry's batch entry (its chain verified) and each job's
-    ``runs.jsonl`` and ``fights.jsonl``, refused unless their bytes have the admitted digests."""
+    """``gate`` reads the current block's B0 and B8 only: each lane's admitted batch (the registry's batch entry, its
+    chain verified; each job's ``runs.jsonl`` and ``fights.jsonl``, refused unless their bytes have the admitted
+    digests), bound to the schedule ``0:16384``, the block's rounds and the parent pins."""
 
-    def admit_lane(self, lane: str, round_index: int, spec: dict, chunks: int = 2) -> int:
-        rows = batch(n=chunks * 4, lane=lane, round_index=round_index, **spec)
+    def admit_lane(self, lane: str, round_index: int, spec: dict, *, chunks: int = 2, parent: str = R12,
+                   damage=None) -> int:
+        rows = batch(lane=lane, round_index=round_index, **{"n": 16384, **spec})
+        n = len(rows["rows"])
+        if damage is not None:
+            damage(rows)
+        size = n // chunks
         jobs, digests, shas = [], {}, {}
         for chunk in range(chunks):
             def build(output: Path, chunk=chunk) -> None:
                 output.mkdir()
-                runs = rows["rows"][chunk * 4:(chunk + 1) * 4]
-                fights = [{**f, "run": r["index"], "run_id": r["run_id"]} for r in runs for f in rows["fights"][r["index"]]]
+                runs = rows["rows"][chunk * size:(chunk + 1) * size]
+                fights = [{**f, "run": r["index"], "run_id": r["run_id"]} for r in runs
+                          for f in rows["fights"][r["index"]]]
                 (output / "summary.json").write_text("{}")
                 (output / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
                 (output / "fights.jsonl").write_text("".join(json.dumps(f) + "\n" for f in fights))
@@ -137,10 +163,10 @@ class GateEvidenceTests(registry_tests._Registry):
             digests[jid] = record["end"]["digests"]
             shas[jid] = self.record_sha(jid)
         entry = nr._append_entry(registry_tests.NEW, {
-            "kind": "batch", "scope": "production", "round": round_index, "parent_sha256": R12,
+            "kind": "batch", "scope": "production", "round": round_index, "parent_sha256": parent,
             "rules_epoch": registry_tests.NEW, "combat_checkpoint_sha256": registry_tests.S1CK,
-            "search_identity": None, "scheduled": {"first": 0, "count": chunks * 4}, "replaced": [],
-            "index_set": [[0, chunks * 4]], "jobs": jobs, "digests": digests, "job_record_sha256s": shas,
+            "search_identity": None, "scheduled": {"first": 0, "count": n}, "replaced": [],
+            "index_set": [[0, n]], "jobs": jobs, "digests": digests, "job_record_sha256s": shas,
             "win_counters": "reconciled"})
         return entry["seq"]
 
@@ -155,44 +181,77 @@ class GateEvidenceTests(registry_tests._Registry):
         self.state.mkdir()
         with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
             ledger.init(profile=self.header["profile"], root=str(self.root), authority="test")
+        state = initial_state(rss.Plan(root=self.root, state_dir=self.state, g_run=G_RUN))
+        state["block"].update(b0_lane="pl-r13", b0_parent_sha256=R12)
+        state["next_round"] = 21
+        pl.save_state(self.state, state)
 
-    def test_pass_fail_and_report(self):
-        self.admit_lane("pl-r13", 13, dict(floors=18, act3=1, act1=(2, 4)))
-        self.admit_lane("pl-r21", 21, dict(floors=20, act3=2, act1=(3, 4)))
-        self.admit_lane("pl-r22", 22, dict(floors=18, act3=2, act1=(3, 4)))
+    LANES = ("--b0-lane", "pl-r13", "--b8-lane", "pl-r21")
+
+    def test_pass_and_report(self):
+        self.admit_lane("pl-r13", 13, B0_FULL)
+        self.admit_lane("pl-r21", 21, B8_FULL)
         out = self.root / "gate.json"
-        code, printed = self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r21", "--out", str(out))
+        code, printed = self.gate(*self.LANES, "--out", str(out))
         self.assertEqual(code, pl.EXIT_OK, printed)
         report = json.loads(out.read_text())
         self.assertEqual(json.loads(printed), report)
         self.assertEqual(report["verdict"], "PASS")
-        self.assertEqual(report["batches"]["b8"]["n"], 8)
-        self.assertEqual(report["batches"]["b8"]["act3_reached"], 2)
-        self.assertEqual(report["batches"]["b0"]["act1_boss"], {"won": 2, "entered": 4, "rate": 0.5})
-        self.assertEqual(report["batches"]["b8"]["lane"], "pl-r21")
-        self.assertEqual(report["batches"]["b8"]["round"], 21)
-        self.assertEqual(self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r22")[0], pl.EXIT_FAIL)
-        # The report is never overwritten.
-        self.assertEqual(self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r21", "--out", str(out))[0],
-                         pl.EXIT_ERROR)
+        self.assertEqual(report["batches"]["b8"]["n"], 16384)
+        self.assertEqual(report["batches"]["b8"]["act3_reached"], 160)
+        self.assertEqual(report["batches"]["b0"]["act1_boss"], {"won": 400, "entered": 1000, "rate": 0.4})
+        self.assertEqual((report["batches"]["b8"]["lane"], report["batches"]["b8"]["round"]), ("pl-r21", 21))
+        self.assertEqual(self.gate(*self.LANES, "--out", str(out))[0], pl.EXIT_ERROR)  # never overwritten
+        # Only the current block's lanes: any other pair is refused before anything is read.
+        self.assertEqual(self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r13")[0], pl.EXIT_ERROR)
+
+    def test_fail(self):
+        self.admit_lane("pl-r13", 13, B0_FULL)
+        self.admit_lane("pl-r21", 21, {**B8_FULL, "act3": 159})
+        self.assertEqual(self.gate(*self.LANES)[0], pl.EXIT_FAIL)
+
+    def test_unbound_or_damaged_evidence_is_an_input_error(self):
+        cases = {
+            "8 runs": dict(spec=dict(n=8, act3=2, act1=(3, 4))),
+            "round 22 as B8": dict(round_index=22),
+            "another parent": dict(parent="f" * 64),
+            "a damaged censor": dict(damage=lambda b: b["rows"][7].update(censor_reason="fight_cap")),
+            "a fight without an outcome": dict(damage=lambda b: b["fights"][7][1].pop("outcome")),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.admit_lane("pl-r13", 13, B0_FULL)
+                self.admit_lane("pl-r21", case.pop("round_index", 21), case.pop("spec", B8_FULL), **case)
+                self.assertEqual(self.gate(*self.LANES)[0], pl.EXIT_ERROR)
 
     def test_missing_or_tampered_evidence(self):
-        self.admit_lane("pl-r13", 13, dict(act3=1, act1=(2, 4)))
-        self.assertEqual(self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r21")[0], pl.EXIT_ERROR)
-        self.admit_lane("pl-r21", 21, dict(act3=2, act1=(3, 4)))
+        self.admit_lane("pl-r13", 13, B0_FULL)
+        self.assertEqual(self.gate(*self.LANES)[0], pl.EXIT_ERROR)
+        self.admit_lane("pl-r21", 21, B8_FULL)
         entry = ei.registry_entries(registry_tests.NEW)[-1]
         runs = self.root / "artifacts/development/neural-combat" / cb.KINDS["rollout-chunk"].root / "pl-r21"
         path = next(runs.glob("*/run/runs.jsonl"))
         self.assertTrue(path.parent.parent.name in entry["jobs"])
-        path.write_text(path.read_text().replace('"floors_reached": 18', '"floors_reached": 30', 1))
-        self.assertEqual(self.gate("--b0-lane", "pl-r13", "--b8-lane", "pl-r21")[0], pl.EXIT_ERROR)
+        path.write_text(path.read_text().replace('"floors_reached": 19', '"floors_reached": 30', 1))
+        self.assertEqual(self.gate(*self.LANES)[0], pl.EXIT_ERROR)
 
 
 # -- limits ---------------------------------------------------------------------------------------------------------
 
-def record(label: str, *, wall: float, cpu: float, status: str = "success", lane: str = "a2-r12") -> dict:
-    return {"job_id": cb.job_id(lane, label), "label": label, "attempt": 1,
-            "end": {"status": status, "charge_start_t": 1000.0, "charge_end_t": 1000.0 + wall, "charged_cpu_s": cpu}}
+def record(label: str, *, wall: float, cpu: float, status: str = "success", lane: str = "a2-r12",
+           job_root: Path | None = None, timed_out: bool | None = None) -> dict:
+    """A job record's fields ``pg_long`` reads; with ``job_root``, a failed job's ``manifest-final.json`` (its digest
+    in the end block) saying ``timed_out``."""
+    jid = cb.job_id(lane, label)
+    rec = {"job_id": jid, "label": label, "attempt": 1, "job_dir": str((job_root or Path("/nonexistent")) / jid),
+           "end": {"status": status, "charge_start_t": 1000.0, "charge_end_t": 1000.0 + wall, "charged_cpu_s": cpu}}
+    if job_root is not None:
+        data = json.dumps({"exit_status": 124 if timed_out else 1, "timed_out": timed_out}).encode()
+        Path(rec["job_dir"]).mkdir(parents=True)
+        (Path(rec["job_dir"]) / "manifest-final.json").write_bytes(data)
+        rec["end"]["manifest_final_sha256"] = registry_tests.sha(data)
+    return rec
 
 
 class LimitsTests(unittest.TestCase):
@@ -222,16 +281,18 @@ class LimitsTests(unittest.TestCase):
 
     def test_measure_reads_records_and_the_lane_charge(self):
         records = [record(f"c-{i:03d}", wall=80.0 + i, cpu=600.0) for i in range(64)]
-        records[7] = record("c-007", wall=900.0, cpu=7200.0, status="failed")  # a failed chunk's wall is ignored
+        records[7] = record("c-007", wall=900.0, cpu=7200.0, status="failed")  # a timed-out chunk's wall counts
         records.append(record("c-064", wall=95.5, cpu=610.0))
         facts = FakeFacts(records={"a2-r12": records})
         lanes = {"a2-r12": {"status": "closed", "reservation_core_h": 24.0, "reconciled_cpu_s": 46210.0,
                             "spent_cpu_s": 46210.0}}
         limits = pl.measure(facts, lanes, "a2-r12")
-        self.assertEqual(limits["slowest_wall_s"], 143.0)
+        self.assertEqual(limits["slowest_wall_s"], 900.0)
         self.assertEqual(limits["runs"], 64 * 256)
-        self.assertEqual(limits["timeout_s"], 600)
-        self.assertEqual(limits["reservation_core_h"], rss.ceil_core_h(1.5 * 46210.0 / 3600))
+        self.assertEqual(limits["timeout_s"], 2700)
+        bound = 8 * (2700 + 300) / 3600
+        self.assertEqual(limits["reservation_core_h"], rss.ceil_core_h(max(
+            1.5 * 46210.0 / 3600, 63 * 256 * (46210.0 / 16384) / 3600 + 2 * bound)))
         lanes["a2-r12"]["status"] = "open"
         with self.assertRaises(rss.StepsError):
             pl.measure(facts, lanes, "a2-r12")
@@ -313,7 +374,8 @@ def initial_state(plan) -> dict:
     return {"schema": pl.SCHEMA, "g_run": G_RUN, "root": str(plan.root), "r0_arm_seq": 1,
             "arm": {"policy_path": str(plan.policy_dir("a2-u12", "a2-u12.update.a1")), "policy_sha": R12,
                     "policy_round": 12, "sel_arm_seq": 29},
-            "block": {"index": 1, "first_round": 13, "cap_core_h": 160.0, "b0_lane": "pl-r13"},
+            "block": {"index": 1, "first_round": 13, "cap_core_h": 160.0, "b0_lane": None,
+                      "b0_parent_sha256": None},
             "next_round": 13, "replays": [], "rounds": {}, "held": None}
 
 
@@ -363,9 +425,10 @@ class _Driver(unittest.TestCase):
                 self.facts.run_lane(spec, out["lane"]["reservation_core_h"],
                                     cpu=600.0 if name == "rollouts" else 100.0)
             elif name == "admit-batch":
-                lane = f"pl-r{k}"
-                self.facts.admit("batch", jobs=[r["job_id"] for r in self.facts.records(lane)], round=k,
-                                 parent_sha256=self.state()["arm"]["policy_sha"], search_identity=None)
+                command = out["commands"][0]
+                self.facts.admit("batch", jobs=command[command.index("--jobs") + 1:command.index("--g-run")],
+                                 round=k, parent_sha256=self.state()["arm"]["policy_sha"], search_identity=None,
+                                 scheduled={"first": 0, "count": 16384})
             elif name == "admit-policy":
                 jid = out["commands"][0][out["commands"][0].index("--job") + 1]
                 self.facts.admit("run-policy", job=jid, round=k, path=f"artifacts/policy-{k}",
@@ -450,6 +513,7 @@ class RoundTests(_Driver):
                                         "policy_round": 13, "sel_arm_seq": 4})
         self.assertEqual(state["next_round"], 14)
         self.assertTrue(state["rounds"]["13"]["accepted"])
+        self.assertEqual((state["block"]["b0_lane"], state["block"]["b0_parent_sha256"]), ("pl-r13", R12))
 
     def test_the_next_round_trains_from_the_accepted_policy_and_its_limits(self):
         self.play(13)
@@ -495,13 +559,66 @@ class RoundTests(_Driver):
         self.assertIn("HALT", err)
         self.assertFalse((self.state_dir / "state/specs/pg-long-pl-r13.json").exists())
 
-    def test_rollout_cost_over_five_cpu_s_per_run_stops(self):
-        self.facts._lanes["a2-r12"] = ledger_lane(16384 * 5.0)
-        self.assertEqual(self.step(13)["limits"]["cpu_s_per_run"], 5.0)
-        self.facts._lanes["a2-r12"] = ledger_lane(16384 * 5.0 + 1)
-        code, _, err = self.call("round", "--round", "13")
-        self.assertEqual(code, pl.EXIT_STOP)
-        self.assertIn("CPU-s per run", err)
+    def to_eval_round(self) -> None:
+        """Round 13 played and accepted; rounds 14-20 skipped to the evaluation round (pl-r20 as played)."""
+        self.play(13)
+        state = self.state()
+        state["next_round"] = 21
+        pl.save_state(self.state_dir, state)
+        self.facts._lanes["pl-r20"] = ledger_lane(64 * 600.0)
+        self.facts._records["pl-r20"] = self.facts._records["a2-r12"]
+
+    def test_rollout_cost_over_five_cpu_s_per_run_holds_before_admission(self):
+        """Checked on the just-closed rollout lane, B8 included, before its admit-batch (decision §5)."""
+        self.to_eval_round()
+        out = self.step(21, "--eval-only")
+        self.facts.run_lane(out["lane_spec"], out["lane"]["reservation_core_h"], cpu=5.0 * 256)
+        self.assertEqual(self.step(21, "--eval-only")["step"], "admit-batch")  # exactly 5: admitted
+        self.facts.run_lane(out["lane_spec"], out["lane"]["reservation_core_h"], cpu=6.0 * 256)
+        code, out, err = self.call("round", "--round", "21", "--eval-only")
+        self.assertEqual((code, out), (pl.EXIT_STOP, None))
+        self.assertIn("6.000 CPU-s per completed run", err)
+        self.assertIn("CPU-s per completed run", self.state()["held"])
+        self.assertEqual(self.call("round", "--round", "21", "--eval-only")[0], pl.EXIT_ERROR)  # held
+
+    def spare_played(self, *, timed_out: bool) -> None:
+        """Round 13's rollouts closed with chunk 7 failed and replaced by the spare."""
+        job_root = Path(tempfile.mkdtemp(dir=self.state_dir))
+        out = self.step(13)
+        self.facts.run_lane(out["lane_spec"], out["lane"]["reservation_core_h"])
+        records = self.facts._records["pl-r13"]
+        records[7] = record("c-007", wall=600.0, cpu=4800.0, status="failed", lane="pl-r13", job_root=job_root,
+                            timed_out=timed_out)
+        records.append(record("c-064", wall=85.0, cpu=600.0, lane="pl-r13"))
+
+    def test_a_spare_replaced_timeout_is_admitted(self):
+        self.spare_played(timed_out=True)
+        command = self.step(13)["commands"][0]
+        self.assertEqual(command[2], "admit-batch")
+        self.assertEqual(command[command.index("--replaces") + 1], "pl-r13.c-007.a1=pl-r13.c-064.a1")
+
+    def test_a_spare_replaced_fault_holds(self):
+        self.spare_played(timed_out=False)
+        code, out, err = self.call("round", "--round", "13")
+        self.assertEqual((code, out), (pl.EXIT_STOP, None))
+        self.assertIn("pl-r13.c-007.a1 failed without a runner timeout", self.state()["held"])
+        self.assertEqual(self.facts.entries[1:], [])  # nothing admitted
+
+    def test_replay_holds_on_a_fault(self):
+        out = self.step(13)
+        self.facts._lanes["pl-r13"] = ledger_lane(3000.0, "open", out["lane"]["reservation_core_h"])
+        job_root = Path(tempfile.mkdtemp(dir=self.state_dir))
+        self.facts._records["pl-r13"] = [
+            record("c-007", wall=600.0, cpu=4800.0, status="failed", lane="pl-r13", job_root=job_root,
+                   timed_out=True),
+            record("c-020", wall=30.0, cpu=100.0, status="failed", lane="pl-r13", job_root=job_root / "x",
+                   timed_out=False)]
+        self.facts._halt = "lane pl-r13: second failure (pl-r13.c-020.a1)"
+        self.assertEqual(self.call("round", "--round", "13", "--replay")[0], pl.EXIT_STOP)
+        state = self.state()
+        self.assertIn("pl-r13.c-020.a1", state["held"])
+        self.assertEqual(state["replays"], [])
+        self.assertFalse((self.state_dir / "state/specs/pg-long-pl-r13-2.json").exists())
 
     def test_block_cap(self):
         state = initial_state(self.plan)
@@ -526,8 +643,18 @@ class RoundTests(_Driver):
         pl.save_state(self.state_dir, state)
         self.assertEqual(self.call("round", "--round", "20")[0], pl.EXIT_ERROR)
 
-    def test_eval_round_and_next_block(self):
-        state = initial_state(self.plan)
+    def test_replayed_b0_through_the_gate_and_the_next_block(self):
+        out = self.step(13)
+        self.facts._lanes["pl-r13"] = ledger_lane(3000.0, "open", out["lane"]["reservation_core_h"])
+        self.facts._halt = "lane pl-r13: second failure (pl-r13.c-020.a1)"
+        replay = self.step(13, "--replay")
+        self.facts._halt = None
+        self.facts._lanes["pl-r13"]["status"] = "closed"
+        self.facts.run_lane(replay["lane_spec"], replay["lane"]["reservation_core_h"])
+        self.play(13)  # from admit-batch on, in pl-r13-2
+        state = self.state()
+        r13 = f"{13:064x}"
+        self.assertEqual((state["block"]["b0_lane"], state["block"]["b0_parent_sha256"]), ("pl-r13-2", R12))
         state["next_round"] = 21
         pl.save_state(self.state_dir, state)
         self.facts._lanes["pl-r20"] = ledger_lane(64 * 600.0)
@@ -541,25 +668,35 @@ class RoundTests(_Driver):
                 self.facts.run_lane(out["lane_spec"], out["lane"]["reservation_core_h"])
                 self.assertEqual(out["block"]["round_reservations_core_h"], out["lane"]["reservation_core_h"])
             elif out["step"] == "admit-batch":
-                self.facts.admit("batch", jobs=[r["job_id"] for r in self.facts.records("pl-r21")], round=21,
-                                 parent_sha256=R12, search_identity=None)
+                command = out["commands"][0]
+                self.facts.admit("batch", jobs=command[command.index("--jobs") + 1:command.index("--g-run")],
+                                 round=21, parent_sha256=r13, search_identity=None)
             else:
                 break
         self.assertEqual([s["step"] for s in steps], ["rollouts", "admit-batch", None])
         gate = steps[-1]["next"]
-        self.assertEqual(gate[2:6], ["gate", "--b0-lane", "pl-r13", "--b8-lane"])
-        self.assertEqual(gate[6], "pl-r21")
-        # next-block re-runs the gate: a FAIL closes PG-LONG, a PASS opens block 2 with B8 as its B0.
-        reports = {}
+        self.assertEqual(gate[2:7], ["gate", "--b0-lane", "pl-r13-2", "--b8-lane", "pl-r21"])
+        # The emitted gate reads the replayed B0 (round 13 of R12) and B8 (round 21 of the accepted r13 policy).
+        reports = {"pl-r13-2": dict(B0_FULL, round_index=13, parent=R12),
+                   "pl-r21": dict(B8_FULL, round_index=21, parent=r13)}
         with patch.object(pl, "load_batch", lambda facts, lane: batch(lane=lane, **reports[lane])):
-            reports.update({"pl-r13": B0, "pl-r21": {**B8, "act3": 150}})
+            self.assertEqual(self.call(*gate[2:-2])[0], pl.EXIT_OK)
+            self.assertEqual(self.call("gate", "--b0-lane", "pl-r13", "--b8-lane", "pl-r21")[0], pl.EXIT_ERROR)
+            self.assertEqual(self.call("next-block", "--cap", "120")[0], pl.EXIT_ERROR)  # only the approved 110
+            reports["pl-r21"] = dict(reports["pl-r21"], round_index=22)
+            self.assertEqual(self.call("next-block", "--cap", "110")[0], pl.EXIT_ERROR)  # not round 21
+            reports["pl-r21"] = dict(reports["pl-r21"], round_index=21, act3=150)
             self.assertEqual(self.call("next-block", "--cap", "110")[0], pl.EXIT_FAIL)
             self.assertIn("FAIL", self.state()["held"])
-            pl.save_state(self.state_dir, state)
-            reports["pl-r21"] = B8
+            held = self.state()
+            pl.save_state(self.state_dir, {**held, "held": None, "gates": []})
+            reports["pl-r21"] = dict(reports["pl-r21"], act3=160)
             self.assertEqual(self.call("next-block", "--cap", "110")[0], pl.EXIT_OK)
         state = self.state()
-        self.assertEqual(state["block"], {"index": 2, "first_round": 21, "cap_core_h": 110.0, "b0_lane": "pl-r21"})
+        # B8 -> B0: block 2 starts at round 21 with pl-r21, pinned to the policy that played it.
+        self.assertEqual(state["block"], {"index": 2, "first_round": 21, "cap_core_h": 110.0, "b0_lane": "pl-r21",
+                                          "b0_parent_sha256": r13})
+        self.assertEqual(pl.gate_lanes(state), ("pl-r21", "pl-r29"))
         self.assertEqual(state["next_round"], 21)
         # Round 21 of block 2 trains on the B8 batch: its first step is the update, and pl-r21 is block 1's spend.
         out = self.step(21)
@@ -618,7 +755,7 @@ class RenderedCommandTests(_Driver):
         out = self.step(13 + 8, "--eval-only")  # unchanged until the lane runs
         commands = [c for s in steps for c in s.get("commands", [])] + [out["commands"][0]]
         commands += [pl.self_command("accept", "--round", 13, "--exit", 0), pl.self_command("status"),
-                     pl.self_command("init", "--g-run", G_RUN, "--block-cap", 160),
+                     pl.self_command("init", "--g-run", pl.G_RUN, "--block-cap", 160),
                      pl.self_command("next-block", "--cap", 110),
                      pl.self_command("gate", "--b0-lane", "pl-r13", "--b8-lane", "pl-r21", "--out", "/x.json")]
         verbs = set()
@@ -698,6 +835,7 @@ class InitTests(registry_tests._Registry):
         self.git("add", "-f", ".gitignore")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "ignore")
         self.head = self.git("rev-parse", "HEAD")
+        self.enterContext(patch.object(pl, "G_RUN", self.head))  # the approved revision, for this checkout
         self.state.mkdir()
         with cb.Ledger.open(self.state / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
             ledger.init(profile=self.header["profile"], root=str(self.root), authority="test")
@@ -722,9 +860,9 @@ class InitTests(registry_tests._Registry):
             "parent_sha256": "4" * 64, "depth": 4, "round": 12, "reward": "floors+wins-v1", "inputs": {}})
         nr._append_entry(registry_tests.NEW, arm("a2-s12", R12, 12))
 
-    def init(self, g_run: str | None = None) -> int:
+    def init(self, g_run: str | None = None, cap: str = "160") -> int:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return pl.main(["init", "--g-run", g_run or self.head, "--block-cap", "160"])
+            return pl.main(["init", "--g-run", g_run or self.head, "--block-cap", cap])
 
     def test_init_writes_the_state_once(self):
         self.assertEqual(self.init(), pl.EXIT_OK)
@@ -734,13 +872,17 @@ class InitTests(registry_tests._Registry):
                                                            "a2-u12.update.a1/policy"),
                                         "policy_sha": R12, "policy_round": 12, "sel_arm_seq": 3})
         self.assertEqual((state["r0_arm_seq"], state["next_round"], state["g_run"]), (1, 13, self.head))
-        self.assertEqual(state["block"], {"index": 1, "first_round": 13, "cap_core_h": 160.0, "b0_lane": "pl-r13"})
+        self.assertEqual(state["block"], {"index": 1, "first_round": 13, "cap_core_h": 160.0, "b0_lane": None,
+                                          "b0_parent_sha256": None})
         before = (self.state / "state/pg-long.json").read_bytes()
         self.assertEqual(self.init(), pl.EXIT_ERROR)  # never restarted
         self.assertEqual((self.state / "state/pg-long.json").read_bytes(), before)
 
     def test_init_refuses_a_dirty_or_other_checkout(self):
-        self.assertEqual(self.init("e" * 40), pl.EXIT_ERROR)
+        self.assertEqual(self.init("e" * 40), pl.EXIT_ERROR)  # not the approved G_RUN
+        self.assertEqual(self.init(cap="170"), pl.EXIT_ERROR)  # not the approved 160
+        with patch.object(pl, "G_RUN", "e" * 40):
+            self.assertEqual(self.init("e" * 40), pl.EXIT_ERROR)  # approved, but not $G's head
         (self.root / ".gitignore").write_text("")
         self.assertEqual(self.init(), pl.EXIT_ERROR)  # a modified tracked file
         self.assertFalse((self.state / "state/pg-long.json").exists())

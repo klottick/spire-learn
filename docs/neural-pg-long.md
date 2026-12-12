@@ -21,7 +21,8 @@ $P init --g-run 3319f3d52e72fe22d3188bb190afeba5327778a5 --block-cap 160   # onc
 $P status                                                                   # state, block spend, next action
 ```
 
-`init` refuses if `state/pg-long.json` exists or `$G` is not clean at `--g-run`. It also refuses unless
+`init` takes only the approved values: `--g-run 3319f3d52e72fe22d3188bb190afeba5327778a5` and `--block-cap 160`.
+It refuses if `state/pg-long.json` exists or `$G` is not clean at that revision. It also refuses unless
 `state/a2.json` is the A2 round-12 arm that the registry holds: the policy of `a2-u12.update.a1` and the arm of lane
 `a2-s12`. It records `r0-sel`'s arm seq for the acceptance gate. The state file is
 `~/scratch/spire-learn/run-search/state/pg-long.json`, replaced atomically under `state/pg-long.lock`.
@@ -58,10 +59,14 @@ steps:
 | 5 | The round is discarded and the arm stays. |
 | Anything else (6 is a censor STOP, 2 an input error) | The state is marked held and the tool refuses every round. Only the user releases it. |
 
+On 0 or 5 for block 1's first round, `accept` also saves B0: the round's rollout lane as admitted (`pl-r13`, or
+`pl-r13-2` after a replay) and the policy that played it.
+
 **Limits** come from the previous rollout round: `a2-r12` for round 13, then `pl-r<K-1>`. The step's `limits` field
 shows the inputs.
 
-- **Timeout.** 3 × the slowest successful chunk's charged wall, rounded up to 60 s, and at least 600 s.
+- **Timeout.** 3 × the slowest chunk's charged wall, rounded up to 60 s, and at least 600 s. Every chunk with a
+  measured wall counts, failed ones included, so a timed-out chunk raises the next timeout.
 - **Reservation.** The larger of these two:
   - 1.5 × the lane's reconciled charge;
   - 63 × 256 × c + 2 × bound, where c is the CPU-s per completed run and bound = 8 × (timeout + 300) / 3600.
@@ -74,13 +79,23 @@ exceed the cap. The block's spend counts its PG-LONG lanes as the ledger commits
 or more, a closed lane at its reconciled spend. Block 1 holds `pl-r13`…`pl-r21` and `pl-u`/`pl-s` 13–20, with their
 replays.
 
+## Holds before admission (decision §5)
+
+Before it prints a closed rollout lane's `admit-batch`, `round` makes two checks. Either failing exits 6 and marks the
+state held, with nothing admitted:
+
+- **Faults.** Every failed job of the lane, including one the spare replaced, must have timed out: its
+  `manifest-final.json`, with the digest its job record holds, says `timed_out: true`. Any other failure is a fault
+  for the user, even when the spare's success let the lane exit 0.
+- **Cost.** The lane's reconciled CPU-s per completed run must be at most 5. This includes B8.
+
 ## A failed lane
 
 Every failed lane HALTs the ledger. What the controller does depends on the lane command's exit:
 
 | `lane` exit | Meaning | What the controller does |
 |---|---|---|
-| 1 | A job failed: a second chunk failure, or a failed update or selection job. | Read the failed job's log. If it is a timeout or an infrastructure failure, run `round --round K --replay`. A simulator fault outside Ruling 2 stops for the user. |
+| 1 | A job failed: a second chunk failure, or a failed update or selection job. | `round --round K --replay`. It holds (exit 6) unless every failed job of the lane timed out, as above. |
 | 3 | The lane's reservation is exhausted. | `round --round K --replay`. |
 | 6 | A C11 trip: more than 2% of runs censored. | Stop for the user. The decision makes this an abandon criterion. |
 | 2, 4 or 5 | Any other refusal or HALT. | Stop for the user. |
@@ -91,11 +106,12 @@ Every failed lane HALTs the ledger. What the controller does depends on the lane
 2. `clear-halt`, with a reason that names the failure and the decision;
 3. the same jobs, in the fresh lane `<lane>-2`.
 
-`--replay` exits 6 (STOP) in three cases:
+`--replay` exits 6 (STOP) in four cases:
 
 - the HALT is not that lane's job failure or reservation exhaustion;
 - the lane's replay has already run;
-- another lane of the block was already replayed.
+- another lane of the block was already replayed;
+- a failed job of the lane did not time out (a hold: `held` is set).
 
 Running `--replay` again before the new lane is admitted prints the same commands.
 
@@ -104,10 +120,13 @@ Running `--replay` again before the new lane is admitted prints the same command
 Round 21 is block 1's evaluation round:
 
 ```sh
-$P round --round 21 --eval-only     # the B8 rollouts in lane pl-r21, then admit-batch; then it prints the gate command
-$P gate --b0-lane pl-r13 --b8-lane pl-r21 --out $FR/gates/pg-long-block1.json
-$P next-block --cap 110              # only after a PASS: reruns the gate; on PASS block 2 starts with B0 = pl-r21
+$P round --round 21 --eval-only     # the B8 rollouts, then admit-batch; then "step": null and the gate argv in "next"
+<the "next" argv>                   # pg_long.py gate --b0-lane <saved B0> --b8-lane <B8> --out $FR/gates/pg-long-block1.json
+$P next-block --cap 110              # only after a PASS: reruns the gate; on PASS the next block starts with B0 = B8
 ```
+
+Run the printed argv as is: after a replay its lanes are `<lane>-2`. `gate` refuses (exit 2) any lanes other than the
+current block's saved B0 and its replay-resolved B8.
 
 **Gate PG-LONG** is pre-registered. PASS needs all four criteria, and anything else is FAIL. The arithmetic is exact
 fractions.
@@ -127,27 +146,36 @@ The field definitions are `run_gates`'s:
 - **Censored** means `censored`, counted by reason with `censored_count`. A cap or a Ruling-2 fault censor counts;
   any other reason is an input error.
 
+Each batch must be bound to the block, or the gate exits 2:
+
+- the whole schedule `0:16384`, with 16,384 run rows;
+- the block's first round for B0 and its evaluation round (first + 8) for B8;
+- B0 played by its saved parent pin, and B8 by the current arm's policy.
+
 The gate reads each lane's admitted batch:
 
 - the registry's batch entry, with its chain verified;
 - each job's `runs.jsonl` and `fights.jsonl`, read once through no-follow opens and refused unless their bytes have
   the admitted digests.
 
-The run rows must cover the admitted index set exactly once. The report holds the raw counts for both batches: n, the
+The run rows must cover the admitted index set exactly once. Every row must pass `native_registry`'s label checks:
+`act_reached` and each fight's `act` are from 1 to 4, and each fight's `kind` and `outcome` are producer labels. Each
+row must also pass its censor consistency check, `check_run_censor`. The report holds the raw counts for both batches: n, the
 floors sum and mean, Act 3, Act 1 boss won and entered, and censoring. It also holds each criterion and the verdict.
 
 | Exit | Verdict |
 |---|---|
 | 0 | PASS |
 | 5 | FAIL |
-| 2 | An input error: a missing batch, a digest mismatch, a malformed row, or an existing `--out`. |
+| 2 | An input error: other lanes, a missing or unbound batch, a digest mismatch, a malformed row, or an existing `--out`. |
 
 `next-block` reruns the gate on the state's B0 lane and the evaluation lane. Its outcome:
 
 - **On a PASS**, the next block starts with these values:
   - its first round is the evaluation round;
   - its B0 is the B8 lane, whose batch is that round's training batch;
-  - its cap is the one given (110 core-h).
+  - its cap is 110 core-h (`--cap` must be 110);
+  - its B0 parent pin is the policy that played B8.
 - **On a FAIL**, it marks the state held. Run-policy PG with frozen S1 is closed, with no retuning.
 
 The decision pre-authorises two blocks after block 1, so there are at most three. After the last passed block, the
@@ -157,9 +185,10 @@ decision's report-only search pair (2 × 512 runs) is outside this tool.
 
 - **A round's acceptance exit is neither 0 nor 5.** The state is held.
 - **A lane fails with a C11 trip, a supervision HALT or a refusal.** Stop for the user.
-- **A job fails with a simulator fault outside Ruling 2.** Stop for the user.
+- **A rollout lane's failed job did not time out**, even behind a successful spare. `round` holds before admission or
+  replay.
 - **A second failed lane in a block.** Stop for the user.
 - **The block cap or the ledger cap would be exceeded.** `round` exits 2, or `admit-lane` exits 4.
 - **Gate FAIL.** PG-LONG closes.
-- **Rollout cost passes 5 CPU-s per run** (decision §5). `round` exits 6 before it prints a rollout lane whose previous
-  round cost more. The step's `limits.cpu_s_per_run` shows that cost.
+- **Rollout cost passes 5 CPU-s per completed run** (decision §5), B8 included. `round` holds before the lane's
+  `admit-batch`.

@@ -7,12 +7,12 @@ history. Every emitted command calls the gated checkout's scripts (the ledger he
 evidence read is of that checkout's registry and job outputs, whichever checkout runs this script.
 
 ```sh
-python3.12 pg_long.py init --g-run G_RUN --block-cap 160     # once: the arm is A2 round 12 (state/a2.json)
+python3.12 pg_long.py init --g-run G_RUN --block-cap 160     # once (only the approved G_RUN and 160)
 python3.12 pg_long.py round --round K                         # print round K's next step (JSON); run its commands
 python3.12 pg_long.py round --round K --replay                # a lane's job failed: replay it whole as <lane>-2
 python3.12 pg_long.py accept --round K --exit N               # record the round's stage2-round exit
 python3.12 pg_long.py round --round 21 --eval-only            # B8: the extra rollout batch and its admission
-python3.12 pg_long.py gate --b0-lane pl-r13 --b8-lane pl-r21 [--out FILE]   # gate PG-LONG: 0 PASS, 5 FAIL, 2 error
+python3.12 pg_long.py gate --b0-lane B0 --b8-lane B8 [--out FILE]  # the argv round prints: 0 PASS, 5 FAIL, 2 error
 python3.12 pg_long.py next-block --cap 110                    # after a PASS: B8 becomes the next block's B0
 python3.12 pg_long.py status
 ```
@@ -24,17 +24,24 @@ python3.12 pg_long.py status
   from the evidence (the ledger's lanes, the registry's entries) and prints only that step: each step needs what the
   one before admitted (a batch seq, a policy SHA, an arm seq).
 - **Limits** follow the previous rollout round (``a2-r12`` for round 13): the chunk timeout is 3 x its slowest chunk
-  wall, rounded up to a minute and at least 600 s; the lane reserves the larger of 1.5 x its reconciled charge and
+  wall (every chunk with a measured wall, failed ones included), rounded up to a minute and at least 600 s; the lane reserves the larger of 1.5 x its reconciled charge and
   spec §8's last launch ``63 x 256 x c + 2 x bound``.
 - **The block cap**: the block's PG-LONG lanes' commitment (an open lane its reservation or more, a closed lane its
   reconciled spend, as the ledger commits them) plus the round's lanes not yet admitted must fit the block cap.
 - **A failed lane** (its ``lane`` command's HALT names its job failure or its reservation exhaustion) is replayed whole
-  once per block as ``<lane>-2``; anything else, or a second failed lane in the block, stops for the user (exit 6), as
-  does a previous rollout round over 5 CPU-s per run (decision §5).
+  once per block as ``<lane>-2``; anything else, or a second failed lane in the block, stops for the user (exit 6).
+- **Holds** (exit 6, ``held`` set; decision §5): before a closed rollout lane's ``admit-batch``, and before any
+  ``--replay``, every failed job of the lane (a spare-replaced one too) must have timed out (its digested
+  ``manifest-final.json`` says ``timed_out: true``); any other failure is a fault. Before ``admit-batch`` (B8 too) the
+  lane's reconciled CPU-s per completed run must be at most 5.
+- **Pinned values**: ``init`` takes only G_RUN ``3319f3d`` and block cap 160; ``next-block`` only 110; three blocks.
 - **The state** is ``<state dir>/state/pg-long.json``, replaced atomically under ``state/pg-long.lock``.
-- **The gate** reads each lane's admitted batch (the registry's batch entry, its chain verified; each job's
+- **The gate** reads only the current block's B0 (saved by ``accept`` of block 1's first round, or by
+  ``next-block``) and B8, replay-resolved. Each must be the whole ``0:16384`` schedule of the block's first or
+  evaluation round, played by its pinned parent. It reads each lane's admitted batch (the registry's batch entry, its chain verified; each job's
   ``runs.jsonl`` and ``fights.jsonl`` read once and refused unless they have the admitted digests) and computes the
-  pre-registered criteria with ``run_gates``'s field definitions.
+  pre-registered criteria with ``run_gates``'s field definitions, after ``native_registry``'s act, kind, outcome and
+  censor-consistency (``check_run_censor``) checks.
 
 Importing this module has no side effects.
 """
@@ -70,7 +77,7 @@ START_SHA = "e3574946b8123df5f893bc4f1461524aa402027924191e159105ddfc24fbb345"
 START_ROUND = 12
 START_ROLLOUTS, START_UPDATE_JOB, START_SELECTION, R0_LANE = "a2-r12", "a2-u12.update.a1", "a2-s12", "r0-sel"
 CONFIG = "a2"  # run-search-a2.toml, unchanged
-FIRST_ROUND, BLOCK_ROUNDS, MAX_BLOCKS = 13, 8, 3
+FIRST_ROUND, BLOCK_ROUNDS = 13, 8
 CHUNKS = 64
 RUNS = CHUNKS * rss.ROLLOUT_CHUNK_RUNS  # 16,384
 STOP_CENSORED = rss.A_STOP_CENSORED  # 2% of 16,384 scheduled runs, rounded up
@@ -78,6 +85,8 @@ UPDATE_RESERVATION = rss.RESERVATIONS["a-update"]
 SELECTION_RESERVATION = rss.RESERVATIONS["selection"]
 MIN_TIMEOUT_S, TIMEOUT_FACTOR, TIMEOUT_STEP_S, CHARGE_FACTOR = 600, 3, 60, 1.5
 MAX_CPU_S_PER_RUN = 5.0  # decision §5: rollout cost above this abandons PG-LONG
+G_RUN = "3319f3d52e72fe22d3188bb190afeba5327778a5"  # $G's approved revision (M1's G_RUN)
+BLOCK_CAPS = (160.0, 110.0, 110.0)  # core-h: block 1, then at most two further blocks (decision 2026-12-11 §3)
 ACT3_FACTOR, FLOORS_MARGIN, MAX_CENSORED_SHARE = Fraction(8, 5), Fraction(6, 5), Fraction(1, 50)
 EXIT_OK, EXIT_ERROR, EXIT_FAIL, EXIT_STOP = 0, 2, 5, 6
 DECISION = "decision 2026-12-11"
@@ -85,6 +94,10 @@ DECISION = "decision 2026-12-11"
 
 class Stop(Exception):
     """Stop for the user (exit 6)."""
+
+
+class Hold(Stop):
+    """Stop for the user and mark the state held (exit 6): a fault or the cost limit (decision §5)."""
 
 
 def _error(message: str) -> rss.StepsError:
@@ -228,9 +241,42 @@ def measure(facts, lanes: dict, lane: str) -> dict:
     charge_start_t``), the ledger's reconciled charge (failed work included) and 256 runs per successful chunk."""
     if (lanes.get(lane) or {}).get("status") != "closed":
         raise _error(f"the previous rollout lane {lane} is not closed")
-    ok = [rec["end"] for rec in facts.records(lane) if (rec.get("end") or {}).get("status") == "success"]
-    walls = [end["charge_end_t"] - end["charge_start_t"] for end in ok]
-    return {"lane": lane, **rollout_limits(walls, lanes[lane]["reconciled_cpu_s"], len(ok) * rss.ROLLOUT_CHUNK_RUNS)}
+    ends = [rec.get("end") or {} for rec in facts.records(lane)]
+    walls = [end["charge_end_t"] - end["charge_start_t"] for end in ends
+             if end.get("charge_start_t") is not None and end.get("charge_end_t") is not None]
+    runs = sum(end.get("status") == "success" for end in ends) * rss.ROLLOUT_CHUNK_RUNS
+    return {"lane": lane, **rollout_limits(walls, lanes[lane]["reconciled_cpu_s"], runs)}
+
+
+def timed_out(rec: dict) -> bool:
+    """A failed job's ``manifest-final.json`` (the bytes its record digested) says the runner timed it out."""
+    expected = (rec.get("end") or {}).get("manifest_final_sha256")
+    try:
+        data = (Path(rec["job_dir"]) / "manifest-final.json").read_bytes()
+        final = json.loads(data)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return expected is not None and rss._sha256(data) == expected and isinstance(final, dict) \
+        and final.get("timed_out") is True
+
+
+def check_failures(facts, lane: str) -> None:
+    """Every failed job of ``lane`` (a spare-replaced one too) must have timed out (an operational failure); any
+    other failure is a fault under decision §5: a hold, with no admission and no replay."""
+    for rec in facts.records(lane):
+        if (rec.get("end") or {}).get("status") != "success" and not timed_out(rec):
+            raise Hold(f"job {rec['job_id']} failed without a runner timeout (manifest-final.json timed_out is not "
+                       f"true): a fault under {DECISION} §5, for the user")
+
+
+def check_cost(lanes: dict, lane: str, facts) -> None:
+    """A closed rollout lane's reconciled CPU-s per completed run, before its batch is admitted (decision §5)."""
+    runs = sum((rec.get("end") or {}).get("status") == "success" for rec in facts.records(lane)) \
+        * rss.ROLLOUT_CHUNK_RUNS
+    cost = lanes[lane]["reconciled_cpu_s"] / runs if runs else math.inf
+    if cost > MAX_CPU_S_PER_RUN:
+        raise Hold(f"lane {lane} cost {cost:.3f} CPU-s per completed run, over {MAX_CPU_S_PER_RUN} ({DECISION} "
+                   "§5): for the user")
 
 
 def eval_round(block: dict) -> int:
@@ -289,11 +335,18 @@ def policy_of(plan: rss.Plan, entry: dict) -> rss.Policy:
     return rss.Policy(entry["seq"], plan.root / entry["path"], entry["digests"][ei.SUMMARY], entry["round"])
 
 
-def gate_command(plan: rss.Plan, state: dict) -> list[str]:
+def gate_lanes(state: dict) -> tuple[str, str]:
+    """The current block's B0 (saved once its batch was admitted, replay-resolved) and B8 (replay-resolved)."""
     block = state["block"]
-    return self_command("gate", "--b0-lane", block["b0_lane"], "--b8-lane",
-                        resolve(state, f"pl-r{eval_round(block)}"),
-                        "--out", plan.gates / f"pg-long-block{block['index']}.json")
+    if block.get("b0_lane") is None:
+        raise _error(f"block {block['index']} has no admitted B0 yet")
+    return block["b0_lane"], resolve(state, f"pl-r{eval_round(block)}")
+
+
+def gate_command(plan: rss.Plan, state: dict) -> list[str]:
+    b0, b8 = gate_lanes(state)
+    return self_command("gate", "--b0-lane", b0, "--b8-lane", b8,
+                        "--out", plan.gates / f"pg-long-block{state['block']['index']}.json")
 
 
 def check_round(state: dict, k: int, eval_only: bool) -> None:
@@ -319,9 +372,6 @@ def lane_spec_for(plan, facts, state: dict, k: int, kind: str, name: str, lanes:
     if kind == "r":
         previous = START_ROLLOUTS if k == FIRST_ROUND else resolve(state, f"pl-r{k - 1}")
         limits = measure(facts, lanes, previous)
-        if limits["cpu_s_per_run"] > MAX_CPU_S_PER_RUN:
-            raise Stop(f"lane {previous} cost {limits['cpu_s_per_run']:.3f} CPU-s per run, over "
-                       f"{MAX_CPU_S_PER_RUN} ({DECISION} §5): stop for the user")
         spec = rss.rollout_spec(plan, name, round_index=k, parent_dir=Path(arm["policy_path"]),
                                 parent_sha=arm["policy_sha"], search=None, chunks=CHUNKS,
                                 timeout=limits["timeout_s"], stop_censored_at=STOP_CENSORED)
@@ -371,6 +421,8 @@ def round_step(plan: rss.Plan, facts, state: dict, k: int, *, eval_only: bool) -
         return lane_step("rollouts", "r")
     batch = batch_entry(facts, names["r"])
     if batch is None:
+        check_failures(facts, names["r"])
+        check_cost(lanes, names["r"], facts)
         jobs, replaces = batch_jobs(facts, names["r"])
         return command_step("admit-batch", plan.registry(
             "admit-batch", "--scope", "production", "--round", k, "--parent-sha", arm["policy_sha"], "--scheduled",
@@ -427,6 +479,7 @@ def replay_step(plan: rss.Plan, facts, state: dict, k: int, *, eval_only: bool) 
     if (halt is None and not replayed) or (halt is not None and failure.match(halt) is None):
         raise Stop(f"the ledger's HALT ({halt}) is not lane {base}'s job failure or reservation exhaustion: stop for "
                    "the user")
+    check_failures(facts, base)
     name = f"{base}-2"
     inputs = {}
     if kind == "u":
@@ -538,7 +591,23 @@ def load_batch(facts, lane: str) -> dict:
             raise _error(f"lane {lane}: a fight row ({fight.get('run')!r}, {fight.get('run_id')!r}) is no run's")
         fights.setdefault(fight["run"], []).append(fight)
     return {"lane": lane, "seq": entry["seq"], "round": entry["round"], "parent_sha256": entry["parent_sha256"],
-            "rows": rows, "fights": fights}
+            "scheduled": entry["scheduled"], "rows": rows, "fights": fights}
+
+
+def gate_batches(facts, state: dict) -> tuple[dict, dict]:
+    """The current block's B0 and B8 (``gate_lanes``), each bound to its schedule (``0:16384``, all of it), its round
+    (the block's first round and evaluation round) and its parent pin (the policy that played it)."""
+    block = state["block"]
+    batches = []
+    for lane, round_index, parent in zip(gate_lanes(state), (block["first_round"], eval_round(block)),
+                                         (block.get("b0_parent_sha256"), state["arm"]["policy_sha"])):
+        batch = load_batch(facts, lane)
+        found = (batch["scheduled"], len(batch["rows"]), batch["round"], batch["parent_sha256"])
+        if found != ({"first": 0, "count": RUNS}, RUNS, round_index, parent):
+            raise _error(f"lane {lane}'s batch has schedule, runs, round and parent {found}, not "
+                         f"(0:{RUNS}, {RUNS}, {round_index}, {parent})")
+        batches.append(batch)
+    return batches[0], batches[1]
 
 
 def batch_report(batch: dict) -> dict:
@@ -552,6 +621,17 @@ def batch_report(batch: dict) -> dict:
         for field, kind in (("index", int), ("floors_reached", int), ("act_reached", int), ("censored", bool)):
             if type(row.get(field)) is not kind:
                 raise _error(f"lane {batch['lane']}: run {row.get('index')!r} has no {kind.__name__} {field}")
+        where = f"lane {batch['lane']} run {row['index']}"
+        fights = batch["fights"].get(row["index"], ())
+        labels_ok = 1 <= row["act_reached"] <= 4 and all(
+            type(f.get("act")) is int and 1 <= f["act"] <= 4 and f.get("kind") in nr.ARM_FIGHT_KINDS
+            and f.get("outcome") in nr.ARM_FIGHT_OUTCOMES for f in fights)
+        if not labels_ok:  # native_registry.check_arm_completeness's act, kind and outcome labels
+            raise _error(f"{where}: an act_reached or a fight's act, kind or outcome is not a producer label")
+        try:
+            nr.check_run_censor(where, row, fights)
+        except nr.AdmissionRefused as error:
+            raise _error(str(error)) from None
     try:
         censoring = rg.censored_count(rows)
     except rg.GateInputError as error:
@@ -594,10 +674,10 @@ def _context(state_dir: Path, state: dict) -> tuple[rss.Plan, object]:
 
 
 def cmd_init(g_run: str, block_cap: float) -> dict:
-    if not re.fullmatch(r"[0-9a-f]{40}", g_run or ""):
-        raise _error("--g-run must be a 40-hex revision")
-    if not (math.isfinite(block_cap) and block_cap > 0):
-        raise _error("--block-cap must be a positive number of core-h")
+    if g_run != G_RUN:
+        raise _error(f"--g-run must be the approved G_RUN {G_RUN}")
+    if block_cap != BLOCK_CAPS[0]:
+        raise _error(f"--block-cap must be block 1's approved cap {BLOCK_CAPS[0]:g}")
     state_dir = nr.state_directory()
     with locked(state_dir):
         path = state_path(state_dir)
@@ -620,8 +700,8 @@ def cmd_init(g_run: str, block_cap: float) -> dict:
             raise _error(f"state/a2.json {a2} is not the A2 round-12 arm the registry holds ({expected})")
         state = {"schema": SCHEMA, "g_run": g_run, "root": str(root), "r0_arm_seq": r0.seq,
                  "arm": {key: expected[key] for key in ("policy_path", "policy_sha", "policy_round", "sel_arm_seq")},
-                 "block": {"index": 1, "first_round": FIRST_ROUND, "cap_core_h": float(block_cap),
-                           "b0_lane": f"pl-r{FIRST_ROUND}"},
+                 "block": {"index": 1, "first_round": FIRST_ROUND, "cap_core_h": BLOCK_CAPS[0],
+                           "b0_lane": None, "b0_parent_sha256": None},
                  "next_round": FIRST_ROUND, "replays": [], "rounds": {}, "held": None}
         save_state(state_dir, state)
     return {"init": str(path), "state": state}
@@ -636,13 +716,18 @@ def cmd_round(k: int, *, eval_only: bool, replay: bool) -> dict:
             plan, facts = _context(state_dir, state)
             check_gated(plan.root, plan.g_run)
             lanes = facts.lanes()
+            try:
+                if replay:
+                    step, base = replay_step(plan, facts, state, k, eval_only=eval_only)
+                else:
+                    step = round_step(plan, facts, state, k, eval_only=eval_only)
+            except Hold as hold:
+                save_state(state_dir, {**state, "held": str(hold)})
+                raise
             if replay:
-                step, base = replay_step(plan, facts, state, k, eval_only=eval_only)
                 state = {**state, "replays": sorted(set(state["replays"]) | {base})}
                 if base in lanes:  # its commands close it first: it commits its spend, not its reservation
                     lanes[base]["status"] = "closed"
-            else:
-                step = round_step(plan, facts, state, k, eval_only=eval_only)
             if step["step"] is not None:
                 step["block"] = check_cap(state, lanes, step, k, eval_only)
             if "lane_spec" in step:
@@ -682,6 +767,13 @@ def cmd_accept(k: int, code: int) -> dict:
                 raise _error(f"the acceptance document does not confirm exit {code}: {evidence['error']}")
             outcome.update(accepted=code == rss.GATE_PASS, policy_sha=policy.sha, sel_arm_seq=sel["seq"],
                            document_sha256=evidence["sha256"])
+            block = state["block"]
+            if k == block["first_round"] and block.get("b0_lane") is None:  # B0: block 1's first rollouts
+                lane = resolve(state, f"pl-r{k}")
+                with rss.bind_root(Path(state["root"])):
+                    if batch_entry(facts, lane) is None:
+                        raise _error(f"round {k}'s rollout lane {lane} has no admitted batch")
+                block.update(b0_lane=lane, b0_parent_sha256=state["arm"]["policy_sha"])
             if code == rss.GATE_PASS:
                 state["arm"] = {"policy_path": str(policy.path), "policy_sha": policy.sha, "policy_round": k,
                                 "sel_arm_seq": sel["seq"]}
@@ -696,11 +788,14 @@ def cmd_accept(k: int, code: int) -> dict:
 
 
 def cmd_gate(b0_lane: str, b8_lane: str, out: Path | None) -> tuple[int, dict]:
+    """Gate PG-LONG on the current block's B0 and B8 only (the lanes given must be the state's)."""
     state_dir = nr.state_directory()
-    root = rss.ledger_root(state_dir)
-    with rss.bind_root(root):
-        facts = Facts(make_plan(state_dir, root, ""))
-        report = evaluate_gate(load_batch(facts, b0_lane), load_batch(facts, b8_lane))
+    state = load_state(state_dir)
+    if (b0_lane, b8_lane) != gate_lanes(state):
+        raise _error(f"the current block's B0 and B8 are {gate_lanes(state)}, not {(b0_lane, b8_lane)}")
+    with rss.bind_root(Path(state["root"])):
+        _, facts = _context(state_dir, state)
+        report = evaluate_gate(*gate_batches(facts, state))
     if out is not None:
         with Path(out).open("x") as handle:
             handle.write(json.dumps(report, indent=1, sort_keys=True) + "\n")
@@ -708,8 +803,6 @@ def cmd_gate(b0_lane: str, b8_lane: str, out: Path | None) -> tuple[int, dict]:
 
 
 def cmd_next_block(cap: float) -> tuple[int, dict]:
-    if not (math.isfinite(cap) and cap > 0):
-        raise _error("--cap must be a positive number of core-h")
     state_dir = nr.state_directory()
     with locked(state_dir):
         state = load_state(state_dir)
@@ -719,19 +812,21 @@ def cmd_next_block(cap: float) -> tuple[int, dict]:
             raise _error(f"PG-LONG is held: {state['held']}")
         if state["next_round"] != last:
             raise _error(f"block {block['index']} has training rounds left (next {state['next_round']})")
-        if block["index"] >= MAX_BLOCKS:
+        if block["index"] >= len(BLOCK_CAPS):
             raise _error(f"block {block['index']} is the last block")
-        b8_lane = resolve(state, f"pl-r{last}")
+        if cap != BLOCK_CAPS[block["index"]]:
+            raise _error(f"--cap must be block {block['index'] + 1}'s approved cap {BLOCK_CAPS[block['index']]:g}")
+        b0_lane, b8_lane = gate_lanes(state)
         with rss.bind_root(Path(state["root"])):
             _, facts = _context(state_dir, state)
-            report = evaluate_gate(load_batch(facts, block["b0_lane"]), load_batch(facts, b8_lane))
+            report = evaluate_gate(*gate_batches(facts, state))
         if report["verdict"] == "PASS":
-            state["block"] = {"index": block["index"] + 1, "first_round": last, "cap_core_h": float(cap),
-                              "b0_lane": b8_lane}
+            state["block"] = {"index": block["index"] + 1, "first_round": last, "cap_core_h": cap,
+                              "b0_lane": b8_lane, "b0_parent_sha256": state["arm"]["policy_sha"]}
         else:
             state["held"] = (f"gate PG-LONG FAIL in block {block['index']}: run-policy PG with frozen S1 is closed "
                              f"({DECISION})")
-        state.setdefault("gates", []).append({"block": block["index"], "b0_lane": block["b0_lane"],
+        state.setdefault("gates", []).append({"block": block["index"], "b0_lane": b0_lane,
                                               "b8_lane": b8_lane, "verdict": report["verdict"]})
         save_state(state_dir, state)
     return (EXIT_OK if report["verdict"] == "PASS" else EXIT_FAIL), {"gate": report, "state": state}
@@ -745,7 +840,7 @@ def next_action(state: dict, facts) -> str:
         return f"round --round {k}"
     if batch_entry(facts, resolve(state, f"pl-r{last}")) is None:
         return f"round --round {last} --eval-only"
-    if state["block"]["index"] >= MAX_BLOCKS:
+    if state["block"]["index"] >= len(BLOCK_CAPS):
         return "gate: the last block (after a PASS, the report-only search pair is outside this tool)"
     return "gate, then next-block --cap 110 on a PASS (the decision pre-authorises blocks 2 and 3)"
 
@@ -768,7 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="start PG-LONG's state at the A2 round-12 arm (once)")
     init.add_argument("--g-run", required=True)
-    init.add_argument("--block-cap", type=float, required=True, help="block 1's cap in core-h")
+    init.add_argument("--block-cap", type=float, required=True, help="block 1's cap: only the approved 160")
     round_ = sub.add_parser("round", help="print round K's next step")
     round_.add_argument("--round", type=int, required=True)
     round_.add_argument("--eval-only", action="store_true", help="the block's evaluation round (B8)")
@@ -776,12 +871,13 @@ def build_parser() -> argparse.ArgumentParser:
     accept = sub.add_parser("accept", help="record round K's stage2-round exit")
     accept.add_argument("--round", type=int, required=True)
     accept.add_argument("--exit", type=int, required=True, dest="exit_code")
-    gate = sub.add_parser("gate", help="gate PG-LONG: B8 against B0 (exit 0 PASS, 5 FAIL, 2 input error)")
+    gate = sub.add_parser("gate", help="gate PG-LONG on the current block's B0 and B8 (the lanes `round` prints; "
+                          "exit 0 PASS, 5 FAIL, 2 input error)")
     gate.add_argument("--b0-lane", required=True)
     gate.add_argument("--b8-lane", required=True)
     gate.add_argument("--out", type=Path)
     block = sub.add_parser("next-block", help="after the block's gate PASSes, start the next block")
-    block.add_argument("--cap", type=float, required=True, help="the next block's cap in core-h")
+    block.add_argument("--cap", type=float, required=True, help="the next block's cap: only the approved 110")
     sub.add_parser("status", help="print the state, the block's spend and the next action")
     return parser
 

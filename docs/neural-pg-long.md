@@ -84,9 +84,10 @@ replays.
 Before it prints a closed rollout lane's `admit-batch`, `round` makes two checks. Either failing exits 6 and marks the
 state held, with nothing admitted:
 
-- **Faults.** Every failed job of the lane, including one the spare replaced, must have timed out: its
-  `manifest-final.json`, with the digest its job record holds, says `timed_out: true`. Any other failure is a fault
-  for the user, even when the spare's success let the lane exit 0.
+- **Faults.** Every job the ledger booked in the lane must have its record. Every failed one, including one the spare
+  replaced, must have timed out: its `manifest-final.json`, with the digest its job record holds, says
+  `timed_out: true`. The manifest is read without blocking and only as a regular file, so damaged evidence holds
+  instead of hanging. Any other failure is a fault for the user, even when the spare's success let the lane exit 0.
 - **Cost.** The lane's reconciled CPU-s per completed run must be at most 5. This includes B8.
 
 ## A failed lane
@@ -111,7 +112,9 @@ Every failed lane HALTs the ledger. What the controller does depends on the lane
 - the HALT is not that lane's job failure or reservation exhaustion;
 - the lane's replay has already run;
 - another lane of the block was already replayed;
-- a failed job of the lane did not time out (a hold: `held` is set).
+- a hold, with `held` set: a booked job of the lane has no record, or a failed job of the lane did not time out, or
+  the job a job-failure HALT names has no record that failed and timed out. A reservation-exhaustion HALT may name an
+  unbooked job, so only the booked jobs are checked then.
 
 Running `--replay` again before the new lane is admitted prints the same commands.
 

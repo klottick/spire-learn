@@ -325,6 +325,7 @@ class FakeFacts:
         self._lanes = lanes or {}
         self.entries = entries or []
         self._halt = halt
+        self._booked = {}
 
     def lanes(self):
         return {name: dict(lane) for name, lane in self._lanes.items()}
@@ -334,6 +335,15 @@ class FakeFacts:
 
     def records(self, lane):
         return list(self._records.get(lane, []))
+
+    def booked(self, lane):
+        """The ledger's bookings: ``_booked[lane]`` if set, else the lane's records."""
+        if lane in self._booked:
+            return list(self._booked[lane])
+        return [rec["job_id"] for rec in self._records.get(lane, [])]
+
+    def job_record(self, jid):
+        return next((rec for recs in self._records.values() for rec in recs if rec["job_id"] == jid), None)
 
     def config_sha(self, name):
         return "d" * 64
@@ -387,6 +397,10 @@ class _Driver(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.state_dir = Path(directory.name) / "state"
         self.state_dir.mkdir()
+        # The repository root the failed jobs' manifests are reached from (epoch_import._open_policy_directory).
+        self.job_root = Path(directory.name).resolve() / "root" / "jobs"
+        self.job_root.mkdir(parents=True)
+        self.enterContext(patch.object(ei, "_TEST_ROOT", self.job_root.parent))
         with cb.Ledger.open(self.state_dir / cb.LEDGER_NAME, cap_core_h=700.0) as ledger:
             ledger.init(profile=str(REPO / "configs/neural/gym-1.2.9/runtime.json"), root=str(REPO),
                         authority="test")
@@ -583,7 +597,7 @@ class RoundTests(_Driver):
 
     def spare_played(self, *, timed_out: bool) -> None:
         """Round 13's rollouts closed with chunk 7 failed and replaced by the spare."""
-        job_root = Path(tempfile.mkdtemp(dir=self.state_dir))
+        job_root = self.job_root
         out = self.step(13)
         self.facts.run_lane(out["lane_spec"], out["lane"]["reservation_core_h"])
         records = self.facts._records["pl-r13"]
@@ -604,21 +618,53 @@ class RoundTests(_Driver):
         self.assertIn("pl-r13.c-007.a1 failed without a runner timeout", self.state()["held"])
         self.assertEqual(self.facts.entries[1:], [])  # nothing admitted
 
-    def test_replay_holds_on_a_fault(self):
+    def fail_r13(self, *, timed_out=(True, True), records: bool = True) -> dict:
+        """Round 13's rollout lane failed twice (chunks 7 and 20; the ledger HALT names chunk 20): open, with the
+        failed jobs' records and manifests (``timed_out`` each) unless ``records`` is False."""
         out = self.step(13)
         self.facts._lanes["pl-r13"] = ledger_lane(3000.0, "open", out["lane"]["reservation_core_h"])
-        job_root = Path(tempfile.mkdtemp(dir=self.state_dir))
         self.facts._records["pl-r13"] = [
-            record("c-007", wall=600.0, cpu=4800.0, status="failed", lane="pl-r13", job_root=job_root,
-                   timed_out=True),
-            record("c-020", wall=30.0, cpu=100.0, status="failed", lane="pl-r13", job_root=job_root / "x",
-                   timed_out=False)]
+            record(f"c-{i:03d}", wall=85.0, cpu=600.0, lane="pl-r13") for i in range(3)] + ([
+                record("c-007", wall=600.0, cpu=4800.0, status="failed", lane="pl-r13", job_root=self.job_root,
+                       timed_out=timed_out[0]),
+                record("c-020", wall=600.0, cpu=4800.0, status="failed", lane="pl-r13", job_root=self.job_root,
+                       timed_out=timed_out[1])] if records else [])
         self.facts._halt = "lane pl-r13: second failure (pl-r13.c-020.a1)"
-        self.assertEqual(self.call("round", "--round", "13", "--replay")[0], pl.EXIT_STOP)
+        return out
+
+    def assert_replay_held(self, why: str) -> None:
+        code, out, err = self.call("round", "--round", "13", "--replay")
+        self.assertEqual((code, out), (pl.EXIT_STOP, None), err)
         state = self.state()
-        self.assertIn("pl-r13.c-020.a1", state["held"])
+        self.assertIn(why, state["held"])
         self.assertEqual(state["replays"], [])
         self.assertFalse((self.state_dir / "state/specs/pg-long-pl-r13-2.json").exists())
+
+    def test_replay_holds_on_a_fault(self):
+        self.fail_r13(timed_out=(True, False))
+        self.assert_replay_held("job pl-r13.c-020.a1 failed without a runner timeout")
+
+    def test_replay_holds_without_the_named_jobs_record(self):
+        self.fail_r13(records=False)
+        self.assert_replay_held("job pl-r13.c-020.a1 of lane pl-r13 has no usable job record")
+
+    def test_replay_holds_when_a_booked_job_has_no_record(self):
+        self.fail_r13()
+        self.facts._booked["pl-r13"] = [*self.facts.booked("pl-r13"), "pl-r13.c-021.a1"]
+        self.assert_replay_held("job pl-r13.c-021.a1 of lane pl-r13 has no usable job record")
+
+    def test_replay_holds_on_a_damaged_manifest(self):
+        self.fail_r13()
+        manifest = self.job_root / "pl-r13.c-020.a1" / "manifest-final.json"
+        manifest.unlink()
+        os.mkfifo(manifest)  # read nonblocking as a regular file only: a hold, never a hang
+        self.assert_replay_held("job pl-r13.c-020.a1 failed without a runner timeout")
+
+    def test_an_exhaustion_replay_may_cite_an_unbooked_job(self):
+        self.fail_r13()
+        self.facts._halt = ("lane pl-r13 is at its reservation: job pl-r13.c-040.a1 (bound 7200 CPU-s) no longer "
+                            "fits after the lane's spend")
+        self.assertEqual(self.step(13, "--replay")["lane"]["name"], "pl-r13-2")
 
     def test_block_cap(self):
         state = initial_state(self.plan)
@@ -644,9 +690,7 @@ class RoundTests(_Driver):
         self.assertEqual(self.call("round", "--round", "20")[0], pl.EXIT_ERROR)
 
     def test_replayed_b0_through_the_gate_and_the_next_block(self):
-        out = self.step(13)
-        self.facts._lanes["pl-r13"] = ledger_lane(3000.0, "open", out["lane"]["reservation_core_h"])
-        self.facts._halt = "lane pl-r13: second failure (pl-r13.c-020.a1)"
+        self.fail_r13()
         replay = self.step(13, "--replay")
         self.facts._halt = None
         self.facts._lanes["pl-r13"]["status"] = "closed"
@@ -704,8 +748,8 @@ class RoundTests(_Driver):
         self.assertEqual(out["block"]["spend_core_h"], 0.0)
 
     def test_replay_a_failed_lane_once_per_block(self):
-        out = self.step(13)
-        self.facts._lanes["pl-r13"] = ledger_lane(3000.0, "open", out["lane"]["reservation_core_h"])
+        out = self.fail_r13()
+        self.facts._halt = None
         code, _, err = self.call("round", "--round", "13", "--replay")
         self.assertEqual(code, pl.EXIT_STOP, err)  # no HALT naming the lane's failure: stop for the user
         self.facts._halt = "lane pl-r13: lane pl-r13: C11 says 330 censored runs reach the STOP at 328 (C11)"

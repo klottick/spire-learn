@@ -31,8 +31,10 @@ python3.12 pg_long.py status
 - **A failed lane** (its ``lane`` command's HALT names its job failure or its reservation exhaustion) is replayed whole
   once per block as ``<lane>-2``; anything else, or a second failed lane in the block, stops for the user (exit 6).
 - **Holds** (exit 6, ``held`` set; decision §5): before a closed rollout lane's ``admit-batch``, and before any
-  ``--replay``, every failed job of the lane (a spare-replaced one too) must have timed out (its digested
-  ``manifest-final.json`` says ``timed_out: true``); any other failure is a fault. Before ``admit-batch`` (B8 too) the
+  ``--replay``, every job the ledger booked in the lane must have its record, and every failed one (a spare-replaced
+  one too) must have timed out (its digested ``manifest-final.json``, read nonblocking as a regular file, says
+  ``timed_out: true``); a job-failure HALT's named job must have a record that failed and timed out (an exhaustion
+  may name an unbooked job). Anything else is a fault. Before ``admit-batch`` (B8 too) the
   lane's reconciled CPU-s per completed run must be at most 5.
 - **Pinned values**: ``init`` takes only G_RUN ``3319f3d`` and block cap 160; ``next-block`` only 110; three blocks.
 - **The state** is ``<state dir>/state/pg-long.json``, replaced atomically under ``state/pg-long.lock``.
@@ -178,6 +180,18 @@ class Facts(rss.HostFacts):
                            "spent_cpu_s": ledger.reconciled_cpu_s(name) + ledger.running_exposure_cpu_s(name)}
                     for name, lane in ledger.snapshot()["lanes"].items()}
 
+    def booked(self, lane: str) -> list[str]:
+        """The jobs the ledger booked in ``lane`` (live or reconciled)."""
+        with cb.Ledger.open(self.plan.state_dir / cb.LEDGER_NAME, cap_core_h=self.plan.base_cap) as ledger:
+            return sorted(jid for jid, job in ledger.snapshot()["jobs"].items() if job["lane"] == lane)
+
+    def job_record(self, jid: str) -> dict | None:
+        """A job's validated host record, or None if it is missing or damaged."""
+        try:
+            return nr.load_job(jid)[0]
+        except nr.AdmissionRefused:
+            return None
+
     def halt(self) -> str | None:
         path = self.plan.state_dir / cb.HALT_NAME
         if not path.exists():
@@ -249,24 +263,41 @@ def measure(facts, lanes: dict, lane: str) -> dict:
 
 
 def timed_out(rec: dict) -> bool:
-    """A failed job's ``manifest-final.json`` (the bytes its record digested) says the runner timed it out."""
+    """A failed job's ``manifest-final.json`` says the runner timed it out: reached as the admission path reaches it
+    (``epoch_import._open_policy_directory`` and ``_read_leaf``: no-follow, nonblocking, a regular file only), with the
+    digest its record holds. Damaged or missing evidence is False (a hold), never a hang."""
     expected = (rec.get("end") or {}).get("manifest_final_sha256")
+    what = f"job {rec.get('job_id')} directory"
     try:
-        data = (Path(rec["job_dir"]) / "manifest-final.json").read_bytes()
+        fd, _ = ei._open_policy_directory(Path(rec["job_dir"]), what)
+        try:
+            data = ei._read_leaf(fd, "manifest-final.json", what)
+        finally:
+            os.close(fd)
         final = json.loads(data)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ei.NativeTrustError, OSError, ValueError, KeyError, TypeError):
         return False
     return expected is not None and rss._sha256(data) == expected and isinstance(final, dict) \
         and final.get("timed_out") is True
 
 
-def check_failures(facts, lane: str) -> None:
-    """Every failed job of ``lane`` (a spare-replaced one too) must have timed out (an operational failure); any
-    other failure is a fault under decision §5: a hold, with no admission and no replay."""
-    for rec in facts.records(lane):
+def check_failures(facts, lane: str, cited: str | None = None) -> None:
+    """Every job the ledger booked in ``lane`` must have its record, and every failed one (a spare-replaced one too)
+    must have timed out; ``cited``, the job a job-failure HALT names, must have a record that failed and timed out.
+    Anything else is a fault under decision §5: a hold, with no admission and no replay."""
+    def hold(why: str) -> Hold:
+        return Hold(f"{why}: a fault under {DECISION} §5, for the user")
+
+    records = {}
+    for jid in [*facts.booked(lane), *([cited] if cited is not None else [])]:
+        records[jid] = facts.job_record(jid)
+        if records[jid] is None:
+            raise hold(f"job {jid} of lane {lane} has no usable job record")
+    if cited is not None and (records[cited].get("end") or {}).get("status") == "success":
+        raise hold(f"job {cited}, which the HALT names, did not fail")
+    for jid, rec in records.items():
         if (rec.get("end") or {}).get("status") != "success" and not timed_out(rec):
-            raise Hold(f"job {rec['job_id']} failed without a runner timeout (manifest-final.json timed_out is not "
-                       f"true): a fault under {DECISION} §5, for the user")
+            raise hold(f"job {jid} failed without a runner timeout (manifest-final.json timed_out is not true)")
 
 
 def check_cost(lanes: dict, lane: str, facts) -> None:
@@ -475,11 +506,14 @@ def replay_step(plan: rss.Plan, facts, state: dict, k: int, *, eval_only: bool) 
         raise Stop(f"lane {others[0]} was replayed in block {state['block']['index']} already: a second failed "
                    "lane in a block stops for the user")
     halt = facts.halt()
-    failure = re.compile(rf"lane {re.escape(base)}(: second failure \(|: job \S+ failed \(| is at its reservation:)")
-    if (halt is None and not replayed) or (halt is not None and failure.match(halt) is None):
+    failure = re.compile(rf"lane {re.escape(base)}(?:: second failure \((?P<second>[^)\s]+)\)|: job (?P<job>\S+) "
+                         r"failed \(| is at its reservation:)")
+    match = failure.match(halt) if halt is not None else None
+    if (halt is None and not replayed) or (halt is not None and match is None):
         raise Stop(f"the ledger's HALT ({halt}) is not lane {base}'s job failure or reservation exhaustion: stop for "
                    "the user")
-    check_failures(facts, base)
+    # A job-failure HALT names its job, which must have failed and timed out; an exhaustion may name an unbooked job.
+    check_failures(facts, base, cited=(match.group("second") or match.group("job")) if match else None)
     name = f"{base}-2"
     inputs = {}
     if kind == "u":

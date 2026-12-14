@@ -12,8 +12,13 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 
 **PG-LONG is closed: block 1 PASSED its gate and block 2 FAILED.** Under the decision's FAIL rule, run-policy PG with frozen S1 is closed, with no retuning and no appeal.
 
-- **What ran.** 16 PG rounds (13–28) from the A2 round-12 policy, each with 16,384 sampled rollout runs, S1 combat and no search. There were also two evaluation batches (rounds 21 and 29). Every one of the 16 round acceptances exited 0. No lane failed, timed out or was replayed.
-- **The gate reads training rollouts.** B0 and B8 are training-distribution rollout batches (sampled play, fresh per-round seeds, 16,384 runs each). They are not the `final-512` panel, which PG-LONG did not play.
+- **What ran.** 16 PG rounds (13–28) from the A2 round-12 policy, with S1 combat and no search. There were 17 distinct rollout batches of 16,384 sampled runs, `pl-r13`…`pl-r29`:
+  - the 16 batches `pl-r13`…`pl-r28` trained rounds 13–28;
+  - `pl-r21` was also block 1's B8 and block 2's B0;
+  - `pl-r29` was block 2's B8, an evaluation-only batch that no update trained on.
+
+  Every one of the 16 round acceptances exited 0. No lane failed, timed out or was replayed.
+- **The gate reads training-distribution rollouts.** All three gate batches (`pl-r13`, `pl-r21`, `pl-r29`) are sampled rollouts from the training distribution, on fresh per-round seeds. They are separate from the held-out `final-512` panel, which PG-LONG did not play.
 - **Block 1 (rounds 13–20; B8 `pl-r21` against B0 `pl-r13`): PASS.**
   - Act 3 reached in 208 runs, against 100 (needed 160).
   - Mean floors 20.19, against 18.84: +1.36 (needed +1.2).
@@ -23,7 +28,11 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
   - Act 3 reached in 231 runs, against 208. That is below the 332.8 it needed.
   - Mean floors 20.97, against 20.19: +0.77, below the +1.2 it needed.
   - The Act 1 boss criterion passed (0.574 against 0.518), and so did censoring (4 against 7). One of the 4 is a Ruling-2 `capacity` censor.
-- **The Act 2 wall did not move.** Across the 17 rollout batches, the Act 2 boss win rate per entry stayed between 7.0% and 10.2%, and ended at 9.0%. Act 1 boss wins rose from 45.6% to 57.4%, so more runs reached the Act 2 boss (1,436 entries at round 13, 2,558 at round 29). In block 2, all of the Act 3 gain (208 to 231) came from those extra entries: the win rate per entry fell from 9.5% to 9.0%.
+- **Act 2 boss wins per entry stayed low** (descriptive). Across the 17 rollout batches the rate was between 7.0% and 10.2%, and 9.0% at round 29.
+  - The Act 1 boss win rate went from 45.6% at round 13 to 57.4% at round 29.
+  - Act 2 boss entries went from 1,436 to 2,558. Per Act 1 boss win, that is 22.8% at round 13 and 30.5% at round 29.
+  - In block 2, entries rose from 2,188 to 2,558 while the rate per entry fell from 9.5% to 9.0%, so the higher count of Act 3 runs (208 to 231) goes with more entries.
+  - These comparisons do not isolate what caused the changes.
 - **Spend.** 111.77 core-h in block 1 (cap 160) and 103.76 in block 2 (cap 110), so 215.53 in total. The shared ledger stands at 566.69 core-h against its cap of 750.
 - **The last accepted policy** is round 28 (`605f5366…`, selection arm seq 83). It was not played with search or on `final-512`, and this document makes no adoption claim for it.
 - **Next.** The self-play track. It waits on the Gym bead `spire-5ir` (P2, OPEN on 2026-12-14).
@@ -31,6 +40,15 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 ## Setup and provenance
 
 - **Simulator.** Spire Gym v1.2.9, commit `7130cd19d52d5af6d19c87ed84bf268258029173`, `gym_build_dirty=false`, rules epoch `gym-1.2.9`.
+- **Content.** Standard profile (`profile: standard`), Ironclad, ascension 20, `experienced` creation and full Neow. Caps: fight 1,024, turn 500, run 10,000. These are the same in the provenance of all 1,600 PG-LONG chunk summaries: 1,088 rollout and 512 selection.
+- **Representations.** The run policy is `run-policy-arch-v4`, with priority `ironclad-priority-v1`. S1's combat view is capacity preset `standard-combat-compact-v1`, features `spire-learn-combat-features-standard-v1`.
+- **Runtime profile.** `configs/neural/gym-1.2.9/runtime.json`, schema `spire-learn-gym-runtime-profile-v2`, sha256 `f20f56957d5075a222c9ced1f588e98fcb5a664d831cf944ad8e8ee26b9db592`. All 1,616 job manifests record it as verified, with wheel `5e2f9d76…`, native `0fb0e359…` and dependency lock `92022c4b…`, which are the profile's values. Updates ran on CPU (8 threads).
+- **Schemas.**
+  - Chunk summaries: `spire-learn-full-run-v1`.
+  - Job manifests: `spire-learn-runtime-container-final-v1`.
+  - Policy summaries (`pl-u13`…`pl-u28`): `spire-learn-run-policy-summary-v4`.
+  - CPU ledger: `spire-learn-run-search-budget-v2`.
+  - Controller state: `spire-learn-pg-long-v1`.
 - **Learner.** Every container job ran at `G_RUN` = `3319f3d52e72fe22d3188bb190afeba5327778a5` in the clean detached checkout `spire-learn-gated`. All 1,616 PG-LONG job manifests (`manifest-final.json`) record learner head `G_RUN`, no dirty paths, `learner_changed=false`, exit 0 and `timed_out=false`. The host controller `scripts/neural/pg_long.py` (PR #201, merge `f8eecdb`) ran from the detached worktree `spire-learn-steps`.
 - **Start.** The A2 round-12 run policy, `e3574946b8123df5f893bc4f1461524aa402027924191e159105ddfc24fbb345` ([RUN-SEARCH M1](neural-run-search.md), stage A). It played round 13's rollouts, which are block 1's B0.
 - **Config.** `configs/neural/run-decisions/run-search-a2.toml`, unchanged (sha256 `4825edbd…08c8`, as recorded by every `pl-u` registry entry): reward `floors+wins-v1`, lr 1e-4, 3 epochs, clip 0.2, KL 0.05 anchored on the import, seed base 20261202.
@@ -40,7 +58,7 @@ Every p-value on `selection-256` is "an operational threshold on a reused panel,
 - **Selection.** Lane `pl-s<K>`: `selection-256` (seed 2026120101), argmax, 32 chunks of 8 runs.
 - **Acceptance.** `run_gates.py stage2-round` (S2-ROUND, ruling 1a). It compares the candidate's selection arm with the last accepted arm and with `r0-sel` (arm seq 3, the imported policy `PSHA` = `fa3ba784…4f39`). It FAILs a round only on a significant loss (p < 0.05 with lower > higher) and STOPs at a censor margin of 3 or more.
 - **Registry.** `artifacts/development/run-search-registry/gym-1.2.9.jsonl` in `spire-learn-gated`: batches seq 36–84, every third entry.
-- **Wall time.** Block 1 ran from 2026-12-12 00:41:44Z to 10:18:46Z, and block 2 from 10:20:03Z to 20:13:41Z (first lane admitted to last lane closed, from the CPU ledger). A round took about 62 minutes.
+- **Wall time.** Block 1 ran from 2026-12-12 00:41:44Z to 10:18:46Z, and block 2 from 10:20:03Z to 20:13:41Z (first lane admitted to last lane closed, from the CPU ledger). A training round, from its rollout lane's admission to its selection lane's close, took 62.5 minutes (round 13) to 77.9 minutes (round 28). The exception is round 21 in block 2: it took 23.6 minutes (update and selection only), because its rollout lane had already run as block 1's B8 (46.8 minutes).
 
 ## Rollout rounds
 
@@ -113,7 +131,7 @@ Each round's update was followed by a 256-run argmax selection without search. T
 
 ## Gate PG-LONG
 
-The gate is pre-registered (decision §1; runbook "The gate and the next block"). PASS needs all four criteria, computed in exact fractions. Each batch is the whole 16,384-run training batch of its round, read through the registry with its digests verified. **B0 and B8 are training-distribution rollouts, not a held-out panel and not `final-512`.** They are sampled play with S1 combat and no search, on that round's fresh seeds.
+The gate is pre-registered (decision §1; runbook "The gate and the next block"). PASS needs all four criteria, computed in exact fractions. Each batch is the whole 16,384-run rollout batch of its round, read through the registry with its digests verified. `pl-r13` and `pl-r21` were also training batches (rounds 13 and 21), and `pl-r29` was evaluation-only. **All gate batches are sampled rollouts from the training distribution, not a held-out panel and not `final-512`.** They are played with S1 combat and no search, on that round's fresh seeds.
 
 **Block 1** (`$FR/gates/pg-long-block1.json`; B0 `pl-r13`, batch seq 36, played by `e3574946…`; B8 `pl-r21`, batch seq 60, played by `4b695a65…`):
 
@@ -168,15 +186,15 @@ Reconciled from `budget.json`: the sum of `charge_cpu_s` over each lane's jobs, 
 ## Caveats
 
 - **Simulator only.** RNG-001 and TIME-001 apply to every figure. Nothing here is an original-game transfer claim.
-- **The gate batches are training rollouts.** B0 and B8 are each round's own training batch, played with sampled non-combat decisions on per-round seeds from the training seed base (`stage2-train`, 2026120201). They are not a held-out panel and not `final-512`, and they say nothing about argmax play.
-- **Sampled play.** Rollouts sample the run policy (`sample=on`), so their means sit below the argmax selections (for example, round 28's policy: 20.97 in `pl-r29` and 22.14 on `selection-256`).
+- **The gate batches are training-distribution rollouts.** `pl-r13` and `pl-r21` were also training batches. `pl-r29` was evaluation-only, and no update trained on it. All three are played with sampled non-combat decisions on per-round seeds from the training seed base (`stage2-train`, 2026120201). They are separate from the held-out `final-512` panel, and they do not measure argmax play.
+- **Sampled play.** Rollouts sample the run policy (`sample=on`), while selections are argmax play on `selection-256`. The two differ in panel, seeds and action mode, so a gap between their means does not measure the effect of sampling. For example, round 28's policy gave 20.97 in `pl-r29` and 22.14 on `selection-256`.
 - **`selection-256` is reused.** Before PG-LONG it was used in stages 1–3, boss-time search, the gym-1.2.9 re-baseline and M1. PG-LONG queried it 16 more times. Its acceptance statistics are descriptive (#2c).
-- **The criteria rest on counts with round-to-round noise.** Between neighbouring batches, Act 3 counts moved by up to 45 (100 at round 13, 145 at round 14). Block 1's B0 count of 100 was low next to `a2-r12`'s 123 and `pl-r14`'s 145, which made block 1's 160 threshold easier. Block 1's B8 count of 208 then set block 2's 332.8. Both verdicts stand as pre-registered.
+- **The criteria rest on counts that vary across batches.** Neighbouring batches differ in both policy and seeds, and their Act 3 counts differed by up to 45 (100 at round 13, 145 at round 14). Block 1's B0 count of 100 was lower than `a2-r12`'s 123 and `pl-r14`'s 145, and the ratio criterion scales with it: block 1's threshold was 160. Block 1's B8 count of 208 then set block 2's 332.8. Both verdicts stand as pre-registered.
 - **Frozen combat.** S1 is frozen throughout. Nothing here separates run-policy choices from combat strength at the Act 2 bosses.
 - **One seed base and one configuration.** There is no replicate, and the rounds share the KL anchor on the import.
 
 ## What closes and what's next
 
 - **Closed.** PG-LONG, by the decision's FAIL rule ("run-policy PG with frozen S1 is closed, with no retuning and no appeal"). Block 3 was not run. The report-only search pair (2 × 512 runs with elite/boss search) and `final-512` were not played.
-- **What remains.** Round 28's policy, `605f5366…` (`pl-u28.update.a1/policy`, arm seq 83), is the last accepted PG-LONG policy. Its only evidence is the training-distribution batch `pl-r29` and the reused `selection-256`.
+- **What remains.** Round 28's policy, `605f5366…` (`pl-u28.update.a1/policy`, arm seq 83), is the last accepted PG-LONG policy. Its only evidence is the evaluation-only, training-distribution batch `pl-r29` and the reused `selection-256`.
 - **Next.** The self-play track, as the decision routes a FAIL. It waits on the Gym bead `spire-5ir` (public search at non-combat decisions; P2, OPEN on 2026-12-14). The Gym owns that work. The user has asked for a separate decision on an interim Learn project that does not need `spire-5ir`.

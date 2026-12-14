@@ -1,4 +1,4 @@
-# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 3)
+# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 4)
 
 ## Authority
 
@@ -22,6 +22,10 @@
   - M2's design target is one code PR. It comes back for a smaller design at the review limit, or before it would need a third re-pin code PR (I6).
   - An operator check for `spire-5ir` runs before each runbook step (I5).
   - The controller stays as small as possible. It reuses `run_search_steps.bind_root` and the `pg_long` helpers, with parameters added where needed. A generator step that would only wrap one existing command is a printed runbook command instead.
+- **Review, round 3.** Revision 4 answers `~/scratch/spire-learn/reviews/distill-10x-plan-sol-r3.md` (0 Critical, 2 Important, 1 Minor).
+  - The runbook calls the controller through a shell function that expands `$HOME` and reads `G_1` at invocation.
+  - PG-LONG's `check_failures` is unchanged; DISTILL-10X checks a closed lane's exact scheduled jobs itself.
+  - The recipe evaluator's entry validation stays in `main`.
 - **Fixed requirements.** The decision's numbers, gates, budget and abandon rules are copied verbatim below. Anything marked **Proposed** is a design call, with its cost if wrong.
 - **Beads.** Epic `spire_learn-stp`. M1 closes `spire_learn-dj9` for RS-129's pins and the run-sourced-panel part of `spire_learn-dlm`. `spire_learn-2xw` (native combat-checkpoint acceptance) is M2's.
 - **Vocabulary.** STOP halts for the user. FAIL is a verdict. VOID is evidence spoiled by a fault outside Ruling 2 or by malformed or foreign inputs. VOID is never FAIL or PASS.
@@ -82,7 +86,7 @@ These are the pieces M1 touches. M2's pieces are in "M2 outline".
 | Recipe evaluation | Student and teacher modes and `--kinds` work as is. There is no case limit | `recipe_eval_entry.py:1-77`, `:785-812` |
 | Supervisor cap | One raise only, ≤ 750, after stage B was routed | `cpu_budget.py:56-57`, `:804-826` |
 | Supervisor kinds | No recipe-evaluation kind. Lanes without a spare stop at their first failure (HALT, exit 1) | `cpu_budget.py:901-912`, `:2935-2950` |
-| Evidence helpers | `native_registry.load_job`, `require_rendering`, `require_success`, `require_designated_output`, `require_current_digests`, `read_output_summary`; `run_search_steps.ledger_root`, `gated_state`, `bind_root`, `job`, `lane_spec`; `pg_long.make_plan`, `lane_commands`, `rollout_limits`, `measure`, `check_failures`, `commitment_core_h`; `censor.detail_key`; `standard_results.mcnemar_exact` (two-sided exact) | `native_registry.py:332-616`; `run_search_steps.py:1847-1872`, `:2753-2763`; `pg_long.py:148-155`, `:237-354`; `censor.py:150`; `standard_results.py:61` |
+| Evidence helpers | `native_registry.load_job`, `require_rendering`, `require_success`, `require_designated_output`, `require_current_digests`, `read_output_summary`; `run_search_steps.ledger_root`, `gated_state`, `bind_root`, `job`, `lane_spec`; `pg_long.make_plan`, `lane_commands`, `rollout_limits`, `measure`, `commitment_core_h`; `censor.detail_key`; `standard_results.mcnemar_exact` (two-sided exact) | `native_registry.py:332-616`; `run_search_steps.py:1847-1872`, `:2753-2763`; `pg_long.py:148-155`, `:237-354`; `censor.py:150`; `standard_results.py:61` |
 
 ## Seeds and panels, with their verified history
 
@@ -179,9 +183,16 @@ The host controller reads evidence only through host job records (`native_regist
   - checks that it is clean at `--g-run` (`run_search_steps.gated_state`, as `pg_long` does);
   - reads all evidence inside `run_search_steps.bind_root(root)`.
 - **Lane lifecycle.** Each lane is admitted, run and then closed (`cpu_budget.py close-lane`), using `pg_long.lane_commands`' three commands. Evidence from a lane is used only after the lane is closed. `pg_long.measure` already refuses an open lane. Lanes run one after another, so each `spec` sees the previous lanes' settled charges.
+- **A settled lane.** A lane counts as settled only if all of these hold:
+  - it is closed in the ledger;
+  - its stored spec file equals the spec the controller regenerates;
+  - the ledger's booked job IDs, and the host job records, are exactly the scheduled IDs, `cpu_budget.job_id(lane, label)` (attempt 1) for every label in that spec;
+  - every one of those jobs passes `native_registry.require_rendering` and `require_success(rec, g_run=G_1)`.
+
+  A timed-out job, a missing or extra job, a second attempt or an empty closed lane is a STOP. PG-LONG's `check_failures`, which accepts attested timeouts, is not used and is unchanged.
 
 - **The recording lanes** (`dx-rss`, `dx-col`, and the smoke).
-  - Every booked job has a record, rendered by the supervisor, and succeeded at `G_1`.
+  - The lane is settled (above): exactly its scheduled jobs, each rendered by the supervisor and successful at `G_1`.
   - Its designated output is unchanged (`require_current_digests`).
   - Its chunk summary records a clean learner at `G_1`, the pinned Gym and epoch, and the expected round, seed, players, sample and record flags.
   - Its effective argv is the generated one.

@@ -776,6 +776,44 @@ class LedgerTests(LedgerCase):
         with self.open() as ledger:
             self.assertEqual(ledger.cap_core_h, 750.0)
 
+    def _bad_predecessors(self):
+        """First raises (and header base caps) that the second raise may not follow, keyed by name."""
+        first = self._current_ledger()["cap_raise"]
+        return {
+            "first raise lacks from_core_h": (700.0, {k: v for k, v in first.items() if k != "from_core_h"}),
+            "first raise lacks to_core_h": (700.0, {k: v for k, v in first.items() if k != "to_core_h"}),
+            "first raise not an object": (700.0, [700.0, 750.0]),
+            "first raise 700 -> 750 on a 650 base": (650.0, first),
+            "first raise 650 -> 750 on a 650 base": (650.0, {**first, "from_core_h": 650.0}),
+        }
+
+    def test_second_raise_refuses_a_bad_predecessor(self):
+        """Granting the second raise checks the predecessor (an exact 700 base and a 700 -> 750 first-raise object)
+        before using it: a malformed or inconsistent one is a named refusal, never an exception, and writes nothing."""
+        for name, (base, first) in self._bad_predecessors().items():
+            with self.subTest(name):
+                self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise": first,
+                                                 "header": {**self._current_ledger()["header"], "cap_core_h": base}}))
+                before = self.path.read_bytes()
+                with self.open(cap=base) as ledger:
+                    self.assertRefused("cap_already_raised", ledger.set_cap, 800.0, "DISTILL-10X")
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_stored_second_raise_refuses_a_bad_predecessor(self):
+        """Loading a stored second raise runs the same predecessor check: a refusal named ``schema``."""
+        good = {"at": "2026-12-14T12:00:00+00:00", "from_core_h": 750.0, "to_core_h": 800.0, "reason": "Q1"}
+        for name, (base, first) in self._bad_predecessors().items():
+            with self.subTest(name):
+                self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise": first, "cap_raise_2": good,
+                                                 "header": {**self._current_ledger()["header"], "cap_core_h": base}}))
+                try:
+                    ledger = self.open(cap=base)
+                except BudgetRefused as exc:
+                    self.assertIn("schema", exc.codes, str(exc))
+                else:
+                    ledger.close()
+                    self.fail("the ledger opened; expected a schema refusal")
+
     def test_init_writes_no_second_raise(self):
         self.init()
         self.assertIsNone(json.loads(self.path.read_text())["cap_raise_2"])

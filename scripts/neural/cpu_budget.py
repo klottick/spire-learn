@@ -814,24 +814,26 @@ class Ledger:
 
     def set_cap(self, core_h: float, reason: str) -> None:
         """Raise the cap once, to at most 750 core-h, only after stage B was routed; logged with a reason.
-        After a first raise of exactly 700 -> 750 it may be raised once more, exactly 750 -> 800
-        (``SECOND_RAISE``, recorded as ``cap_raise_2``); any other change after the first raise is refused
-        ``cap_already_raised``. ``cap_reached`` is not cleared by a raise."""
+        After a first raise of exactly 700 -> 750 on a 700 base (``_second_raise_predecessor``) it may be raised
+        once more, exactly 750 -> 800 (``SECOND_RAISE``, recorded as ``cap_raise_2``); any other change after the
+        first raise, including one after a malformed first raise, is refused ``cap_already_raised``. ``cap_reached`` is not cleared by a raise."""
         try:
             new_cap = _positive_finite("core_h", core_h)
             _text("reason", reason)
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         state = self._require_state()
-        first = state["cap_raise"]
-        if first is not None:
+        if state["cap_raise"] is not None:
             old_cap, to_cap = SECOND_RAISE
-            if (state.get("cap_raise_2") is not None
-                    or (first["from_core_h"], first["to_core_h"]) != (BASE_CAP_CEILING_CORE_H, old_cap)
-                    or new_cap != to_cap):
-                raise _refuse("cap_already_raised", f"the cap was already raised to {self.cap_core_h} core-h; the only "
-                                                    f"further raise is {_fmt(old_cap)} -> {_fmt(to_cap)} after "
-                                                    f"{_fmt(BASE_CAP_CEILING_CORE_H)} -> {_fmt(old_cap)}")
+            if state.get("cap_raise_2") is not None:
+                raise _refuse("cap_already_raised", f"the cap was already raised twice, to {_fmt(to_cap)} core-h")
+            problem = _second_raise_predecessor(state)
+            if problem is not None:
+                raise _refuse("cap_already_raised", f"the cap was already raised, and no second raise may follow: "
+                                                    f"{problem}")
+            if new_cap != to_cap:
+                raise _refuse("cap_already_raised", f"the cap was already raised to {_fmt(old_cap)} core-h; the only "
+                                                    f"further raise is {_fmt(old_cap)} -> {_fmt(to_cap)}")
 
             def second(new, at):
                 new["cap_raise_2"] = {"at": at, "from_core_h": old_cap, "to_core_h": to_cap, "reason": reason}
@@ -942,6 +944,23 @@ KINDS = {
 }
 
 
+def _second_raise_predecessor(state: dict) -> str | None:
+    """Why the ledger's first raise cannot precede the second (``None`` if it can): the header's base cap must be
+    exactly 700 and ``cap_raise`` an object raising it exactly 700 -> 750. Shared by ``set_cap`` (granting the
+    second raise) and ``_load`` (a stored one); nothing in the predecessor is used before this check passes."""
+    base = state["header"].get("cap_core_h")
+    if base != BASE_CAP_CEILING_CORE_H:
+        return f"the header's base cap is {base!r}, not {_fmt(BASE_CAP_CEILING_CORE_H)}"
+    first = state.get("cap_raise")
+    if not isinstance(first, dict):
+        return f"the first raise is not an object: {first!r}"
+    endpoints = (first.get("from_core_h"), first.get("to_core_h"))
+    if endpoints != (BASE_CAP_CEILING_CORE_H, SECOND_RAISE[0]):
+        return (f"the first raise is {endpoints[0]!r} -> {endpoints[1]!r}, not "
+                f"{_fmt(BASE_CAP_CEILING_CORE_H)} -> {_fmt(SECOND_RAISE[0])}")
+    return None
+
+
 def _check_cap_raise_2(state: dict) -> None:
     """A stored second raise (``cap_raise_2``) is absent, null, or exactly what ``set_cap`` writes: ``at``
     (a time ``parse_time`` reads), ``from_core_h`` 750, ``to_core_h`` 800 and a non-empty ``reason``, on a
@@ -956,11 +975,9 @@ def _check_cap_raise_2(state: dict) -> None:
     if (raise2["from_core_h"], raise2["to_core_h"]) != SECOND_RAISE:
         raise ValueError(f"cap_raise_2 must be {_fmt(SECOND_RAISE[0])} -> {_fmt(SECOND_RAISE[1])}, got "
                          f"{raise2['from_core_h']!r} -> {raise2['to_core_h']!r}")
-    first = state.get("cap_raise")
-    if not isinstance(first, dict) or (first.get("from_core_h"), first.get("to_core_h")) != (
-            BASE_CAP_CEILING_CORE_H, SECOND_RAISE[0]):
-        raise ValueError(f"cap_raise_2 needs a first raise of {_fmt(BASE_CAP_CEILING_CORE_H)} -> "
-                         f"{_fmt(SECOND_RAISE[0])}, got {first!r}")
+    problem = _second_raise_predecessor(state)
+    if problem is not None:
+        raise ValueError(f"cap_raise_2 has no valid predecessor: {problem}")
 
 
 def _kind(kind: str) -> KindSpec:

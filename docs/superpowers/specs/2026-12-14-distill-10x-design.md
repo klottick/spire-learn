@@ -188,6 +188,7 @@ The host controller reads evidence only through host job records (`native_regist
   - its stored spec file equals the spec the controller regenerates;
   - the ledger's booked job IDs, and the host job records, are exactly the scheduled IDs, `cpu_budget.job_id(lane, label)` (attempt 1) for every label in that spec;
   - every one of those jobs passes `native_registry.require_rendering` and `require_success(rec, g_run=G_1)`.
+  - each record's runner argv equals `cpu_budget.render_argv` of the job scheduled under its ID in that spec, so the selector or argv that ran is the scheduled one (this covers both `dx-gated` selectors).
 
   A timed-out job, a missing or extra job, a second attempt or an empty closed lane is a STOP. PG-LONG's `check_failures`, which accepts attested timeouts, is not used and is unchanged.
 

@@ -1364,7 +1364,8 @@ class Rs129EvaluationTests(PanelTestCase):
             real_decision, seen = entry._decision, []
 
             def spying(env, observation, legal, view, teacher, rng, seed, **kwargs):
-                seen.append((rng.getstate(), repr(vars(view))))  # the state as passed (both change afterwards)
+                # The state as passed (each changes afterwards).
+                seen.append((rng.getstate(), repr(vars(rng)), repr(vars(view))))
                 return real_decision(env, observation, legal, view, teacher, rng, seed, **kwargs)
 
             decision = Mock(side_effect=spying)
@@ -1410,14 +1411,15 @@ class Rs129EvaluationTests(PanelTestCase):
             # The view and the RNG: no seed or record in the view's state; the RNG is the fight research seed's
             # (play_fight's random.Random(research_seed)), never the environment seed's.
             self.assertIsInstance(rng, random.Random)
-            state, view_state = seen[k]
+            state, rng_attributes, view_state = seen[k]
             if k == 0:
                 self.assertEqual(state, random.Random(fight_seed).getstate())
             self.assertNotEqual(state, random.Random(case.environment_seed).getstate())
             self.assertFalse(set(state[1]) & secret_numbers)
-            self.assertNotIn(repr(case.record), view_state)
-            for secret in secret_text:
-                self.assertNotIn(secret, view_state)
+            for attributes in (rng_attributes, view_state):
+                self.assertNotIn(repr(case.record), attributes)
+                for secret in secret_text:
+                    self.assertNotIn(secret, attributes)
             for value in (observation, legal, teacher, call.kwargs["search_log"]):
                 assert_public(value)
             self.assertNotIn(seed, secret_numbers)

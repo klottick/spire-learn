@@ -238,10 +238,12 @@ class SupervisorCase(unittest.TestCase):
              args=None, entry=None, env=None, expect=None, expected_failure=None, attempt=1):
         default_entry = {"pg-update": "run_policy_pg_entry.py", "gated-selector": "gated_tests_entry.py",
                          "check": "boss_rows_check.py", "boss-init": "boss_row_init_entry.py",
-                         "qual-pg": "run_search_qual_entry.py"}.get(kind, "full_run_entry.py")
+                         "qual-pg": "run_search_qual_entry.py",
+                         "recipe-eval": "recipe_eval_entry.py"}.get(kind, "full_run_entry.py")
         default_args = {"pg-update": ["--output", "{job_dir}/policy"], "qual-pg": ["--output", "{job_dir}/policy"],
                         "boss-init": ["--output", "{job_dir}/policy"], "check": ["--out", "{job_dir}/check.json"],
-                        "gated-selector": ["--run-policy-pg"]}.get(kind, gameplay_args())
+                        "gated-selector": ["--run-policy-pg"],
+                        "recipe-eval": ["--out", "{job_dir}/eval"]}.get(kind, gameplay_args())
         return JobSpec(lane=lane, label=label, kind=kind, scope=scope, cpus=cpus, timeout=timeout,
                        entry=entry or default_entry, env=env or {}, args=args if args is not None else default_args,
                        expect=expect or {}, expected_failure=expected_failure, attempt=attempt)
@@ -274,6 +276,7 @@ class RenderTests(SupervisorCase):
             "qual-rollout": ("full-run/gym-1.2.9/run-search-qual", "24g", "run"),
             "qual-play": ("full-run/gym-1.2.9/run-search-qual", "24g", "run"),
             "qual-pg": ("run-search-qual", "24g", "policy"),
+            "recipe-eval": ("runs/gym-1.2.9/recipe-eval/distill-10x", "24g", "eval"),
         }
         self.assertEqual(set(cases), set(cpu_budget.KINDS))
         for kind, (root, memory, output) in cases.items():

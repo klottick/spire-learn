@@ -1,8 +1,10 @@
 """Task 1 of RUN-SEARCH M1: the budget ledger and its admission invariants (spec §8, RS-C2, RS-C3)."""
 
+import contextlib
 from datetime import datetime, timezone
 import fcntl
 import inspect
+import io
 import json
 import math
 import multiprocessing
@@ -16,7 +18,8 @@ import unittest
 from unittest.mock import patch
 
 from scripts.neural import cpu_budget
-from scripts.neural.cpu_budget import BudgetRefused, Ledger, job_bound, job_id, measured_charge
+from scripts.neural.cpu_budget import (BudgetRefused, Ledger, job_bound, job_id, measured_charge, parse_time,
+                                       render_argv)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -603,6 +606,214 @@ class LedgerTests(LedgerCase):
         events = [entry["event"] for entry in json.loads(self.path.read_text())["log"]]
         self.assertIn("set_stage_b_routed", events)
         self.assertIn("set_cap", events)
+
+    # -- DISTILL-10X: the exact second raise, 750 -> 800 (user approval 2026-12-14, Q1) ------------------
+
+    def _raised_ledger_path(self, first=750.0):
+        """A ledger raised once through the real API (init, set-stage-b-routed, set_cap); returns its path."""
+        self.init()
+        with self.open() as ledger:
+            ledger.set_stage_b_routed("two stage-A FAILs (#1d): RUN-SEARCH M1 stage B")
+            ledger.set_cap(first, "C1: stage B round 2 needs it")
+        return self.path
+
+    def test_second_cap_raise(self):
+        path = self._raised_ledger_path()
+        with Ledger.open(path, cap_core_h=700.0) as ledger:
+            ledger.set_cap(800.0, "DISTILL-10X: user approval 2026-12-14 (Q1)")
+        with Ledger.open(path, cap_core_h=700.0) as ledger:
+            self.assertEqual(ledger.cap_core_h, 800.0)
+            self.assertEqual(ledger.header["cap_core_h"], 700.0)
+            snap = ledger.snapshot()
+            raise2 = snap["cap_raise_2"]
+        self.assertEqual({k: raise2[k] for k in ("from_core_h", "to_core_h", "reason")},
+                         {"from_core_h": 750.0, "to_core_h": 800.0,
+                          "reason": "DISTILL-10X: user approval 2026-12-14 (Q1)"})
+        self.assertEqual(set(raise2), {"at", "from_core_h", "to_core_h", "reason"})
+        parse_time(raise2["at"])
+        self.assertEqual((snap["cap_raise"]["from_core_h"], snap["cap_raise"]["to_core_h"]), (700.0, 750.0))
+        self.assertEqual(snap["log"][-1], {"at": raise2["at"], "event": "set_cap", "from_core_h": 750.0,
+                                           "to_core_h": 800.0, "reason": raise2["reason"]})
+
+    def test_second_raise_destination_must_be_800(self):
+        path = self._raised_ledger_path()
+        before = path.read_bytes()
+        with self.open() as ledger:
+            for core_h in (790.0, 800.5, 810.0):
+                with self.subTest(core_h=core_h):
+                    self.assertRefused("cap_already_raised", ledger.set_cap, core_h, "DISTILL-10X")
+            self.assertRefused("invalid", ledger.set_cap, 800.0, "")
+            self.assertEqual(ledger.cap_core_h, 750.0)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_second_raise_needs_700_to_750(self):
+        self._raised_ledger_path(first=740.0)
+        with self.open() as ledger:
+            self.assertRefused("cap_already_raised", ledger.set_cap, 800.0, "DISTILL-10X")
+            self.assertEqual(ledger.cap_core_h, 740.0)
+            self.assertIsNone(ledger.snapshot()["cap_raise_2"])
+
+    def test_third_raise_refused(self):
+        self._raised_ledger_path()
+        with self.open() as ledger:
+            ledger.set_cap(800.0, "DISTILL-10X")
+        before = self.path.read_bytes()
+        with self.open() as ledger:
+            self.assertRefused("cap_already_raised", ledger.set_cap, 800.0, "again")
+            self.assertRefused("cap_already_raised", ledger.set_cap, 850.0, "more")
+            self.assertEqual(ledger.cap_core_h, 800.0)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_second_raise_keeps_cap_reached(self):
+        self._raised_ledger_path()
+        with self.open() as ledger:
+            ledger.admit_lane("a1-r9", 24.0)
+            ledger.start_job("a1-r9", "a1-r9.c-000.a1", 8, 600)
+            ledger.end_job("a1-r9", "a1-r9.c-000.a1", job_bound(8, 600) + 50, "succeeded")
+            reached = ledger.snapshot()["cap_reached"]
+            self.assertIsNotNone(reached)
+            ledger.set_cap(800.0, "DISTILL-10X")
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 800.0)
+            self.assertTrue(ledger.cap_reached)
+            self.assertEqual(ledger.snapshot()["cap_reached"], reached)
+            self.assertRefused("cap_reached", ledger.admit_lane, "a2-r9", 1.0)
+
+    def _current_ledger(self):
+        """A ledger shaped like the live ``budget.json`` on 2026-12-14: raised once 700 -> 750, stage B routed,
+        closed lanes (some with stop limits), a reconciled job, and no ``cap_raise_2`` key."""
+        lane = {"abandon_cpu_s_per_run": None, "admitted_at": "2026-12-09T12:03:39.332215+00:00",
+                "closed_at": "2026-12-09T12:46:38.607863+00:00", "reservation_core_h": 24.0, "status": "closed",
+                "stop_censored_at": 328}
+        return {
+            "schema": cpu_budget.SCHEMA,
+            "header": {"authority": AUTHORITY, "cap_core_h": 700.0, "created_at": "2026-12-08T16:02:55.051763+00:00",
+                       "profile": PROFILE, "root": REPO},
+            "stage_b_routed": {"at": "2026-12-10T18:16:08.181118+00:00",
+                               "reason": "two stage-A FAILs (#1d): RUN-SEARCH M1 stage B"},
+            "cap_raise": {"at": "2026-12-11T14:00:38.617575+00:00", "from_core_h": 700.0,
+                          "reason": "C1: stage B round 2 needs it", "to_core_h": 750.0},
+            "cap_reached": None,
+            "lanes": {"a1-r10": lane,
+                      "pl-r29": {**lane, "stop_censored_at": None, "abandon_cpu_s_per_run": 5.0}},
+            "jobs": {"a1-r10.c-000.a1": {"booked_at": "2026-12-09T12:03:40.0+00:00", "bound_cpu_s": 7200.0,
+                                         "charge_cpu_s": 688.198, "cpus": 8.0, "end_status": "success",
+                                         "lane": "a1-r10", "orphan_reason": None, "orphaned_at": None,
+                                         "reconciled_at": "2026-12-09T12:20:00.0+00:00", "status": "reconciled",
+                                         "timeout_s": 600.0}},
+            "log": [{"at": "2026-12-08T16:02:55.051763+00:00", "cap_core_h": 700.0, "event": "init"},
+                    {"at": "2026-12-10T18:16:08.181118+00:00", "event": "set_stage_b_routed",
+                     "reason": "two stage-A FAILs (#1d): RUN-SEARCH M1 stage B"},
+                    {"at": "2026-12-11T14:00:38.617575+00:00", "event": "set_cap", "from_core_h": 700.0,
+                     "reason": "C1: stage B round 2 needs it", "to_core_h": 750.0}],
+        }
+
+    def _status(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cpu_budget.main(["status", "--state-dir", str(self.dir)])
+        self.assertEqual(code, cpu_budget.EXIT_OK)
+        return json.loads(out.getvalue())
+
+    def test_current_ledger_readable(self):
+        self.path.write_text(json.dumps(self._current_ledger(), indent=1, sort_keys=True) + "\n")
+        before = self.path.read_bytes()
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 750.0)
+            self.assertNotIn("cap_raise_2", ledger.snapshot())
+        status = self._status()
+        self.assertEqual((status["base_cap_core_h"], status["cap_core_h"]), (700.0, 750.0))
+        self.assertEqual(status["cap_raise"]["to_core_h"], 750.0)
+        self.assertIsNone(status["cap_raise_2"])
+        self.assertEqual(set(status["lanes"]), {"a1-r10", "pl-r29"})
+        self.assertEqual(self.path.read_bytes(), before)
+        # The second raise is then allowed on it, and status reports it.
+        with self.open() as ledger:
+            ledger.set_cap(800.0, "DISTILL-10X: user approval 2026-12-14 (Q1)")
+        status = self._status()
+        self.assertEqual(status["cap_core_h"], 800.0)
+        self.assertEqual((status["cap_raise_2"]["from_core_h"], status["cap_raise_2"]["to_core_h"]), (750.0, 800.0))
+
+    def assertLoadRefused(self, code):
+        """``open`` is refused with ``code``; a handle opened by mistake is closed so its lock cannot block."""
+        try:
+            ledger = self.open()
+        except BudgetRefused as exc:
+            self.assertIn(code, exc.codes, str(exc))
+            return
+        ledger.close()
+        self.fail(f"the ledger opened; expected a {code} refusal")
+
+    def test_malformed_cap_raise_2_refused_on_load(self):
+        good = {"at": "2026-12-14T12:00:00+00:00", "from_core_h": 750.0, "to_core_h": 800.0, "reason": "Q1"}
+        cases = {
+            "from 740": {**good, "from_core_h": 740.0},
+            "to 790": {**good, "to_core_h": 790.0},
+            "extra key": {**good, "by": "someone"},
+            "missing reason": {k: v for k, v in good.items() if k != "reason"},
+            "empty reason": {**good, "reason": ""},
+            "blank reason": {**good, "reason": "  "},
+            "non-string reason": {**good, "reason": 7},
+            "non-string at": {**good, "at": 1_800_000_000.0},
+            "unparseable at": {**good, "at": "yesterday"},
+            "at without offset": {**good, "at": "2026-12-14T12:00:00"},
+            "not a dict": [750.0, 800.0],
+        }
+        for name, raise2 in cases.items():
+            with self.subTest(name):
+                self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise_2": raise2}))
+                self.assertLoadRefused("schema")
+        for name, first in (("cap_raise null", None),
+                            ("cap_raise 700 -> 740", {**self._current_ledger()["cap_raise"], "to_core_h": 740.0})):
+            with self.subTest(name):
+                self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise": first, "cap_raise_2": good}))
+                self.assertLoadRefused("schema")
+        # The well-formed record loads, and an explicit null reads as no second raise.
+        self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise_2": good}))
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 800.0)
+        self.path.write_text(json.dumps({**self._current_ledger(), "cap_raise_2": None}))
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 750.0)
+
+    def test_init_writes_no_second_raise(self):
+        self.init()
+        self.assertIsNone(json.loads(self.path.read_text())["cap_raise_2"])
+        with self.open() as ledger:
+            self.assertEqual(ledger.cap_core_h, 700.0)
+
+    def test_recipe_eval_kind_renders(self):
+        header = {"profile": PROFILE, "root": REPO, "authority": AUTHORITY}
+        a = f"{REPO}/{cpu_budget.NEURAL_COMBAT}"
+        argv = render_argv(header, "recipe-eval", "dx-rs-s1", "dx-rs-s1.boss.a1", 2, 3600, "recipe_eval_entry.py", {},
+                           ["--manifest", "/abs/manifest.json", "--student", "/abs/s1", "--kinds", "boss",
+                            "--out", "{job_dir}/eval"])
+        job_dir = f"{a}/runs/gym-1.2.9/recipe-eval/distill-10x/dx-rs-s1/dx-rs-s1.boss.a1"
+        self.assertIn(job_dir, " ".join(argv))
+        self.assertNotIn("--gpu", argv)
+        self.assertEqual(argv[argv.index("--output") + 1], job_dir)
+        self.assertEqual(argv[argv.index("--memory") + 1], "24g")
+        self.assertEqual(argv[argv.index("--") + 1:], ["--manifest", "/abs/manifest.json", "--student", "/abs/s1",
+                                                       "--kinds", "boss", "--out", f"{job_dir}/eval"])
+        spec = cpu_budget.KINDS["recipe-eval"]
+        self.assertEqual((spec.root, spec.output, spec.output_flag, spec.memory, spec.entry, spec.scopes, spec.gameplay),
+                         ("runs/gym-1.2.9/recipe-eval/distill-10x", "eval", "--out", "24g", "recipe_eval_entry.py",
+                          ("production",), False))
+        with self.assertRaises(ValueError):  # the pinned entry
+            render_argv(header, "recipe-eval", "dx-rs-s1", "dx-rs-s1.boss.a1", 2, 3600, "full_run_entry.py", {},
+                        ["--out", "{job_dir}/eval"])
+        with self.assertRaises(ValueError):  # the designated output, with its flag
+            render_argv(header, "recipe-eval", "dx-rs-s1", "dx-rs-s1.boss.a1", 2, 3600, "recipe_eval_entry.py", {},
+                        ["--output", "{job_dir}/eval"])
+        cpu_budget.check_scope("recipe-eval", "production", [])
+        with self.assertRaises(ValueError):
+            cpu_budget.check_scope("recipe-eval", "smoke", [])
+
+    def test_set_cap_help_names_both_raises(self):
+        sub = next(a for a in cpu_budget._build_parser()._actions if hasattr(a, "_choices_actions"))
+        text = next(c.help for c in sub._choices_actions if c.dest == "set-cap")
+        self.assertIn("750", text)
+        self.assertIn("800", text)
 
     def test_job_id_format(self):
         self.assertEqual(job_id("a1-r10", "c-012"), "a1-r10.c-012.a1")

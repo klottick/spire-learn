@@ -12,7 +12,9 @@ job records (``state/jobs/<job_id>.json``, schema ``spire-learn-run-search-job-v
   holding ``flock`` on the stable ``budget.lock`` beside it. A ``HALT`` file in the same directory blocks
   every start and admission until ``clear_halt`` is given a reason.
 - The base cap is at most 700 core-h. It can be raised once, to at most 750, only after the controller
-  has recorded that stage B was routed (user ruling, 2026-12-08; preflight C1).
+  has recorded that stage B was routed (user ruling, 2026-12-08; preflight C1). A first raise of exactly
+  700 -> 750 can be followed by one more, exactly 750 -> 800 (``SECOND_RAISE``, ``cap_raise_2``; DISTILL-10X,
+  user approval 2026-12-14, Q1). There is no third.
 - A live booking is released only from trustworthy host evidence: a readable job record that matches the
   booking and carries a complete terminal end block. A damaged or incomplete record keeps its slot and
   bound: starts are refused with ``pending_end``, and ``recover`` HALTs, reports the job and goes on to the
@@ -55,6 +57,7 @@ SCHEMA = "spire-learn-run-search-budget-v2"
 CLEANUP_TAIL_S = 300.0
 BASE_CAP_CEILING_CORE_H = 700.0
 RAISED_CAP_CEILING_CORE_H = 750.0
+SECOND_RAISE = (750.0, 800.0)  # the only second raise: from the first raise's 750 to 800 core-h (DISTILL-10X Q1)
 CORE_H_CPU_S = 3600.0
 LEDGER_NAME = "budget.json"
 LOCK_NAME = "budget.lock"
@@ -285,6 +288,10 @@ class Ledger:
         stored = state["header"].get("cap_core_h")
         if stored != self._base_cap:
             raise _refuse("cap_mismatch", f"the ledger's base cap is {stored} core-h, opened with {self._base_cap}")
+        try:
+            _check_cap_raise_2(state)
+        except ValueError as exc:
+            raise _refuse("schema", f"{self._path}: {exc}") from None
         self._state = state
 
     def close(self) -> None:
@@ -408,6 +415,7 @@ class Ledger:
             },
             "stage_b_routed": None,
             "cap_raise": None,
+            "cap_raise_2": None,
             "cap_reached": None,
             "lanes": {},
             "jobs": {},
@@ -424,8 +432,11 @@ class Ledger:
     @property
     def cap_core_h(self) -> float:
         state = self._require_state()
-        raised = state["cap_raise"]
-        return raised["to_core_h"] if raised else state["header"]["cap_core_h"]
+        for key in ("cap_raise_2", "cap_raise"):  # a ledger written before DISTILL-10X has no cap_raise_2 key
+            raised = state.get(key)
+            if raised:
+                return raised["to_core_h"]
+        return state["header"]["cap_core_h"]
 
     @property
     def cap_reached(self) -> bool:
@@ -803,15 +814,31 @@ class Ledger:
 
     def set_cap(self, core_h: float, reason: str) -> None:
         """Raise the cap once, to at most 750 core-h, only after stage B was routed; logged with a reason.
-        ``cap_reached`` is not cleared by a raise."""
+        After a first raise of exactly 700 -> 750 it may be raised once more, exactly 750 -> 800
+        (``SECOND_RAISE``, recorded as ``cap_raise_2``); any other change after the first raise is refused
+        ``cap_already_raised``. ``cap_reached`` is not cleared by a raise."""
         try:
             new_cap = _positive_finite("core_h", core_h)
             _text("reason", reason)
         except ValueError as exc:
             raise _refuse("invalid", str(exc)) from None
         state = self._require_state()
-        if state["cap_raise"] is not None:
-            raise _refuse("cap_already_raised", f"the cap was already raised to {state['cap_raise']['to_core_h']} core-h")
+        first = state["cap_raise"]
+        if first is not None:
+            old_cap, to_cap = SECOND_RAISE
+            if (state.get("cap_raise_2") is not None
+                    or (first["from_core_h"], first["to_core_h"]) != (BASE_CAP_CEILING_CORE_H, old_cap)
+                    or new_cap != to_cap):
+                raise _refuse("cap_already_raised", f"the cap was already raised to {self.cap_core_h} core-h; the only "
+                                                    f"further raise is {_fmt(old_cap)} -> {_fmt(to_cap)} after "
+                                                    f"{_fmt(BASE_CAP_CEILING_CORE_H)} -> {_fmt(old_cap)}")
+
+            def second(new, at):
+                new["cap_raise_2"] = {"at": at, "from_core_h": old_cap, "to_core_h": to_cap, "reason": reason}
+                return {"event": "set_cap", "from_core_h": old_cap, "to_core_h": to_cap, "reason": reason}
+
+            self._apply(second)
+            return
         if state["stage_b_routed"] is None:
             raise _refuse("stage_b_not_routed", "the cap can only be raised after stage B is routed")
         old_cap = state["header"]["cap_core_h"]
@@ -897,6 +924,7 @@ _QUAL = "run-search-qual"
 _CHECKS = "run-search-checks"
 _PROD_SMOKE = ("production", "smoke")
 _QUALIFICATION = ("qualification",)
+_RECIPE_EVAL = "runs/gym-1.2.9/recipe-eval/distill-10x"
 
 KINDS = {
     "rollout-chunk": KindSpec(_FR, "run", "--output", "24g", "full_run_entry.py", _PROD_SMOKE, True),
@@ -909,7 +937,30 @@ KINDS = {
     "qual-rollout": KindSpec(_FR_QUAL, "run", "--output", "24g", "full_run_entry.py", _QUALIFICATION, True),
     "qual-play": KindSpec(_FR_QUAL, "run", "--output", "24g", "full_run_entry.py", _QUALIFICATION, True),
     "qual-pg": KindSpec(_QUAL, "policy", "--output", "24g", "run_search_qual_entry.py", _QUALIFICATION, False),
+    # DISTILL-10X: recipe_eval_entry plays one rs-eval panel (a student or a search teacher) into --out.
+    "recipe-eval": KindSpec(_RECIPE_EVAL, "eval", "--out", "24g", "recipe_eval_entry.py", ("production",), False),
 }
+
+
+def _check_cap_raise_2(state: dict) -> None:
+    """A stored second raise (``cap_raise_2``) is absent, null, or exactly what ``set_cap`` writes: ``at``
+    (a time ``parse_time`` reads), ``from_core_h`` 750, ``to_core_h`` 800 and a non-empty ``reason``, on a
+    ledger whose first raise was 700 -> 750."""
+    raise2 = state.get("cap_raise_2")
+    if raise2 is None:
+        return
+    if not isinstance(raise2, dict) or set(raise2) != {"at", "from_core_h", "to_core_h", "reason"}:
+        raise ValueError(f"cap_raise_2 must have exactly at, from_core_h, to_core_h and reason, got {raise2!r}")
+    parse_time(raise2["at"])
+    _text("cap_raise_2 reason", raise2["reason"])
+    if (raise2["from_core_h"], raise2["to_core_h"]) != SECOND_RAISE:
+        raise ValueError(f"cap_raise_2 must be {_fmt(SECOND_RAISE[0])} -> {_fmt(SECOND_RAISE[1])}, got "
+                         f"{raise2['from_core_h']!r} -> {raise2['to_core_h']!r}")
+    first = state.get("cap_raise")
+    if not isinstance(first, dict) or (first.get("from_core_h"), first.get("to_core_h")) != (
+            BASE_CAP_CEILING_CORE_H, SECOND_RAISE[0]):
+        raise ValueError(f"cap_raise_2 needs a first raise of {_fmt(BASE_CAP_CEILING_CORE_H)} -> "
+                         f"{_fmt(SECOND_RAISE[0])}, got {first!r}")
 
 
 def _kind(kind: str) -> KindSpec:
@@ -3145,7 +3196,7 @@ class Supervisor:
             out = {
                 "base_cap_core_h": snap["header"]["cap_core_h"], "cap_core_h": ledger.cap_core_h,
                 "cap_reached": snap["cap_reached"], "stage_b_routed": snap["stage_b_routed"],
-                "cap_raise": snap["cap_raise"], "halted": ledger.halted,
+                "cap_raise": snap["cap_raise"], "cap_raise_2": snap.get("cap_raise_2"), "halted": ledger.halted,
                 "reconciled_cpu_s": ledger.reconciled_cpu_s(),
                 "running_exposure_cpu_s": ledger.running_exposure_cpu_s(),
                 "committed_cpu_s": ledger.committed_cpu_s(), "lanes": lanes,
@@ -3246,7 +3297,9 @@ def _build_parser():
     close.add_argument("--name", required=True)
     routed = sub.add_parser("set-stage-b-routed", parents=[common])
     routed.add_argument("--reason", required=True)
-    cap = sub.add_parser("set-cap", parents=[common], help="raise the cap once to at most 750 core-h (C1)")
+    cap = sub.add_parser("set-cap", parents=[common],
+                         help="raise the cap once to at most 750 core-h (C1); after exactly 700 -> 750, once more "
+                              "to exactly 800 core-h (DISTILL-10X Q1)")
     cap.add_argument("--core-h", type=float, required=True)
     cap.add_argument("--reason", required=True)
     clear = sub.add_parser("clear-halt", parents=[common])

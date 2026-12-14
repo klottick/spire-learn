@@ -2441,6 +2441,16 @@ class GRunHostScriptsTests(unittest.TestCase):
             tar.extractall(tree, filter="data")
         return tree
 
+    def assert_g_run_supervisor(self, tree: Path) -> None:
+        """The exported tree's ``cpu_budget.py`` is G_RUN's own, byte for byte, so these tests exercise G_RUN's
+        supervisor. From DISTILL-10X M1 on, the host module is a backward-compatible superset of it (the second cap
+        raise, the ``recipe-eval`` kind), no longer the same bytes; the rest of each test is the compatibility check,
+        since G_RUN's code loads ledgers that the host module amended."""
+        pinned = subprocess.run([shutil.which("git"), "-C", str(REPO), "show",
+                                 f"{G_RUN_REVISION}:scripts/neural/cpu_budget.py"],
+                                capture_output=True, check=True).stdout
+        self.assertEqual((tree / "scripts/neural/cpu_budget.py").read_bytes(), pinned)
+
     def run_python(self, *argv, cwd: Path) -> subprocess.CompletedProcess:
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
         return subprocess.run(["python3.12", "-B", *map(str, argv)], cwd=cwd, env=env, capture_output=True,
@@ -2490,10 +2500,8 @@ class GRunHostScriptsTests(unittest.TestCase):
         self.assertTrue({16.0, 22.0, 7.5} <= set(seen["reservations"]))
         self.assertIn("cpu_budget.py clear-halt", seen["verbs"])
         self.assertGreater(seen["jobs"], 1000)
-        # The reopen phases apply the ledger operations in process, through the generator's own cpu_budget module: it is
-        # G_RUN's, byte for byte.
-        self.assertEqual((REPO / "scripts/neural/cpu_budget.py").read_bytes(),
-                         (tree / "scripts/neural/cpu_budget.py").read_bytes())
+        # The reopen phases apply the ledger operations in process, through the generator's own cpu_budget module.
+        self.assert_g_run_supervisor(tree)
 
         # G_RUN's supervisor CLI after a gate lane's job failed (reconciled, HALT written): the reopened step's ledger
         # commands as emitted, in order, then admission refused before the HALT is cleared (why that order).
@@ -2538,8 +2546,7 @@ class GRunHostScriptsTests(unittest.TestCase):
         runs ``lane`` on the extension's spec (only the unplayed chunk and the spare) and closes the lane."""
         tree = self.export("tests/__init__.py", "tests/unit/__init__.py", "tests/unit/test_cpu_budget_supervisor.py",
                            "tests/fixtures/run-search")
-        self.assertEqual((REPO / "scripts/neural/cpu_budget.py").read_bytes(),
-                         (tree / "scripts/neural/cpu_budget.py").read_bytes())
+        self.assert_g_run_supervisor(tree)
         state = self.base / "state"
         state.mkdir()
         spec = {"lane": "b-r9", "spare": "c-002", "parallel": 1, "stop_censored_at": 164,

@@ -10,11 +10,14 @@ search) are faked.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 import io
 import json
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
@@ -28,9 +31,9 @@ from spire_learn.neural.search_value_blend import SearchRecord, ValueTelemetry
 from spire_learn.neural.worker_faults import WorkerFault
 from tests.unit import _search_fakes as fakes
 from tests.unit.test_distill_label_runcases import RECORD_MARK, RUN_SEEDS, build_manifest, json_ints
-from tests.unit.test_run_cases import scratch, sha, write_chunk
+from tests.unit.test_run_cases import _patched_quotas, production_fights, rs129_chunk, scratch, sha, write_chunk
 from tests.unit import test_search_teacher_entry as entry_tests
-from tests.unit.test_search_teacher_entry import public
+from tests.unit.test_search_teacher_entry import Fault, StateError, Unsupported, public
 
 GYM = run_cases.RECIPE_GYM_REVISIONS[0]
 EPOCH = run_cases.PINNED_CONTRACT.rules_epoch  # the pinned epoch: manifests' and the live Gym's
@@ -963,6 +966,417 @@ class TeacherEvidenceTests(PanelTestCase):
         with self.assertRaisesRegex(FileNotFoundError, "launch.json"):
             self.run_teacher("no-launch", output_created=True)
         self.assertEqual(list((self.root / "no-launch").iterdir()), [])
+
+
+# --- RS-129 (DISTILL-10X Task 3) ----------------------------------------------------------------------------------
+
+RS129_EPOCH = "gym-1.2.9"
+RS129_TEACHER_SEED = 2026121402  # the plan's --seed for the 10x teacher on RS-129
+
+
+def rs129_panel(root: Path, fights, *, first: int, count: int, smoke: bool = False) -> Path:
+    """A real ``run_cases.build_rs129_panel`` build over one chunk (at the quotas in force: callers scale them with
+    ``_patched_quotas`` and keep the patch while they load it)."""
+    chunk = rs129_chunk(root / "chunks", f"c-{first:05d}", first=first, count=count, fights=fights)
+    run_cases.build_rs129_panel([chunk], out=root / "rs129", smoke=smoke)
+    return root / "rs129" / "manifest.json"
+
+
+def panel_notes(manifest: Path) -> dict:
+    """Every shard's annotations, by entry id."""
+    notes = {}
+    for block in json.loads(manifest.read_text())["shards"]:
+        notes.update(json.loads((manifest.parent / "shards" / block["name"] / "annotations.json").read_text()))
+    return notes
+
+
+def boss_fight(index: int) -> list[dict]:
+    return [{"kind": "hallway", "act": 1}, {"kind": "boss", "act": 1}]
+
+
+class Rs129PanelTests(unittest.TestCase):
+    """RS-129 at its production quotas (a synthetic 4,096-run source, built once), and the smoke."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = scratch()
+        cls.root = Path(cls.directory.__enter__())
+        chunks = [rs129_chunk(cls.root / "chunks", f"c-{first:04d}", first=first, count=256,
+                              fights=production_fights) for first in range(0, 4096, 256)]
+        run_cases.build_rs129_panel(chunks, out=cls.root / "rs129")
+        cls.manifest = cls.root / "rs129" / "manifest.json"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.__exit__(None, None, None)
+
+    def test_rs129_panel_loads_and_filters(self):
+        panel = recipe_eval.load_panel(self.manifest, ("boss",), expected_epoch=RS129_EPOCH)
+        self.assertEqual((panel["panel"], panel["panel_cases"], len(panel["jobs"])), ("RS-129", 1024, 562))
+        self.assertEqual({job["kind"] for job in panel["jobs"]}, {"boss"})
+        self.assertEqual(panel["sha256"], sha(self.manifest.read_bytes()))
+        # Unfiltered (the v1 student path): every case once, in panel order. The panel index is the annotation's,
+        # never the run number, and each case resets at RS-129's own seed for that index.
+        whole = recipe_eval.load_panel(self.manifest, expected_epoch=RS129_EPOCH)
+        notes = panel_notes(self.manifest)
+        self.assertEqual((whole["panel"], whole["panel_cases"], whole["annotated"]), ("RS-129", 1024, False))
+        self.assertEqual([job["panel_index"] for job in whole["jobs"]], list(range(1024)))
+        for job in whole["jobs"]:
+            self.assertEqual(job["panel_index"], notes[job["entry"]["id"]]["panel_index"])
+            self.assertEqual(job["environment_seed"], run_cases.rs129_reset_seed(job["panel_index"]))
+            self.assertRegex(job["case_id"], r"^rs129/run-[0-9]{3,}/fight-[0-9]{3,}$")
+        runs = [int(job["case_id"].split("/")[1][len("run-"):]) for job in whole["jobs"]]
+        self.assertNotEqual(runs, list(range(1024)))
+        # Teacher mode: kind and act from the verified annotations.
+        annotated = recipe_eval.load_panel(self.manifest, annotate=True, expected_epoch=RS129_EPOCH)
+        self.assertEqual(Counter((job["act"], job["kind"]) for job in annotated["jobs"]),
+                         Counter({(1, "boss"): 400, (1, "elite"): 300, (2, "boss"): 162, (2, "elite"): 162}))
+
+    def test_rs129_smoke_panel_loads(self):
+        def fights(index):
+            return [{"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}, {"kind": "elite", "act": 2}]
+
+        with scratch() as directory:
+            manifest = rs129_panel(Path(directory), fights, first=65280, count=32, smoke=True)
+            panel = recipe_eval.load_panel(manifest, annotate=True, expected_epoch=RS129_EPOCH)
+        self.assertEqual((panel["panel"], panel["panel_cases"]), ("RS-129-smoke", 7))
+        self.assertEqual([job["panel_index"] for job in panel["jobs"]], list(range(7)))
+        for job in panel["jobs"]:
+            self.assertEqual(job["environment_seed"], run_cases.rs129_reset_seed(job["panel_index"], smoke=True))
+            self.assertTrue(job["case_id"].startswith("rs129s/run-"))
+
+    def test_rs129_coverage_is_exact(self):
+        notes = panel_notes(self.manifest)
+        load_shard = run_cases.load_shard
+
+        def edited(how):
+            def load(manifest, shard, **kwargs):
+                cases = load_shard(manifest, shard, **kwargs)
+                by_index = {notes[case.entry_id]["panel_index"]: case for case in cases}
+                if 17 not in by_index:
+                    return cases
+                if how == "missing":
+                    return [case for case in cases if case is not by_index[17]]
+                return [by_index[17] if case is by_index[18] else case for case in cases]  # 17 twice, 18 never
+            return load
+
+        for how in ("missing", "duplicate"):
+            with self.subTest(how=how), patch.object(run_cases, "load_shard", edited(how)), \
+                    self.assertRaisesRegex(recipe_eval.RecipeEvalError, "RS-129 manifest does not cover panel "
+                                                                        "indices 0..1023 exactly once"):
+                recipe_eval.load_panel(self.manifest, expected_epoch=RS129_EPOCH)
+        # A case whose reset seed is not RS-129's for its annotated index is refused.
+        reseeded = lambda *args, **kwargs: [replace(case, environment_seed=case.environment_seed + 1)  # noqa: E731
+                                            for case in load_shard(*args, **kwargs)]
+        with patch.object(run_cases, "load_shard", reseeded), \
+                self.assertRaisesRegex(recipe_eval.RecipeEvalError, r"^case 0 of rs-000 does not carry its pinned "
+                                                                    r"reset seed$"):
+            recipe_eval.load_panel(self.manifest, expected_epoch=RS129_EPOCH)
+
+
+class Rs129EvaluationTests(PanelTestCase):
+    """The student and teacher evaluations on a 4-case RS-129 fixture (Act 1 bosses of runs 0-3, panel index i =
+    run i), the parser, the entry validation and the actors' public boundary."""
+
+    def setUp(self):
+        super().setUp()
+        self.rs256 = self.manifest
+        self.enterContext(_patched_quotas([("boss", 1, None, PANEL)]))
+        self.manifest = rs129_panel(self.root / "rs129-fixture", boss_fight, first=0, count=PANEL)
+
+    def test_rs256_load_unchanged(self):
+        panel = recipe_eval.load_panel(self.rs256, expected_epoch=EPOCH)
+        self.assertEqual(set(panel), {"data", "sha256", "identity", "panel_cases", "kinds", "annotated", "jobs",
+                                      "panel"})
+        self.assertEqual((panel["panel"], panel["panel_cases"], panel["kinds"], panel["annotated"]),
+                         ("RS-256", PANEL, None, False))
+        # The jobs, built here from load_shard by RS-256's rule (panel index = run number), exactly.
+        expected = []
+        for block in json.loads(self.rs256.read_text())["shards"]:
+            for local, case in enumerate(run_cases.load_shard(self.rs256, block["name"], role="rs-eval",
+                                                              expected_epoch=EPOCH)):
+                index = int(case.case_id.split("/")[1][len("run-"):])
+                expected.append({"case_id": case.case_id, "entry": dict(case.entry),
+                                 "environment_seed": run_cases.rs_reset_seed(index), "record": case.record,
+                                 "shard": block["name"], "shard_index": block["index"], "local": local,
+                                 "panel_index": index})
+        self.assertEqual(panel["jobs"], expected)
+        annotated = recipe_eval.load_panel(self.rs256, annotate=True, expected_epoch=EPOCH)
+        self.assertEqual([(job["kind"], job["act"]) for job in annotated["jobs"]], list(KINDS))
+        # RS-256's error texts are kept.
+        with patch.object(run_cases, "RS_PANEL_SIZE", PANEL + 1), \
+                self.assertRaisesRegex(recipe_eval.RecipeEvalError,
+                                       r"^the RS-256 manifest does not cover run indices 0\.\.4 exactly once$"):
+            recipe_eval.load_panel(self.rs256, expected_epoch=EPOCH)
+        with self.assertRaisesRegex(recipe_eval.RecipeEvalError, r"^no RS-256 case has a kind in event$"):
+            recipe_eval.load_panel(self.rs256, ("event",), expected_epoch=EPOCH)
+        load_shard = run_cases.load_shard
+        renamed = lambda *args, **kwargs: [replace(case, case_id="rs129/" + case.case_id.split("/", 1)[1])  # noqa
+                                           for case in load_shard(*args, **kwargs)]
+        with patch.object(run_cases, "load_shard", renamed), \
+                self.assertRaisesRegex(recipe_eval.RecipeEvalError, r"^case 0 of rs-000 is not an RS-256 recipe case$"):
+            recipe_eval.load_panel(self.rs256, expected_epoch=EPOCH)
+        reseeded = lambda *args, **kwargs: [replace(case, environment_seed=case.environment_seed + 1)  # noqa: E731
+                                            for case in load_shard(*args, **kwargs)]
+        with patch.object(run_cases, "load_shard", reseeded), self.assertRaisesRegex(
+                recipe_eval.RecipeEvalError, r"^case 0 of rs-000 does not carry its pinned reset seed$"):
+            recipe_eval.load_panel(self.rs256, expected_epoch=EPOCH)
+
+    def test_summary_records_panel(self):
+        student = self.run_eval("rs129-student")
+        self.assertEqual((student["schema"], student["panel"], student["counts"]["cases"]),
+                         ("spire-learn-recipe-eval-v1", "RS-129", PANEL))
+        self.assertEqual(student["provenance"]["panel_size"], PANEL)
+        self.assertTrue(all(case_id.startswith("rs129/") for case_id in student["cases"]))
+        filtered = self.run_eval("rs129-filtered", kinds=["boss"])
+        self.assertEqual((filtered["schema"], filtered["panel"], filtered["panel_cases"]),
+                         ("spire-learn-recipe-eval-v2", "RS-129", PANEL))
+        teacher = self.run_teacher("rs129-teacher")
+        self.assertEqual((teacher["schema"], teacher["panel"], teacher["player"], teacher["panel_cases"]),
+                         ("spire-learn-recipe-eval-v2", "RS-129", "teacher", PANEL))
+        self.assertEqual(teacher["provenance"]["panel_size"], PANEL)
+        # The keys are unchanged: RS-129 summaries have exactly RS-256's.
+        rs129 = self.manifest
+        self.manifest = self.rs256
+        try:
+            old_student, old_teacher = self.run_eval("rs256-student"), self.run_teacher("rs256-teacher")
+        finally:
+            self.manifest = rs129
+        self.assertEqual((old_student["panel"], old_teacher["panel"]), ("RS-256", "RS-256"))
+        self.assertEqual(old_student["provenance"]["panel_size"], PANEL)
+        self.assertEqual(set(student), set(old_student))
+        self.assertEqual(set(teacher), set(old_teacher))
+        self.assertEqual(set(student["provenance"]), set(old_student["provenance"]))
+        self.assertEqual(set(teacher["provenance"]), set(old_teacher["provenance"]))
+        for name in ("rs129-student", "rs129-filtered", "rs129-teacher", "rs256-student", "rs256-teacher"):
+            written = json.loads((self.root / name / "summary.json").read_text())
+            self.assertEqual(written["panel"], "RS-256" if name.startswith("rs256") else "RS-129")
+
+    def test_build_parser_flags(self):
+        parser = recipe_eval.build_parser()
+        flags = {option for action in parser._actions for option in action.option_strings}
+        self.assertEqual(flags, {"-h", "--help", "--manifest", "--student", "--teacher", "--teachers",
+                                 "--allow-uncalibrated", "--seed", "--parallel", "--kinds", "--out",
+                                 "--exclusive-output"})
+        (group,) = parser._mutually_exclusive_groups
+        self.assertTrue(group.required)
+        self.assertEqual({option for action in group._group_actions for option in action.option_strings},
+                         {"--student", "--teacher"})
+        required = {action.option_strings[0] for action in parser._actions if action.required}
+        self.assertEqual(required, {"--manifest", "--out"})
+        args = parser.parse_args(["--manifest", "m.json", "--teacher", "onemove-10x-v2", "--teachers", "t.json",
+                                  "--allow-uncalibrated", "--seed", str(RS129_TEACHER_SEED), "--parallel", "8",
+                                  "--kinds", "elite,boss", "--out", "o", "--exclusive-output"])
+        self.assertEqual(vars(args), {"manifest": Path("m.json"), "student": None, "teacher": "onemove-10x-v2",
+                                      "teachers": Path("t.json"), "allow_uncalibrated": True,
+                                      "seed": RS129_TEACHER_SEED, "parallel": 8, "kinds": ("boss", "elite"),
+                                      "out": Path("o"), "exclusive_output": True})
+        args = parser.parse_args(["--manifest", "m.json", "--student", "/s", "--kinds", "boss", "--out", "o"])
+        self.assertEqual(vars(args), {"manifest": Path("m.json"), "student": Path("/s"), "teacher": None,
+                                      "teachers": None, "allow_uncalibrated": False, "seed": None, "parallel": None,
+                                      "kinds": ("boss",), "out": Path("o"), "exclusive_output": False})
+        for argv in (["--manifest", "m.json", "--out", "o"],
+                     ["--manifest", "m.json", "--student", "/s", "--teacher", "t", "--out", "o"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                parser.parse_args(argv)
+        # It declares only: an argv main refuses after parsing still parses.
+        parser.parse_args(["--manifest", "m.json", "--student", "relative", "--seed", "-1", "--out", "/elsewhere"])
+
+    def test_main_keeps_entry_validation(self):
+        student = str(self.root / "student")
+        teacher = ["--teacher", "onemove-10x-v2", "--teachers", str(TEACHERS_PROBE)]
+        out_root = self.root / "outputs"
+        fresh = str(out_root / "fresh")
+        (out_root / "taken").mkdir(parents=True)
+        cases = (
+            ([*["--student", student], "--teachers", str(TEACHERS_PROBE)], {}, "go with --teacher"),
+            (["--student", student, "--seed", "1"], {}, "go with --teacher"),
+            (["--student", student, "--parallel", "2"], {}, "go with --teacher"),
+            (["--student", student, "--allow-uncalibrated"], {}, "go with --teacher"),
+            (["--student", "relative/student"], {}, "absolute"),
+            (["--teacher", "onemove-10x-v2", "--seed", "1"], {}, "needs --teachers and --seed"),
+            (teacher, {}, "needs --teachers and --seed"),
+            ([*teacher, "--seed", "-1"], {}, "unsigned 64-bit"),
+            ([*teacher, "--seed", str(2**64)], {}, "unsigned 64-bit"),
+            (["--student", student, "--out", str(self.root / "elsewhere")], {}, "must resolve under"),
+            (["--student", student], {"SPIRE_LEARN_RUNNER_OUTPUT": str(out_root / "other")},
+             "inside SPIRE_LEARN_RUNNER_OUTPUT"),
+            (["--student", student, "--out", str(out_root / "taken")], {}, "already exists"),
+        )
+        refuse = Mock(side_effect=AssertionError("an evaluation ran"))
+        with patch.object(recipe_eval, "OUTPUT_ROOT", out_root), \
+                patch.object(recipe_eval, "run_eval", refuse), patch.object(recipe_eval, "run_teacher_eval", refuse), \
+                patch.object(entry, "exclusive_output", refuse):
+            for argv, environ, message in cases:
+                if "--out" not in argv:
+                    argv = [*argv, "--out", fresh]
+                with self.subTest(argv=argv), patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": "", **environ}), \
+                        patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit) as caught:
+                    recipe_eval.main(["--manifest", str(self.manifest), *argv, "--exclusive-output"])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(message, err.getvalue())
+                self.assertFalse(Path(fresh).exists())
+        refuse.assert_not_called()
+
+    def test_student_actor_sees_only_public_inputs(self):
+        from spire_learn.neural.contracts import _COMMON_VIEW_FINGERPRINT, COMMON_V1, BufferArray, CombatFrame
+        from spire_learn.neural.contracts import buffer_values
+        from spire_learn.neural.policy_player import CheckpointPlayer
+
+        # One fake RS-129 case: run 5's Act 1 boss, panel index 0 (so Env plays the scripted victory).
+        with _patched_quotas([("boss", 1, None, 1)]):
+            manifest = rs129_panel(self.root / "one", boss_fight, first=5, count=1)
+            (case,) = [case for block in json.loads(manifest.read_text())["shards"]
+                       for case in run_cases.load_shard(manifest, block["name"], role="rs-eval",
+                                                        expected_epoch=RS129_EPOCH)]
+            (note,) = panel_notes(manifest).values()
+            self.manifest = manifest
+
+            def snapshot(observation, schema):
+                """A ``CombatFrame`` of the observation's own public tensors (the real ``snapshot_common`` copies
+                exactly the descriptor's)."""
+                tensors = {}
+                for key, value in observation.items():
+                    if key in COMMON_V1.tensor_names:
+                        rows = [list(row) if isinstance(row, list) else [row] for row in value]
+                        flat = [int(item) for row in rows for item in row]
+                        dtype, code = ("int8", "b") if key == "action_mask" else ("int64", "q")
+                        tensors[key] = BufferArray(dtype, (len(flat),), struct.pack(f"={len(flat)}{code}", *flat))
+                return CombatFrame(tensors, _COMMON_VIEW_FINGERPRINT)
+
+            class Policy:
+                def act(self, frames, *, generator, deterministic):
+                    (frame,) = frames
+                    legal = [i for i, flag in enumerate(frame.tensors["action_mask"].data) if flag]
+                    return [SimpleNamespace(original_action_index=max(legal))]
+
+            players = []
+
+            def make_player(checkpoint, schema, identity, config):
+                # The real CheckpointPlayer.act on a policy that needs no torch.
+                player = CheckpointPlayer.__new__(CheckpointPlayer)
+                player._policy, player._generator, player.deterministic, player.schema = Policy(), None, True, schema
+                player.identity = {"model_id": "m"}
+                players.append(player)
+                return player
+
+            with patch.object(CheckpointPlayer, "act", autospec=True, side_effect=CheckpointPlayer.act) as act:
+                summary = self.run_eval("boundary", snapshot=snapshot, make_player=make_player)
+        self.assertEqual((summary["panel"], summary["counts"]["win"]), ("RS-129", 1))
+        (player,) = players
+        self.assertEqual(act.call_count, 3)
+        secret_numbers = {case.environment_seed}
+        secret_text = [str(case.environment_seed), case.case_id, case.entry_id, note["case_id"], note["run_id"]]
+        for call in act.call_args_list:
+            self.assertEqual(call.kwargs, {})
+            self.assertEqual(len(call.args), 3)
+            this, frame, legal = call.args
+            self.assertIs(this, player)
+            self.assertIs(type(frame), CombatFrame)
+            self.assertIs(type(legal), list)
+            self.assertTrue(legal and all(type(action) is int for action in legal))
+            self.assertLessEqual(set(frame.tensors), set(COMMON_V1.tensor_names))
+            for tensor in frame.tensors.values():
+                self.assertFalse(set(buffer_values(tensor)) & secret_numbers)
+                self.assertNotIn(case.record, tensor.data)
+            self.assertFalse(set(legal) & secret_numbers)
+            for value in (frame, legal):
+                text = repr(value)
+                self.assertNotIn(note, [value])
+                for secret in secret_text:
+                    self.assertNotIn(secret, text)
+        # Nor does any attribute of the player.
+        attributes = repr(vars(player))
+        for secret in secret_text:
+            self.assertNotIn(secret, attributes)
+        self.assertNotIn(repr(case.record), attributes)
+        self.assertNotIn(note, list(vars(player).values()))
+
+    def test_teacher_sees_only_public_inputs(self):
+        from spire_learn.neural.search_value_blend import playout_arena_options
+
+        with _patched_quotas([("boss", 1, None, 1)]):
+            manifest = rs129_panel(self.root / "one", boss_fight, first=5, count=1)
+            (block,) = json.loads(manifest.read_text())["shards"]
+            (case,) = run_cases.load_shard(manifest, block["name"], role="rs-eval", expected_epoch=RS129_EPOCH)
+            (note,) = panel_notes(manifest).values()
+            self.manifest = manifest
+            fights = []
+
+            class SpyFight(TeacherFight):
+                """Panel index 0's scripted victory; ``public_search`` is the Gym's search spy point (a root
+                refusal, so the real ``_decision`` plays its public fallback)."""
+
+                def __init__(self, case, split, records):
+                    super().__init__(case, split, records)
+                    self.index = 0
+                    self.public_search = Mock(side_effect=Unsupported(REFUSAL))
+                    self.observations = []
+                    fights.append(self)
+
+                def reset(self, case):
+                    observation, info = super().reset(case)
+                    self.observations.append(observation)
+                    return observation, info
+
+                def step(self, action):
+                    observation, *rest = super().step(action)
+                    self.observations.append(observation)
+                    return (observation, *rest)
+
+            decision = Mock(side_effect=entry._decision)
+            with patch.object(entry.search_view, "_native_errors", return_value=(Unsupported, StateError, Fault)):
+                summary = self.run_teacher("boundary", teacher="onemove-10x-v2", teachers=TEACHERS_PROBE,
+                                           seed=RS129_TEACHER_SEED, decisions=decision, env=SpyFight)
+        self.assertEqual((summary["panel"], summary["counts"]["win"], summary["cases"][case.case_id]["refusals"]),
+                         ("RS-129", 1, {REFUSAL: 3}))
+        (fight,) = fights
+        self.assertEqual(fight.records, [case.record])  # the record is the Gym's input, at load
+        config = entry._teacher(TEACHERS_PROBE, "onemove-10x-v2", None)[0]
+        # RESEARCH_SEED_RULE: the fight's seed is H(seed, shard index, local); decision k's (fight * FIGHT_CAP + k).
+        self.assertIn("decision k: (fight seed * fight_cap + k) mod 2**64", recipe_eval.RESEARCH_SEED_RULE)
+        fight_seed = label.research_seed(RS129_TEACHER_SEED, block["index"], 0)
+        derived = [entry.decision_research_seed(fight_seed, k, recipe_eval.FIGHT_CAP) for k in range(3)]
+        self.assertEqual(derived, [(fight_seed * recipe_eval.FIGHT_CAP + k) % (1 << 64) for k in range(3)])
+        secret_numbers = {case.environment_seed}
+        secret_text = [str(case.environment_seed), case.case_id, case.entry_id, note["case_id"], note["run_id"]]
+
+        def assert_public(value):
+            text = repr(value)
+            self.assertNotIn(repr(case.record), text)
+            for secret in secret_text:
+                self.assertNotIn(secret, text)
+            self.assertFalse(set(json_ints(json.loads(json.dumps(value, default=repr)))) & secret_numbers)
+
+        # Spy point 1, _decision: the public observation, its legal list and decision k's derived seed.
+        self.assertEqual(decision.call_count, 3)
+        for k, call in enumerate(decision.call_args_list):
+            env, observation, legal, view, teacher, rng, seed = call.args
+            # The Gym handle (the deck-reading wrapper of the fight env): _decision's only use of it is public_search,
+            # spy point 2.
+            self.assertIs(env.env, fight)
+            self.assertIs(observation, fight.observations[k])
+            self.assertLessEqual(set(observation), set(fight.observations[0]))  # the reset's public groups
+            self.assertEqual(legal, view.legal(observation))
+            self.assertTrue(legal and all(type(action) is int for action in legal))
+            self.assertIsInstance(view, recipe_eval.View)
+            self.assertEqual(teacher, config)
+            self.assertEqual(seed, derived[k])
+            self.assertEqual(set(call.kwargs), {"search_log"})
+            self.assertNotIn(note, [observation, legal, teacher, call.kwargs["search_log"]])
+            for value in (observation, legal, teacher, call.kwargs["search_log"]):
+                assert_public(value)
+            self.assertNotIn(seed, secret_numbers)
+        # Spy point 2, env.public_search: that derived seed and the one-move search options, nothing else.
+        self.assertEqual(fight.public_search.call_count, 3)
+        for k, call in enumerate(fight.public_search.call_args_list):
+            legal = decision.call_args_list[k].args[2]
+            self.assertEqual(call.args, (derived[k],))
+            self.assertEqual(set(call.kwargs), {"observation", "capacity_preset", "workers", "limits"})
+            self.assertEqual(call.kwargs, playout_arena_options(320, 80, len(legal)))
+            self.assertFalse({"seed", "environment_seed", "options", "entry_id", "records", "record", "case"}
+                             & set(call.kwargs))
+            assert_public(call.kwargs)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Evaluate one distilled student, or one search teacher, on the run-sourced RS-256 panel (the pinned Gym, CPU).
+"""Evaluate one distilled student, or one search teacher, on a run-sourced panel: RS-256, RS-129 or RS-129-smoke
+(the pinned Gym, CPU).
 
     recipe_eval_entry.py --manifest RS_MANIFEST --student DIR --out DIR [--kinds K,...]
     recipe_eval_entry.py --manifest RS_MANIFEST --teacher NAME --teachers FILE [--allow-uncalibrated] --seed N
                          --out DIR [--parallel N] [--kinds K,...]
 
-``RS_MANIFEST`` is the ``rs-eval`` run-cases manifest (``run_cases.build_rs_panel``); every shard is loaded with
-``run_cases.load_shard(..., role="rs-eval")``, which verifies every file and record SHA and each case's pinned identity
-and reset seed. The panel must cover run indices ``0 .. RS_PANEL_SIZE-1`` once each. ``DIR`` is a finished
-``distill_train_entry`` output, resolved as ``full_run_entry.resolve_student`` does (``student_eval_entry.load_student``
+``RS_MANIFEST`` is the ``rs-eval`` run-cases manifest (``run_cases.build_rs_panel`` or ``build_rs129_panel``); every
+shard is loaded with ``run_cases.load_shard(..., role="rs-eval")``, which verifies every file and record SHA and each
+case's pinned identity and reset seed. The evaluator dispatches on the manifest's ``panel``: an RS-256 case's panel
+index is its run number, an RS-129 (or smoke) case's is its annotation's, and the panel must cover indices
+``0 .. size-1`` once each; every summary records the loaded ``panel``. ``DIR`` is a finished ``distill_train_entry``
+output, resolved as ``full_run_entry.resolve_student`` does (``student_eval_entry.load_student``
 against the student-eval template, three value heads), the same resolution the full-run harness used to record RS-256.
 
 Every case is played once, in panel order, on a one-entry ``StandardCombatEnv`` (compact view, partition
@@ -118,6 +121,8 @@ _ENTRY = "scripts/neural/recipe_eval_entry.py"
 OUTCOMES = {"victory": "win", "death": "loss", "escaped": "escaped"}
 OUTCOME_WORDS = ("win", "loss", "escaped", "incomplete")
 _RS_CASE_ID = re.compile(r"rs256/run-([0-9]{3,})/fight-[0-9]{3,}")
+_RS129_CASE_IDS = {run_cases.RS129_PANEL: re.compile(r"rs129/run-[0-9]{3,}/fight-[0-9]{3,}"),
+                   run_cases.RS129_SMOKE_PANEL: re.compile(r"rs129s/run-[0-9]{3,}/fight-[0-9]{3,}")}
 TIMING_FIELDS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds",
                  "fight_cpu_seconds", "fight_wall_seconds")
 TEACHER_TIMING_FIELDS = (*TIMING_FIELDS, "search_cpu_seconds")
@@ -134,7 +139,7 @@ def _censor_tallies(cases: Mapping) -> dict:
 
 
 class RecipeEvalError(ValueError):
-    """An RS-256 panel, student or Gym this evaluator may not use."""
+    """An rs-eval panel (RS-256, RS-129 or RS-129-smoke), student or Gym this evaluator may not use."""
 
 
 class PlayFault(RuntimeError):
@@ -166,6 +171,28 @@ def _annotations(manifest: Path, block: Mapping) -> dict:
     return notes
 
 
+def _panel_rules(panel: str) -> tuple[re.Pattern, Callable[[int], int], int]:
+    """An rs-eval panel's case-id pattern, reset-seed function and size, read when called. ``parse_manifest`` has
+    already refused any other panel."""
+    if panel == run_cases.RS256_PANEL:
+        return _RS_CASE_ID, run_cases.rs_reset_seed, run_cases.RS_PANEL_SIZE
+    if panel == run_cases.RS129_PANEL:
+        return _RS129_CASE_IDS[panel], run_cases.rs129_reset_seed, run_cases.RS129_SIZE
+    if panel == run_cases.RS129_SMOKE_PANEL:
+        return (_RS129_CASE_IDS[panel], lambda i: run_cases.rs129_reset_seed(i, smoke=True),
+                sum(row[3] for row in run_cases.RS129_SMOKE_QUOTAS))
+    raise RecipeEvalError("the manifest names no rs-eval panel this evaluator plays")
+
+
+def _annotated_index(notes: Mapping, case, block_name: str, local: int) -> int:
+    """An RS-129 case's panel index: its verified annotation's, never its run number."""
+    note = notes.get(case.entry_id)
+    panel_index = note.get("panel_index") if isinstance(note, dict) else None
+    if type(panel_index) is not int:
+        raise RecipeEvalError(f"case {local} of {block_name} has no panel index annotation")
+    return panel_index
+
+
 def _public_kind(notes: Mapping, case, block_name: str, local: int, panel_index: int) -> tuple[str, int]:
     """The case's public annotation kind and act (refused by position, never echoing a value)."""
     note = notes.get(case.entry_id)
@@ -179,18 +206,21 @@ def _public_kind(notes: Mapping, case, block_name: str, local: int, panel_index:
 
 def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: bool = False,
                manifest_bytes: bytes | None = None) -> dict:
-    """The ``rs-eval`` manifest of rules epoch ``expected_epoch`` and its cases as plain jobs in panel order, every
-    shard verified by ``load_shard``.
+    """The ``rs-eval`` manifest of rules epoch ``expected_epoch`` (RS-256, RS-129 or RS-129-smoke, dispatched on its
+    ``panel``) and its cases as plain jobs in panel order, every shard verified by ``load_shard``.
 
     The manifest is read once: its SHA, its parsed content and every shard's load come from that one byte snapshot
     (``manifest_bytes``, when the caller already read it to check the header).
     The whole panel is loaded and checked; ``kinds`` (``check_kinds``) then keeps only the cases of those public
     annotation kinds. Each case's public kind and act are read, and required, only when ``annotate`` (teacher mode) or
     ``kinds`` is given: the unfiltered student path asks nothing more of the annotations than ``load_shard`` does.
-    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity), ``panel_cases`` (the whole
-    panel's case count), ``kinds``, ``annotated`` and ``jobs``: ``case_id``, ``entry``, ``environment_seed`` and
-    ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index`` and, when annotated, ``kind`` and
-    ``act``.
+    An RS-256 case's panel index is its run number; an RS-129 (or smoke) case's is always its annotation's. Either
+    way each case must reset at its panel's pinned seed for that index, and the panel must cover indices
+    ``0 .. size-1`` exactly once.
+    Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity), ``panel`` (the manifest's),
+    ``panel_cases`` (the whole panel's case count), ``kinds``, ``annotated`` and ``jobs``: ``case_id``, ``entry``,
+    ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index`` and, when
+    annotated, ``kind`` and ``act``.
     """
     kinds = check_kinds(kinds)
     annotate = bool(annotate) or kinds is not None
@@ -198,17 +228,20 @@ def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: boo
     raw = manifest.read_bytes() if manifest_bytes is None else manifest_bytes
     data = run_cases.parse_manifest(raw, manifest, role=run_cases.RS_ROLE, expected_epoch=expected_epoch)
     identity = label.run_cases_identity(data["identity"])
+    name = data["panel"]
+    case_ids, reset_seed, size = _panel_rules(name)
+    by_run = name == run_cases.RS256_PANEL
     jobs = []
     for block in data["shards"]:
         cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, expected_epoch=expected_epoch,
                                      manifest_bytes=raw)
-        notes = _annotations(manifest, block) if annotate else None
+        notes = _annotations(manifest, block) if annotate or not by_run else None
         for local, case in enumerate(cases):
-            match = _RS_CASE_ID.fullmatch(case.case_id)
+            match = case_ids.fullmatch(case.case_id)
             if match is None or case.record is None:
-                raise RecipeEvalError(f"case {local} of {block['name']} is not an RS-256 recipe case")
-            panel_index = int(match[1])
-            if case.environment_seed != run_cases.rs_reset_seed(panel_index):
+                raise RecipeEvalError(f"case {local} of {block['name']} is not an {name} recipe case")
+            panel_index = int(match[1]) if by_run else _annotated_index(notes, case, block["name"], local)
+            if case.environment_seed != reset_seed(panel_index):
                 raise RecipeEvalError(f"case {local} of {block['name']} does not carry its pinned reset seed")
             job = {"case_id": case.case_id, "entry": json_value(case.entry),
                    "environment_seed": case.environment_seed, "record": case.record,
@@ -217,14 +250,15 @@ def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: boo
                 job["kind"], job["act"] = _public_kind(notes, case, block["name"], local, panel_index)
             jobs.append(job)
     indices = sorted(job["panel_index"] for job in jobs)
-    if indices != list(range(run_cases.RS_PANEL_SIZE)) or len(jobs) != data["counts"]["fights"]["total"]:
-        raise RecipeEvalError(f"the RS-256 manifest does not cover run indices 0..{run_cases.RS_PANEL_SIZE - 1} "
-                              "exactly once")
+    if indices != list(range(size)) or len(jobs) != data["counts"]["fights"]["total"]:
+        raise RecipeEvalError(f"the {name} manifest does not cover {'run' if by_run else 'panel'} indices "
+                              f"0..{size - 1} exactly once")
     selected = [job for job in jobs if kinds is None or job["kind"] in kinds]
     if not selected:
-        raise RecipeEvalError(f"no RS-256 case has a kind in {', '.join(kinds)}")
-    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "panel_cases": len(jobs),
-            "kinds": kinds, "annotated": annotate, "jobs": sorted(selected, key=lambda job: job["panel_index"])}
+        raise RecipeEvalError(f"no {name} case has a kind in {', '.join(kinds)}")
+    return {"data": data, "sha256": hashlib.sha256(raw).hexdigest(), "identity": identity, "panel": name,
+            "panel_cases": len(jobs), "kinds": kinds, "annotated": annotate,
+            "jobs": sorted(selected, key=lambda job: job["panel_index"])}
 
 
 # --- the deck at the pinned reset ---------------------------------------------------------------------------------
@@ -562,7 +596,8 @@ def _gate_manifest(manifest: Path, deps: Mapping, teacher) -> tuple:
 
 def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None,
              output_created: bool = False) -> dict:
-    """Play every RS-256 case (of ``kinds``, when given) once with the student; writes ``summary.json`` last.
+    """Play every case of the rs-eval panel (of ``kinds``, when given) once with the student; writes
+    ``summary.json`` last.
 
     Without ``kinds`` the summary is schema v1 exactly as G5 reads it; with ``kinds`` it is v2 (``player`` student,
     the filter fields, each case's public kind, act and ``deck_cards``, and the v2 CPU fields in place of
@@ -621,7 +656,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     counts = Counter(row["outcome"] for row in cases.values())
     template_path = str(template.relative_to(_ROOT)) if template.is_relative_to(_ROOT) else str(template)
     summary = {
-        "schema": SCHEMA, "result": "complete", "panel": "RS-256",
+        "schema": SCHEMA, "result": "complete", "panel": panel["panel"],
         "manifest_sha256": panel["sha256"], "checkpoint_sha256": checkpoint["sha256"],
         "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
         "counts": {"cases": len(cases), **{word: counts.get(word, 0) for word in OUTCOME_WORDS}},
@@ -632,7 +667,7 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
                    "gpu_seconds": 0},
         "provenance": {
             "manifest": str(Path(manifest).resolve()), "role": data["role"], "panel_identity": dict(panel["identity"]),
-            "panel_size": run_cases.RS_PANEL_SIZE, "student": json_value(_student_provenance(record)),
+            "panel_size": panel["panel_cases"], "student": json_value(_student_provenance(record)),
             "checkpoint": checkpoint,
             "checkpoint_model_config": model_config_hash_payload(model_config),
             "template": template_path, "template_sha256": label._file_sha256(template),
@@ -679,7 +714,7 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
                      allow_uncalibrated: bool = False, parallel: int = 1, kinds=None,
                      dependencies: Mapping | None = None, memory: MemoryEvidence | None = None,
                      output_created: bool = False) -> dict:
-    """Play every selected RS-256 case once with the search teacher ``teacher`` of ``teachers``; writes
+    """Play every selected case of the rs-eval panel once with the search teacher ``teacher`` of ``teachers``; writes
     ``summary.json`` (schema v2) last and returns it. ``memory`` is the entry's ``MemoryEvidence`` (started here
     when not given); ``output_created``: ``out`` already exists (``--exclusive-output`` made it)."""
     from spire_learn.neural.gym_contracts import STANDARD_COMPACT_PRESET
@@ -730,7 +765,7 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
     search_cpu = sum(row["search_cpu_seconds"] for row in timings.values())
     _, playout_policy = entry._value_options(config)
     summary = {
-        "schema": SCHEMA_V2, "result": "complete", "panel": "RS-256", "player": "teacher",
+        "schema": SCHEMA_V2, "result": "complete", "panel": panel["panel"], "player": "teacher",
         "manifest_sha256": panel["sha256"], "teacher": teacher, "teacher_config_sha256": config_sha,
         "teachers_sha256": teachers_sha, "seed": seed,
         "learner_revision": learner["revision"], "dirty": bool(learner["dirty"]), "gym_revision": live_revision,
@@ -747,7 +782,7 @@ def run_teacher_eval(manifest: Path, out: Path, *, teacher: str, teachers: Path,
                    "gpu_seconds": 0},
         "provenance": {
             "manifest": str(Path(manifest).resolve()), "role": data["role"], "panel_identity": dict(panel["identity"]),
-            "panel_size": run_cases.RS_PANEL_SIZE,
+            "panel_size": panel["panel_cases"],
             "teacher": {"name": teacher, "calibrated": calibrated,
                         **({"uncalibrated_allowed": True} if allow_uncalibrated else {}),
                         "config": entry._teacher_config(config), "config_sha256": config_sha,
@@ -782,9 +817,11 @@ def _kinds(text: str) -> tuple[str, ...]:
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The entry's arguments, declared only: ``main`` makes every check after parsing."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--manifest", type=Path, required=True, help="the rs-eval run-cases manifest (RS-256)")
+    parser.add_argument("--manifest", type=Path, required=True,
+                        help="the rs-eval run-cases manifest (RS-256, RS-129 or RS-129-smoke)")
     player = parser.add_mutually_exclusive_group(required=True)
     player.add_argument("--student", type=Path, help="an absolute finished distill_train output")
     player.add_argument("--teacher", help="a search teacher name in --teachers (teacher mode)")
@@ -798,6 +835,11 @@ def main(argv=None) -> int:
     parser.add_argument("--exclusive-output", action="store_true",
                         help="create --out with an exclusive mkdir (its parent must exist) and write its launch.json "
                              "before any result")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     memory = MemoryEvidence.start()
     if args.student is not None:

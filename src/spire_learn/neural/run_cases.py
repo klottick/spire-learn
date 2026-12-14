@@ -1039,9 +1039,14 @@ def parse_manifest(data: bytes, manifest: Path, *, role: str, expected_epoch: st
     else:
         # Dispatch on the panel (RS-256 manifests carry "panel": "RS-256"); an unknown panel is refused.
         _rs_panel_rules(data.get("panel"), Path(manifest))
-        if data["panel"] != RS256_PANEL and any(not _is_sha(source.get("fight_starts_sha256"))
-                                                for source in data["sources"]):
-            raise RunCasesError(f"{manifest}: a {data['panel']} source does not bind its fight starts by SHA-256")
+        if data["panel"] != RS256_PANEL:
+            # RS-129 and its smoke exist only in gym-1.2.9 on the pinned Gym, whatever epoch the caller expects.
+            _require_epoch(data.get("rules_epoch"), RS129_RULES_EPOCH, what=f"{data['panel']} manifest {manifest}")
+            if data.get("gym_revision") != RS129_GYM_REVISION:
+                raise RunCasesError(f"{manifest}: a {data['panel']} manifest must be recorded on Gym "
+                                    f"{RS129_GYM_REVISION}")
+            if any(not _is_sha(source.get("fight_starts_sha256")) for source in data["sources"]):
+                raise RunCasesError(f"{manifest}: a {data['panel']} source does not bind its fight starts by SHA-256")
     return data
 
 

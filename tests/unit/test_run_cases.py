@@ -1273,6 +1273,48 @@ class Rs129SelectionTests(unittest.TestCase):
                     run_cases.load_shard(self.root / "out" / "manifest.json", "rs-000", role="rs-eval",
                                          expected_epoch=EPOCH, manifest_bytes=raw)
 
+    def test_rs129_bound_to_its_gym_on_read(self):
+        """RS-129 and its smoke relabelled into gym-1.2.4 with v9 records, so the caller's epoch, the manifest's and
+        every record's agree: only the panels' own Gym and epoch pins can refuse them, and they do, on read."""
+        def fights(index):
+            return [{"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}, {"kind": "elite", "act": 2}]
+
+        def relabel(data):
+            data["rules_epoch"], data["gym_revision"] = ARCHIVED_EPOCH, ARCHIVED_GYM
+            data["identity"]["gym_revision"] = ARCHIVED_GYM
+            for source in data["sources"]:
+                source["gym_revision"] = ARCHIVED_GYM
+            return json.dumps(data).encode()
+
+        production = rs129_chunk(self.root / "production", "c", first=0, count=8, fights=fights,
+                                 rules_id=ARCHIVED_RULES_ID)
+        smoke = rs129_chunk(self.root / "smoke", "c", first=65280, count=8, fights=fights, rules_id=ARCHIVED_RULES_ID)
+        with _patched_quotas([("elite", 1, None, 2)]):
+            run_cases.build_rs129_panel([production], out=self.root / "rs129")
+        run_cases.build_rs129_panel([smoke], out=self.root / "rs129-smoke", smoke=True)
+        for name in ("rs129", "rs129-smoke"):
+            path = self.root / name / "manifest.json"
+            data = manifest_of(self.root / name)
+            panel = data["panel"]
+            raw = relabel(data)
+            # The control: the same bytes named RS-256 parse under gym-1.2.4 (the caller's epoch and every revision
+            # agree), so the refusals below are the RS-129 pins'.
+            control = json.dumps({**json.loads(raw), "panel": "RS-256"}).encode()
+            self.assertEqual(run_cases.parse_manifest(control, path, role="rs-eval", expected_epoch=ARCHIVED_EPOCH)
+                             ["rules_epoch"], ARCHIVED_EPOCH)
+            with self.subTest(panel=panel, path="parse_manifest"), \
+                    self.assertRaisesRegex(EpochMismatchError, f"{panel} manifest.*{ARCHIVED_EPOCH}.*{EPOCH}"):
+                run_cases.parse_manifest(raw, path, role="rs-eval", expected_epoch=ARCHIVED_EPOCH)
+            with self.subTest(panel=panel, path="load_shard"), \
+                    self.assertRaisesRegex(EpochMismatchError, f"{panel} manifest"):
+                run_cases.load_shard(path, "rs-000", role="rs-eval", expected_epoch=ARCHIVED_EPOCH,
+                                     manifest_bytes=raw)
+            # In its own epoch, a revision other than the panel's pinned Gym is refused too.
+            with self.subTest(panel=panel, path="revision"), \
+                    mock.patch.object(run_cases, "RS129_GYM_REVISION", "1" * 40), \
+                    self.assertRaisesRegex(run_cases.RunCasesError, "must be recorded on Gym 1111"):
+                run_cases.parse_manifest(path.read_bytes(), path, role="rs-eval", expected_epoch=EPOCH)
+
     def test_rs129_disjoint_from_every_panel(self):
         from scripts.neural import full_run_entry as full
 

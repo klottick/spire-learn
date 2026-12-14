@@ -121,8 +121,8 @@ _ENTRY = "scripts/neural/recipe_eval_entry.py"
 OUTCOMES = {"victory": "win", "death": "loss", "escaped": "escaped"}
 OUTCOME_WORDS = ("win", "loss", "escaped", "incomplete")
 _RS_CASE_ID = re.compile(r"rs256/run-([0-9]{3,})/fight-[0-9]{3,}")
-_RS129_CASE_IDS = {run_cases.RS129_PANEL: re.compile(r"rs129/run-[0-9]{3,}/fight-[0-9]{3,}"),
-                   run_cases.RS129_SMOKE_PANEL: re.compile(r"rs129s/run-[0-9]{3,}/fight-[0-9]{3,}")}
+_RS129_CASE_IDS = {run_cases.RS129_PANEL: re.compile(r"rs129/run-([0-9]{3,})/fight-[0-9]{3,}"),
+                   run_cases.RS129_SMOKE_PANEL: re.compile(r"rs129s/run-([0-9]{3,})/fight-[0-9]{3,}")}
 TIMING_FIELDS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds",
                  "fight_cpu_seconds", "fight_wall_seconds")
 TEACHER_TIMING_FIELDS = (*TIMING_FIELDS, "search_cpu_seconds")
@@ -214,9 +214,9 @@ def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: boo
     The whole panel is loaded and checked; ``kinds`` (``check_kinds``) then keeps only the cases of those public
     annotation kinds. Each case's public kind and act are read, and required, only when ``annotate`` (teacher mode) or
     ``kinds`` is given: the unfiltered student path asks nothing more of the annotations than ``load_shard`` does.
-    An RS-256 case's panel index is its run number; an RS-129 (or smoke) case's is always its annotation's. Either
-    way each case must reset at its panel's pinned seed for that index, and the panel must cover indices
-    ``0 .. size-1`` exactly once.
+    An RS-256 case's panel index is its run number; an RS-129 (or smoke) case's is always its annotation's, and no
+    source run may give the panel two cases (across every shard, before the filter). Either way each case must reset
+    at its panel's pinned seed for that index, and the panel must cover indices ``0 .. size-1`` exactly once.
     Returns ``data`` (the manifest), ``sha256``, ``identity`` (the allowlisted identity), ``panel`` (the manifest's),
     ``panel_cases`` (the whole panel's case count), ``kinds``, ``annotated`` and ``jobs``: ``case_id``, ``entry``,
     ``environment_seed`` and ``record`` (Gym inputs), ``shard``, ``shard_index``, ``local``, ``panel_index`` and, when
@@ -231,7 +231,7 @@ def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: boo
     name = data["panel"]
     case_ids, reset_seed, size = _panel_rules(name)
     by_run = name == run_cases.RS256_PANEL
-    jobs = []
+    jobs, runs = [], set()
     for block in data["shards"]:
         cases = run_cases.load_shard(manifest, block["name"], role=run_cases.RS_ROLE, expected_epoch=expected_epoch,
                                      manifest_bytes=raw)
@@ -240,6 +240,10 @@ def load_panel(manifest: Path, kinds=None, *, expected_epoch: str, annotate: boo
             match = case_ids.fullmatch(case.case_id)
             if match is None or case.record is None:
                 raise RecipeEvalError(f"case {local} of {block['name']} is not an {name} recipe case")
+            if not by_run:  # one case per source run (RS-256's run number is its panel index, checked below)
+                if int(match[1]) in runs:
+                    raise RecipeEvalError(f"case {local} of {block['name']} repeats an {name} source run")
+                runs.add(int(match[1]))
             panel_index = int(match[1]) if by_run else _annotated_index(notes, case, block["name"], local)
             if case.environment_seed != reset_seed(panel_index):
                 raise RecipeEvalError(f"case {local} of {block['name']} does not carry its pinned reset seed")

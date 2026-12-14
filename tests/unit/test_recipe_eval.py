@@ -17,6 +17,7 @@ from functools import partial
 import io
 import json
 from pathlib import Path
+import random
 import struct
 from types import SimpleNamespace
 import unittest
@@ -1039,6 +1040,17 @@ class Rs129PanelTests(unittest.TestCase):
         with scratch() as directory:
             manifest = rs129_panel(Path(directory), fights, first=65280, count=32, smoke=True)
             panel = recipe_eval.load_panel(manifest, annotate=True, expected_epoch=RS129_EPOCH)
+            # One source run twice (complete, distinct indices) is refused in the smoke too.
+            load_shard = run_cases.load_shard
+
+            def repeated(*args, **kwargs):
+                cases = load_shard(*args, **kwargs)
+                return [cases[0], replace(cases[1], case_id=cases[0].case_id), *cases[2:]]
+
+            with patch.object(run_cases, "load_shard", repeated), \
+                    self.assertRaisesRegex(recipe_eval.RecipeEvalError, r"^case 1 of rs-000 repeats an RS-129-smoke "
+                                                                        r"source run$"):
+                recipe_eval.load_panel(manifest, expected_epoch=RS129_EPOCH)
         self.assertEqual((panel["panel"], panel["panel_cases"]), ("RS-129-smoke", 7))
         self.assertEqual([job["panel_index"] for job in panel["jobs"]], list(range(7)))
         for job in panel["jobs"]:
@@ -1057,7 +1069,9 @@ class Rs129PanelTests(unittest.TestCase):
                     return cases
                 if how == "missing":
                     return [case for case in cases if case is not by_index[17]]
-                return [by_index[17] if case is by_index[18] else case for case in cases]  # 17 twice, 18 never
+                # Index 17 twice (from another run, so only the coverage check can see it), 18 never.
+                twin = replace(by_index[17], case_id="rs129/run-99999/fight-000")
+                return [twin if case is by_index[18] else case for case in cases]
             return load
 
         for how in ("missing", "duplicate"):
@@ -1065,6 +1079,29 @@ class Rs129PanelTests(unittest.TestCase):
                     self.assertRaisesRegex(recipe_eval.RecipeEvalError, "RS-129 manifest does not cover panel "
                                                                         "indices 0..1023 exactly once"):
                 recipe_eval.load_panel(self.manifest, expected_epoch=RS129_EPOCH)
+        # A source run twice, across shards, with complete and distinct panel indices: an exact repeat of a case id,
+        # or another fight of the same run. Refused before the kind filter (the two cases are elites; boss is asked).
+        first_elite = {}
+        for block in json.loads(self.manifest.read_text())["shards"][:2]:
+            path = self.manifest.parent / "shards" / block["name"] / "annotations.json"
+            elites = {entry_id: note for entry_id, note in json.loads(path.read_text()).items()
+                      if note["kind"] == "elite"}
+            first_elite[block["name"]] = min(elites, key=lambda entry_id: elites[entry_id]["panel_index"])
+        original = next(case for case in load_shard(self.manifest, "rs-000", role="rs-eval", expected_epoch=RS129_EPOCH)
+                        if case.entry_id == first_elite["rs-000"])
+        run = original.case_id.split("/")[1]
+        for how, case_id in (("exact repeat", original.case_id), ("same run", f"rs129/{run}/fight-999")):
+            def repeated(manifest, shard, **kwargs):
+                cases = load_shard(manifest, shard, **kwargs)
+                if shard != "rs-001":
+                    return cases
+                return [replace(case, case_id=case_id) if case.entry_id == first_elite["rs-001"] else case
+                        for case in cases]
+
+            with self.subTest(how=how), patch.object(run_cases, "load_shard", repeated), \
+                    self.assertRaisesRegex(recipe_eval.RecipeEvalError, r"^case [0-9]+ of rs-001 repeats an RS-129 "
+                                                                        r"source run$"):
+                recipe_eval.load_panel(self.manifest, ("boss",), expected_epoch=RS129_EPOCH)
         # A case whose reset seed is not RS-129's for its annotated index is refused.
         reseeded = lambda *args, **kwargs: [replace(case, environment_seed=case.environment_seed + 1)  # noqa: E731
                                             for case in load_shard(*args, **kwargs)]
@@ -1324,7 +1361,13 @@ class Rs129EvaluationTests(PanelTestCase):
                     self.observations.append(observation)
                     return (observation, *rest)
 
-            decision = Mock(side_effect=entry._decision)
+            real_decision, seen = entry._decision, []
+
+            def spying(env, observation, legal, view, teacher, rng, seed, **kwargs):
+                seen.append((rng.getstate(), repr(vars(view))))  # the state as passed (both change afterwards)
+                return real_decision(env, observation, legal, view, teacher, rng, seed, **kwargs)
+
+            decision = Mock(side_effect=spying)
             with patch.object(entry.search_view, "_native_errors", return_value=(Unsupported, StateError, Fault)):
                 summary = self.run_teacher("boundary", teacher="onemove-10x-v2", teachers=TEACHERS_PROBE,
                                            seed=RS129_TEACHER_SEED, decisions=decision, env=SpyFight)
@@ -1364,6 +1407,17 @@ class Rs129EvaluationTests(PanelTestCase):
             self.assertEqual(seed, derived[k])
             self.assertEqual(set(call.kwargs), {"search_log"})
             self.assertNotIn(note, [observation, legal, teacher, call.kwargs["search_log"]])
+            # The view and the RNG: no seed or record in the view's state; the RNG is the fight research seed's
+            # (play_fight's random.Random(research_seed)), never the environment seed's.
+            self.assertIsInstance(rng, random.Random)
+            state, view_state = seen[k]
+            if k == 0:
+                self.assertEqual(state, random.Random(fight_seed).getstate())
+            self.assertNotEqual(state, random.Random(case.environment_seed).getstate())
+            self.assertFalse(set(state[1]) & secret_numbers)
+            self.assertNotIn(repr(case.record), view_state)
+            for secret in secret_text:
+                self.assertNotIn(secret, view_state)
             for value in (observation, legal, teacher, call.kwargs["search_log"]):
                 assert_public(value)
             self.assertNotIn(seed, secret_numbers)

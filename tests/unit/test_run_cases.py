@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -20,7 +21,7 @@ from unittest import mock
 
 from spire_learn.neural import run_cases
 from spire_learn.neural.cases import environment_seed_for
-from spire_learn.neural.gym_contracts import PINNED_CONTRACT
+from spire_learn.neural.gym_contracts import GYM_V1_2_8_CONTRACT, PINNED_CONTRACT, EpochMismatchError
 from spire_learn.neural.run_recipes import recipe_entry_id
 
 # Recipe source chunks are recorded on the pinned Gym (gym_contracts.PINNED_CONTRACT).
@@ -65,7 +66,7 @@ def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "
                 round_index: int | None = 33, seed: int | None = None, record_replay: bool = True,
                 fights=default_fights, splits=None, record_size: int = 0, gym: str = GYM,
                 policy: str = POLICY, student: str = STUDENT, checkpoint: str = CHECKPOINT,
-                summary: bool = True, rules_id: str = RULES_ID) -> Path:
+                summary: bool = True, rules_id: str = RULES_ID, sample: bool = False, smoke: bool = False) -> Path:
     """One successful recording chunk (``summary=False``: a faulted one, which publishes no summary)."""
     chunk = root / name
     (chunk / "records").mkdir(parents=True)
@@ -87,7 +88,8 @@ def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "
             rows.append({"case_id": case_id, "entry_id": recipe_entry_id(case_id), "run_id": run_id,
                          "record_sha256": sha(record), "steps": 10 * number + 3, "act": fight["act"],
                          "floor": 3 * number + 1, "boss": fight["kind"] == "boss", "kind": fight["kind"],
-                         "encounter": None if start_class == "censored" else "cultist", "partition": partition,
+                         "encounter": None if start_class == "censored" else fight.get("encounter", "cultist"),
+                         "partition": partition,
                          "start_class": start_class})
     (chunk / "fight_starts.jsonl").write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     panel_block = {"name": panel, "identity": "f" * 64, "size": 65536 if panel == "stage2-train" else 256}
@@ -96,8 +98,8 @@ def write_chunk(root: Path, name: str, *, first: int, count: int, panel: str = "
     provenance = {
         "schema": "spire-learn-full-run-v1", "gym_revision": gym, "learner": {"revision": "a" * 40, "dirty": False},
         "combat_player": "student", "checkpoint": {"sha256": checkpoint, "files": {}},
-        "student": {"training_summary_sha256": student}, "noncombat_player": {"kind": "stage2", "policy": "/p", "sample": False},
-        "stage2": {"policy_summary_sha256": policy}, "panel": panel_block, "smoke": False, "partition": partition,
+        "student": {"training_summary_sha256": student}, "noncombat_player": {"kind": "stage2", "policy": "/p", "sample": sample},
+        "stage2": {"policy_summary_sha256": policy}, "panel": panel_block, "smoke": smoke, "partition": partition,
         "runs": [first, count], "run_seeds": [10**12 + 77 + index for index in range(count)], "seed": seed,
         "character": "ironclad", "ascension": 20, "record_replay": record_replay,
         "records": dict(sorted(records.items())) if record_replay else None}
@@ -822,6 +824,553 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(manifest["role"], "train")
             self.assertIn("revision", manifest["builder"]["learner"])
 
+
+
+# --- RS-256 after the RS-129 change (Review Focus 3) -------------------------------------------------------------
+
+# The archived RS-256 (artifacts/.../run-cases/rs-256) predates ``rules_epoch``: a gym-1.2.4 manifest naming Gym v1.2.8
+# in its identity, no revision in its sources, and v9 records. ``archived_rs256`` is a synthetic manifest of exactly
+# that shape, and ``current_rs256`` the same panel built in the pinned epoch (as the recipe-eval tests build it). Their
+# parse, load and panel results were taken at eea6008, before RS-129: the goldens below.
+ARCHIVED_GYM = GYM_V1_2_8_CONTRACT.source_revision
+ARCHIVED_RULES_ID = GYM_V1_2_8_CONTRACT.standard_rules_id
+ARCHIVED_EPOCH = GYM_V1_2_8_CONTRACT.rules_epoch
+# parse_manifest and load_shard under gym-1.2.4:
+RS256_ARCHIVED_GOLDEN = "ec2a5e795ef571eb72fcede87215b3b56b83ff5ed881318bb4c49183b819f3e7"
+# parse_manifest, load_shard and recipe_eval.load_panel under the pinned epoch:
+RS256_CURRENT_GOLDEN = "6e1460ef6aeac12b1280acd9f15d761e2412d23fc4377864032aecb91c8b2e0b"
+
+
+def _rs256_fights(index):
+    return [{"kind": "hallway", "act": 1}, {"kind": "elite", "act": 1},
+            {"kind": "boss", "act": 1, "start_class": "censored" if index % 5 == 0 else "supported"},
+            {"kind": "elite", "act": 2, "start_class": "unsupported_boundary" if index % 3 else "supported"}]
+
+
+def current_rs256(root: Path, rules_id: str = RULES_ID) -> Path:
+    chunks = RsPanelTests.rs_chunks(None, root / "chunks", _rs256_fights, rules_id=rules_id)
+    run_cases.build_rs_panel(chunks, out=root / "rs")
+    return root / "rs" / "manifest.json"
+
+
+def archived_rs256(root: Path) -> Path:
+    path = current_rs256(root, ARCHIVED_RULES_ID)
+    data = json.loads(path.read_text())
+    del data["rules_epoch"], data["gym_revision"]
+    data["identity"]["gym_revision"] = ARCHIVED_GYM
+    for source in data["sources"]:
+        del source["gym_revision"]
+    path.write_text(json.dumps(data, sort_keys=True, indent=1) + "\n")
+    return path
+
+
+def _golden(value, root: Path) -> str:
+    text = json.dumps(value, sort_keys=True, default=lambda item: dict(item) if hasattr(item, "keys") else list(item))
+    for prefix in sorted({str(root.resolve()), str(root)}, key=len, reverse=True):
+        text = text.replace(prefix, "<root>")
+    return sha(text.encode())
+
+
+def _case_view(case) -> dict:
+    return {**{name: getattr(case, name) for name in ("case_id", "lineage_id", "mode", "environment_seed", "cohort",
+                                                      "entry_id", "entry", "profile_id", "character", "ascension",
+                                                      "creation")},
+            "record_sha256": sha(case.record)}
+
+
+def rs256_view(path: Path, epoch: str, *, panel: bool) -> dict:
+    """``parse_manifest`` and every ``load_shard`` result (records by SHA); with ``panel``, ``load_panel`` too."""
+    parsed = run_cases.parse_manifest(path.read_bytes(), path, role="rs-eval", expected_epoch=epoch)
+    view = {"parse": parsed,
+            "load": [[_case_view(case) for case in run_cases.load_shard(path, shard["name"], role="rs-eval",
+                                                                        expected_epoch=epoch)]
+                     for shard in parsed["shards"]]}
+    if panel:
+        from scripts.neural import recipe_eval_entry as recipe_eval
+
+        view["panels"] = []
+        for kinds in (None, ("elite",)):
+            loaded = recipe_eval.load_panel(path, kinds, expected_epoch=epoch)
+            view["panels"].append({
+                # The manifest's own SHA covers its source paths (per checkout), so only its binding is compared.
+                "sha256_is_the_manifest's": loaded["sha256"] == sha(path.read_bytes()),
+                "identity": loaded["identity"], "panel_cases": loaded["panel_cases"],
+                "kinds": loaded["kinds"], "annotated": loaded["annotated"],
+                "jobs": [{**{key: value for key, value in job.items() if key != "record"},
+                          "record_sha256": sha(job["record"])} for job in loaded["jobs"]]})
+    return view
+
+
+class Rs256UnchangedTests(unittest.TestCase):
+    def test_rs256_paths_unchanged(self):
+        from scripts.neural import recipe_eval_entry as recipe_eval
+
+        with scratch() as directory:
+            root = Path(directory)
+            current = current_rs256(root / "current")
+            self.assertEqual(json.loads(current.read_text())["panel"], "RS-256")
+            self.assertEqual(_golden(rs256_view(current, EPOCH, panel=True), root / "current"), RS256_CURRENT_GOLDEN)
+            archived = archived_rs256(root / "archived")
+            self.assertEqual(json.loads(archived.read_text())["panel"], "RS-256")
+            self.assertEqual(_golden(rs256_view(archived, ARCHIVED_EPOCH, panel=False), root / "archived"),
+                             RS256_ARCHIVED_GOLDEN)
+            # As at eea6008, the recipe evaluator refuses the archived identity's revision under its own epoch ...
+            with self.assertRaisesRegex(ValueError, "identity field gym_revision is missing or malformed"):
+                recipe_eval.load_panel(archived, expected_epoch=ARCHIVED_EPOCH)
+            # ... and every path refuses it under gym-1.2.9, naming both epochs.
+            shard = json.loads(archived.read_text())["shards"][0]["name"]
+            for name, thunk in (
+                    ("parse_manifest", lambda: run_cases.parse_manifest(archived.read_bytes(), archived,
+                                                                        role="rs-eval", expected_epoch=EPOCH)),
+                    ("read_manifest", lambda: run_cases.read_manifest(archived, role="rs-eval", expected_epoch=EPOCH)),
+                    ("load_shard", lambda: run_cases.load_shard(archived, shard, role="rs-eval",
+                                                                expected_epoch=EPOCH)),
+                    ("load_panel", lambda: recipe_eval.load_panel(archived, expected_epoch=EPOCH))):
+                with self.subTest(name), self.assertRaisesRegex(EpochMismatchError,
+                                                                f"{ARCHIVED_EPOCH}.*{EPOCH}|{EPOCH}.*{ARCHIVED_EPOCH}"):
+                    thunk()
+
+
+# --- RS-129 (DISTILL-10X Task 2) ----------------------------------------------------------------------------------
+
+# The plan's pins, verbatim (the module's constants are checked against these literals).
+POLICY28 = "605f53668a6e66aef9911d0fc7bc834e5984882d0c7255e93a9c900a2971e4bf"
+S1CK = "b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da"
+S1_SUMMARY = "d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e"
+ACT2_BOSSES = ("bronze_automaton", "champ", "collector")
+RS129_NOTE_KEYS = {"case_id", "run_id", "act", "floor", "kind", "boss", "encounter", "steps", "source", "panel_index"}
+
+
+def rs129_chunk(root: Path, name: str, *, first: int, count: int, fights, round_index: int = 36,
+                sample: bool = True, **options) -> Path:
+    """A recording chunk as RS-129 requires it (stage2-train round 36, sampled, the round-28 policy and S1)."""
+    pins = {"policy": POLICY28, "student": S1_SUMMARY, "checkpoint": S1CK, **options}
+    return write_chunk(root, name, first=first, count=count, round_index=round_index, fights=fights, sample=sample,
+                       **pins)
+
+
+def production_fights(index: int) -> list[dict]:
+    """Every run has Act 1 elite and boss starts; four in five reach Act 2 (an elite, and one boss by index). The
+    others die in Act 1 after a second (and some a third) Act 1 elite, so one run can offer a stratum several starts."""
+    act1 = [{"kind": "hallway", "act": 1}, {"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}]
+    if index % 5 == 0:
+        return act1 + [{"kind": "elite", "act": 1}, {"kind": "elite", "act": 1},
+                       {"kind": "elite", "act": 1, "start_class": "unsupported_boundary"}]
+    return act1 + [{"kind": "elite", "act": 2},
+                   {"kind": "boss", "act": 2, "encounter": ACT2_BOSSES[index % 3],
+                    "start_class": "censored" if index % 7 == 0 else "supported"}]
+
+
+def rs129_rank(case_id: str) -> str:
+    return hashlib.sha256(("rs129:" + case_id).encode()).hexdigest()
+
+
+def annotations(out: Path) -> list[dict]:
+    return [note for shard in manifest_of(out)["shards"]
+            for note in json.loads((out / "shards" / shard["name"] / "annotations.json").read_text()).values()]
+
+
+def rs129_cases(out: Path) -> list:
+    return all_cases(out, role="rs-eval")
+
+
+def starts_of(chunks) -> list[dict]:
+    return [json.loads(line) for chunk in chunks for line in (chunk / "fight_starts.jsonl").read_text().splitlines()]
+
+
+@contextlib.contextmanager
+def _patched_quotas(rows):
+    """``RS129_QUOTAS`` and ``RS129_SIZE`` scaled for a test."""
+    with mock.patch.object(run_cases, "RS129_QUOTAS", tuple(rows)), \
+            mock.patch.object(run_cases, "RS129_SIZE", sum(row[3] for row in rows)):
+        yield
+
+
+class Rs129ProductionTests(unittest.TestCase):
+    """The production quotas on a synthetic 4,096-run source (16 chunks of 256), built once."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = scratch()
+        cls.root = Path(cls.directory.name)
+        cls.chunks = [rs129_chunk(cls.root / "chunks", f"c-{first:04d}", first=first, count=256,
+                                  fights=production_fights) for first in range(0, 4096, 256)]
+        cls.out = cls.root / "rs129"
+        cls.manifest = run_cases.build_rs129_panel(cls.chunks, out=cls.out, builder={"entry": "test"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def test_rs129_constants(self):
+        self.assertEqual((run_cases.RS129_PANEL, run_cases.RS129_SMOKE_PANEL, run_cases.RS129_ROUND,
+                          run_cases.RS129_SIZE), ("RS-129", "RS-129-smoke", 36, 1024))
+        self.assertEqual((run_cases.RS129_SOURCE_INDICES, run_cases.RS129_SMOKE_INDICES),
+                         (range(0, 4096), range(65280, 65312)))
+        self.assertEqual((run_cases.RS129_ORDINAL_BASE, run_cases.RS129_SMOKE_ORDINAL_BASE),
+                         (2**33 + 2**21, 2**33 + 2**22))
+        self.assertEqual(run_cases.RS129_QUOTAS, (("boss", 2, "bronze_automaton", 54), ("boss", 2, "champ", 54),
+                                                  ("boss", 2, "collector", 54), ("elite", 2, None, 162),
+                                                  ("elite", 1, None, 300), ("boss", 1, None, 400)))
+        self.assertEqual(run_cases.RS129_SMOKE_QUOTAS, (("boss", 2, "bronze_automaton", 0), ("boss", 2, "champ", 0),
+                                                        ("boss", 2, "collector", 0), ("elite", 2, None, 1),
+                                                        ("elite", 1, None, 2), ("boss", 1, None, 4)))
+        self.assertEqual((run_cases.RS129_POLICY_SHA256, run_cases.RS129_S1_CHECKPOINT_SHA256,
+                          run_cases.RS129_S1_SUMMARY_SHA256), (POLICY28, S1CK, S1_SUMMARY))
+        # RS-256 keeps its gym-1.2.4 literals.
+        self.assertEqual((run_cases.REPAIRED_POLICY_SHA256[:8], run_cases.S1_TRAINING_SUMMARY_SHA256[:8],
+                          run_cases.S1_CHECKPOINT_SHA256[:8]), ("a0710439", "2140e04d", "dc05eaf0"))
+
+    def test_rs129_quotas_and_one_case_per_run(self):
+        m = self.manifest
+        self.assertEqual((m["panel"], m["counts"]["fights"]["total"]), ("RS-129", 1024))
+        self.assertEqual((m["role"], m["rules_epoch"], m["gym_revision"]), ("rs-eval", EPOCH, GYM))
+        notes = annotations(self.out)
+        by = Counter(run_cases.rs129_strata(a) for a in notes)
+        self.assertEqual(by[(1, "boss", None)], 400)
+        self.assertEqual(by[(1, "elite", None)], 300)
+        for boss in ACT2_BOSSES:
+            self.assertEqual(by[(2, "boss", boss)], 54)
+        self.assertEqual(by[(2, "elite", None)], 162)
+        self.assertEqual(sum(by.values()), 1024)
+        self.assertEqual(len({a["run_id"] for a in notes}), 1024)
+        self.assertEqual(sorted(a["panel_index"] for a in notes), list(range(1024)))
+        self.assertEqual([shard["name"] for shard in m["shards"]], ["rs-000", "rs-001", "rs-002", "rs-003"])
+        # Exclusions: every start is chosen, not chosen, or excluded by its start class.
+        starts = starts_of(self.chunks)
+        classes = Counter(row["start_class"] for row in starts)
+        self.assertEqual(m["exclusions"], {"censored": classes["censored"],
+                                           "incompatible_replay": classes["incompatible_replay"],
+                                           "not_chosen": classes["supported"] - 1024,
+                                           "unsupported_boundary": classes["unsupported_boundary"]})
+        self.assertEqual(m["counts"]["starts"], len(starts))
+        self.assertEqual(m["builder"], {"entry": "test"})
+        self.assertEqual(set(m["rules"]), {"selection", "reset_seed"})
+
+    def test_rs129_sources_bind_fight_starts(self):
+        sources = self.manifest["sources"]
+        self.assertEqual(len(sources), 16)
+        for source, chunk in zip(sources, self.chunks):
+            self.assertEqual(source["chunk"], str(chunk.resolve()))
+            self.assertEqual(source["fight_starts_sha256"], sha((chunk / "fight_starts.jsonl").read_bytes()))
+            self.assertEqual(source["summary_sha256"], sha((chunk / "summary.json").read_bytes()))
+        with scratch() as directory:  # RS-256 sources have no such key
+            rs256 = json.loads(current_rs256(Path(directory)).read_text())
+            self.assertTrue(all("fight_starts_sha256" not in source for source in rs256["sources"]))
+            self.assertEqual({key for source in sources for key in source} - {"fight_starts_sha256"},
+                             {key for source in rs256["sources"] for key in source})
+
+    def test_rs129_loads_with_its_reset_seeds(self):
+        notes = {note["case_id"]: note for note in annotations(self.out)}
+        cases = rs129_cases(self.out)
+        self.assertEqual(len(cases), 1024)
+        for case in cases:
+            note = notes[case.case_id.split("/", 1)[1]]
+            i = note["panel_index"]
+            self.assertEqual(case.environment_seed, run_cases.rs129_reset_seed(i))
+            self.assertEqual(case.environment_seed,
+                             environment_seed_for("selection", replica=0, ordinal=2**33 + 2**21 + i))
+            self.assertEqual((case.cohort, case.case_id), ("rs129", f"rs129/{note['case_id']}"))
+            self.assertRegex(case.lineage_id, rf"^rs129:{note['case_id']}:[0-3]\.[0-9]+$")
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.rs129_reset_seed(1024)
+        # A case from outside the panel's source runs is refused at load.
+        with mock.patch.object(run_cases, "RS129_SOURCE_INDICES", range(0, 4)), \
+                self.assertRaisesRegex(run_cases.RunCasesError, "source runs"):
+            run_cases.load_shard(self.out / "manifest.json", "rs-000", role="rs-eval", expected_epoch=EPOCH)
+        # The train role refuses it.
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.load_shard(self.out / "manifest.json", "rs-000", role="train", expected_epoch=EPOCH)
+
+    def test_rs129_annotations_carry_no_seeds_or_records(self):
+        cases = rs129_cases(self.out)
+        resets = {case.environment_seed for case in cases}
+        run_seeds = {seed for chunk in self.chunks
+                     for seed in json.loads((chunk / "summary.json").read_text())["provenance"]["run_seeds"]}
+        forbidden = {str(value) for value in resets | run_seeds | {run_cases.S2_TRAIN_SEED}}
+        for shard in self.manifest["shards"]:
+            files = self.out / "shards" / shard["name"]
+            text = (files / "annotations.json").read_text()
+            notes = json.loads(text)
+            for entry_id, note in notes.items():
+                self.assertEqual(set(note), RS129_NOTE_KEYS, entry_id)
+                for value in note.values():
+                    self.assertNotIn(str(value), forbidden, entry_id)
+            self.assertFalse(set(re.findall(r"[0-9]+", text)) & forbidden)
+            self.assertNotIn("424242", text)  # the fake records' content
+            self.assertNotIn('"tag"', text)
+            # Only the shard's own record SHAs may appear anywhere in the shard's public files (here none do).
+            self.assertTrue(set(re.findall(r"[0-9a-f]{64}", text)) <= set(shard["records"]))
+        # Reset seeds live only in the protected cases.json files.
+        for path in self.out.rglob("*.json"):
+            if path.name == "cases.json":
+                continue
+            text = path.read_text()
+            self.assertFalse(set(re.findall(r"[0-9]+", text)) & forbidden, path)
+            self.assertNotIn("424242", text, path)
+
+
+class Rs129SelectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_rs129_rank_and_fill_order(self):
+        # Runs 0-7 hold a champ boss and an Act 1 elite; runs 8-15 two Act 1 elites. Champ (the rarer, earlier
+        # stratum) takes 6 of 0-7 first, so the elite stratum can use only the 2 it left, against runs 8-15, and
+        # still takes at most one start per run.
+        def fights(index):
+            elite = {"kind": "elite", "act": 1}
+            return [elite, {"kind": "boss", "act": 2, "encounter": "champ"}] if index < 8 else [elite, elite]
+
+        chunk = rs129_chunk(self.root, "c", first=0, count=16, fights=fights)
+        with _patched_quotas([("boss", 2, "champ", 6), ("elite", 1, None, 4)]):
+            run_cases.build_rs129_panel([chunk], out=self.root / "out")
+        starts = starts_of([chunk])
+        champ = sorted((row for row in starts if row["encounter"] == "champ" and row["kind"] == "boss"),
+                       key=lambda row: rs129_rank(row["case_id"]))[:6]
+        used = {row["run_id"] for row in champ}
+        elite = []
+        for row in sorted((row for row in starts if row["kind"] == "elite"), key=lambda row: rs129_rank(row["case_id"])):
+            if len(elite) < 4 and row["run_id"] not in used:
+                used.add(row["run_id"])
+                elite.append(row)
+        chosen = {note["case_id"] for note in annotations(self.root / "out")}
+        self.assertEqual(chosen, {row["case_id"] for row in champ + elite})
+        self.assertEqual(len({note["run_id"] for note in annotations(self.root / "out")}), 10)
+
+    def test_rs129_short_stratum_stops(self):
+        def fights(index):  # 53 runs reach a supported champ start; the rest meet the collector or are censored
+            if index < 53:
+                return [{"kind": "boss", "act": 2, "encounter": "champ"}]
+            if index < 56:
+                return [{"kind": "boss", "act": 2, "encounter": "champ", "start_class": "censored"}]
+            return [{"kind": "boss", "act": 2, "encounter": "collector"}]
+
+        chunk = rs129_chunk(self.root, "c", first=0, count=64, fights=fights)
+        with _patched_quotas([("boss", 2, "champ", 54), ("boss", 2, "collector", 1)]), \
+                self.assertRaisesRegex(run_cases.RunCasesError, r"champ.*54.*53"):
+            run_cases.build_rs129_panel([chunk], out=self.root / "out")
+        self.assertFalse((self.root / "out").exists())
+        # With the production quotas the same shortfall stops at the first stratum.
+        with self.assertRaisesRegex(run_cases.RunCasesError, "bronze_automaton"):
+            run_cases.build_rs129_panel([chunk], out=self.root / "out")
+
+    def test_rs129_source_pins(self):
+        one = lambda index: [{"kind": "elite", "act": 1}]  # noqa: E731
+        good = rs129_chunk(self.root / "good", "c", first=0, count=8, fights=one)
+        refusals = {
+            "round 35": [rs129_chunk(self.root / "r35", "c", first=0, count=8, fights=one, round_index=35)],
+            "round 34": [rs129_chunk(self.root / "r34", "c", first=0, count=8, fights=one, round_index=34)],
+            "sample off": [rs129_chunk(self.root / "argmax", "c", first=0, count=8, fights=one, sample=False)],
+            "record_replay off": [rs129_chunk(self.root / "unrecorded", "c", first=0, count=8, fights=one,
+                                              record_replay=False)],
+            "smoke chunk": [rs129_chunk(self.root / "smoke", "c", first=0, count=8, fights=one, smoke=True)],
+            "another policy": [rs129_chunk(self.root / "policy", "c", first=0, count=8, fights=one,
+                                           policy="2" * 64)],
+            "the RS-256 policy": [rs129_chunk(self.root / "policy256", "c", first=0, count=8, fights=one,
+                                              policy=run_cases.REPAIRED_POLICY_SHA256)],
+            "another S1 checkpoint": [rs129_chunk(self.root / "checkpoint", "c", first=0, count=8, fights=one,
+                                                  checkpoint=run_cases.S1_CHECKPOINT_SHA256)],
+            "another S1 summary": [rs129_chunk(self.root / "summary", "c", first=0, count=8, fights=one,
+                                               student=run_cases.S1_TRAINING_SUMMARY_SHA256)],
+            "another Gym": [rs129_chunk(self.root / "gym", "c", first=0, count=8, fights=one,
+                                        gym="731fca0e0341d80e7cf08a8be7a03be1fa32c3f1")],
+            "another research seed": [rs129_chunk(self.root / "seed", "c", first=0, count=8, fights=one, seed=7)],
+            "a selection-256 chunk": [write_chunk(self.root / "selection", "c", first=0, count=8,
+                                                  panel="selection-256", round_index=None, fights=one, sample=True,
+                                                  policy=POLICY28, student=S1_SUMMARY, checkpoint=S1CK)],
+            "a duplicated run index": [good, rs129_chunk(self.root / "overlap", "c", first=4, count=8, fights=one)],
+            "an index outside the production range": [
+                rs129_chunk(self.root / "outside", "c", first=4092, count=8, fights=one)],
+        }
+        with _patched_quotas([("elite", 1, None, 2)]):
+            run_cases.build_rs129_panel([good], out=self.root / "fine")  # the good chunk alone builds
+            for name, chunks in refusals.items():
+                with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_rs129_panel(chunks, out=self.root / "out")
+                self.assertFalse((self.root / "out").exists())
+            # RS-129's own Gym and epoch pins hold even where the pinned contract would admit the chunk.
+            for name, value in (("RS129_GYM_REVISION", "0" * 40), ("RS129_RULES_EPOCH", "gym-1.2.4")):
+                with self.subTest(name), mock.patch.object(run_cases, name, value), \
+                        self.assertRaisesRegex(run_cases.RunCasesError, value):
+                    run_cases.build_rs129_panel([good], out=self.root / "out")
+                self.assertFalse((self.root / "out").exists())
+
+    def test_rs129_panel_index_is_not_the_run_number(self):
+        one = lambda index: [{"kind": "hallway", "act": 1}, {"kind": "elite", "act": 1}]  # noqa: E731
+        chunks = [rs129_chunk(self.root, "late", first=300, count=4, fights=one),
+                  rs129_chunk(self.root, "early", first=10, count=4, fights=one)]
+        with _patched_quotas([("elite", 1, None, 8)]):
+            run_cases.build_rs129_panel(chunks, out=self.root / "out")
+            cases = rs129_cases(self.root / "out")
+        notes = {note["case_id"]: note for note in annotations(self.root / "out")}
+        runs = [10, 11, 12, 13, 300, 301, 302, 303]
+        for case in cases:
+            note = notes[case.case_id.split("/", 1)[1]]
+            self.assertEqual(note["panel_index"], runs.index(int(note["run_id"][4:])))
+            self.assertEqual(case.environment_seed, run_cases.rs129_reset_seed(note["panel_index"]))
+        self.assertEqual(sorted(note["panel_index"] for note in notes.values()), list(range(8)))
+
+    def test_rs129_smoke_panel(self):
+        def fights(index):
+            return [{"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}, {"kind": "elite", "act": 2}]
+
+        smoke = rs129_chunk(self.root / "smoke", "c", first=65280, count=32, fights=fights)
+        manifest = run_cases.build_rs129_panel([smoke], out=self.root / "out", smoke=True)
+        self.assertEqual((manifest["panel"], manifest["counts"]["fights"]["total"]), ("RS-129-smoke", 7))
+        notes = annotations(self.root / "out")
+        by = Counter(run_cases.rs129_strata(note) for note in notes)
+        self.assertEqual(by, Counter({(1, "boss", None): 4, (1, "elite", None): 2, (2, "elite", None): 1}))
+        self.assertEqual(len({note["run_id"] for note in notes}), 7)
+        index_of = {note["case_id"]: note["panel_index"] for note in notes}
+        cases = rs129_cases(self.root / "out")
+        for case in cases:
+            source = case.case_id.split("/", 1)[1]
+            self.assertEqual((case.case_id, case.cohort), (f"rs129s/{source}", "rs129s"))
+            self.assertTrue(case.lineage_id.startswith(f"rs129s:{source}:"))
+            i = index_of[source]
+            self.assertEqual(case.environment_seed, run_cases.rs129_reset_seed(i, smoke=True))
+            self.assertEqual(case.environment_seed,
+                             environment_seed_for("selection", replica=0, ordinal=2**33 + 2**22 + i))
+        self.assertEqual(sorted(index_of.values()), list(range(7)))
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.rs129_reset_seed(7, smoke=True)
+        # Production indices are refused for the smoke, and the smoke's for production.
+        production = rs129_chunk(self.root / "production", "c", first=0, count=32, fights=fights)
+        with self.assertRaisesRegex(run_cases.RunCasesError, "65280"):
+            run_cases.build_rs129_panel([production], out=self.root / "refused", smoke=True)
+        with _patched_quotas([("elite", 1, None, 2)]), self.assertRaisesRegex(run_cases.RunCasesError, "4095"):
+            run_cases.build_rs129_panel([smoke], out=self.root / "refused")
+        self.assertFalse((self.root / "refused").exists())
+        # A smoke manifest relabelled as production (or the reverse) is refused when its shards load.
+        for panel in ("RS-129", "RS-256"):
+            copy = self.root / f"as-{panel}"
+            shutil.copytree(self.root / "out", copy)
+            data = manifest_of(copy)
+            data["panel"] = panel
+            (copy / "manifest.json").write_text(json.dumps(data))
+            with self.subTest(panel=panel), self.assertRaises(run_cases.RunCasesError):
+                run_cases.load_shard(copy / "manifest.json", "rs-000", role="rs-eval", expected_epoch=EPOCH)
+
+    def test_rs129_unknown_panel_refused(self):
+        one = lambda index: [{"kind": "elite", "act": 1}]  # noqa: E731
+        chunk = rs129_chunk(self.root, "c", first=0, count=4, fights=one)
+        with _patched_quotas([("elite", 1, None, 4)]):
+            run_cases.build_rs129_panel([chunk], out=self.root / "out")
+            for panel in ("RS-999", None):
+                data = manifest_of(self.root / "out")
+                if panel is None:
+                    del data["panel"]
+                else:
+                    data["panel"] = panel
+                raw = json.dumps(data).encode()
+                with self.subTest(panel=panel), self.assertRaisesRegex(run_cases.RunCasesError, "panel"):
+                    run_cases.parse_manifest(raw, self.root / "out" / "manifest.json", role="rs-eval",
+                                             expected_epoch=EPOCH)
+                with self.subTest(panel=panel), self.assertRaisesRegex(run_cases.RunCasesError, "panel"):
+                    run_cases.load_shard(self.root / "out" / "manifest.json", "rs-000", role="rs-eval",
+                                         expected_epoch=EPOCH, manifest_bytes=raw)
+
+    def test_rs129_disjoint_from_every_panel(self):
+        from scripts.neural import full_run_entry as full
+
+        # Resets: actual environment seeds, each from its own allocator in its own partition.
+        seen = {}
+
+        def add(seed, label):
+            self.assertNotIn(seed, seen, f"{label} collides with {seen.get(seed)}")
+            seen[seed] = label
+
+        smoke_size = sum(row[3] for row in run_cases.RS129_SMOKE_QUOTAS)
+        for i in range(smoke_size):
+            add(run_cases.rs129_reset_seed(i, smoke=True), f"RS-129-smoke/{i}")
+            self.assertEqual(run_cases.rs129_reset_seed(i, smoke=True),
+                             environment_seed_for("selection", replica=0, ordinal=2**33 + 2**22 + i))
+        for i in range(run_cases.RS129_SIZE):
+            add(run_cases.rs129_reset_seed(i), f"RS-129/{i}")
+            self.assertEqual(run_cases.rs129_reset_seed(i),
+                             environment_seed_for("selection", replica=0, ordinal=2**33 + 2**21 + i))
+        for i in range(256):
+            add(run_cases.rs_reset_seed(i), f"RS-256/{i}")
+            self.assertEqual(run_cases.rs_reset_seed(i),
+                             environment_seed_for("selection", replica=0, ordinal=2**33 + 2**20 + i))
+        # The result panels in every character block (r1-64 and the smoke panels overlap selection-256 by design and
+        # are left out, as test_full_run_entry.test_panels_disjoint leaves them out).
+        for panel in ("selection-256", "final-512"):
+            for character in full.CHARACTERS:
+                for index in range(full.panel_size(panel)):
+                    add(full.run_seed(index, panel=panel, character=character), f"{panel}/{character}/{index}")
+        self.assertEqual(len(seen), 7 + 1024 + 256 + 4 * (256 + 512))
+        # Recordings: the smoke's stage2-train round-36 seeds against RS-129's source and the round-34 collection.
+        smoke = {full.stage2_train_seed("ironclad", 36, index) for index in run_cases.RS129_SMOKE_INDICES}
+        source = {full.stage2_train_seed("ironclad", 36, index) for index in run_cases.RS129_SOURCE_INDICES}
+        collection = {full.stage2_train_seed("ironclad", 34, index) for index in range(16384)}
+        self.assertEqual((len(smoke), len(source), len(collection)), (32, 4096, 16384))
+        self.assertFalse(smoke & source)
+        self.assertFalse(smoke & collection)
+        self.assertFalse(source & collection)
+        self.assertFalse((smoke | source | collection) & set(seen))
+
+
+class Rs129ConsumerTests(unittest.TestCase):
+    def setUp(self):
+        directory = scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_rs129_cli(self):
+        from scripts.neural import run_cases_entry
+
+        def fights(index):
+            return [{"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}, {"kind": "elite", "act": 2}]
+
+        production = rs129_chunk(self.root, "production", first=0, count=8, fights=fights)
+        smoke = rs129_chunk(self.root, "smoke", first=65280, count=32, fights=fights)
+        original = run_cases_entry.ARTIFACTS
+        run_cases_entry.ARTIFACTS = self.root
+        try:
+            with _patched_quotas([("elite", 2, None, 1), ("boss", 1, None, 2)]), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(run_cases_entry.main(["rs129", "--chunks", str(production),
+                                                       "--out", str(self.root / "rs129")]), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(run_cases_entry.main(["rs129", "--smoke", "--chunks", str(smoke),
+                                                       "--out", str(self.root / "rs129-smoke")]), 0)
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:  # production chunks are not the smoke's
+                self.assertEqual(run_cases_entry.main(["rs129", "--smoke", "--chunks", str(production),
+                                                       "--out", str(self.root / "refused")]), 2)
+        finally:
+            run_cases_entry.ARTIFACTS = original
+        self.assertIn("refused", stderr.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["fights"]["total"], 3)
+        built = manifest_of(self.root / "rs129")
+        self.assertEqual((built["panel"], built["counts"]["fights"]["total"]), ("RS-129", 3))
+        self.assertEqual((built["builder"]["command"], built["builder"]["smoke"]), ("rs129", False))
+        smoke_built = manifest_of(self.root / "rs129-smoke")
+        self.assertEqual((smoke_built["panel"], smoke_built["counts"]["fights"]["total"]), ("RS-129-smoke", 7))
+        self.assertEqual(smoke_built["builder"]["smoke"], True)
+        self.assertFalse((self.root / "refused").exists())
+
+    def test_labeller_refuses_rs129(self):
+        from scripts.neural import distill_label_entry as label
+
+        one = lambda index: [{"kind": "elite", "act": 1}]  # noqa: E731
+        chunk = rs129_chunk(self.root, "c", first=0, count=4, fights=one)
+        with _patched_quotas([("elite", 1, None, 4)]):
+            run_cases.build_rs129_panel([chunk], out=self.root / "out")
+        manifest = self.root / "out" / "manifest.json"
+        for name, thunk in (("load_run_cases", lambda: label.load_run_cases(manifest, 0, 1, expected_epoch=EPOCH)),
+                            ("run_cases_expectation",
+                             lambda: label.run_cases_expectation(manifest, 0, 1, expected_epoch=EPOCH))):
+            with self.subTest(name), self.assertRaisesRegex(run_cases.RunCasesError, "'train' manifest"):
+                thunk()
+        # Relabelled as a train manifest, it is still refused (it names no cycle, and its shards are no cycle's).
+        data = manifest_of(self.root / "out")
+        data["role"] = "train"
+        with self.assertRaises(run_cases.RunCasesError):
+            label.load_run_cases(manifest, 0, 1, expected_epoch=EPOCH, manifest_bytes=json.dumps(data).encode())
 
 if __name__ == "__main__":
     unittest.main()

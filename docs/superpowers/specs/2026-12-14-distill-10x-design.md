@@ -1,4 +1,4 @@
-# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 2)
+# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 3)
 
 ## Authority
 
@@ -18,6 +18,10 @@
   - **R-G.** Disjoint smoke indices, and the actor and evidence boundaries.
   - **R-H.** M2 booking feasibility.
   - **R-I.** A smoke only, and the full-suite failure-ID comparison.
+- **Review, round 2.** Revision 3 answers `~/scratch/spire-learn/reviews/distill-10x-plan-sol-r2.md` (1 Critical, 6 Important, 2 Minor). The coordinator ruled three points:
+  - M2's design target is one code PR. It comes back for a smaller design at the review limit, or before it would need a third re-pin code PR (I6).
+  - An operator check for `spire-5ir` runs before each runbook step (I5).
+  - The controller stays as small as possible. It reuses `run_search_steps.bind_root` and the `pg_long` helpers, with parameters added where needed. A generator step that would only wrap one existing command is a printed runbook command instead.
 - **Fixed requirements.** The decision's numbers, gates, budget and abandon rules are copied verbatim below. Anything marked **Proposed** is a design call, with its cost if wrong.
 - **Beads.** Epic `spire_learn-stp`. M1 closes `spire_learn-dj9` for RS-129's pins and the run-sourced-panel part of `spire_learn-dlm`. `spire_learn-2xw` (native combat-checkpoint acceptance) is M2's.
 - **Vocabulary.** STOP halts for the user. FAIL is a verdict. VOID is evidence spoiled by a fault outside Ruling 2 or by malformed or foreign inputs. VOID is never FAIL or PASS.
@@ -78,7 +82,7 @@ These are the pieces M1 touches. M2's pieces are in "M2 outline".
 | Recipe evaluation | Student and teacher modes and `--kinds` work as is. There is no case limit | `recipe_eval_entry.py:1-77`, `:785-812` |
 | Supervisor cap | One raise only, ≤ 750, after stage B was routed | `cpu_budget.py:56-57`, `:804-826` |
 | Supervisor kinds | No recipe-evaluation kind. Lanes without a spare stop at their first failure (HALT, exit 1) | `cpu_budget.py:901-912`, `:2935-2950` |
-| Evidence helpers | `native_registry.load_job`, `require_rendering`, `require_success`, `require_designated_output`, `require_current_digests`, `read_output_summary`; `pg_long.rollout_limits`, `measure`, `check_failures`, `commitment_core_h`; `censor.detail_key`; `standard_results.mcnemar_exact` (two-sided exact) | `native_registry.py:332-616`; `pg_long.py:237-338`; `censor.py:150`; `standard_results.py:61` |
+| Evidence helpers | `native_registry.load_job`, `require_rendering`, `require_success`, `require_designated_output`, `require_current_digests`, `read_output_summary`; `run_search_steps.ledger_root`, `gated_state`, `bind_root`, `job`, `lane_spec`; `pg_long.make_plan`, `lane_commands`, `rollout_limits`, `measure`, `check_failures`, `commitment_core_h`; `censor.detail_key`; `standard_results.mcnemar_exact` (two-sided exact) | `native_registry.py:332-616`; `run_search_steps.py:1847-1872`, `:2753-2763`; `pg_long.py:148-155`, `:237-354`; `censor.py:150`; `standard_results.py:61` |
 
 ## Seeds and panels, with their verified history
 
@@ -146,11 +150,16 @@ It is the only new kind. Recording lanes reuse `rollout-chunk`, with no spare in
   - Annotations: `case_id`, `run_id`, `act`, `floor`, `kind`, `boss`, `encounter`, `steps`, `source` and `panel_index`.
   - The panel index comes from the annotation, not from the run number.
   - Annotations never hold a record, a record SHA beyond the shard's, or a seed. Reset seeds live only in the protected `cases.json`, as in RS-256.
-- **Loading.** `load_shard(role="rs-eval")` and `recipe_eval.load_panel` dispatch on `panel`. Absent means RS-256, and every RS-256 path stays as it is. The labeller keeps refusing every `rs-eval` manifest.
+- **Source digests.** Each RS-129 manifest source also records `fight_starts_sha256`, the SHA-256 of the exact `fight_starts.jsonl` bytes the build parsed. The summary SHA already binds every record. RS-256's `source()` entries are unchanged.
+- **Loading.** `load_shard(role="rs-eval")` and `recipe_eval.load_panel` dispatch on the manifest's `panel` (RS-256 manifests already carry `"panel": "RS-256"`). An unknown panel is refused, and every RS-256 path stays as it is. The labeller keeps refusing every `rs-eval` manifest.
 
 ### 4. The two H arms
 
-Each arm is one `recipe-eval` lane of two jobs, `--kinds boss` (562 cases) and `--kinds elite` (462 cases), at `G_1`:
+Each arm is one `recipe-eval` lane of two jobs, at `G_1`:
+- `recipe_eval_entry.py --manifest <RS-129 manifest> --kinds boss --out {job_dir}/eval` (562 cases);
+- the same with `--kinds elite` (462 cases).
+
+The entry's existing flags take the player:
 
 | Arm | Player | CPUs, timeout |
 |---|---|---|
@@ -165,6 +174,12 @@ Each arm is one `recipe-eval` lane of two jobs, `--kinds boss` (562 cases) and `
 
 The host controller reads evidence only through host job records (`native_registry.load_job`) and bytes it hashes once.
 
+- **Binding the root.** The controller runs from `spire-learn-steps`, but the registry helpers read under `epoch_import.repository_root()`. Every command therefore:
+  - takes the gated root from the ledger header (`run_search_steps.ledger_root`);
+  - checks that it is clean at `--g-run` (`run_search_steps.gated_state`, as `pg_long` does);
+  - reads all evidence inside `run_search_steps.bind_root(root)`.
+- **Lane lifecycle.** Each lane is admitted, run and then closed (`cpu_budget.py close-lane`), using `pg_long.lane_commands`' three commands. Evidence from a lane is used only after the lane is closed. `pg_long.measure` already refuses an open lane. Lanes run one after another, so each `spec` sees the previous lanes' settled charges.
+
 - **The recording lanes** (`dx-rss`, `dx-col`, and the smoke).
   - Every booked job has a record, rendered by the supervisor, and succeeded at `G_1`.
   - Its designated output is unchanged (`require_current_digests`).
@@ -172,7 +187,9 @@ The host controller reads evidence only through host job records (`native_regist
   - Its effective argv is the generated one.
   - The jobs' run ranges tile the lane's schedule exactly once.
   - A failed job is a STOP whether or not it timed out. There is no spare.
-- **The RS-129 manifest.** It is read once, and its SHA-256 is the panel SHA. `parse_manifest(bytes, role="rs-eval", expected_epoch="gym-1.2.9")` must report panel `RS-129` and the pinned identity. Its source summary SHAs must be exactly the `dx-rss` jobs' recorded `run/summary.json` digests.
+- **The RS-129 manifest.** It is read once, and its SHA-256 is the panel SHA. `run_cases.parse_manifest(data, manifest_path, role="rs-eval", expected_epoch="gym-1.2.9")` must report panel `RS-129` and the pinned identity.
+  - Its sources must be exactly the `dx-rss` jobs: each source's `summary_sha256` and `fight_starts_sha256` equal that job's recorded digests of `run/summary.json` and `run/fight_starts.jsonl`. An edited fight-start file is therefore VOID even when it keeps the summary SHA and the class totals.
+  - The annotations, read from the shard bytes the manifest pins, must meet the frozen panel exactly: the quotas per stratum, one case per run, panel indices exactly 0–1,023, and the case-id, cohort and lineage forms.
 - **The H arms.**
   - Both jobs of each arm meet the recording lanes' record checks.
   - Each `eval/summary.json` is read once, against its recorded digest.
@@ -180,12 +197,18 @@ The host controller reads evidence only through host job records (`native_regist
     - S1: checkpoint `S1CK` and training summary `d83917db…`;
     - 10×: teacher name, config SHA, teachers-file SHA and seed 2026121402.
   - The two jobs together cover the manifest's 1,024 case ids exactly once.
-  - Each case's act and kind come from the pinned manifest's annotations, and any summary row that disagrees is VOID.
-  - Every `incomplete` names a cap or Ruling-2 reason, and a Ruling-2 one has a detail that `censor.detail_key` accepts before it is counted.
+  - Each case's act and kind come from the pinned manifest's annotations. Each job's rows must be exactly the cases of its `--kinds`, and any row that disagrees is VOID.
+  - Summaries are parsed strictly: duplicate keys and non-finite constants are refused, so a duplicated case cannot collapse.
+  - Each row's `outcome` is one of `win`, `loss`, `escaped` and `incomplete`, and its censor state must match:
+    - `win`, `loss` and `escaped` have `censor_reason` null and no `censor_detail`;
+    - `incomplete` names `fight_cap`, `turn_cap` or a Ruling-2 reason;
+    - a Ruling-2 reason has a detail that `censor.detail_key` accepts before it is counted.
+
+    Anything else is VOID.
 - **Boundaries (R-G).**
   - The H document, the arm summaries and the RS-129 annotations hold no record bytes and no environment or run seed.
   - The S1 actor receives only the public `CombatFrame` and the legal-index list.
-  - The teacher receives only the public compact frame, the legal list and its research seed; its search is the Gym's public search.
+  - The teacher receives only the public compact frame, the legal list and the decision's derived research seed. That seed is `recipe_eval_entry.RESEARCH_SEED_RULE`: the fight seed is `H(2026121402, shard index, local)`, and decision k's seed is `(fight seed × fight_cap + k) mod 2**64`. It never receives the environment seed or the record bytes, which are Gym inputs only. Its search is the Gym's public search.
 
 ### 6. Headroom rule H
 
@@ -209,17 +232,17 @@ The host controller reads evidence only through host job records (`native_regist
   - wins by act and kind;
   - the censors;
   - the verdict.
+- **The handoff to collection.** Before `dx-col`, `spec dx-col` re-derives H, read-only, from the panel and jobs the document cites. Every field must be equal, with verdict PASS. An edited or foreign document is VOID (exit 2).
 
 ### 7. The M1 smoke (R-I)
 
-No gated rehearsal beyond one smoke, which runs at `G_1` before production.
+No gated rehearsal beyond one smoke. First the existing `--repin-129-gym` and `--repin-129-censor` selectors run at `G_1`, as `docs/gym-repin.md` requires before any gameplay at a new revision. Then the smoke runs, before production.
 
 - **Recording.** `dx-smoke-rec` records 32 runs at the smoke indices.
 - **Build.** The host builds `RS-129-smoke`.
 - **Evaluation.** `dx-smoke-eval` runs the four production job shapes (S1 and 10×, boss and elite) on the smoke panel with the production argv generator.
 - **Reader.** `headroom --smoke` runs every §5 check. It writes `$DX/gates/headroom-smoke.json` with verdict `SMOKE`; its exit is 0 or 2.
 
-Then the existing `--repin-129-gym` and `--repin-129-censor` selectors run at `G_1`, as `docs/gym-repin.md` requires before gameplay at a new revision.
 
 ## M1 budget
 
@@ -244,17 +267,27 @@ Then the existing `--repin-129-gym` and `--repin-129-censor` selectors run at `G
 | `dx-gated` | `--repin-129-gym`, `--repin-129-censor` | 4 | 3,600 | 6 | 0.05 |
 | `dx-smoke-rec` | 1 × 32 runs | 8 | 600 | 2.0 | 0.03 |
 | `dx-smoke-eval` | 4 (the production shapes) | 2 and 8 | 3,600 | 21.7 (the sum of bounds) | 0.3 |
-| `dx-rss` | 16 × 256, no spare | 8 | `pg_long.rollout_limits` from `pl-r29` with c × 1.06 (600) | max(1.5 × 1.06 × charge, 15 × 256 × c + 2 × bound), about 7.1 | 3.3 |
+| `dx-rss` | 16 × 256, no spare | 8 | 600 (from `pl-r29`) | the rule below with N = 4,096 and c from `pl-r29` × 1.06, about 7.1 | 3.3 |
 | `dx-rs-s1` | boss, elite | 2 | 3,600 | 4.4 | 0.3 |
 | `dx-rs-10x` | boss, elite | 8 | 14,400 / 7,200 | 49.4 | 12–15 |
-| `dx-col` (after an H PASS) | 64 × 256, no spare | 8 | `rollout_limits` from `dx-rss` | that rule, about 19.7 | 13.2 |
+| `dx-col` (after an H PASS) | 64 × 256, no spare | 8 | from closed `dx-rss` | the rule below with N = 16,384 and c from closed `dx-rss`, projected about 19.7 | 13.2 |
 
-- **Units.** Bound = cpus × (timeout + 300) / 3,600 core-h. c is CPU-s per completed run; the factor 1.06 is stage 3's measured recording overhead.
+- **Units.** Bound = cpus × (timeout + 300) / 3,600 core-h.
+- **The recording rule.** For a target of N runs:
+  - c is the predecessor's reconciled CPU-s over its completed runs;
+  - timeout = max(600, 3 × the slowest charged wall, stepped up to 60 s);
+  - reservation = max(1.5 × N × c / 3,600, (N − 256) × c / 3,600 + 2 × bound).
+
+  This is `pg_long.rollout_limits` with a `target_runs` and a `cost_factor` parameter added. Their defaults keep PG-LONG's results unchanged.
+- **The 1.06 factor.** It is stage 3's measured recording overhead. It is applied once, to c, only for `dx-rss` (from the unrecorded `pl-r29`).
+  - `pl-r29` reconciled 44,503.33 CPU-s over 16,384 runs, with a slowest charged wall of 103.01 s. So the timeout is 600 s and `dx-rss` reserves 7.07 core-h.
+  - `dx-col` takes c from the closed `dx-rss` lane with no factor. The projection is 19.66 core-h.
+- **C11.** Both production recording lanes are admitted with `--stop-censored-at` (82 for `dx-rss`, 328 for `dx-col`) and `--abandon-cpu-s-per-run 5`. The supervisor enforces only the limits it is given.
 - **The M2 reserve (R-H).** Every M1 `spec` refuses unless all three, summed, fit within 205:
   - the project's commitment (open `dx-*` lanes at their reservation or more, closed lanes at reconciled spend);
   - the new lane's reservation;
   - the M2 replay reserve of 53.8 core-h (`dx-rs-s1` 4.4 plus `dx-rs-10x` 49.4, as bookings).
-- **`budget`.** It prints the commitment, the reserve and the room left for M2.
+- **The room.** Every `spec` prints the commitment, the reserve and the room left for M2.
 - **Expectation.** M1 is expected to spend about 30 core-h, leaving about 175 under the project cap and the ledger near 597 of 800.
 
 **Decision text, abandon (§5):**
@@ -264,6 +297,8 @@ Then the existing `--repin-129-gym` and `--repin-129-censor` selectors run at `G
 > - The gate fails. No retuning and no appeal, as before.
 > - Any simulator fault outside Ruling 2.
 > - `spire-5ir` is delivered first. Then finish the step in hand, report, and switch to the self-play track.
+
+**The `spire-5ir` check.** Before each runbook step, including after H and before `dx-col`, the operator reads `bd show spire-5ir` from `~/repos/spire-lab`. If it is delivered, they finish and settle the step in hand (its lane closed), report, and switch to the self-play track (decision §5).
 
 **M1 STOPs.** These are:
 - any `lane` exit other than 0;
@@ -326,7 +361,7 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
 >   - on the 324 Act 2 cases, S1b's win rate is no more than 2 points below S1's;
 >   - censored cases count as non-wins and are at most 2% per arm; any fault outside Ruling 2 voids the evidence.
 
-   In integers: 2 × (W_b − W₁) ≥ W₁₀ − W₁; c > d and `mcnemar_exact(c, d) < 0.05`; W_b^A2 − W₁^A2 ≥ −6; at most 20 censored cases per arm (21 is FAIL); anything else is VOID.
+   In integers: 2 × (W_b − W₁) ≥ W₁₀ − W₁; c > d and `mcnemar_exact(c, d) < 0.05`; W_b^A2 − W₁^A2 ≥ −6; at most 20 censored cases per arm. Valid evidence that misses any of these numerical criteria (21 or more censored cases included) is FAIL. VOID is only for malformed or out-of-scope evidence: a breach of the evidence contracts, or a fault outside Ruling 2.
 
 > **Pass:** S1b becomes the elite/boss player for evaluation, and I bring you a separate decision on matched-combat run-policy training (`sil.6`). **Fail:** no second cycle, no bigger network, no more data. Learn pauses until `spire-5ir`.
 
@@ -341,7 +376,7 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
 - **Kinds.** There are no label or train kinds.
 - **Gates.** G5 is historical (`distill_gates.py:240`).
 
-M2 is expected to be one or two PRs. If its review passes five rounds, it comes back for a smaller design.
+M2's design target is one code PR. M1 is the first re-pin code PR and M2 the second, so the decision's two-PR limit holds. If M2 reaches five review rounds, or would need a third re-pin code PR, it comes back for a smaller design. The results documents may have their own PRs.
 
 ## What is left to the builder (M1)
 

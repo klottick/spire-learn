@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import ctypes
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,6 +25,7 @@ from types import MappingProxyType
 from typing import Any
 import zipfile
 
+from spire_learn.neural.checkpoint_digest import checkpoint_sha256_from_digests
 from spire_learn.neural.config import (
     DISTILL_HASH_KEY, DISTILL_OBJECTIVE_ID, PPO_HASH_KEY, objective_hash_key,
 )
@@ -98,6 +100,9 @@ class LoadedCheckpoint:
     rng_state: Mapping[str, Any] | None
     optimizer_step: int
     inflight_record_count: int
+    # The checkpoint digest string of the files the load verified (``checkpoint_digest``): in a registry epoch the
+    # snapshot ``epoch_import.read_verified_checkpoint`` read and these tensors came from.
+    checkpoint_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.metadata, Mapping) or not isinstance(self.model_tensors, Mapping):
@@ -114,6 +119,9 @@ class LoadedCheckpoint:
             raise ValueError("loaded optimizer_step must be a non-negative integer")
         if type(self.inflight_record_count) is not int or self.inflight_record_count != 0:
             raise ValueError("loaded checkpoints must drop in-flight records")
+        if self.checkpoint_sha256 is not None and (not isinstance(self.checkpoint_sha256, str)
+                                                   or _SHA256.match(self.checkpoint_sha256) is None):
+            raise ValueError("loaded checkpoint_sha256 must be a lowercase SHA-256 or None")
 
 
 def _strict_json(value: object, *, depth: int = 0, count: list[int] | None = None) -> object:
@@ -452,9 +460,11 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _archive_uncompressed_bytes(path: Path) -> int:
+def _archive_uncompressed_bytes(path, name: str | None = None) -> int:
+    """The declared uncompressed size of a restricted tensor archive: a payload path, or a binary stream of bytes
+    already read (``name`` names it)."""
     if not zipfile.is_zipfile(path):
-        raise ValueError(f"checkpoint payload is not a restricted tensor archive: {path.name}")
+        raise ValueError(f"checkpoint payload is not a restricted tensor archive: {name or Path(path).name}")
     total = 0
     names: set[str] = set()
     try:
@@ -494,10 +504,12 @@ def preflight_checkpoint(
 ) -> CheckpointPreflight:
     """Verify strict metadata, identity, loadability, payload hashes and archive bounds.
 
-    Identity and mapping checks run first (``CheckpointCompatibilityError``). Then, for every purpose,
-    ``epoch_import.require_loadable`` checks the checkpoint may load in the expected identity's rules epoch: in a
-    receipt-only epoch (gym-1.2.9) only a pinned Ruling-1 import loads, never for resume. This public preflight always
-    checks loadability; there is no way to skip it here.
+    In a registry epoch (gym-1.2.9, the expected identity's) the checkpoint is first read once by
+    ``epoch_import.read_verified_checkpoint`` on the raw ``path`` (the pinned S1 import, or an admitted student's
+    chosen checkpoint, never for resume), and every check below runs over those bytes. Elsewhere identity and mapping
+    checks run first (``CheckpointCompatibilityError``), then ``epoch_import.require_loadable`` (the historical rule)
+    and the payload checks on the directory. This public preflight always checks loadability; there is no way to skip
+    it here.
     """
     return _preflight(path, expected, purpose=purpose, experimental_trim_compute=experimental_trim_compute,
                       admit=True)
@@ -519,6 +531,42 @@ def _structural_preflight(
 def _preflight(
     path: Path, expected: NeuralIdentity, *, purpose: str, experimental_trim_compute: bool, admit: bool,
 ) -> CheckpointPreflight:
+    return _checked(path, expected, purpose=purpose, experimental_trim_compute=experimental_trim_compute,
+                    admit=admit)[0]
+
+
+def _registry_epoch_of(expected: NeuralIdentity) -> str | None:
+    """The expected identity's rules epoch if it is a registry epoch (its checkpoints load only as verified bytes)."""
+    from spire_learn.neural import epoch_import
+
+    try:
+        epoch = epoch_import.identity_epoch(expected.accepted_raw_mode_mappings)
+    except (AttributeError, TypeError, ValueError):
+        return None  # refused below, by the identity checks, as before
+    return epoch if epoch in epoch_import.REGISTRY_EPOCHS else None
+
+
+def _parse_metadata(data: bytes) -> object:
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_pairs,
+                          parse_constant=_reject_json_constant)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("checkpoint metadata.json is not strict UTF-8 JSON") from error
+
+
+def _checked(
+    path: Path, expected: NeuralIdentity, *, purpose: str, experimental_trim_compute: bool, admit: bool,
+) -> tuple[CheckpointPreflight, Mapping[str, bytes] | None, str]:
+    """The preflight, the verified bytes it ran over (a registry epoch's snapshot; None on the path route) and the
+    checkpoint digest string of the files it verified."""
+    epoch = _registry_epoch_of(expected) if admit else None
+    if epoch is not None:
+        from spire_learn.neural import epoch_import
+
+        files = epoch_import.read_verified_checkpoint(path, expected_epoch=epoch, purpose=purpose)
+        preflight = _snapshot_preflight(Path(path), files.checkpoint, expected, purpose=purpose,
+                                        experimental_trim_compute=experimental_trim_compute)
+        return preflight, files.checkpoint, files.checkpoint_sha256
     checkpoint_path = Path(path)
     if checkpoint_path.is_symlink() or not checkpoint_path.is_dir():
         raise ValueError("checkpoint path must be an owned regular directory")
@@ -528,14 +576,8 @@ def _preflight(
     metadata_size = metadata_path.stat().st_size
     if metadata_size <= 0 or metadata_size > MAX_METADATA_BYTES:
         raise ValueError("checkpoint metadata.json exceeds its strict JSON size limit")
-    try:
-        raw_metadata = json.loads(
-            metadata_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_json_constant,
-        )
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise ValueError("checkpoint metadata.json is not strict UTF-8 JSON") from error
+    metadata_bytes = metadata_path.read_bytes()
+    raw_metadata = _parse_metadata(metadata_bytes)
     metadata = validate_checkpoint_metadata(raw_metadata, expected, purpose=purpose,
                                             experimental_trim_compute=experimental_trim_compute)
     if admit:
@@ -587,7 +629,7 @@ def _preflight(
         if max(stored_bytes, uncompressed_bytes) > MAX_CHECKPOINT_BYTES:
             raise ValueError("checkpoint aggregate exceeds the 256 MiB limit")
 
-    return CheckpointPreflight(
+    preflight = CheckpointPreflight(
         path=checkpoint_path,
         metadata=_freeze_json(metadata),
         purpose=purpose,
@@ -597,6 +639,51 @@ def _preflight(
         uncompressed_bytes=uncompressed_bytes,
         logical_tensor_bytes=logical_tensor_bytes,
     )
+    digests = {"metadata.json": hashlib.sha256(metadata_bytes).hexdigest(),
+               **{name: item["sha256"] for name, item in inventory.items()}}
+    return preflight, None, checkpoint_sha256_from_digests(digests)
+
+
+def _snapshot_preflight(
+    path: Path, files: Mapping[str, bytes], expected: NeuralIdentity, *, purpose: str,
+    experimental_trim_compute: bool,
+) -> CheckpointPreflight:
+    """Every check of the path route, over the bytes of a checkpoint directory already read (``{name: bytes}``):
+    strict metadata and identity, the exact inventory, each payload's size and SHA-256, and the stored, uncompressed
+    and archive bounds (``zipfile`` over the bytes)."""
+    metadata_bytes = files.get("metadata.json")
+    if metadata_bytes is None:
+        raise ValueError("checkpoint metadata.json is missing or not a regular file")
+    metadata_size = len(metadata_bytes)
+    if metadata_size <= 0 or metadata_size > MAX_METADATA_BYTES:
+        raise ValueError("checkpoint metadata.json exceeds its strict JSON size limit")
+    metadata = validate_checkpoint_metadata(_parse_metadata(metadata_bytes), expected, purpose=purpose,
+                                            experimental_trim_compute=experimental_trim_compute)
+    tensor_inventory = metadata["model_tensors"]
+    assert isinstance(tensor_inventory, list)
+    logical_tensor_bytes = sum(_tensor_logical_bytes(item["name"], item["dtype"], item["shape"])
+                               for item in tensor_inventory)
+    inventory = metadata["payload_inventory"]
+    assert isinstance(inventory, dict)
+    if set(files) != {"metadata.json", *inventory}:
+        raise ValueError("checkpoint directory files disagree with the JSON payload inventory")
+    stored_bytes = uncompressed_bytes = metadata_size
+    for name, item in inventory.items():
+        if len(files[name]) != item["size_bytes"]:
+            raise ValueError(f"checkpoint payload size mismatch: {name}")
+        stored_bytes += len(files[name])
+    if stored_bytes > MAX_CHECKPOINT_BYTES:
+        raise ValueError("checkpoint aggregate stored bytes exceed the 256 MiB limit")
+    for name, item in inventory.items():
+        if hashlib.sha256(files[name]).hexdigest() != item["sha256"]:
+            raise ValueError(f"checkpoint payload SHA-256 mismatch: {name}")
+        uncompressed_bytes += _archive_uncompressed_bytes(io.BytesIO(files[name]), name)
+        if max(stored_bytes, uncompressed_bytes) > MAX_CHECKPOINT_BYTES:
+            raise ValueError("checkpoint aggregate exceeds the 256 MiB limit")
+    return CheckpointPreflight(
+        path=path, metadata=_freeze_json(metadata), purpose=purpose, model_path=path / "model.pt",
+        training_path=path / "training.pt" if "training.pt" in inventory else None, stored_bytes=stored_bytes,
+        uncompressed_bytes=uncompressed_bytes, logical_tensor_bytes=logical_tensor_bytes)
 
 
 def _checkpoint_identity(raw: object) -> NeuralIdentity:
@@ -968,17 +1055,37 @@ def load_checkpoint(
     purpose: str,
     device: str,
     experimental_trim_compute: bool = False,
+    expected_checkpoint_sha256: str | None = None,
 ) -> LoadedCheckpoint:
-    """Preflight first, then load restricted tensor state on CPU without applying it."""
+    """Preflight first, then load restricted tensor state on CPU without applying it.
+
+    In a registry epoch (gym-1.2.9) the checkpoint is read once by ``epoch_import.read_verified_checkpoint`` on the
+    raw ``path``; every check runs over those bytes and the tensors are ``torch.load``-ed from them, so nothing is
+    read twice. ``expected_checkpoint_sha256`` (the digest string a parent verified) is refused unless it is the
+    verified files' digest; ``LoadedCheckpoint.checkpoint_sha256`` is that digest."""
     if device != "cpu":
         raise ValueError("Task 6 checkpoint loading currently supports only device='cpu'")
-    preflight = preflight_checkpoint(path, expected, purpose=purpose,
-                                     experimental_trim_compute=experimental_trim_compute)
+    if expected_checkpoint_sha256 is not None and (not isinstance(expected_checkpoint_sha256, str)
+                                                   or _SHA256.match(expected_checkpoint_sha256) is None):
+        raise ValueError("expected_checkpoint_sha256 must be a lowercase SHA-256 or None")
+    preflight, snapshot, checkpoint_sha256 = _checked(path, expected, purpose=purpose,
+                                                      experimental_trim_compute=experimental_trim_compute, admit=True)
+    if expected_checkpoint_sha256 is not None and checkpoint_sha256 != expected_checkpoint_sha256:
+        message = (f"checkpoint {os.fspath(path)}: the files read have digest {checkpoint_sha256}, not the expected "
+                   f"checkpoint {expected_checkpoint_sha256}")
+        if snapshot is not None:
+            from spire_learn.neural.epoch_import import NativeTrustError
+
+            raise NativeTrustError(message)
+        raise CheckpointCompatibilityError(message)
+
+    def payload(name: str, location: Path):
+        return location if snapshot is None else io.BytesIO(snapshot[name])
 
     import torch
 
     model_payload = torch.load(
-        preflight.model_path,
+        payload("model.pt", preflight.model_path),
         map_location="cpu",
         weights_only=True,
     )
@@ -1016,7 +1123,7 @@ def load_checkpoint(
         if preflight.training_path is None:
             raise CheckpointCompatibilityError("resume requires optimizer and RNG payloads")
         raw_training_payload = torch.load(
-            preflight.training_path,
+            payload("training.pt", preflight.training_path),
             map_location="cpu",
             weights_only=True,
         )
@@ -1100,6 +1207,7 @@ def load_checkpoint(
         rng_state=rng_state,
         optimizer_step=optimizer_step,
         inflight_record_count=0,
+        checkpoint_sha256=checkpoint_sha256,
     )
 
 

@@ -2827,5 +2827,170 @@ def forged_arm_entry(case: _Registry, jobs, *, panel: str = SELECTION, policy: s
             "job_record_sha256s": {jid: case.record_sha(jid) for jid in jobs}}
 
 
+# -- DISTILL-10X M2 Task 2: the student evidence, its append-only uniqueness and its recheck -------------------------
+
+# Task 6 adds the distill-train kind to cpu_budget.KINDS; until then the tests stand it up as the plan fixes it.
+DISTILL_TRAIN_KIND = cb.KindSpec("distill/gym-1.2.9/distill-10x/train", "train", "--output", "24g",
+                                 "distill_train_entry.py", ("production",), False)
+DATASET_SHA = fake_sha("dataset manifest")
+
+
+def train_summary(output: Path, *, chosen: str = "checkpoint-best", **changes) -> dict:
+    """The trainer's summary of a warm-started S1b run in ``output`` (the fields admission reads)."""
+    summary = {"schema": "spire-learn-distill-train-summary-v1", "status": "complete",
+               "chosen": {"step": 250, "checkpoint": str(output / chosen)},
+               "final": {"step": 2625, "checkpoint": str(output / "checkpoint-final")},
+               "run_metadata": {"operation": "distill-train", "config_file_sha256": ei.S1B_CONFIG_SHA256,
+                                "dataset_manifest_sha256": DATASET_SHA},
+               "provenance": {"dataset_manifest_sha256": DATASET_SHA},
+               "init_student": {"path": "/s1", "checkpoint_sha256": S1CK, "training_summary_sha256": fake_sha("s1")}}
+    for key, value in changes.items():
+        if isinstance(value, dict) and isinstance(summary.get(key), dict):
+            summary[key] = {**summary[key], **value}
+        else:
+            summary[key] = value
+    return summary
+
+
+class StudentAdmissionTests(_Registry):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(cb.KINDS, {"distill-train": DISTILL_TRAIN_KIND}))
+
+    def train_job(self, *, kind: str = "distill-train", revision: str = G_RUN, summary=None,
+                  lane: str = "dx2-train") -> tuple[str, dict, Path]:
+        """A distill-train job whose output is a trainer's: the summary, the chosen and final checkpoints and the
+        train log. ``summary(output)`` gives the summary document (default ``train_summary``)."""
+
+        def build(output: Path) -> None:
+            for name, weights in (("checkpoint-best", b"best"), ("checkpoint-final", b"final")):
+                (output / name).mkdir(parents=True)
+                (output / name / "metadata.json").write_text(json.dumps({"name": name}))
+                (output / name / "model.pt").write_bytes(weights)
+                (output / name / "training.pt").write_bytes(b"optimizer " + weights)
+            (output / "train_log.jsonl").write_text("{}\n")
+            (output / "summary.json").write_text(json.dumps((summary or train_summary)(output)))
+
+        jid, record = self.job(kind, scope="production", lane=lane, build=build, revision=revision,
+                               entry_args=["--config", str(self.root / "configs/neural/distill-gym-1.2.9/s1b.toml"),
+                                           "--output", f"{cb.JOB_DIR_TOKEN}/{cb.KINDS[kind].output}"])
+        return jid, record, Path(record["entry_output"])
+
+    def evidence(self, jid: str, **changes) -> dict:
+        arguments = {"job": jid, "g_run": G_RUN, "config_sha": ei.S1B_CONFIG_SHA256, "dataset_sha": DATASET_SHA,
+                     **changes}
+        return nr.student_evidence(**arguments)
+
+    def test_student_evidence_checks(self):
+        jid, record, output = self.train_job()
+        fields = self.evidence(jid)
+        chosen = {f"checkpoint-best/{name}": sha((output / "checkpoint-best" / name).read_bytes())
+                  for name in ("metadata.json", "model.pt", "training.pt")}
+        self.assertEqual(fields, {
+            "kind": "student", "scope": "production", "job": jid,
+            "path": output.relative_to(self.root).as_posix(),
+            "digests": {"summary.json": sha((output / "summary.json").read_bytes()), **chosen},
+            "job_record_sha256": self.record_sha(jid), "parent_sha256": S1CK,
+            "inputs": {"config_sha256": ei.S1B_CONFIG_SHA256, "dataset_sha256": DATASET_SHA, "g_run": G_RUN}})
+        self.assertEqual(ei.registry_entries(NEW), ())  # the evidence check writes nothing
+        failed_jid, failed, _ = self.train_job(lane="dx2-failed")
+        failed["end"].update(status="failed", runner_success=False, process_exit=1, final_exit_status=1)
+        self.write_record(failed)
+        pg_jid, _, _ = self.train_job(kind="pg-update", lane="pg-prod")
+        changed_jid, _, changed_output = self.train_job(lane="dx2-changed")
+        (changed_output / "checkpoint-best/model.pt").write_bytes(b"swapped")
+        cases = [
+            ("pg-update job", pg_jid, {}, "is a pg-update job, not distill-train"),
+            ("failed", failed_jid, {}, "did not succeed"),
+            ("another revision", jid, {"g_run": OTHER_REVISION}, "not clean at --g-run"),
+            ("changed output", changed_jid, {}, "output changed after the job ended"),
+            ("config not pinned", jid, {"config_sha": fake_sha("another config")},
+             "not a pinned native student config"),
+            ("dataset differing", jid, {"dataset_sha": fake_sha("another dataset")}, "dataset_manifest_sha256"),
+        ]
+        for case, summary, pattern in (
+                ("config_file_sha256 not the pin", lambda out: train_summary(out, run_metadata={
+                    "config_file_sha256": fake_sha("another config")}), "config_file_sha256"),
+                ("init not S1CK", lambda out: train_summary(out, init_student={"checkpoint_sha256": fake_sha("x")}),
+                 "init_student"),
+                ("no init", lambda out: train_summary(out, init_student=None), "init_student"),
+                ("summary not complete", lambda out: train_summary(out, status="failed"), "not a complete"),
+                ("chosen files missing from digests",
+                 lambda out: train_summary(out, chosen="checkpoint-missing"), "chosen checkpoint checkpoint-missing")):
+            other, _, _ = self.train_job(summary=summary, lane=f"dx2-{len(cases)}")
+            cases.append((case, other, {}, pattern))
+        for case, job, changes, pattern in cases:
+            with self.subTest(case=case), self.admission_refused(pattern):
+                self.evidence(job, **changes)
+        self.assertEqual(ei.registry_entries(NEW), ())
+
+    def test_append_student_unique(self):
+        jid, _, _ = self.train_job()
+        fields = self.evidence(jid)
+        self.assertEqual(nr.append_student(fields), 1)
+        entries = ei.registry_entries(NEW)
+        self.assertEqual(entries[0], {**fields, "seq": 1, "prev_sha256": ei.ZERO_SHA256})
+        registry = ei.registry_path(NEW)
+        before = registry.read_bytes()
+        other = {"job": "dx2-train.other.a1", "job_record_sha256": fake_sha("another record"),
+                 "path": "artifacts/development/neural-combat/elsewhere/train",
+                 "digests": {**fields["digests"], "summary.json": fake_sha("another summary")}}
+        for case, reused in (("everything", {}), ("job", {"job": jid}),
+                             ("record", {"job_record_sha256": fields["job_record_sha256"]}),
+                             ("path", {"path": fields["path"]}),
+                             ("summary", {"digests": fields["digests"]})):
+            with self.subTest(case=case), self.admission_refused("already admitted"):
+                nr.append_student({**fields, **other, **reused} if reused else dict(fields))
+            self.assertEqual(registry.read_bytes(), before)
+        # Only student entries are appended here, and only in their exact shape.
+        for case, bad in (("another kind", {**fields, **other, "kind": "run-policy"}),
+                          ("a seq", {**fields, **other, "seq": 2}),
+                          ("an unpinned config", {**fields, **other, "inputs": {**fields["inputs"],
+                                                                               "config_sha256": fake_sha("c")}})):
+            with self.subTest(case=case), self.admission_refused("student"):
+                nr.append_student(bad)
+            self.assertEqual(registry.read_bytes(), before)
+        # The absence check and the append share the registry lock.
+        held = []
+        real_lock = nr.registry_lock
+
+        @contextlib.contextmanager
+        def spying(epoch):
+            with real_lock(epoch):
+                held.append(True)
+                yield
+                held.pop()
+
+        def unadmitted(*args, **kwargs):
+            self.assertEqual(held, [True])
+            raise nr.AdmissionRefused("refused under the lock")
+
+        with patch.object(nr, "registry_lock", spying), patch.object(nr, "require_unadmitted", unadmitted), \
+                self.admission_refused("refused under the lock"):
+            nr.append_student({**fields, **other})
+
+    def test_recheck_student(self):
+        jid, record, output = self.train_job()
+        nr.append_student(self.evidence(jid))
+        entry = ei.registry_entries(NEW)[0]
+        nr.recheck_entry(entry, ei.registry_entries(NEW))  # an admitted entry rechecks cleanly (no uniqueness test)
+        # A forged entry claiming other inputs fails, as does a changed record or digest.
+        forged = {**entry, "inputs": {**entry["inputs"], "dataset_sha256": fake_sha("another dataset")}}
+        with self.admission_refused("dataset_manifest_sha256"):
+            nr.recheck_entry(forged, ())
+        with self.admission_refused("job_record_sha256"):
+            nr.recheck_entry({**entry, "job_record_sha256": fake_sha("another record")}, ())
+        record["polls"] = [[111.0, 4.0]]
+        self.write_record(record)
+        with self.admission_refused("job_record_sha256"):
+            nr.recheck_entry(entry, ())
+        record["polls"] = [[110.0, 4.0]]
+        self.write_record(record)
+        nr.recheck_entry(entry, ())
+        (output / "checkpoint-best/training.pt").write_bytes(b"changed")
+        with self.admission_refused("output changed after the job ended"):
+            nr.recheck_entry(entry, ())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -683,7 +683,7 @@ class ArchivedArtifactTests(unittest.TestCase):
         """The real value-teacher load (``_teacher`` -> ``value_fn_for`` -> ``load_value_fn`` -> student resolution
         -> ``CheckpointPlayer`` -> ``load_checkpoint``'s preflight) refuses a gym-1.2.4 student under gym-1.2.9,
         naming both epochs: student resolution refuses it first (Task 3: gym-1.2.9 loads only the pinned Ruling-1
-        import), and its checkpoint's mapping is refused by the preflight on its own. A gym-1.2.9 relabel is refused
+        import), and the preflight's verified reader refuses its checkpoint on its own. A gym-1.2.9 relabel is refused
         the same way; the receipted import of the same student, once pinned, passes and reaches ``torch.load``.
         Only the Gym (contract, descriptor) and torch are stubbed."""
         source = ROOT / "configs/neural/search-teacher-gym-1.2.4/teachers-value.json"
@@ -699,10 +699,12 @@ class ArchivedArtifactTests(unittest.TestCase):
         fake_torch = SimpleNamespace(get_num_threads=lambda: 1, get_num_interop_threads=lambda: 1,
                                      load=_fail_with(TorchLoaded))
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # DISTILL-10X M2: a gym-1.2.9 student or checkpoint is read only under the repository root, through the
+            # verified reader, before any identity check: the directory stands in for the root.
+            root = Path(directory).resolve()
+            self.enterContext(patch.object(epoch_import, "_TEST_ROOT", root))
             old, _, _ = self.value_student(root, mappings[OLD])
-            with self.assertRaisesRegex(CheckpointCompatibilityError,
-                                        f"raw-mode mapping.*saved rules epoch {OLD}.*expected {NEW}"):
+            with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*from {OLD}"):
                 preflight_checkpoint(old / "checkpoint-best", identity, purpose="evaluate")
             ruled = import_tests.ruled_for("s1", old)
             with patch.object(epoch_import, "RULED_IMPORTS", ruled):

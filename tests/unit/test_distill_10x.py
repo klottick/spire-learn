@@ -10,6 +10,7 @@ the printed ledger commands run through ``cpu_budget.main``. No container runs. 
 from __future__ import annotations
 
 import contextlib
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -1226,6 +1228,7 @@ def arm_summary(env: Env, manifest: Path, player: str, kinds: str, outcome_of) -
                "player": "student" if player == "s1" else "teacher", "manifest_sha256": panel["sha256"],
                "learner_revision": G_1, "dirty": False, "gym_revision": run_cases.RS129_GYM_REVISION,
                "counts": {"cases": len(cases), **counts}, **censor.tallies(cases.values()), "kinds": [kinds],
+               "counts_by_kind": {kinds: {"cases": len(cases), **counts}},
                "panel_cases": panel["panel_cases"], "cases": cases,
                "provenance": {"panel_size": panel["panel_cases"], "rules_epoch": "gym-1.2.9",
                               "learner": {"revision": G_1, "dirty": False}}}
@@ -1319,10 +1322,23 @@ class HeadroomTests(_Case):
         self.assertGreaterEqual(standard_results.mcnemar_exact(400, 338), 0.01)
         self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=400, b=338), "FAIL")  # 62 but p ~ 0.0247
         self.assertEqual(dx.headroom_verdict(w10=500, w1=562, a=8, b=70), "FAIL")  # S1 ahead
-        for p, verdict in ((0.01, "FAIL"), (0.0099, "PASS")):
-            with patch.object(dx.sr, "mcnemar_exact", return_value=p) as exact:
+        for p, verdict in ((Fraction(1, 100), "FAIL"), (Fraction(99, 10000), "PASS")):
+            with patch.object(dx, "mcnemar_exact_p", return_value=p) as exact:
                 self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=62, b=0), verdict)
             exact.assert_called_once_with(62, 0)
+        # Every case discordant (fix round 1, I1): the shared float helper overflows at 2**1024; H's p is exact.
+        for a, b, verdict, p in ((562, 462, "PASS", 0.0019621), (543, 481, "FAIL", 0.056565)):
+            with self.subTest(a=a, b=b):
+                with self.assertRaises(OverflowError):
+                    standard_results.mcnemar_exact(a, b)
+                self.assertEqual(dx.headroom_verdict(w10=a, w1=b, a=a, b=b), verdict)
+                self.assertAlmostEqual(float(dx.mcnemar_exact_p(a, b)), p, delta=5e-7)
+        # Where the shared helper does not overflow, H's p is its float exactly.
+        for a in range(0, 41):
+            for b in range(0, 41):
+                self.assertEqual(float(dx.mcnemar_exact_p(a, b)), standard_results.mcnemar_exact(a, b), (a, b))
+        for a, b in ((400, 338), (70, 8), (300, 200), (511, 500)):
+            self.assertEqual(float(dx.mcnemar_exact_p(a, b)), standard_results.mcnemar_exact(a, b), (a, b))
         for bad in ((562, 500, 70, 9), (562, 500, True, 8), (562.0, 500, 70, 8), (-1, 0, 0, 1)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 dx.headroom_verdict(*bad)
@@ -1354,6 +1370,13 @@ class HeadroomTests(_Case):
                 self.assertEqual(key, None if outcome[0] != "incomplete" else keys[outcome[1]])
             return out
 
+        discordant = {"10x": {cid: _row({"panel_index": 0, "shard": "rs-000", "local": 0, **cases[cid]},
+                                        ("win",) if k < 562 else ("loss",)) for k, cid in enumerate(ids)},
+                      "s1": {cid: _row({"panel_index": 0, "shard": "rs-000", "local": 0, **cases[cid]},
+                                       ("loss",) if k < 562 else ("win",)) for k, cid in enumerate(ids)}}
+        score = dx.headroom_score(discordant, cases)  # 1,024 discordant pairs: no overflow (fix round 1, I1)
+        self.assertEqual((score["w10"], score["w1"], score["a"], score["b"]), (562, 462, 562, 462))
+        self.assertAlmostEqual(score["p_value"], 0.0019621, delta=5e-7)
         with_censors = dx.headroom_score({player: rows(player, censors=True) for player in ("s1", "10x")}, cases)
         as_losses = dx.headroom_score({player: rows(player, censors=False) for player in ("s1", "10x")}, cases)
         for score in (with_censors, as_losses):
@@ -1428,6 +1451,16 @@ class HeadroomTests(_Case):
                 return data
             return json.dumps({**summary, "timing": "@NAN@"}).replace('"@NAN@"', "NaN")
 
+        def overflow(exponent):
+            def text(lane, label, summary, data):
+                if (lane, label) != ("dx-rs-10x", "elite"):
+                    return data
+                return json.dumps({**summary, "timing": "@BIG@"}).replace('"@BIG@"', exponent)
+            return text
+
+        def aggregate(name, value, label="boss"):
+            return summary_edit(label, _summary_edit(name, value), lanes=("dx-rs-10x",))
+
         def duplicate(lane, label, summary, data):
             return duplicate_case_text(summary) if (lane, label) == ("dx-rs-s1", "boss") else data
 
@@ -1454,6 +1487,15 @@ class HeadroomTests(_Case):
             "a summary not matching its recorded digest": damaged(changed_summary),
             "a duplicate case key": {"text": duplicate},
             "a non-finite constant": {"text": non_finite},
+            "an overflowing decimal exponent": {"text": overflow("1e309")},
+            "a negative overflowing decimal exponent": {"text": overflow("-1e309")},
+            # the producer's aggregates must be its rows' (fix round 1, I2)
+            "counts not the rows'": aggregate("counts", {"cases": 5, "win": 5, "loss": 0, "escaped": 0,
+                                                         "incomplete": 0}),
+            "censored_by_reason not the rows'": aggregate("censored_by_reason", {"turn_cap": 1}),
+            "censored_by_detail not the rows'": summary_edit("boss", _summary_edit("censored_by_detail",
+                                                                                         {"capacity:hand": 1})),
+            "counts_by_kind not the rows'": aggregate("counts_by_kind", {}, label="elite"),
             "another manifest_sha256": summary_edit("boss", _summary_edit("manifest_sha256", "0" * 64)),
             "another panel": summary_edit("boss", _summary_edit("panel", "RS-129-smoke")),
             "another panel size": summary_edit("boss", _summary_edit("provenance.panel_size", 1024)),
@@ -1482,18 +1524,35 @@ class HeadroomTests(_Case):
             "a loss with a censor_detail": row_edit(set_fields(outcome="loss", censor_detail=dict(CAPACITY_DETAIL))),
             "an escaped with a censor_reason": row_edit(set_fields(outcome="escaped", censor_reason="capacity")),
             "a row without censor_reason": row_edit(lambda row: row.pop("censor_reason")),
-            "an incomplete with no reason": row_edit(set_fields(outcome="incomplete", censor_reason=None)),
-            "an incomplete with another reason": row_edit(set_fields(outcome="incomplete", censor_reason="run_cap")),
+            "a row without terminal_reason": row_edit(lambda row: row.pop("terminal_reason")),
+            "a win with a null terminal": row_edit(set_fields(outcome="win", terminal_reason=None)),
+            "a win whose terminal is a death": row_edit(set_fields(outcome="win", terminal_reason="death")),
+            "a loss whose terminal is a victory": row_edit(set_fields(outcome="loss", terminal_reason="victory"),
+                                                           lane="dx-rs-10x"),
+            "an incomplete with a terminal": row_edit(set_fields(outcome="incomplete", censor_reason="turn_cap",
+                                                                 terminal_reason="death")),
+            "an incomplete with no reason": row_edit(set_fields(outcome="incomplete", censor_reason=None,
+                                                                terminal_reason=None)),
+            "an incomplete with another reason": row_edit(set_fields(outcome="incomplete", censor_reason="run_cap",
+                                                                     terminal_reason=None)),
             "a cap censor with a detail": row_edit(set_fields(outcome="incomplete", censor_reason="turn_cap",
+                                                              terminal_reason=None,
                                                               censor_detail=dict(CAPACITY_DETAIL))),
-            "a Ruling-2 censor without a detail": row_edit(set_fields(outcome="incomplete", censor_reason="capacity")),
+            "a Ruling-2 censor without a detail": row_edit(set_fields(outcome="incomplete", censor_reason="capacity",
+                                                                      terminal_reason=None)),
             "a Ruling-2 detail detail_key rejects": row_edit(set_fields(
-                outcome="incomplete", censor_reason="capacity",
+                outcome="incomplete", censor_reason="capacity", terminal_reason=None,
                 censor_detail={"group": "hand", "required": 10, "capacity": 10})),
             "a Ruling-2 detail of the other reason": row_edit(set_fields(
-                outcome="incomplete", censor_reason="issued_combat_cards", censor_detail=dict(CAPACITY_DETAIL))),
+                outcome="incomplete", censor_reason="issued_combat_cards", terminal_reason=None,
+                censor_detail=dict(CAPACITY_DETAIL))),
             "a Ruling-2 detail with an extra key": row_edit(set_fields(
-                outcome="incomplete", censor_reason="capacity", censor_detail={**CAPACITY_DETAIL, "seed": 1})),
+                outcome="incomplete", censor_reason="capacity", terminal_reason=None,
+                censor_detail={**CAPACITY_DETAIL, "seed": 1})),
+            # the arm output is its one summary (fix round 1, minor: one read)
+            "an extra file in an arm output": damaged(lambda env: (cb.entry_output_path(
+                env.header, "recipe-eval", "dx-rs-10x", cb.job_id("dx-rs-10x", "boss")) / "extra.json").write_text(
+                "{}")),
             # faults
             "a job that failed": {"record": lambda lane, label: {"status": "failed"}
                                   if (lane, label) == ("dx-rs-s1", "boss") else {}},
@@ -1517,6 +1576,92 @@ class HeadroomTests(_Case):
                 self.assertEqual(code, dx.EXIT_VOID, err)
                 self.assertIsNone(out)
                 self.assertFalse(dx.headroom_path(env.plan, smoke=False).exists())
+
+    def test_headroom_flip_61_to_62(self):
+        """Fix round 1 (I2): at 1,024 cases a 10x boss row censored by Ruling 2 (W10 - W1 = 61, FAIL) rewritten as a
+        win with its censor fields dropped would make 62 and PASS. The row's null terminal, or the producer's counts
+        and tallies still showing the censor, make it VOID."""
+        cases = {f"rs129/run-{i:04d}/fight-001": {"act": 1, "kind": "boss", "panel_index": i} for i in range(1024)}
+        ids = sorted(cases, key=lambda cid: cases[cid]["panel_index"])
+        panel = {"panel": "RS-129", "panel_sha256": "5" * 64, "cases": 1024}
+
+        def summary(player: str, outcome_of) -> dict:
+            rows = {cid: _row({"panel_index": k, "shard": "rs-000", "local": k, **cases[cid]}, outcome_of(k))
+                    for k, cid in enumerate(ids)}
+            counts = {word: sum(row["outcome"] == word for row in rows.values())
+                      for word in recipe_eval_entry.OUTCOME_WORDS}
+            out = {"schema": recipe_eval_entry.SCHEMA_V2, "result": "complete", "panel": "RS-129",
+                   "player": "student" if player == "s1" else "teacher", "manifest_sha256": "5" * 64,
+                   "kinds": ["boss"], "panel_cases": 1024, "learner_revision": G_1, "dirty": False,
+                   "gym_revision": run_cases.RS129_GYM_REVISION, "counts": {"cases": 1024, **counts},
+                   **censor.tallies(rows.values()), "counts_by_kind": {"boss": {"cases": 1024, **counts}},
+                   "cases": rows, "provenance": {"panel_size": 1024, "rules_epoch": "gym-1.2.9"}}
+            if player == "s1":
+                out.update(checkpoint_sha256=S1CK)
+                out["provenance"]["student"] = {"training_summary_sha256": S1_SUMMARY}
+            else:
+                out.update(teacher="onemove-10x-v2", teacher_config_sha256=rb.SCFG, seed=2026121402,
+                           teachers_sha256=dx.TEACHERS_SHA256)
+            return out
+
+        s1 = summary("s1", lambda k: ("win",) if k < 400 else ("loss",))
+        teacher = summary("10x", lambda k: ("win",) if k < 461 else (
+            ("incomplete", "capacity", CAPACITY_DETAIL) if k == 461 else ("loss",)))
+
+        def score(teacher_summary) -> dict:
+            rows = {"s1": dx._arm_summary(s1, "s1", "s1", "boss", panel, cases, G_1),
+                    "10x": dx._arm_summary(teacher_summary, "10x", "10x", "boss", panel, cases, G_1)}
+            return dx.headroom_score(rows, cases)
+
+        honest = score(teacher)
+        self.assertEqual((honest["w10"] - honest["w1"], honest["a"], honest["b"]), (61, 61, 0))
+        self.assertEqual(dx.headroom_verdict(honest["w10"], honest["w1"], honest["a"], honest["b"]), "FAIL")
+        self.assertEqual(honest["arms"]["10x"]["censored_by_detail"], {"capacity:hand": 1})
+        self.assertEqual(dx.headroom_verdict(462, 400, 62, 0), "PASS")  # what the flip would buy
+        flipped = ids[461]
+
+        def forged(**fields) -> dict:
+            out = json.loads(json.dumps(teacher))
+            row = out["cases"][flipped]
+            row.update(outcome="win", censor_reason=None, **fields)
+            row.pop("censor_detail")
+            return out
+
+        refit = forged(terminal_reason="victory")
+        counts = {word: sum(row["outcome"] == word for row in refit["cases"].values())
+                  for word in recipe_eval_entry.OUTCOME_WORDS}
+        null_terminal = forged()
+        null_terminal.update(counts={"cases": 1024, **counts}, counts_by_kind={"boss": {"cases": 1024, **counts}},
+                             **censor.tallies(refit["cases"].values()))
+        for name, document in (("a null terminal, the aggregates still showing the censor", forged()),
+                               ("a victory terminal, the aggregates still showing the censor", refit),
+                               ("a null terminal, the aggregates refitted", null_terminal)):
+            with self.subTest(name), self.assertRaises(rss.StepsError):
+                score(document)
+
+    def test_headroom_reads_each_summary_once(self):
+        """Fix round 1 (minor): each arm summary is read once, through the trusted root, and that read is parsed;
+        the supervisor's digest walk never re-reads it."""
+        with self.h_env() as env:
+            self.arms(env)
+            leaf, walk = [], []
+            real_leaf, real_sha = ei._read_leaf, cb._sha256_file
+
+            def counting_leaf(fd, name, what):
+                leaf.append((what, name))
+                return real_leaf(fd, name, what)
+
+            def counting_sha(path):
+                walk.append(Path(path))
+                return real_sha(path)
+
+            with patch.object(ei, "_read_leaf", counting_leaf), patch.object(cb, "_sha256_file", counting_sha):
+                code, _, err = self.headroom(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            summaries = sorted(what for what, name in leaf if name == "summary.json" and what.startswith("job dx-rs-"))
+            self.assertEqual(summaries, sorted(f"job {cb.job_id(lane, label)} output"
+                                               for lane in ("dx-rs-s1", "dx-rs-10x") for label in ("boss", "elite")))
+            self.assertFalse([path for path in walk if path.parent.name == "eval"])
 
     def test_headroom_document(self):
         with self.h_env() as env:
@@ -1648,6 +1793,32 @@ class HeadroomTests(_Case):
             with self.subTest("a duplicate key"):
                 path.write_text(dx.spec_text(document)[:-2] + ', "verdict": "PASS"}\n')
                 self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+            with self.subTest("a FIFO at the document's path: VOID, never a blocked read"):
+                path.unlink()
+                os.mkfifo(path)
+                previous = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("blocked")))
+                signal.alarm(20)
+                try:
+                    code, _, err = spec_col(env)
+                finally:
+                    signal.alarm(0)
+                    signal.signal(signal.SIGALRM, previous)
+                self.assertEqual(code, dx.EXIT_VOID, err)
+                self.assertIn("not a regular file", err)
+                path.unlink()
+            with self.subTest("a symlink to the document: VOID"):
+                real = path.with_name("real.json")
+                real.write_bytes(stored)
+                path.symlink_to(real)
+                self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+                path.unlink()
+                real.unlink()
+            with self.subTest("a directory at the document's path: VOID"):
+                path.mkdir()
+                self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+                path.rmdir()
+            with self.subTest("absent again: STOP"):
+                self.assertEqual(spec_col(env)[0], dx.EXIT_STOP)
             with self.subTest("the document intact, an arm's evidence changed since"):
                 path.write_bytes(stored)
                 self.assertEqual(spec_col(env)[0], dx.EXIT_OK)

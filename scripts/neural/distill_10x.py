@@ -38,11 +38,12 @@ absolute directory holding ``budget.json`` (the supervisor's own host state); ot
   (``dx-rs-s1`` and ``dx-rs-10x``, or the smoke's ``dx-smoke-eval``): settled, its output unchanged, its
   ``eval/summary.json`` read once against its recorded digest and parsed strictly, of the panel's SHA, its job's
   ``--kinds`` and the pinned player (S1's checkpoint and summary, or the teacher, its config, its teachers file and
-  seed), its rows exactly the panel's cases of that kind by annotation, each outcome matching its censor state; only
-  then the arithmetic: PASS iff ``Fraction(W10 - W1, 1024) >= 6/100`` and ``mcnemar_exact(a, b) < 0.01``, else
-  FAIL (the smoke: SMOKE). Censored cases are non-wins, reported by reason and detail key, with no ceiling. The
-  document ``$DX/gates/headroom.json`` (``headroom-smoke.json``) is written by exclusive create; ``spec dx-col``
-  proceeds only if it is, byte for byte, H re-derived now, with verdict PASS.
+  seed), its rows exactly the panel's cases of that kind by annotation, each outcome matching its terminal reason and
+  censor state, its aggregate counts and censor tallies its rows'; only then the arithmetic: PASS iff ``Fraction(W10 -
+  W1, 1024) >= 6/100`` and the exact McNemar ``p(a, b) < 0.01`` (``standard_results.mcnemar_exact``'s p, kept a
+  fraction: ``mcnemar_exact_p``), else FAIL (the smoke: SMOKE). Censored cases are non-wins, reported by reason and
+  detail key, with no ceiling. The document ``$DX/gates/headroom.json`` (``headroom-smoke.json``) is written by
+  exclusive create; ``spec dx-col`` proceeds only if it is, byte for byte, H re-derived now, with verdict PASS.
 
 Exits: 0 OK (PASS or SMOKE for ``headroom``), 5 FAIL, 2 VOID or an input error, 6 STOP (``pg_long``'s codes).
 Importing this module has no side effects.
@@ -55,6 +56,7 @@ from collections import Counter
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -69,7 +71,6 @@ from scripts.neural import native_registry as nr  # noqa: E402
 from scripts.neural import pg_long as pl  # noqa: E402
 from scripts.neural import recipe_eval_entry as rev  # noqa: E402
 from scripts.neural import run_search_steps as rss  # noqa: E402
-from scripts.neural import standard_results as sr  # noqa: E402
 from spire_learn.neural import censor as fault_censors  # noqa: E402
 from spire_learn.neural import epoch_import as ei  # noqa: E402
 from spire_learn.neural import rollout_batch as rb  # noqa: E402
@@ -112,7 +113,7 @@ RESERVATIONS = {"dx-gated": 6.0, "dx-smoke-rec": 2.0, "dx-smoke-eval": 21.7, "dx
 # H's arm lanes: RS-129's two, or the smoke's one (every ARMS row names its player).
 HEADROOM_LANES = {False: ("dx-rs-s1", "dx-rs-10x"), True: ("dx-smoke-eval",)}
 PLAYERS = ("s1", "10x")
-H_MARGIN, H_ALPHA = Fraction(6, 100), 0.01  # rule H (spec §6): W10 - W1 >= 6% of the panel, exact McNemar p < 0.01
+H_MARGIN, H_ALPHA = Fraction(6, 100), Fraction(1, 100)  # rule H (spec §6): W10 - W1 >= 6%, exact McNemar p < 0.01
 CAP_CENSORS = ("fight_cap", "turn_cap")  # recipe_eval_entry's cap censors; Ruling 2's are FAULT_CENSOR_REASONS
 HEADROOM_SCHEMA = "spire-learn-distill-10x-headroom-v1"
 SMOKE_REC, RSS = "dx-smoke-rec", "dx-rss"
@@ -344,11 +345,14 @@ def recording_contract(facts, lane: str) -> list[dict]:
 
 
 def _exact(found, wanted) -> bool:
-    """Equal with the same types (so ``0`` is not ``False`` and ``1`` not ``True`` or ``1.0``), tuples and lists item
-    by item."""
+    """Equal with the same types (so ``0`` is not ``False`` and ``1`` not ``True`` or ``1.0``), tuples, lists and
+    dicts item by item."""
     if isinstance(wanted, (tuple, list)):
         return (type(found) is type(wanted) and len(found) == len(wanted)
                 and all(map(_exact, found, wanted)))
+    if isinstance(wanted, dict):
+        return (type(found) is dict and found.keys() == wanted.keys()
+                and all(_exact(found[key], wanted[key]) for key in wanted))
     return type(found) is type(wanted) and found == wanted
 
 
@@ -368,9 +372,43 @@ def _read_output(rec: dict, name: str, digest: str) -> bytes:
     return data
 
 
+def _finite_float(text: str) -> float:
+    """A JSON decimal as a finite float: an exponent past the float range (``1e309``) is refused, never infinity."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {text}")
+    return value
+
+
+def _read_sole_output(rec: dict, name: str) -> bytes:
+    """An output that is exactly one file, ``name``: the record's digests name only it, the output directory (opened
+    from the trusted root) holds only it, and its bytes, read once without blocking, are the ones the supervisor
+    digested. So the output is unchanged (``require_current_digests``) on the same single read that is parsed."""
+    rel, jid = _output_relative(rec), rec["job_id"]
+    recorded = rec["end"]["digests"]
+    if set(recorded) != {f"{rel}/{name}"}:
+        raise _void(f"job {jid}: its record digests {sorted(recorded)}, not its {rel}/{name} alone")
+    what = f"job {jid} output"
+    try:
+        fd, _ = ei._open_policy_directory(Path(rec["entry_output"]), what)
+        try:
+            present = sorted(os.listdir(fd))
+            if present != [name]:
+                raise _void(f"job {jid}: its output holds {present}, not {name} alone: it changed after the job ended")
+            data = ei._read_leaf(fd, name, what)
+        finally:
+            os.close(fd)
+    except ei.NativeTrustError as error:
+        raise _void(str(error)) from None
+    if hashlib.sha256(data).hexdigest() != recorded[f"{rel}/{name}"]:
+        raise _void(f"job {jid}: its {name} is not the one the supervisor digested (it changed after the job ended)")
+    return data
+
+
 def _strict(text: str, what: str):
     try:
-        return json.loads(text, object_pairs_hook=run_cases._unique_object, parse_constant=run_cases._reject_constant)
+        return json.loads(text, object_pairs_hook=run_cases._unique_object, parse_constant=run_cases._reject_constant,
+                          parse_float=_finite_float)
     except ValueError as error:
         raise _void(f"{what} is not strict JSON ({error})") from None
 
@@ -472,13 +510,25 @@ def headroom_path(plan: rss.Plan, *, smoke: bool) -> Path:
     return plan.a / DX / "gates" / ("headroom-smoke.json" if smoke else "headroom.json")
 
 
+def mcnemar_exact_p(a: int, b: int) -> Fraction:
+    """``standard_results.mcnemar_exact``'s two-sided exact McNemar p-value, kept a ``Fraction`` through the division:
+    the shared helper's ``2.0 * tail / 2**n`` overflows a float at 1,024 discordant pairs, which RS-129 allows. Its
+    float is the shared helper's wherever that one does not overflow."""
+    n = a + b
+    if n == 0:
+        return Fraction(1)
+    tail = sum(math.comb(n, k) for k in range(min(a, b) + 1))
+    return min(Fraction(1), Fraction(2 * tail, 2**n))
+
+
 def headroom_verdict(w10: int, w1: int, a: int, b: int) -> str:
-    """Rule H (spec §6) on RS-129's wins: PASS iff ``Fraction(w10 - w1, 1024) >= 6/100`` and
-    ``mcnemar_exact(a, b) < 0.01``, else FAIL. ``w10 - w1`` must be ``a - b`` (the same paired cases)."""
+    """Rule H (spec §6) on RS-129's wins: PASS iff ``Fraction(w10 - w1, 1024) >= 6/100`` and the exact McNemar
+    ``p(a, b) < 0.01`` (``mcnemar_exact_p``, compared as fractions), else FAIL. ``w10 - w1`` must be ``a - b`` (the
+    same paired cases)."""
     if any(type(count) is not int or count < 0 for count in (w10, w1, a, b)) or w10 - w1 != a - b:
         raise ValueError(f"H needs counts with W10 - W1 = a - b, got W10 {w10!r}, W1 {w1!r}, a {a!r}, b {b!r}")
     margin = Fraction(w10 - w1, run_cases.RS129_SIZE) >= H_MARGIN
-    return "PASS" if margin and sr.mcnemar_exact(a, b) < H_ALPHA else "FAIL"
+    return "PASS" if margin and mcnemar_exact_p(a, b) < H_ALPHA else "FAIL"
 
 
 def check_outcome(row, where: str) -> str | None:
@@ -492,11 +542,18 @@ def check_outcome(row, where: str) -> str | None:
     if "censor_reason" not in row:
         raise _void(f"{where}: its row has no censor_reason")
     reason = row["censor_reason"]
+    if "terminal_reason" not in row:
+        raise _void(f"{where}: its row has no terminal_reason")
+    terminal = row["terminal_reason"]
     if outcome != "incomplete":
         if reason is not None or "censor_detail" in row:
             raise _void(f"{where}: outcome {outcome} carries a censor (censor_reason {reason!r}"
                         f"{', a censor_detail' if 'censor_detail' in row else ''})")
+        if type(terminal) is not str or rev.OUTCOMES.get(terminal) != outcome:  # the producer's public mapping
+            raise _void(f"{where}: outcome {outcome} does not follow from its terminal reason {terminal!r}")
         return None
+    if terminal is not None:
+        raise _void(f"{where}: an incomplete case has terminal reason {terminal!r}")
     if reason in CAP_CENSORS and type(reason) is str:
         if "censor_detail" in row:
             raise _void(f"{where}: its {reason} censor carries a detail")
@@ -559,6 +616,13 @@ def _arm_summary(summary, jid: str, player: str, kinds: str, panel: dict, cases:
     missing = sorted(set(case_id for case_id, note in cases.items() if note["kind"] == kinds) - set(rows))
     if missing:
         raise _void(f"job {jid}: its eval summary misses {len(missing)} {kinds} case(s) of the panel ({missing[0]})")
+    counts = Counter(row["outcome"] for row in rows.values())
+    outcomes = {word: counts[word] for word in rev.OUTCOME_WORDS}
+    reconciled = {"counts": {"cases": len(rows), **outcomes}, **fault_censors.tallies(rows.values()),
+                  "counts_by_kind": {kinds: {"cases": len(rows), **outcomes}}}
+    for name, want in reconciled.items():  # the producer's aggregates must be its rows' (the rows stay H's source)
+        if not _exact(summary.get(name), want):
+            raise _void(f"job {jid}: its eval summary's {name} {summary.get(name)!r} is not its rows' {want!r}")
     return rows
 
 
@@ -576,14 +640,10 @@ def arm_contract(facts, lane: str, panel: dict, cases: dict) -> dict:
             if loaded != rec:
                 raise nr.AdmissionRefused(f"job {jid}: its host record changed while it was read")
             nr.require_designated_output(rec)
-            nr.require_current_digests(rec)
         except nr.AdmissionRefused as error:
             raise _void(f"lane {lane}: {error}") from None
-        rel = _output_relative(rec)
-        digest = rec["end"]["digests"].get(f"{rel}/{rev.SUMMARY}")
-        if digest is None:
-            raise _void(f"lane {lane}: job {jid}'s record digests no {rel}/{rev.SUMMARY}")
-        summary = _strict(_read_output(rec, rev.SUMMARY, digest).decode("utf-8"), f"job {jid} eval summary")
+        data = _read_sole_output(rec, rev.SUMMARY)
+        summary = _strict(data.decode("utf-8"), f"job {jid} eval summary")
         rows = _arm_summary(summary, jid, player, kinds, panel, cases, facts.plan.g_run)
         arm = out.setdefault(player, {"lane": lane, "jobs": {}, "rows": {}})
         if set(rows) & set(arm["rows"]):
@@ -610,7 +670,7 @@ def headroom_score(rows: dict, cases: dict) -> dict:
         outcomes = Counter(row["outcome"] for row in rows[player].values())
         arms[player] = {"wins": len(wins[player]), "outcomes": {word: outcomes[word] for word in rev.OUTCOME_WORDS},
                         **fault_censors.tallies(rows[player].values()), "wins_by_act_kind": dict(sorted(cells.items()))}
-    return {"w10": len(wins["10x"]), "w1": len(wins["s1"]), "a": a, "b": b, "p_value": sr.mcnemar_exact(a, b),
+    return {"w10": len(wins["10x"]), "w1": len(wins["s1"]), "a": a, "b": b, "p_value": float(mcnemar_exact_p(a, b)),
             "arms": arms}
 
 
@@ -637,7 +697,7 @@ def derive_headroom(facts, manifest: Path, *, smoke: bool = False) -> dict:
     return {"schema": HEADROOM_SCHEMA, "panel": panel["panel"], "manifest": panel["manifest"],
             "panel_sha256": panel["panel_sha256"], "cases": panel["cases"], "g_run": plan.g_run,
             "rule": (f"PASS iff Fraction(W10 - W1, {run_cases.RS129_SIZE}) >= Fraction(6, 100) and "
-                     f"mcnemar_exact(a, b) < {H_ALPHA}; censored cases are non-wins"),
+                     "the exact McNemar p(a, b) < Fraction(1, 100); censored cases are non-wins"),
             "w10": score["w10"], "w1": score["w1"], "a": score["a"], "b": score["b"], "p_value": score["p_value"],
             "arms": {player: {"lane": arms[player]["lane"], "jobs": dict(sorted(arms[player]["jobs"].items())),
                               **score["arms"][player]} for player in PLAYERS},
@@ -661,10 +721,16 @@ def collection_handoff(plan: rss.Plan, facts) -> dict:
     (``derive_headroom``) from RS-129 and the closed arm lanes, so the document is never trusted on its own; an
     edited or foreign document is VOID. No document, or H's FAIL, is a STOP."""
     path = headroom_path(plan, smoke=False)
-    try:
-        stored = path.read_bytes()
-    except FileNotFoundError:
-        raise Stop(f"spec dx-col needs headroom rule H's PASS document {path}: there is none") from None
+    if not os.path.lexists(path):
+        raise Stop(f"spec dx-col needs headroom rule H's PASS document {path}: there is none")
+    try:  # from the trusted root, a regular file only, never blocking (a FIFO is refused, not waited on)
+        fd, _ = ei._open_policy_directory(path.parent, "H's document directory")
+        try:
+            stored = ei._read_leaf(fd, path.name, "H's document")
+        finally:
+            os.close(fd)
+    except ei.NativeTrustError as error:
+        raise _void(str(error)) from None
     derived = derive_headroom(facts, manifest_path(plan, smoke=False))
     if stored != spec_text(derived).encode("utf-8"):
         try:

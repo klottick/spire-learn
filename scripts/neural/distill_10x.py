@@ -183,7 +183,8 @@ def ledger_view(plan: rss.Plan) -> dict:
         snap = ledger.snapshot()
         return {"header": ledger.header, "cap_core_h": ledger.cap_core_h, "committed_cpu_s": ledger.committed_cpu_s(),
                 "halted": ledger.halted, "cap_reached": ledger.cap_reached, "lanes": snap["lanes"],
-                "halts": [entry.get("reason") for entry in snap["log"] if entry.get("event") == "halt"]}
+                "halts": [entry.get("reason") for entry in snap["log"] if entry.get("event") == "halt"],
+                "late_limits": [entry.get("lane") for entry in snap["log"] if entry.get("event") == "set_lane_limits"]}
 
 
 def _halted_lane(reasons, lane: str) -> str | None:
@@ -223,6 +224,8 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
     ledger = ledger_view(plan)
     header = {key: ledger["header"][key] for key in ("profile", "root", "authority")}
     admitted = ledger["lanes"][lane]
+    if lane in ledger["late_limits"]:  # set after admission: the jobs before it ran without them
+        raise Stop(f"lane {lane}'s C11 limits were set after its admission (set_lane_limits), not admitted with it")
     for key in ("stop_censored_at", "abandon_cpu_s_per_run"):  # the C11 limits the supervisor enforced
         if admitted.get(key) != spec.get(key) or type(admitted.get(key)) is bool:
             raise Stop(f"lane {lane} was admitted with {key} {admitted.get(key)!r}, not its spec's {spec.get(key)!r}")

@@ -921,6 +921,31 @@ class SourcesContractTests(_Case):
             env.play("dx-rss")
             self.assertEqual(env.call("sources", "dx-rss")[0], dx.EXIT_OK)
 
+    def test_c11_limits_set_late(self):
+        """Limits added by ``set_lane_limits`` after the jobs ran never satisfy settlement (fix round 2, I1): the
+        first chunk alone crosses 5 CPU-s per run, which the admitted limit would have stopped, and the final average
+        is below 5, so the lane's final limits and charge look clean."""
+        with self.env() as env, patch.dict(dx.RECORDING, {"dx-rss": (36, 0, 16, 2)}):
+            env.play_predecessor()
+            first, second = 16 * 5.859375, 16 * 1.953125  # 5.86 CPU-s per run, then an average of 3.91
+
+            def record(job):
+                env.record("dx-rss", job, charge=first if job["label"] == "c-000" else second)
+            env.play("dx-rss", limits=(None, None), close=False, record=record)
+            with env.ledger() as ledger:
+                ledger.set_lane_limits("dx-rss", 82, 5.0)
+                ledger.close_lane("dx-rss")
+                lane = ledger.snapshot()["lanes"]["dx-rss"]
+                self.assertEqual((lane["stop_censored_at"], lane["abandon_cpu_s_per_run"]), (82, 5.0))
+                self.assertLess(ledger.reconciled_cpu_s("dx-rss") / 32, 5.0)
+                self.assertFalse(ledger.halted)
+            with env.facts() as facts:
+                with self.assertRaises(pl.Stop) as stop:
+                    dx.settled(facts, "dx-rss")
+            self.assertIn("set_lane_limits", str(stop.exception))
+            result, _, err = env.call("sources", "dx-rss")
+            self.assertEqual(result, dx.EXIT_STOP, err)
+
     def test_out_of_range_reconciled_charge(self):
         """A predecessor whose reconciled total is not a finite CPU-s figure is an input error (exit 2) before the
         recording rule, never an escaped decimal error (fix round 1, I3)."""

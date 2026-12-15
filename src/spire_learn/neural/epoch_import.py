@@ -101,6 +101,10 @@ class NativeTrustError(EpochMismatchError):
     requested scope, a refused path, or a native registry that does not verify."""
 
 
+class _ByteAllowanceError(NativeTrustError):
+    """A file refused inside its read because it exceeds the reader's byte allowance (``_read_leaf``'s ``limit``)."""
+
+
 @dataclass(frozen=True)
 class RuledImport:
     """One artifact Ruling 1 carries across, with the SHAs its source must have."""
@@ -900,7 +904,7 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
         inputs = entry["inputs"]
         need(isinstance(inputs, dict) and set(inputs) == STUDENT_INPUTS,
              f"inputs is exactly {sorted(STUDENT_INPUTS)}")
-        need(inputs["config_sha256"] in NATIVE_STUDENT_CONFIGS,
+        need(_is_sha256(inputs["config_sha256"]) and inputs["config_sha256"] in NATIVE_STUDENT_CONFIGS,
              f"inputs.config_sha256 {inputs['config_sha256']!r} is not a pinned native student config")
         need(_is_sha256(inputs["dataset_sha256"]), "inputs.dataset_sha256 must be a SHA-256 value")
         need(isinstance(inputs["g_run"], str) and _HEX40.match(inputs["g_run"]) is not None,
@@ -1134,7 +1138,7 @@ def _read_leaf(directory_fd: int, name: str, what: str, *, limit: int | None = N
             chunks.append(chunk)
             total += len(chunk)
             if limit is not None and total > limit:
-                raise NativeTrustError(f"{what}: {name} exceeds its {limit}-byte allowance")
+                raise _ByteAllowanceError(f"{what}: {name} exceeds its {limit}-byte allowance")
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -1491,8 +1495,13 @@ def _bind_pinned_student(files: VerifiedStudentFiles, summary: Mapping, name: st
     ruled = RULED_IMPORTS[name]
     pair = _pair(name, ruled, expected_epoch)
     root = repository_root() / files.relative
+    # The receipt spends what remains of the student's byte allowance, and is itself at most MAX_METADATA_BYTES.
+    consumed = len(files.summary) + sum(len(data) for data in files.checkpoint.values())
     try:
-        receipt_bytes = _read_leaf(directory_fd, RECEIPT_NAME, what, limit=_checkpoint.MAX_METADATA_BYTES)
+        receipt_bytes = _read_leaf(directory_fd, RECEIPT_NAME, what,
+                                   limit=min(_checkpoint.MAX_METADATA_BYTES, MAX_STUDENT_BYTES - consumed))
+    except _ByteAllowanceError:
+        raise
     except NativeTrustError:
         raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME} that is a regular file{pair}") from None
     extra = sorted(set(os.listdir(directory_fd)) - {SUMMARY, RECEIPT_NAME, files.chosen_name})

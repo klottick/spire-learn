@@ -940,7 +940,9 @@ class PinsTests(unittest.TestCase):
         identity = ei.template_identity(TARGET_TEMPLATE)
         for purpose in ("evaluate", "warm_start"):
             preflight_checkpoint(s1 / "checkpoint-best", identity, purpose=purpose)
-        with self.assertRaises(CheckpointCompatibilityError):
+        # DISTILL-10X M2: the verified reader refuses resume on the raw path, before anything is read.
+        with self.assertRaisesRegex(ei.NativeTrustError, f"resume is refused in rules epoch {NEW}, which loads only "
+                                                         f"the receipted Ruling-1 imports from {OLD}"):
             preflight_checkpoint(s1 / "checkpoint-best", identity, purpose="resume")
         policy_sha = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
         self.assertEqual(stage2_player.stage2_summary(policy, policy_sha, expected_epoch=NEW)["rules_epoch"], NEW)
@@ -1222,6 +1224,10 @@ class NativeStudentTests(_Imports):
                  "not a pinned native student config"),
                 ("the smoke config", {**good, "inputs": {**inputs, "config_sha256": smoke_config}},
                  "not a pinned native student config"),
+                ("a list config", {**good, "inputs": {**inputs, "config_sha256": [ei.S1B_CONFIG_SHA256]}},
+                 "not a pinned native student config"),
+                ("an object config", {**good, "inputs": {**inputs, "config_sha256": {"sha": ei.S1B_CONFIG_SHA256}}},
+                 "not a pinned native student config"),
                 ("inputs without g_run", {**good, "inputs": {key: value for key, value in inputs.items()
                                                              if key != "g_run"}},
                  "inputs is exactly"),
@@ -1405,6 +1411,18 @@ class NativeStudentTests(_Imports):
                     ei.NativeTrustError, f"resume is refused in rules epoch {NEW}, which loads only the receipted "
                                          f"Ruling-1 imports from {OLD}, for evaluation and warm start"):
                 self.read(path, checkpoint=checkpoint, purpose="resume")
+        # The receipt spends the rest of the student's byte allowance: the exact total is accepted, one byte less is
+        # refused inside the receipt read (the last file read), naming it.
+        total = sum(path.stat().st_size for path in dest.rglob("*") if path.is_file())
+        receipt_size = (dest / ei.RECEIPT_NAME).stat().st_size
+        with patch.object(ei, "MAX_STUDENT_BYTES", total):
+            self.assertEqual(self.read(dest).route, "pinned")
+        for checkpoint, path in ((False, dest), (True, dest / "checkpoint-best")):
+            with self.subTest(allowance=total - 1, checkpoint=checkpoint), \
+                    patch.object(ei, "MAX_STUDENT_BYTES", total - 1), \
+                    self.assertRaisesRegex(ei.NativeTrustError,
+                                           f"{ei.RECEIPT_NAME} exceeds its {receipt_size - 1}-byte allowance"):
+                self.read(path, checkpoint=checkpoint)
         # The receipt is the pinned file; a stray file is not in the receipted tree.
         stray = dest / "stray.json"
         stray.write_text("{}")

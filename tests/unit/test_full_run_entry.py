@@ -1528,13 +1528,34 @@ class VerifiedConsumerTests(unittest.TestCase):
         self.assertEqual(built, {f"{combat}/checkpoint-best": provenance["checkpoint"]["sha256"],
                                  f"{search}/checkpoint-best": provenance["search_student"]["checkpoint_sha256"]})
         self.assertEqual(loaded, list(built.values()))
-        self.assertEqual(provenance["student"]["checkpoint_sha256"], provenance["checkpoint"]["sha256"])
         self.assertEqual(provenance["search_student"]["checkpoint_sha256"],
                          checkpoint_sha256(search / "checkpoint-best")["sha256"])
         self.assertEqual(provenance["search_student"]["admission"], {"route": "admitted", "seq": 2,
                                                                       "scope": "production"})
         self.assertEqual([row["player"] for row in _jsonl(output / "fights.jsonl")],
                          ["combat", "combat", "search", "search"])
+
+    def test_s3_projection_admits_different_students(self):
+        """The writer's ``provenance.student`` keeps its pre-M2 projection (the verified digests travel in the top-level
+        ``provenance.checkpoint`` and the actor handoff only), so the S3 gates' play comparison still admits two
+        correctly pinned arms with different combat students (S3-COMBAT, S3-CYCLE, S3-FINAL)."""
+        from scripts.neural import run_gates
+
+        first = self.world.student()
+        second = self.world.student("artifacts/development/neural-combat/distill/other/train")
+        provenances = [self.main("--combat-player", f"student:{student}")[0]["provenance"]
+                       for student in (first, second)]
+        for provenance, student in zip(provenances, (first, second)):
+            self.assertEqual(set(provenance["student"]),
+                             {"training_output", "training_summary_sha256", "chosen_step", "chosen_name", "checkpoint",
+                              "tied_steps", "final_step", "identity", "template", "template_sha256"})
+            self.assertEqual(provenance["checkpoint"], checkpoint_sha256(student / "checkpoint-best"))
+        self.assertNotEqual(provenances[0]["student"]["training_summary_sha256"],
+                            provenances[1]["student"]["training_summary_sha256"])
+        play = [run_gates._play_identity(provenance, combat_may_differ=True) for provenance in provenances]
+        self.assertEqual(play[0], play[1])
+        self.assertNotEqual(*(run_gates._play_identity(provenance, combat_may_differ=False)
+                              for provenance in provenances))
 
     def test_actor_refuses_snapshot_change(self):
         """``model.pt`` swapped between the parent's resolution and the worker actor's construction is refused, and

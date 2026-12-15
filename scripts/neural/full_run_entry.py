@@ -42,7 +42,8 @@ Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: c
   difference, a missing summary, an unknown family or a non-finite legal logit raises. ``--teachers`` is
   refused without ``--search-player``. ``summary.json`` records the resolved checkpoint, its file hashes and the
   training summary sha256: in a registry epoch the digests of the bytes ``load_student`` verified (the raw text,
-  never normalised), which the worker's actor must read (``expected_checkpoint_sha256``).
+  never normalised), which the worker's actor must read (``expected_checkpoint_sha256``). ``provenance.student``
+  keeps its pre-M2 fields (the digests are ``provenance.checkpoint``; ``STUDENT_RECEIPT_FIELDS``).
 
 ``--search-player student:<absolute dir> --search-kinds K[,K...]`` hands the listed kinds' fights of a ``checkpoint:``
 or ``student:`` run to a second student (S1b at elites and bosses), resolved and verified as ``student:`` is: every
@@ -206,6 +207,9 @@ _TEST_RUN_CAPACITIES: dict | None = None
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
 STUDENT_TEMPLATE = _ROOT / PINNED_STUDENT_TEMPLATE
+# resolve_student's receipt fields (DISTILL-10X M2), kept out of ``provenance.student``: the digests are recorded as
+# ``provenance.checkpoint`` and handed to the actor.
+STUDENT_RECEIPT_FIELDS = ("checkpoint_digest", "checkpoint_sha256", "admission")
 CHARACTER = "ironclad"
 ASCENSION = 20
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/full-run")
@@ -1452,8 +1456,12 @@ def run_chunk(args, output: Path) -> dict:
         "teachers_sha256": None if args.teachers is None or kind != "teacher" else label._file_sha256(args.teachers),
         "calibrated": calibrated, "uncalibrated_allowed": True if kind == "teacher" else None,
         "checkpoint": checkpoint, "checkpoint_model_config": model_config_hash_payload(model_config) if checkpoint else None,
-        "student": None if student is None else {**student, "template": str(STUDENT_TEMPLATE.relative_to(_ROOT)),
-                                                  "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
+        # The pre-M2 projection: the verified digests are provenance.checkpoint (and the actor's), and the admission
+        # is not a play field, so the S3 gates' across-arm comparison is unchanged.
+        "student": None if student is None else {
+            **{key: value for key, value in student.items() if key not in STUDENT_RECEIPT_FIELDS},
+            "template": str(STUDENT_TEMPLATE.relative_to(_ROOT)),
+            "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
         **search_provenance,

@@ -33,7 +33,10 @@ from scripts.neural import pg_long as pl
 from scripts.neural import recipe_eval_entry
 from scripts.neural import run_search_steps as rss
 from scripts.neural import runtime_container as rc
+from scripts.neural import standard_results
+from spire_learn.neural import censor
 from spire_learn.neural import epoch_import as ei
+from spire_learn.neural import rollout_batch as rb
 from spire_learn.neural import run_cases
 from tests.unit import test_run_cases as cases_tests
 
@@ -1173,6 +1176,540 @@ class PanelContractTests(_Case):
             dx.spec_path(env.plan, "dx-smoke-eval").unlink()
             (env.root / rss.TEACHERS).write_text("{}")
             self.assertEqual(env.call("spec", "dx-smoke-eval")[0], dx.EXIT_VOID)
+
+
+# -- headroom rule H --------------------------------------------------------------------------------------------------
+
+CAPACITY_DETAIL = {"group": "hand", "required": 11, "capacity": 10}
+ISSUED_DETAIL = {"counter": "issued_combat_cards", "limit": 4096, "attempted": 4097}
+TERMINALS = {"win": "victory", "loss": "death", "escaped": "escaped"}
+
+
+def pass_outcomes(player: str, job: dict) -> tuple:
+    """On the 12-case panel (SMALL_QUOTAS): 10x wins indices 0..9, S1 wins 0..1 (a = 8, b = 0, p = 2/256), and S1's
+    last two cases are censored (a Ruling-2 Capacity fault and the turn cap)."""
+    i = job["panel_index"]
+    if player == "10x":
+        return ("win",) if i < 10 else ("loss",)
+    if i == 10:
+        return "incomplete", "capacity", CAPACITY_DETAIL
+    if i == 11:
+        return "incomplete", "turn_cap"
+    return ("win",) if i < 2 else ("loss",)
+
+
+def fail_outcomes(player: str, job: dict) -> tuple:
+    return ("win",) if job["panel_index"] < 6 else ("loss",)
+
+
+def smoke_outcomes(player: str, job: dict) -> tuple:
+    return ("win",) if job["panel_index"] < (5 if player == "10x" else 2) else ("escaped",)
+
+
+def _row(job: dict, outcome: tuple) -> dict:
+    word, *censor = outcome
+    row = {"panel_index": job["panel_index"], "shard": job["shard"], "local": job["local"], "outcome": word,
+           "terminal_reason": None if censor else TERMINALS[word], "censor_reason": censor[0] if censor else None,
+           "steps": 17, "kind": job["kind"], "act": job["act"]}
+    if len(censor) > 1:
+        row["censor_detail"] = dict(censor[1])
+    return row
+
+
+def arm_summary(env: Env, manifest: Path, player: str, kinds: str, outcome_of) -> dict:
+    """``recipe_eval_entry``'s v2 summary of one arm job (the fields H reads), on the panel ``load_panel`` gives."""
+    with env.facts():
+        panel = recipe_eval_entry.load_panel(manifest, (kinds,), expected_epoch="gym-1.2.9")
+    cases = {job["case_id"]: _row(job, outcome_of(player, job)) for job in panel["jobs"]}
+    counts = {word: sum(row["outcome"] == word for row in cases.values()) for word in recipe_eval_entry.OUTCOME_WORDS}
+    summary = {"schema": recipe_eval_entry.SCHEMA_V2, "result": "complete", "panel": panel["panel"],
+               "player": "student" if player == "s1" else "teacher", "manifest_sha256": panel["sha256"],
+               "learner_revision": G_1, "dirty": False, "gym_revision": run_cases.RS129_GYM_REVISION,
+               "counts": {"cases": len(cases), **counts}, **censor.tallies(cases.values()), "kinds": [kinds],
+               "panel_cases": panel["panel_cases"], "cases": cases,
+               "provenance": {"panel_size": panel["panel_cases"], "rules_epoch": "gym-1.2.9",
+                              "learner": {"revision": G_1, "dirty": False}}}
+    if player == "s1":
+        summary["checkpoint_sha256"] = S1CK
+        summary["provenance"]["student"] = {"training_summary_sha256": S1_SUMMARY}
+    else:
+        summary.update(teacher="onemove-10x-v2", teacher_config_sha256=rb.SCFG, seed=2026121402,
+                       teachers_sha256=sha((REPO / rss.TEACHERS).read_bytes()))
+    return summary
+
+
+def duplicate_case_text(summary: dict) -> str:
+    """The summary with its first case repeated as a win (a lax parser keeps the last: the win)."""
+    (case_id, row), *_ = summary["cases"].items()
+    win = {**row, "outcome": "win", "terminal_reason": "victory", "censor_reason": None}
+    win.pop("censor_detail", None)
+    pairs = [*summary["cases"].items(), (case_id, win)]
+    text = ", ".join(f"{json.dumps(key)}: {json.dumps(value)}" for key, value in pairs)
+    return json.dumps({**summary, "cases": "@CASES@"}).replace('"@CASES@"', "{" + text + "}")
+
+
+def leaves(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from leaves(item)
+    else:
+        yield value
+
+
+class HeadroomTests(_Case):
+    @contextlib.contextmanager
+    def h_env(self, *, earlier: bool = False):
+        """dx-rss closed (two 16-run chunks, scaled quotas) and RS-129 built from it at the scheduled path;
+        ``earlier``: the lanes before dx-rss closed too (for ``spec dx-col``)."""
+        with self.env() as env, patch.dict(dx.RECORDING, {"dx-rss": (36, 0, 16, 2)}), \
+                cases_tests._patched_quotas(SMALL_QUOTAS):
+            env.play_predecessor()
+            if earlier:
+                for lane in ("dx-gated", "dx-smoke-rec", "dx-smoke-eval"):
+                    env.play(lane, real=False)
+            spec = env.play("dx-rss", record=lambda job: env.record("dx-rss", job, build=env.output_for(
+                job, fights=cases_tests.production_fights)))
+            env.outputs = [cb.entry_output_path(env.header, "rollout-chunk", "dx-rss",
+                                                cb.job_id("dx-rss", job["label"])) for job in spec["jobs"]]
+            self.build_panel(env, env.outputs)
+            yield env
+
+    def build_panel(self, env: Env, chunks, *, smoke: bool = False) -> None:
+        out = dx.manifest_path(env.plan, smoke=smoke).parent
+        if out.exists():
+            shutil.rmtree(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        run_cases.build_rs129_panel(chunks, out=out, smoke=smoke)
+        env.manifest = out / "manifest.json"
+
+    def arms(self, env: Env, outcome_of=pass_outcomes, *, smoke: bool = False, edit=None, text=None, record=None,
+             open_lane: str | None = None) -> None:
+        """The H arm lanes played on the panel: each job's ``eval/summary.json`` is ``arm_summary``'s, after
+        ``edit(lane, label, summary)`` and ``text(lane, label, data)``; ``record(lane, label)`` gives the record's
+        options; ``open_lane`` is left open."""
+        for lane in dx.HEADROOM_LANES[smoke]:
+            def one(job, lane=lane):
+                label, player, kinds = next(row for row in dx.ARMS[lane] if row[0] == job["label"])[:3]
+                summary = arm_summary(env, env.manifest, player, kinds, outcome_of)
+                if edit is not None:
+                    edit(lane, label, summary)
+                data = json.dumps(summary, indent=1, sort_keys=True) + "\n"
+                if text is not None:
+                    data = text(lane, label, summary, data)
+
+                def build(output: Path) -> None:
+                    output.mkdir()
+                    (output / "summary.json").write_text(data)
+                env.record(lane, job, build=build, **(record(lane, label) if record is not None else {}))
+            env.play(lane, record=one, close=lane != open_lane)
+
+    def headroom(self, env: Env, *, smoke: bool = False) -> tuple[int, dict | None, str]:
+        return env.call("headroom", "--manifest", str(dx.manifest_path(env.plan, smoke=smoke)),
+                        *(["--smoke"] if smoke else []))
+
+    def test_headroom_thresholds(self):
+        self.assertEqual(run_cases.RS129_SIZE, 1024)
+        self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=70, b=8), "PASS")  # 62, p ~ 1.7e-13
+        self.assertEqual(dx.headroom_verdict(w10=561, w1=500, a=69, b=8), "FAIL")  # 61
+        self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=62, b=0), "PASS")
+        self.assertGreaterEqual(standard_results.mcnemar_exact(400, 338), 0.01)
+        self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=400, b=338), "FAIL")  # 62 but p ~ 0.0247
+        self.assertEqual(dx.headroom_verdict(w10=500, w1=562, a=8, b=70), "FAIL")  # S1 ahead
+        for p, verdict in ((0.01, "FAIL"), (0.0099, "PASS")):
+            with patch.object(dx.sr, "mcnemar_exact", return_value=p) as exact:
+                self.assertEqual(dx.headroom_verdict(w10=562, w1=500, a=62, b=0), verdict)
+            exact.assert_called_once_with(62, 0)
+        for bad in ((562, 500, 70, 9), (562, 500, True, 8), (562.0, 500, 70, 8), (-1, 0, 0, 1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                dx.headroom_verdict(*bad)
+
+    def test_headroom_censors_are_non_wins_and_reported(self):
+        """1,024 cases: 10x wins 562, S1 500 (a 70, b 8). 21 Ruling-2 censors per arm, all on non-wins: counted as
+        non-wins, the verdict unchanged, reported by reason and detail key; no ceiling."""
+        cases = {f"rs129/run-{i:04d}/fight-001": {"act": 1 + (i % 3 == 0), "kind": ("boss", "elite")[i % 2],
+                                                  "panel_index": i} for i in range(1024)}
+        ids = sorted(cases, key=lambda cid: cases[cid]["panel_index"])
+        wins = {"10x": set(ids[:562]), "s1": set(ids[:492]) | set(ids[562:570])}
+        censored = {"10x": ids[600:621], "s1": ids[700:721]}
+
+        def rows(player: str, *, censors: bool) -> dict:
+            out = {}
+            for k, cid in enumerate(ids):
+                job = {"panel_index": k, "shard": "rs-000", "local": k, **cases[cid]}
+                if cid in wins[player]:
+                    outcome = ("win",)
+                elif censors and cid in censored[player]:
+                    index = censored[player].index(cid)
+                    outcome = ("incomplete", "capacity", CAPACITY_DETAIL) if index < 11 else (
+                        "incomplete", "issued_combat_cards", ISSUED_DETAIL)
+                else:
+                    outcome = ("loss",)
+                out[cid] = _row(job, outcome)
+                keys = {"capacity": "capacity:hand", "issued_combat_cards": "issued_combat_cards"}
+                key = dx.check_outcome(out[cid], cid)  # every row passes the outcome contract
+                self.assertEqual(key, None if outcome[0] != "incomplete" else keys[outcome[1]])
+            return out
+
+        with_censors = dx.headroom_score({player: rows(player, censors=True) for player in ("s1", "10x")}, cases)
+        as_losses = dx.headroom_score({player: rows(player, censors=False) for player in ("s1", "10x")}, cases)
+        for score in (with_censors, as_losses):
+            self.assertEqual((score["w10"], score["w1"], score["a"], score["b"]), (562, 500, 70, 8))
+            self.assertEqual(dx.headroom_verdict(score["w10"], score["w1"], score["a"], score["b"]), "PASS")
+        for player in ("s1", "10x"):
+            arm = with_censors["arms"][player]
+            self.assertEqual(arm["censored_by_reason"], {"capacity": 11, "issued_combat_cards": 10})
+            self.assertEqual(arm["censored_by_detail"], {"capacity:hand": 11, "issued_combat_cards": 10})
+            self.assertEqual(arm["outcomes"]["incomplete"], 21)
+            self.assertEqual(as_losses["arms"][player]["censored_by_reason"], {})
+        self.assertEqual(with_censors["arms"]["10x"]["wins"], 562)
+        self.assertEqual(sum(cell["cases"] for cell in with_censors["arms"]["s1"]["wins_by_act_kind"].values()), 1024)
+        self.assertEqual(sum(cell["wins"] for cell in with_censors["arms"]["s1"]["wins_by_act_kind"].values()), 500)
+
+    def test_headroom_void_inputs(self):
+        def summary_edit(target_label: str, edit, lanes=("dx-rs-s1",)):
+            def apply(lane, label, summary):
+                if lane in lanes and label == target_label:
+                    edit(summary)
+            return {"edit": apply}
+
+        def first_row(summary) -> dict:
+            return next(iter(summary["cases"].values()))
+
+        def row_edit(change, label="boss", lane="dx-rs-s1"):
+            return summary_edit(label, lambda summary: change(first_row(summary)), lanes=(lane,))
+
+        def set_fields(**fields):
+            return lambda row: row.update(fields)
+
+        def edited_fight_starts(env):
+            copy = env.base / "edited" / "run"
+            shutil.copytree(env.outputs[0], copy)
+            rows = [json.loads(line) for line in (copy / "fight_starts.jsonl").read_text().splitlines()]
+            rows[1]["floor"] += 1
+            (copy / "fight_starts.jsonl").write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+            self.build_panel(env, [copy, env.outputs[1]])
+
+        def swap_stratum(notes):
+            elite = next(n for n in notes.values() if (n["act"], n["kind"]) == (1, "elite"))
+            boss = next(n for n in notes.values() if (n["act"], n["kind"]) == (1, "boss"))
+            elite["kind"], boss["kind"] = "boss", "elite"
+            elite["boss"], boss["boss"] = True, False
+
+        def repeat_run(notes):
+            first, second = list(notes.values())[:2]
+            second["run_id"] = first["run_id"]
+
+        def missing_index(notes):
+            max(notes.values(), key=lambda n: n["panel_index"])["panel_index"] = 12
+
+        def changed_summary(env):
+            jid = cb.job_id("dx-rs-s1", "boss")
+            path = cb.entry_output_path(env.header, "recipe-eval", "dx-rs-s1", jid) / "summary.json"
+            path.write_text(path.read_text().replace('"outcome": "loss"', '"outcome": "win"', 1))
+
+        def boss_row_in_elite(lane, label, summary):
+            if (lane, label) == ("dx-rs-s1", "elite"):
+                boss = arm_summary(self.current, self.current.manifest, "s1", "boss", pass_outcomes)
+                case_id, row = next(iter(boss["cases"].items()))
+                summary["cases"][case_id] = row
+
+        def drop_a_case(summary):
+            del summary["cases"][next(iter(summary["cases"]))]
+
+        def unknown_case(summary):
+            summary["cases"]["rs129/run-999/fight-000"] = dict(first_row(summary))
+
+        def non_finite(lane, label, summary, data):
+            if (lane, label) != ("dx-rs-s1", "boss"):
+                return data
+            return json.dumps({**summary, "timing": "@NAN@"}).replace('"@NAN@"', "NaN")
+
+        def duplicate(lane, label, summary, data):
+            return duplicate_case_text(summary) if (lane, label) == ("dx-rs-s1", "boss") else data
+
+        def damaged(fn):
+            return {"damage": fn}
+
+        def annotations(edit):
+            return damaged(lambda env: _rewrite_annotations(env.manifest, edit))
+
+        cases = {
+            # the panel (Task 4's contract, run first)
+            "an edited fight_starts.jsonl": damaged(edited_fight_starts),
+            "a swapped stratum": annotations(swap_stratum),
+            "a repeated run": annotations(repeat_run),
+            "a missing panel index": annotations(missing_index),
+            # the arms
+            "an open lane": {"open_lane": "dx-rs-10x"},
+            "a job at another revision": {"record": lambda lane, label: {"revision": "e" * 40}
+                                          if (lane, label) == ("dx-rs-10x", "elite") else {}},
+            "a dirty learner": summary_edit("boss", _summary_edit("dirty", True)),
+            "a learner at another revision": summary_edit("boss", _summary_edit("learner_revision", "e" * 40)),
+            "another gym revision": summary_edit("elite", _summary_edit("gym_revision", "f" * 40)),
+            "another rules epoch": summary_edit("elite", _summary_edit("provenance.rules_epoch", "gym-1.2.4")),
+            "a summary not matching its recorded digest": damaged(changed_summary),
+            "a duplicate case key": {"text": duplicate},
+            "a non-finite constant": {"text": non_finite},
+            "another manifest_sha256": summary_edit("boss", _summary_edit("manifest_sha256", "0" * 64)),
+            "another panel": summary_edit("boss", _summary_edit("panel", "RS-129-smoke")),
+            "another panel size": summary_edit("boss", _summary_edit("provenance.panel_size", 1024)),
+            "a teacher at another seed": summary_edit("boss", _summary_edit("seed", 7), lanes=("dx-rs-10x",)),
+            "a teacher at another config SHA": summary_edit("elite", _summary_edit("teacher_config_sha256", "c" * 64),
+                                                            lanes=("dx-rs-10x",)),
+            "a teacher at another teachers-file SHA": summary_edit(
+                "boss", _summary_edit("teachers_sha256", "d" * 64), lanes=("dx-rs-10x",)),
+            "another teacher": summary_edit("boss", _summary_edit("teacher", "onemove-v1"), lanes=("dx-rs-10x",)),
+            "S1 at another checkpoint": summary_edit("boss", _summary_edit("checkpoint_sha256", "c" * 64)),
+            "S1 at another summary": summary_edit(
+                "elite", _summary_edit("provenance.student.training_summary_sha256", "e" * 64)),
+            "a student summary in the teacher lane": summary_edit("boss", _summary_edit("player", "student"),
+                                                                  lanes=("dx-rs-10x",)),
+            "another --kinds": summary_edit("boss", _summary_edit("kinds", ["boss", "elite"])),
+            "boss and elite rows overlapping": {"edit": boss_row_in_elite},
+            "a missing case": summary_edit("boss", drop_a_case),
+            "a case outside the panel": summary_edit("elite", unknown_case),
+            "a row disagreeing with its annotation's kind": row_edit(set_fields(kind="elite")),
+            "a row disagreeing with its annotation's act": row_edit(set_fields(act=3)),
+            "a row at another panel index": row_edit(lambda row: row.update(panel_index=row["panel_index"] + 1)),
+            # outcomes
+            "an outcome outside OUTCOME_WORDS": row_edit(set_fields(outcome="victory")),
+            "a win with a censor_reason": row_edit(set_fields(outcome="win", censor_reason="turn_cap"),
+                                                   lane="dx-rs-10x"),
+            "a loss with a censor_detail": row_edit(set_fields(outcome="loss", censor_detail=dict(CAPACITY_DETAIL))),
+            "an escaped with a censor_reason": row_edit(set_fields(outcome="escaped", censor_reason="capacity")),
+            "a row without censor_reason": row_edit(lambda row: row.pop("censor_reason")),
+            "an incomplete with no reason": row_edit(set_fields(outcome="incomplete", censor_reason=None)),
+            "an incomplete with another reason": row_edit(set_fields(outcome="incomplete", censor_reason="run_cap")),
+            "a cap censor with a detail": row_edit(set_fields(outcome="incomplete", censor_reason="turn_cap",
+                                                              censor_detail=dict(CAPACITY_DETAIL))),
+            "a Ruling-2 censor without a detail": row_edit(set_fields(outcome="incomplete", censor_reason="capacity")),
+            "a Ruling-2 detail detail_key rejects": row_edit(set_fields(
+                outcome="incomplete", censor_reason="capacity",
+                censor_detail={"group": "hand", "required": 10, "capacity": 10})),
+            "a Ruling-2 detail of the other reason": row_edit(set_fields(
+                outcome="incomplete", censor_reason="issued_combat_cards", censor_detail=dict(CAPACITY_DETAIL))),
+            "a Ruling-2 detail with an extra key": row_edit(set_fields(
+                outcome="incomplete", censor_reason="capacity", censor_detail={**CAPACITY_DETAIL, "seed": 1})),
+            # faults
+            "a job that failed": {"record": lambda lane, label: {"status": "failed"}
+                                  if (lane, label) == ("dx-rs-s1", "boss") else {}},
+            "a job that timed out": {"record": lambda lane, label: {"status": "failed", "timed_out": True}
+                                     if (lane, label) == ("dx-rs-10x", "boss") else {}},
+        }
+        with self.h_env() as env:  # the undamaged evidence passes
+            self.current = env
+            self.arms(env)
+            code, out, err = self.headroom(env)
+            self.assertEqual((code, out["verdict"]), (dx.EXIT_OK, "PASS"), err)
+        for name, options in cases.items():
+            with self.subTest(name), self.h_env() as env:
+                self.current = env
+                options = dict(options)
+                damage = options.pop("damage", None)
+                self.arms(env, **options)
+                if damage is not None:
+                    damage(env)
+                code, out, err = self.headroom(env)
+                self.assertEqual(code, dx.EXIT_VOID, err)
+                self.assertIsNone(out)
+                self.assertFalse(dx.headroom_path(env.plan, smoke=False).exists())
+
+    def test_headroom_document(self):
+        with self.h_env() as env:
+            self.arms(env)
+            code, out, err = self.headroom(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            path = dx.headroom_path(env.plan, smoke=False)
+            self.assertEqual(path, env.root / "artifacts/development/neural-combat/distill/gym-1.2.9/distill-10x/"
+                                              "gates/headroom.json")
+            stored = path.read_bytes()
+            self.assertEqual(json.loads(stored), out)
+            self.assertEqual(out["panel_sha256"], sha(env.manifest.read_bytes()))
+            self.assertEqual((out["panel"], out["cases"], out["g_run"]), ("RS-129", 12, G_1))
+            for player, lane in (("s1", "dx-rs-s1"), ("10x", "dx-rs-10x")):
+                arm = out["arms"][player]
+                self.assertEqual(arm["lane"], lane)
+                self.assertEqual(arm["jobs"], {jid: nr.load_job(jid)[1] for jid in
+                                               (cb.job_id(lane, "boss"), cb.job_id(lane, "elite"))})
+            self.assertEqual((out["w10"], out["w1"], out["a"], out["b"]), (10, 2, 8, 0))
+            self.assertEqual(out["p_value"], standard_results.mcnemar_exact(8, 0))
+            self.assertEqual(out["verdict"], "PASS")
+            s1 = out["arms"]["s1"]
+            self.assertEqual((s1["wins"], out["arms"]["10x"]["wins"]), (2, 10))
+            self.assertEqual(s1["outcomes"], {"win": 2, "loss": 8, "escaped": 0, "incomplete": 2})
+            self.assertEqual(s1["censored_by_reason"], {"capacity": 1, "turn_cap": 1})
+            self.assertEqual(s1["censored_by_detail"], {"capacity:hand": 1})
+            self.assertEqual(out["arms"]["10x"]["censored_by_reason"], {})
+            cells = out["arms"]["10x"]["wins_by_act_kind"]
+            self.assertEqual(set(cells), {"act 1 boss", "act 1 elite", "act 2 boss", "act 2 elite"})
+            self.assertEqual({name: cell["cases"] for name, cell in cells.items()},
+                             {"act 1 boss": 4, "act 1 elite": 3, "act 2 boss": 3, "act 2 elite": 2})
+            self.assertEqual(sum(cell["wins"] for cell in cells.values()), 10)
+            # Never overwritten.
+            code, again, err = self.headroom(env)
+            self.assertEqual((code, again), (dx.EXIT_VOID, None), err)
+            self.assertEqual(path.read_bytes(), stored)
+            # Only the scheduled manifest path.
+            other = env.base / "copy"
+            shutil.copytree(env.manifest.parent, other)
+            path.unlink()
+            self.assertEqual(env.call("headroom", "--manifest", str(other / "manifest.json"))[0], dx.EXIT_VOID)
+            self.assertFalse(path.exists())
+        with self.h_env() as env:  # valid evidence below the rule: FAIL, exit 5, still documented
+            self.arms(env, fail_outcomes)
+            code, out, err = self.headroom(env)
+            self.assertEqual(code, dx.EXIT_FAIL, err)
+            self.assertEqual((out["w10"], out["w1"], out["a"], out["b"], out["verdict"]), (6, 6, 0, 0, "FAIL"))
+            self.assertEqual(json.loads(dx.headroom_path(env.plan, smoke=False).read_text()), out)
+
+    def test_headroom_document_has_no_seeds_or_records(self):
+        with self.h_env() as env:
+            self.arms(env)
+            code, out, err = self.headroom(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            with env.facts():
+                panel = recipe_eval_entry.load_panel(env.manifest, expected_epoch="gym-1.2.9")
+            numbers = {job["environment_seed"] for job in panel["jobs"]} | {rss.ROLLOUT_SEED, 2026121402}
+            texts = {job["entry"]["recipe"]["record_sha256"] for job in panel["jobs"]}
+            records = []
+            for output in env.outputs:
+                provenance = json.loads((output / "summary.json").read_text())["provenance"]
+                numbers |= set(provenance["run_seeds"])
+                texts |= set(provenance["records"].values())
+                records += [path.read_bytes() for path in (output / "records").iterdir()]
+            self.assertTrue(numbers and texts and records)
+            document = dx.headroom_path(env.plan, smoke=False).read_bytes()
+            for leaf in leaves(json.loads(document)):
+                self.assertNotIn(leaf, numbers)
+                if isinstance(leaf, str):
+                    self.assertFalse(any(text in leaf for text in texts), leaf)
+                    self.assertFalse(any(str(number) in leaf for number in numbers), leaf)
+            for record in records:
+                self.assertNotIn(record, document)
+            self.assertNotIn(b"seed", document)
+
+    def test_collection_handoff(self):
+        def spec_col(env):
+            code, out, err = env.call("spec", "dx-col")
+            dx.spec_path(env.plan, "dx-col").unlink(missing_ok=True)
+            return code, out, err
+
+        with self.h_env(earlier=True) as env:
+            self.arms(env)
+            path = dx.headroom_path(env.plan, smoke=False)
+            code, _, err = spec_col(env)  # no document
+            self.assertEqual(code, dx.EXIT_STOP, err)
+            self.assertIn("headroom", err)
+            self.assertEqual(self.headroom(env)[0], dx.EXIT_OK)
+            stored = path.read_bytes()
+            reads = []
+            real = dx.derive_headroom
+
+            def derive(facts, manifest, **options):
+                reads.append(Path(manifest))
+                return real(facts, manifest, **options)
+
+            with patch.object(dx, "derive_headroom", derive):
+                code, out, err = env.call("spec", "dx-col")
+            self.assertEqual(code, dx.EXIT_OK, err)  # proceeds: the PASS document is H re-derived
+            self.assertEqual(reads, [dx.manifest_path(env.plan, smoke=False)])
+            self.assertEqual(out["headroom"]["verdict"], "PASS")
+            self.assertEqual(out["headroom"]["sha256"], sha(stored))
+            self.assertTrue(dx.spec_path(env.plan, "dx-col").exists())
+            dx.spec_path(env.plan, "dx-col").unlink()
+            document = json.loads(stored)
+            jid = cb.job_id("dx-rs-s1", "boss")
+
+            def other_job(doc):
+                jobs = doc["arms"]["s1"]["jobs"]
+                jobs["dx-rs-s1.boss.a2"] = jobs.pop(jid)
+
+            edits = {
+                "an edited W10": lambda doc: doc.update(w10=11),
+                "an edited job record SHA": lambda doc: doc["arms"]["s1"]["jobs"].update({jid: "0" * 64}),
+                "another panel": lambda doc: doc.update(panel_sha256="1" * 64),
+                "other jobs": other_job,
+                "a dropped field": lambda doc: doc.pop("p_value"),
+            }
+            for name, edit in edits.items():
+                with self.subTest(name):
+                    doc = json.loads(stored)
+                    edit(doc)
+                    path.write_text(dx.spec_text(doc))
+                    code, _, err = spec_col(env)
+                    self.assertEqual(code, dx.EXIT_VOID, err)
+            with self.subTest("the same content, reformatted"):
+                path.write_text(json.dumps(document))
+                self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+            with self.subTest("a duplicate key"):
+                path.write_text(dx.spec_text(document)[:-2] + ', "verdict": "PASS"}\n')
+                self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+            with self.subTest("the document intact, an arm's evidence changed since"):
+                path.write_bytes(stored)
+                self.assertEqual(spec_col(env)[0], dx.EXIT_OK)
+                summary = cb.entry_output_path(env.header, "recipe-eval", "dx-rs-10x",
+                                               cb.job_id("dx-rs-10x", "elite")) / "summary.json"
+                summary.write_text(summary.read_text() + " ")
+                self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+            self.assertFalse(dx.spec_path(env.plan, "dx-col").exists())
+        with self.h_env(earlier=True) as env:  # a FAIL: exit 6; the same FAIL edited to PASS: exit 2
+            self.arms(env, fail_outcomes)
+            self.assertEqual(self.headroom(env)[0], dx.EXIT_FAIL)
+            path = dx.headroom_path(env.plan, smoke=False)
+            stored = path.read_bytes()
+            code, _, err = spec_col(env)
+            self.assertEqual(code, dx.EXIT_STOP, err)
+            self.assertIn("FAIL", err)
+            path.write_text(dx.spec_text({**json.loads(stored), "verdict": "PASS"}))
+            self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+            self.assertFalse(dx.spec_path(env.plan, "dx-col").exists())
+        with self.h_env(earlier=True) as env:  # the smoke's document is no PASS document for dx-col
+            self.arms(env)
+            self.assertEqual(self.headroom(env)[0], dx.EXIT_OK)
+            path = dx.headroom_path(env.plan, smoke=False)
+            document = json.loads(path.read_text())
+            path.write_text(dx.spec_text({**document, "verdict": "SMOKE"}))
+            self.assertEqual(spec_col(env)[0], dx.EXIT_VOID)
+
+    def test_headroom_smoke(self):
+        def smoke_env(env):
+            env.play("dx-smoke-rec")
+            output = cb.entry_output_path(env.header, "rollout-chunk", "dx-smoke-rec", "dx-smoke-rec.c-000.a1")
+            self.build_panel(env, [output], smoke=True)
+
+        with self.env() as env:
+            smoke_env(env)
+            self.arms(env, smoke_outcomes, smoke=True)
+            # Without --smoke: RS-129's lanes are not closed and the manifest is not RS-129.
+            self.assertEqual(env.call("headroom", "--manifest", str(env.manifest))[0], dx.EXIT_VOID)
+            code, out, err = self.headroom(env, smoke=True)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((out["panel"], out["cases"], out["verdict"]), ("RS-129-smoke", 7, "SMOKE"))
+            self.assertEqual((out["w10"], out["w1"], out["a"], out["b"]), (5, 2, 3, 0))
+            self.assertEqual({player: arm["lane"] for player, arm in out["arms"].items()},
+                             {"s1": "dx-smoke-eval", "10x": "dx-smoke-eval"})
+            self.assertEqual(sorted(out["arms"]["10x"]["jobs"]), ["dx-smoke-eval.10x-boss.a1",
+                                                                  "dx-smoke-eval.10x-elite.a1"])
+            path = dx.headroom_path(env.plan, smoke=True)
+            self.assertEqual(path.name, "headroom-smoke.json")
+            self.assertEqual(json.loads(path.read_text()), out)
+            self.assertFalse(dx.headroom_path(env.plan, smoke=False).exists())
+            self.assertEqual(self.headroom(env, smoke=True)[0], dx.EXIT_VOID)  # never twice
+        for name, options in {
+                "a teacher at another seed": {"edit": lambda lane, label, summary: summary.update(seed=7)
+                                              if label == "10x-boss" else None},
+                "a win with a censor": {"edit": lambda lane, label, summary: next(iter(
+                    summary["cases"].values())).update(outcome="win", censor_reason="fight_cap")
+                    if label == "s1-elite" else None}}.items():
+            with self.subTest(name), self.env() as env:
+                smoke_env(env)
+                self.arms(env, smoke_outcomes, smoke=True, **options)
+                self.assertEqual(self.headroom(env, smoke=True)[0], dx.EXIT_VOID)
+                self.assertFalse(dx.headroom_path(env.plan, smoke=True).exists())
 
 
 class ConstantsTests(unittest.TestCase):

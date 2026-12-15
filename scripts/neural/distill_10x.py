@@ -10,6 +10,7 @@ shows it clean at ``--g-run`` (``G_1``), whichever checkout runs this script.
 distill_10x.py --state-dir DIR --g-run G_1 spec LANE                     # the lane's spec file and three commands
 distill_10x.py --state-dir DIR --g-run G_1 sources LANE                  # a closed recording lane's evidence
 distill_10x.py --state-dir DIR --g-run G_1 panel --manifest PATH [--smoke]   # the RS-129 (smoke) panel SHA
+distill_10x.py --state-dir DIR --g-run G_1 headroom --manifest PATH [--smoke]  # headroom rule H and its document
 ```
 
 The two global options come before the verb and are both required: ``--g-run`` is 40-hex and ``--state-dir`` an
@@ -33,14 +34,25 @@ absolute directory holding ``budget.json`` (the supervisor's own host state); ot
   ``run_cases.parse_manifest``; its sources exactly the recording lane's jobs by their recorded summary and
   fight-start digests; its annotations, read from the bytes the manifest pins, equal to the recorded fight starts and
   meeting the frozen panel (quotas, one case per run, panel indices 0..n-1 in (run, fight) order).
+- **Headroom rule H** (``headroom``, spec §6): the panel contract first; then every job of the closed arm lanes
+  (``dx-rs-s1`` and ``dx-rs-10x``, or the smoke's ``dx-smoke-eval``): settled, its output unchanged, its
+  ``eval/summary.json`` read once against its recorded digest and parsed strictly, of the panel's SHA, its job's
+  ``--kinds`` and the pinned player (S1's checkpoint and summary, or the teacher, its config, its teachers file and
+  seed), its rows exactly the panel's cases of that kind by annotation, each outcome matching its censor state; only
+  then the arithmetic: PASS iff ``Fraction(W10 - W1, 1024) >= 6/100`` and ``mcnemar_exact(a, b) < 0.01``, else
+  FAIL (the smoke: SMOKE). Censored cases are non-wins, reported by reason and detail key, with no ceiling. The
+  document ``$DX/gates/headroom.json`` (``headroom-smoke.json``) is written by exclusive create; ``spec dx-col``
+  proceeds only if it is, byte for byte, H re-derived now, with verdict PASS.
 
-Exits: 0 OK, 2 VOID or an input error, 6 STOP (``pg_long``'s codes). Importing this module has no side effects.
+Exits: 0 OK (PASS or SMOKE for ``headroom``), 5 FAIL, 2 VOID or an input error, 6 STOP (``pg_long``'s codes).
+Importing this module has no side effects.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -55,12 +67,15 @@ if __package__ in (None, ""):
 from scripts.neural import cpu_budget as cb  # noqa: E402
 from scripts.neural import native_registry as nr  # noqa: E402
 from scripts.neural import pg_long as pl  # noqa: E402
+from scripts.neural import recipe_eval_entry as rev  # noqa: E402
 from scripts.neural import run_search_steps as rss  # noqa: E402
+from scripts.neural import standard_results as sr  # noqa: E402
+from spire_learn.neural import censor as fault_censors  # noqa: E402
 from spire_learn.neural import epoch_import as ei  # noqa: E402
 from spire_learn.neural import rollout_batch as rb  # noqa: E402
 from spire_learn.neural import run_cases  # noqa: E402
 
-EXIT_OK, EXIT_VOID, EXIT_STOP = pl.EXIT_OK, pl.EXIT_ERROR, pl.EXIT_STOP
+EXIT_OK, EXIT_VOID, EXIT_FAIL, EXIT_STOP = pl.EXIT_OK, pl.EXIT_ERROR, pl.EXIT_FAIL, pl.EXIT_STOP
 Stop = pl.Stop
 
 # -- pinned values (plan "Global Constraints") ------------------------------------------------------------------------
@@ -76,6 +91,7 @@ S1_SUMMARY = run_cases.RS129_S1_SUMMARY_SHA256
 ASCENSION = 20  # every recording and panel case is A20 (full_run_entry.ASCENSION)
 TEACHER, TEACHER_SEED = "onemove-10x-v2", 2026121402
 TEACHERS_SHA256 = "68443fc43ebe3ac3959467f8348bba88c047094b2a429a9aa5e4101f56d3bf75"
+TEACHER_CONFIG_SHA256 = rb.SCFG  # onemove-10x-v2's config in that file (SCFG)
 GATED_SELECTORS = ("--repin-129-gym", "--repin-129-censor")
 SELECTOR = (4, 3600)  # cpus, timeout s
 RECORDING_TIMEOUT_S = 600  # the smoke recording's chunk timeout (dx-rss and dx-col take the recording rule's)
@@ -93,6 +109,12 @@ ARMS = {
 }
 # Fixed reservations in core-h (the lane table); dx-rss and dx-col take the recording rule's.
 RESERVATIONS = {"dx-gated": 6.0, "dx-smoke-rec": 2.0, "dx-smoke-eval": 21.7, "dx-rs-s1": 4.4, "dx-rs-10x": 49.4}
+# H's arm lanes: RS-129's two, or the smoke's one (every ARMS row names its player).
+HEADROOM_LANES = {False: ("dx-rs-s1", "dx-rs-10x"), True: ("dx-smoke-eval",)}
+PLAYERS = ("s1", "10x")
+H_MARGIN, H_ALPHA = Fraction(6, 100), 0.01  # rule H (spec §6): W10 - W1 >= 6% of the panel, exact McNemar p < 0.01
+CAP_CENSORS = ("fight_cap", "turn_cap")  # recipe_eval_entry's cap censors; Ruling 2's are FAULT_CENSOR_REASONS
+HEADROOM_SCHEMA = "spire-learn-distill-10x-headroom-v1"
 SMOKE_REC, RSS = "dx-smoke-rec", "dx-rss"
 PANEL_LANES = {False: RSS, True: SMOKE_REC}  # smoke -> the recording lane its panel is built from
 DX = Path("distill/gym-1.2.9/distill-10x")  # under $A
@@ -322,9 +344,11 @@ def recording_contract(facts, lane: str) -> list[dict]:
 
 
 def _exact(found, wanted) -> bool:
-    """Equal with the same types (so ``0`` is not ``False`` and ``1`` not ``True`` or ``1.0``), tuples item by item."""
-    if isinstance(wanted, tuple):
-        return isinstance(found, tuple) and len(found) == len(wanted) and all(map(_exact, found, wanted))
+    """Equal with the same types (so ``0`` is not ``False`` and ``1`` not ``True`` or ``1.0``), tuples and lists item
+    by item."""
+    if isinstance(wanted, (tuple, list)):
+        return (type(found) is type(wanted) and len(found) == len(wanted)
+                and all(map(_exact, found, wanted)))
     return type(found) is type(wanted) and found == wanted
 
 
@@ -361,6 +385,12 @@ def _quotas(smoke: bool) -> Counter:
 def panel_contract(facts, manifest: Path, *, smoke: bool) -> dict:
     """The RS-129 (or smoke) manifest against its closed recording lane (spec §5); returns the panel SHA and
     counts. Any breach is VOID."""
+    return _panel_contract(facts, manifest, smoke=smoke)[0]
+
+
+def _panel_contract(facts, manifest: Path, *, smoke: bool) -> tuple[dict, dict]:
+    """``panel_contract``, also returning each case's checked annotation by panel case id: ``act``, ``kind`` and
+    ``panel_index``."""
     lane = PANEL_LANES[smoke]
     jobs = recording_contract(facts, lane)
     manifest = Path(manifest).resolve()
@@ -394,7 +424,7 @@ def panel_contract(facts, manifest: Path, *, smoke: bool) -> dict:
         text = _read_output(job["record"], "fight_starts.jsonl", key[1]).decode("utf-8")
         rows = [_strict(line, f"job {job['job']} fight_starts.jsonl") for line in text.splitlines()]
         starts[key] = {row.get("case_id"): row for row in rows if isinstance(row, dict)}
-    position, previous, runs, strata = 0, None, set(), Counter()
+    position, previous, runs, strata, annotated = 0, None, set(), Counter(), {}
     for k, block in enumerate(m["shards"]):
         name = f"rs-{k:03d}"
         if block.get("name") != name or block.get("index") != k:
@@ -425,19 +455,228 @@ def panel_contract(facts, manifest: Path, *, smoke: bool) -> dict:
                 raise _void(f"shard {name}: case {case.case_id} repeats a run or breaks the (run, fight) order")
             runs.add(start["run_id"])
             strata[run_cases.rs129_strata(start)] += 1
+            if case.case_id in annotated:
+                raise _void(f"shard {name}: case {case.case_id} appears twice in the panel")
+            annotated[case.case_id] = {"act": note["act"], "kind": note["kind"], "panel_index": position}
             previous, position = order, position + 1
     if strata != _quotas(smoke):
         raise _void(f"{manifest}: its strata {dict(strata)} are not {panel}'s quotas {dict(_quotas(smoke))}")
-    return {"panel": panel, "manifest": str(manifest), "panel_sha256": panel_sha, "cases": position,
-            "lane": lane, "jobs": [job["job"] for job in jobs]}
+    return ({"panel": panel, "manifest": str(manifest), "panel_sha256": panel_sha, "cases": position,
+             "lane": lane, "jobs": [job["job"] for job in jobs]}, annotated)
+
+
+# -- headroom rule H -------------------------------------------------------------------------------------------------
+
+def headroom_path(plan: rss.Plan, *, smoke: bool) -> Path:
+    """H's document, ``$DX/gates/headroom.json`` (the smoke's ``headroom-smoke.json``)."""
+    return plan.a / DX / "gates" / ("headroom-smoke.json" if smoke else "headroom.json")
+
+
+def headroom_verdict(w10: int, w1: int, a: int, b: int) -> str:
+    """Rule H (spec §6) on RS-129's wins: PASS iff ``Fraction(w10 - w1, 1024) >= 6/100`` and
+    ``mcnemar_exact(a, b) < 0.01``, else FAIL. ``w10 - w1`` must be ``a - b`` (the same paired cases)."""
+    if any(type(count) is not int or count < 0 for count in (w10, w1, a, b)) or w10 - w1 != a - b:
+        raise ValueError(f"H needs counts with W10 - W1 = a - b, got W10 {w10!r}, W1 {w1!r}, a {a!r}, b {b!r}")
+    margin = Fraction(w10 - w1, run_cases.RS129_SIZE) >= H_MARGIN
+    return "PASS" if margin and sr.mcnemar_exact(a, b) < H_ALPHA else "FAIL"
+
+
+def check_outcome(row, where: str) -> str | None:
+    """A summary row's outcome against its censor state (spec §5); returns its censor key (``fight_cap``,
+    ``turn_cap``, or Ruling 2's ``censor.detail_key``), None if uncensored. Anything else is VOID."""
+    if not isinstance(row, dict):
+        raise _void(f"{where}: its row is not an object")
+    outcome = row.get("outcome")
+    if type(outcome) is not str or outcome not in rev.OUTCOME_WORDS:
+        raise _void(f"{where}: outcome {outcome!r} is not one of {', '.join(rev.OUTCOME_WORDS)}")
+    if "censor_reason" not in row:
+        raise _void(f"{where}: its row has no censor_reason")
+    reason = row["censor_reason"]
+    if outcome != "incomplete":
+        if reason is not None or "censor_detail" in row:
+            raise _void(f"{where}: outcome {outcome} carries a censor (censor_reason {reason!r}"
+                        f"{', a censor_detail' if 'censor_detail' in row else ''})")
+        return None
+    if reason in CAP_CENSORS and type(reason) is str:
+        if "censor_detail" in row:
+            raise _void(f"{where}: its {reason} censor carries a detail")
+        return reason
+    if reason not in fault_censors.FAULT_CENSOR_REASONS or type(reason) is not str:
+        raise _void(f"{where}: an incomplete case names censor {reason!r}, not {', '.join(CAP_CENSORS)} or a "
+                    f"Ruling-2 reason ({', '.join(fault_censors.FAULT_CENSOR_REASONS)})")
+    detail = row.get("censor_detail")
+    censor = fault_censors.censor_from_json({"reason": reason, "detail": detail, "gameplay_recorded": None})
+    try:
+        key = fault_censors.detail_key(reason, detail)
+    except ValueError as error:
+        raise _void(f"{where}: {error}") from None
+    if censor is None or censor.key != key:  # exactly the allow-listed detail, no other field
+        raise _void(f"{where}: its {reason} censor detail is not the exact allow-listed detail")
+    return key
+
+
+def _arm_summary(summary, jid: str, player: str, kinds: str, panel: dict, cases: dict, g_run: str) -> dict:
+    """One arm job's checked ``eval/summary.json``: its rows by case id, exactly the panel's cases of ``kinds``."""
+    if not isinstance(summary, dict) or not isinstance(summary.get("provenance"), dict):
+        raise _void(f"job {jid}: its eval summary is not a summary object")
+    provenance = summary["provenance"]
+    student = provenance.get("student") if isinstance(provenance.get("student"), dict) else {}
+    found = {"schema": summary.get("schema"), "result": summary.get("result"), "panel": summary.get("panel"),
+             "manifest_sha256": summary.get("manifest_sha256"), "kinds": summary.get("kinds"),
+             "panel_cases": summary.get("panel_cases"), "panel_size": provenance.get("panel_size"),
+             "learner_revision": summary.get("learner_revision"), "dirty": summary.get("dirty"),
+             "gym_revision": summary.get("gym_revision"), "rules_epoch": provenance.get("rules_epoch"),
+             "player": summary.get("player")}
+    wanted = {"schema": rev.SCHEMA_V2, "result": "complete", "panel": panel["panel"],
+              "manifest_sha256": panel["panel_sha256"], "kinds": [kinds], "panel_cases": panel["cases"],
+              "panel_size": panel["cases"], "learner_revision": g_run, "dirty": False,
+              "gym_revision": run_cases.RS129_GYM_REVISION, "rules_epoch": EPOCH,
+              "player": "student" if player == "s1" else "teacher"}
+    if player == "s1":
+        found.update(checkpoint=summary.get("checkpoint_sha256"), s1_summary=student.get("training_summary_sha256"))
+        wanted.update(checkpoint=S1CK, s1_summary=S1_SUMMARY)
+    else:
+        found.update({key: summary.get(key) for key in ("teacher", "teacher_config_sha256", "teachers_sha256",
+                                                        "seed")})
+        wanted.update(teacher=TEACHER, teacher_config_sha256=TEACHER_CONFIG_SHA256, teachers_sha256=TEACHERS_SHA256,
+                      seed=TEACHER_SEED)
+    for name in wanted:
+        if not _exact(found[name], wanted[name]):
+            raise _void(f"job {jid}: its eval summary records {name} {found[name]!r}, not {wanted[name]!r}")
+    rows = summary.get("cases")
+    if not isinstance(rows, dict):
+        raise _void(f"job {jid}: its eval summary's cases are not an object")
+    for case_id, row in rows.items():
+        where = f"job {jid} case {case_id}"
+        note = cases.get(case_id)
+        if note is None:
+            raise _void(f"{where}: not a case of the panel")
+        check_outcome(row, where)
+        if note["kind"] != kinds:
+            raise _void(f"{where}: an Act {note['act']} {note['kind']} case in a --kinds {kinds} job")
+        if not all(_exact(row.get(key), note[key]) for key in ("act", "kind", "panel_index")):
+            raise _void(f"{where}: its act, kind and panel index are not its annotation's")
+    missing = sorted(set(case_id for case_id, note in cases.items() if note["kind"] == kinds) - set(rows))
+    if missing:
+        raise _void(f"job {jid}: its eval summary misses {len(missing)} {kinds} case(s) of the panel ({missing[0]})")
+    return rows
+
+
+def arm_contract(facts, lane: str, panel: dict, cases: dict) -> dict:
+    """A settled H arm lane (spec §5): each job's record checks and its ``eval/summary.json`` read once against its
+    recorded digest and checked (``_arm_summary``). Returns ``{player: {"lane", "jobs": {job ID: record SHA},
+    "rows": {case id: row}}}``. Raises a STOP for an unsettled lane, VOID for any other breach."""
+    spec, records = _settled(facts, lane)
+    out = {}
+    for job, (label, player, kinds, _, _) in zip(spec["jobs"], ARMS[lane], strict=True):
+        jid = cb.job_id(lane, label)
+        rec = records[jid]
+        try:
+            loaded, record_sha = nr.load_job(jid)
+            if loaded != rec:
+                raise nr.AdmissionRefused(f"job {jid}: its host record changed while it was read")
+            nr.require_designated_output(rec)
+            nr.require_current_digests(rec)
+        except nr.AdmissionRefused as error:
+            raise _void(f"lane {lane}: {error}") from None
+        rel = _output_relative(rec)
+        digest = rec["end"]["digests"].get(f"{rel}/{rev.SUMMARY}")
+        if digest is None:
+            raise _void(f"lane {lane}: job {jid}'s record digests no {rel}/{rev.SUMMARY}")
+        summary = _strict(_read_output(rec, rev.SUMMARY, digest).decode("utf-8"), f"job {jid} eval summary")
+        rows = _arm_summary(summary, jid, player, kinds, panel, cases, facts.plan.g_run)
+        arm = out.setdefault(player, {"lane": lane, "jobs": {}, "rows": {}})
+        if set(rows) & set(arm["rows"]):
+            raise _void(f"lane {lane}: job {jid}'s cases overlap its arm's other job")
+        arm["jobs"][jid] = record_sha
+        arm["rows"].update(rows)
+    return out
+
+
+def headroom_score(rows: dict, cases: dict) -> dict:
+    """H's arithmetic on checked rows (``{player: {case id: row}}`` over the same cases): W10, W1, a (only 10x
+    wins), b (only S1 wins), the exact McNemar p and, per arm, wins, outcomes, censors (by reason and detail key,
+    non-wins with no ceiling) and wins by act and kind."""
+    wins = {player: {case_id for case_id, row in rows[player].items() if row["outcome"] == "win"}
+            for player in PLAYERS}
+    a, b = len(wins["10x"] - wins["s1"]), len(wins["s1"] - wins["10x"])
+    arms = {}
+    for player in PLAYERS:
+        cells = {}
+        for case_id, note in sorted(cases.items(), key=lambda item: item[1]["panel_index"]):
+            cell = cells.setdefault(f"act {note['act']} {note['kind']}", {"cases": 0, "wins": 0})
+            cell["cases"] += 1
+            cell["wins"] += int(case_id in wins[player])
+        outcomes = Counter(row["outcome"] for row in rows[player].values())
+        arms[player] = {"wins": len(wins[player]), "outcomes": {word: outcomes[word] for word in rev.OUTCOME_WORDS},
+                        **fault_censors.tallies(rows[player].values()), "wins_by_act_kind": dict(sorted(cells.items()))}
+    return {"w10": len(wins["10x"]), "w1": len(wins["s1"]), "a": a, "b": b, "p_value": sr.mcnemar_exact(a, b),
+            "arms": arms}
+
+
+def derive_headroom(facts, manifest: Path, *, smoke: bool = False) -> dict:
+    """H's document, derived read-only and written nowhere: the panel contract first, then every arm job, then the
+    arithmetic. Any breach, an unsettled lane included, is VOID. The smoke applies the same contract to RS-129-smoke
+    and its quotas; its verdict is SMOKE."""
+    plan = facts.plan
+    scheduled = manifest_path(plan, smoke=smoke)
+    if Path(manifest).resolve() != scheduled.resolve():
+        raise _void(f"{manifest} is not the manifest the arms were scheduled on ({scheduled})")
+    try:
+        panel, cases = _panel_contract(facts, scheduled, smoke=smoke)
+        arms = {}
+        for lane in HEADROOM_LANES[smoke]:
+            arms.update(arm_contract(facts, lane, panel, cases))
+    except Stop as stop:  # H reads only settled lanes: anything else is no evidence
+        raise _void(f"headroom: {stop}") from None
+    for player in PLAYERS:
+        if player not in arms or set(arms[player]["rows"]) != set(cases):
+            raise _void(f"headroom: the {player} arm does not cover the panel's {len(cases)} cases exactly once")
+    score = headroom_score({player: arms[player]["rows"] for player in PLAYERS}, cases)
+    verdict = "SMOKE" if smoke else headroom_verdict(score["w10"], score["w1"], score["a"], score["b"])
+    return {"schema": HEADROOM_SCHEMA, "panel": panel["panel"], "manifest": panel["manifest"],
+            "panel_sha256": panel["panel_sha256"], "cases": panel["cases"], "g_run": plan.g_run,
+            "rule": (f"PASS iff Fraction(W10 - W1, {run_cases.RS129_SIZE}) >= Fraction(6, 100) and "
+                     f"mcnemar_exact(a, b) < {H_ALPHA}; censored cases are non-wins"),
+            "w10": score["w10"], "w1": score["w1"], "a": score["a"], "b": score["b"], "p_value": score["p_value"],
+            "arms": {player: {"lane": arms[player]["lane"], "jobs": dict(sorted(arms[player]["jobs"].items())),
+                              **score["arms"][player]} for player in PLAYERS},
+            "verdict": verdict}
+
+
+def cmd_headroom(facts, manifest: Path, *, smoke: bool) -> tuple[dict, int]:
+    """Derive H and write its document by exclusive create; exit 0 PASS (or SMOKE), 5 FAIL."""
+    path = headroom_path(facts.plan, smoke=smoke)
+    if os.path.lexists(path):
+        raise _void(f"{path} exists: H's document is never written twice")
+    document = derive_headroom(facts, manifest, smoke=smoke)
+    write_exclusive(path, document, "H's document")
+    return document, EXIT_FAIL if document["verdict"] == "FAIL" else EXIT_OK
 
 
 # -- prerequisites, the budget and the spec --------------------------------------------------------------------------
 
-def collection_handoff(plan: rss.Plan, facts) -> None:
-    """``spec dx-col``'s prerequisite: H's PASS document, re-derived from the panel and jobs it cites. The headroom
-    reader is DISTILL-10X Task 5; until it lands, ``dx-col`` is never specified."""
-    raise Stop("spec dx-col needs headroom rule H's PASS document, re-derived by the headroom reader (not here yet)")
+def collection_handoff(plan: rss.Plan, facts) -> dict:
+    """``spec dx-col``'s prerequisite: H's stored document must be, byte for byte, H re-derived now
+    (``derive_headroom``) from RS-129 and the closed arm lanes, so the document is never trusted on its own; an
+    edited or foreign document is VOID. No document, or H's FAIL, is a STOP."""
+    path = headroom_path(plan, smoke=False)
+    try:
+        stored = path.read_bytes()
+    except FileNotFoundError:
+        raise Stop(f"spec dx-col needs headroom rule H's PASS document {path}: there is none") from None
+    derived = derive_headroom(facts, manifest_path(plan, smoke=False))
+    if stored != spec_text(derived).encode("utf-8"):
+        try:
+            document = _strict(stored.decode("utf-8"), f"H's document {path}")
+            differ = sorted(key for key in set(document) | set(derived) if document.get(key) != derived.get(key))
+        except (rss.StepsError, UnicodeDecodeError, AttributeError):
+            differ = ["the whole document"]
+        raise _void(f"{path} is not H re-derived from its panel and jobs (differs: {', '.join(differ) or 'bytes'})")
+    if derived["verdict"] != "PASS":
+        raise Stop(f"H is {derived['verdict']} ({path}): no collection, the project stops before labelling")
+    return {"document": str(path), "sha256": hashlib.sha256(stored).hexdigest(), "verdict": derived["verdict"],
+            "panel_sha256": derived["panel_sha256"]}
 
 
 def check_teachers(plan: rss.Plan) -> None:
@@ -455,7 +694,7 @@ def prerequisite(plan: rss.Plan, facts, lane: str) -> dict | None:
         smoke = lane == "dx-smoke-eval"
         return panel_contract(facts, manifest_path(plan, smoke=smoke), smoke=smoke)
     if lane == "dx-col":
-        collection_handoff(plan, facts)
+        return collection_handoff(plan, facts)
     return None
 
 
@@ -467,13 +706,18 @@ def project_commitment(lanes: dict) -> float:
 
 def write_spec(path: Path, spec: dict) -> None:
     """The lane spec, by exclusive create (never over an existing file)."""
+    write_exclusive(path, spec, "a spec")
+
+
+def write_exclusive(path: Path, document: dict, what: str) -> None:
+    """``spec_text(document)`` at ``path`` by exclusive create (never over an existing file)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(spec_text(spec))
+    temporary.write_text(spec_text(document))
     try:
         os.link(temporary, path)
     except FileExistsError:
-        raise _void(f"{path} exists: a spec is never written twice") from None
+        raise _void(f"{path} exists: {what} is never written twice") from None
     finally:
         temporary.unlink()
 
@@ -515,7 +759,7 @@ def cmd_spec(facts, lane: str) -> dict:
     if limits is not None:
         out["limits"] = limits
     if checked is not None:
-        out["panel"] = checked
+        out["headroom" if lane == "dx-col" else "panel"] = checked
     return out
 
 
@@ -544,6 +788,10 @@ def build_parser() -> argparse.ArgumentParser:
     panel = sub.add_parser("panel", help="check the RS-129 (or smoke) manifest against its recording lane")
     panel.add_argument("--manifest", type=Path, required=True)
     panel.add_argument("--smoke", action="store_true", help="RS-129-smoke, from dx-smoke-rec")
+    headroom = sub.add_parser("headroom", help="derive headroom rule H from the closed arm lanes and write its "
+                                               "document (exit 0 PASS or SMOKE, 5 FAIL, 2 VOID)")
+    headroom.add_argument("--manifest", type=Path, required=True)
+    headroom.add_argument("--smoke", action="store_true", help="RS-129-smoke, from dx-smoke-eval (verdict SMOKE)")
     return parser
 
 
@@ -561,6 +809,7 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return EXIT_VOID
     state_dir = Path(args.state_dir)
+    code = EXIT_OK
     try:
         if os.environ.get(ei.RUNNER_OUTPUT_ENV):
             raise _void(f"the controller never runs inside a runner ({ei.RUNNER_OUTPUT_ENV} is set)")
@@ -575,6 +824,8 @@ def main(argv=None) -> int:
                 out = cmd_spec(facts, args.lane)
             elif args.command == "sources":
                 out = cmd_sources(facts, args.lane)
+            elif args.command == "headroom":
+                out, code = cmd_headroom(facts, args.manifest, smoke=args.smoke)
             else:
                 try:
                     out = panel_contract(facts, args.manifest, smoke=args.smoke)
@@ -587,7 +838,7 @@ def main(argv=None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_VOID
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
-    return EXIT_OK
+    return code
 
 
 if __name__ == "__main__":

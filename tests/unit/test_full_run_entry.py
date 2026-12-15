@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -17,7 +18,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts.neural import full_run_entry as full
+from spire_learn.neural import checkpoint_digest
+from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import search_view
+from spire_learn.neural.checkpoint_digest import checkpoint_sha256
 from spire_learn.neural.config import model_config_hash
 from spire_learn.neural.cases import environment_seed_for
 from spire_learn.neural.gym_contracts import EpochMismatchError
@@ -25,6 +29,7 @@ from spire_learn.neural.noncombat_heuristic import CardPriority, Choice, Noncomb
 from spire_learn.neural.standard_stream import PANEL_SEED_OFFSET
 from tests.unit.test_epoch_import import pin_fixture_import
 from tests.unit.test_noncombat_heuristic import DESCRIPTOR, VOCAB, Boundary
+from tests.unit.test_student_eval import NativeWorld, open_spy, reader_spy
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -414,8 +419,8 @@ class CommandLineTests(unittest.TestCase):
         refused = {
             "--search-kinds needs --search-player": (*student[:2], "--search-kinds", "elite", *common),
             "--search-player needs --search-kinds": (*student, "--search-player", "teacher:onemove-10x-v2", *common),
-            "--search-player must be teacher:<name>": (*student, "--search-player", "student:/abs/other",
-                                                       "--search-kinds", "boss", *common),
+            "--search-player must be teacher:<name> or student:<absolute directory>": (
+                *student, "--search-player", "checkpoint:/abs/other", "--search-kinds", "boss", *common),
             "--search-player needs --teachers": ("--combat-player", "student:/abs/train", *search, *common),
             "unknown fight kind 'miniboss'": (*student, "--search-player", "teacher:t", "--search-kinds",
                                               "elite,miniboss", *common),
@@ -429,6 +434,41 @@ class CommandLineTests(unittest.TestCase):
             "--search-player is not for --record-replay": (*student, *search, "--panel", "selection-256",
                                                            "--record-replay", *common),
             "--teachers is only for teacher": (*student, *common),
+        }
+        for message, argv in refused.items():
+            with self.subTest(message=message):
+                self.assertIn(message, self._main(*argv))
+
+
+    def test_student_search_player(self):
+        """``--search-player student:<absolute dir>`` is accepted with a ``checkpoint:`` or ``student:`` combat player
+        and no ``--teachers``; refused with ``--teachers``, a ``teacher:`` combat player, ``--record-replay`` or a
+        relative directory."""
+        out = str(self.root / "out")
+        search = ("--search-player", "student:/abs/s1b", "--search-kinds", "elite,boss")
+        common = ("--runs", "0:1", "--seed", "1", "--output", out)
+        seen = []
+
+        def chunk(args, output):
+            seen.append(args)
+            return {"aggregates": {}}
+
+        with patch.object(full, "run_chunk", side_effect=chunk), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(full.main(["--combat-player", "student:/abs/s1", *search, *common]), 0)
+            self.assertEqual(full.main(["--combat-player", "checkpoint:/abs/c", *search, "--runs", "0:1", "--seed",
+                                        "1", "--output", str(self.root / "two")]), 0)
+        self.assertEqual([(args.search_player, args.search_kinds, args.teachers) for args in seen],
+                         [(("student", "/abs/s1b"), ("elite", "boss"), None)] * 2)
+        refused = {
+            "--search-player student: takes no --teachers": (
+                "--combat-player", "student:/abs/s1", "--teachers", str(PROBE_TEACHERS), *search, *common),
+            "--search-player is for a checkpoint: or student: combat player": (
+                "--combat-player", "teacher:current-v2", "--teachers", str(PROBE_TEACHERS), *search, *common),
+            "--search-player is not for --record-replay": (
+                "--combat-player", "student:/abs/s1", *search, "--panel", "selection-256", "--record-replay", *common),
+            "student:<path> must be an absolute path": (
+                "--combat-player", "student:/abs/s1", "--search-player", "student:relative/s1b", "--search-kinds",
+                "boss", *common),
         }
         for message, argv in refused.items():
             with self.subTest(message=message):
@@ -795,19 +835,26 @@ class StudentResolveTests(unittest.TestCase):
                          hashlib.sha256((root / "summary.json").read_bytes()).hexdigest())
 
     def test_faults_raise(self):
-        with self.assertRaises(OSError):
+        # In gym-1.2.9 the verified reader comes first: a directory without a summary (here outside the root) is
+        # refused before any summary check.
+        with self.assertRaises(EpochMismatchError):
             full.resolve_student(str(self.enterContext(tempfile.TemporaryDirectory())))  # no summary.json
         root = self._directory()
         wrong = json.loads((root / "summary.json").read_text())["identity"]
-        for key, value in (("objective_id", "spire-learn-combat-winloss-v1"), ("model_id", "other-family"),
-                           ("config_hashes", {"model": "0" * 64})):
+        # Summary checks run on the verified bytes of a student the reader accepts (each pinned in turn).
+        for key, value, message in (("objective_id", "spire-learn-combat-winloss-v1", "objective_id"),
+                                    ("model_id", "other-family", "model_id"),
+                                    ("config_hashes", {"model": "0" * 64}, "model config hash")):
             with self.subTest(key=key):
                 bad = self._directory(identity={**wrong, key: value})
-                with self.assertRaises(ValueError):
+                pin_fixture_import(self, bad)
+                with self.assertRaisesRegex(ValueError, message):
                     full.resolve_student(str(bad))
-        with self.assertRaises(ValueError):
-            full.resolve_student(str(self._directory(status="running")))
-        with self.assertRaises(ValueError):
+        running = self._directory(status="running")
+        pin_fixture_import(self, running)
+        with self.assertRaisesRegex(ValueError, "not complete"):
+            full.resolve_student(str(running))
+        with self.assertRaisesRegex(EpochMismatchError, "absolute path"):
             full.resolve_student("relative/train")
 
 
@@ -895,6 +942,24 @@ class RecordingPlayer(FakePlayer):
         return super().act(frame, legal)
 
 
+class SearchActor:
+    """The student search player: plays the last legal action (1) and records every ``act`` call's arguments."""
+
+    def __init__(self):
+        self.calls = []
+
+    def act(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return args[1][-1]
+
+
+# ``resolve_student``'s record for a fake student search player (``SearchHarness``).
+SEARCH_STUDENT = {"training_summary_sha256": "a" * 64, "chosen_step": 2625, "chosen_name": "checkpoint-best",
+                  "checkpoint_sha256": "c" * 64, "checkpoint_digest": {"sha256": "c" * 64, "files": {}},
+                  "admission": {"route": "admitted", "seq": 3, "scope": "production"}, "tied_steps": [2625],
+                  "final_step": 2625, "identity": {}}
+
+
 class SearchHarness:
     """Plays fake chunks through ``run_chunk`` (``--parallel 1``, so the patches reach the worker).
 
@@ -903,11 +968,14 @@ class SearchHarness:
     Run's accepted actions next to the fast player's action 0.
     """
 
-    def __init__(self, fights=FOUR_KINDS, *, adjacent=False, refusal=None, decision="fake"):
+    def __init__(self, fights=FOUR_KINDS, *, adjacent=False, refusal=None, decision="fake", bridge=None):
         self.fights, self.adjacent, self.refusal = fights, adjacent, refusal
         self.decision = self._fake_decision if decision == "fake" else decision
         self.envs, self.calls, self.player = [], [], RecordingPlayer()
         self.check_gym = None
+        self.bridge = FakeBridge() if bridge is None else bridge
+        # A student search player (``student:``): its resolved record, and the actor the worker cache returns for it.
+        self.search_actor, self.search_contexts, self.resolved = SearchActor(), [], []
 
     def _fake_decision(self, search, compact, legal, view, teacher, rng, seed):
         self.calls.append((teacher, seed))
@@ -923,7 +991,8 @@ class SearchHarness:
     def args(*, search=("teacher", "onemove-10x-v2"), kinds=("elite", "boss"), **overrides):
         values = {"panel": "selection-256", "character": "ironclad", "smoke": False, "runs": (0, 1), "seed": 7,
                   "parallel": 1, "combat_player": ("checkpoint", "/fake"), "noncombat_player": full.NoncombatSpec(),
-                  "priority": ROOT / full.PRIORITY_PATH, "teachers": PROBE_TEACHERS if search else None,
+                  "priority": ROOT / full.PRIORITY_PATH,
+                  "teachers": PROBE_TEACHERS if search and search[0] == "teacher" else None,
                   "record_replay": False}
         if search is not None:
             values.update(search_player=search, search_kinds=kinds)
@@ -943,8 +1012,19 @@ class SearchHarness:
             stack.enter_context(patch.object(full.label, "checkpoint_sha256", return_value="fake"))
             stack.enter_context(patch.object(full.label, "_learner_state", return_value={"revision": "fake"}))
             player = None if args.combat_player[0] == "teacher" else self.player
-            stack.enter_context(patch.object(full, "_resources", return_value=(FakeBridge(), view, heuristic,
+            stack.enter_context(patch.object(full, "_resources", return_value=(self.bridge, view, heuristic,
                                                                                  player, 6)))
+
+            def search_actor(context):
+                self.search_contexts.append(context)
+                return self.search_actor
+
+            def resolve(directory, *args, **kwargs):
+                self.resolved.append((directory, kwargs))
+                return dict(SEARCH_STUDENT, training_output=directory, checkpoint=f"{directory}/checkpoint-best")
+
+            stack.enter_context(patch.object(full, "_search_actor", side_effect=search_actor))
+            stack.enter_context(patch.object(full, "resolve_student", side_effect=resolve))
             stack.enter_context(patch.object(full, "_open_run_env", side_effect=self.open_env))
             stack.enter_context(patch.object(search_view, "_native_errors",
                                              return_value=(FakeUnsupported, FakeState, FakeFault)))
@@ -1183,6 +1263,323 @@ class SearchPlayerTests(unittest.TestCase):
         self.assertEqual(_jsonl(self.root / "alone/runs.jsonl"), _jsonl(self.root / "pair/runs.jsonl")[1:])
         self.assertEqual(_untimed(_jsonl(self.root / "alone/fights.jsonl")),
                          _untimed(_jsonl(self.root / "pair/fights.jsonl"))[4:])
+
+
+class StudentSearchPlayerTests(unittest.TestCase):
+    """``--search-player student:<dir>``: S1b plays the listed fight kinds by reflex (root ``policy``), the combat
+    player every other fight; the teacher search player's outputs are unchanged."""
+
+    # content_sha256 of the teacher search chunk's outputs below at the base revision (54d8e0d).
+    TEACHER_GOLDEN = "a48f17c0bf3825540a12afacde802ebe95c185841548af1f3ea38fdd297f2d9d"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_student_search_routing(self):
+        harness = SearchHarness()
+        summary = harness.run(self.root / "chunk", SearchHarness.args(search=("student", "/abs/s1b")))
+        env = harness.envs[0]
+        # The elite's and the boss's decisions are player 2's (action 1); the hallway's and the event's the combat
+        # player's (action 0). No teacher decides anything.
+        for decision, fight in harness.owner.items():
+            self.assertEqual(env.actions[decision], 1 if fight in (2, 3) else 0, (decision, fight))
+        self.assertEqual((harness.calls, harness.player.calls, len(harness.search_actor.calls)), ([], 3, 4))
+        fights, runs = _jsonl(self.root / "chunk/fights.jsonl"), _jsonl(self.root / "chunk/runs.jsonl")
+        self.assertEqual([(row["kind"], row["player"], row["roots"]) for row in fights],
+                         [("hallway", "combat", {"policy": 2}), ("event", "combat", {"policy": 1}),
+                          ("elite", "search", {"policy": 2}), ("boss", "search", {"policy": 2})])
+        self.assertEqual((runs[0]["search_fights"], runs[0]["roots"]), (2, {"policy": 7}))
+        provenance = summary["provenance"]
+        self.assertEqual({key: provenance[key] for key in provenance if key.startswith("search_")}, {
+            "search_player": "student:/abs/s1b", "search_kinds": ["elite", "boss"],
+            "search_student": {"training_summary_sha256": "a" * 64, "checkpoint_sha256": "c" * 64,
+                               "chosen_step": 2625, "chosen_name": "checkpoint-best",
+                               "admission": {"route": "admitted", "seq": 3, "scope": "production"}}})
+        self.assertNotIn("branch_refusal_fallback", provenance)  # the teacher's branch-refusal fallback only
+        self.assertEqual((provenance["combat_player"], provenance["teacher"]), ("checkpoint", None))
+        # The raw text reaches resolve_student; its verified receipt reaches the worker's actor cache.
+        self.assertEqual(harness.resolved, [("/abs/s1b", {})])
+        (context,) = {id(context): context for context in harness.search_contexts}.values()
+        self.assertEqual((context.search_player, context.search_checkpoint, context.search_checkpoint_sha256,
+                          context.student_template),
+                         ("student:/abs/s1b", "/abs/s1b/checkpoint-best", "c" * 64, str(full.STUDENT_TEMPLATE)))
+        harness.check_gym.assert_called_once_with(None)
+
+    def test_run_chunk_refuses_student_search_requests(self):
+        """run_chunk refuses what main refuses, before it loads a student or reaches the Gym."""
+        base = dict(panel="selection-256", character="ironclad", smoke=False, runs=(0, 1), seed=1, parallel=1,
+                    combat_player=("student", "/abs/s1"), noncombat_player=full.NoncombatSpec(), teachers=None,
+                    record_replay=False, search_player=("student", "/abs/s1b"), search_kinds=("boss",))
+        for message, change in (("takes no --teachers", {"teachers": PROBE_TEACHERS}),
+                                ("checkpoint: or student:", {"combat_player": ("teacher", "t")}),
+                                ("--record-replay", {"record_replay": True}),
+                                ("stage1", {"panel": "smoke",
+                                            "noncombat_player": full.parse_noncombat_player("stage1:/abs/p")})):
+            with self.subTest(chunk=message), \
+                    patch.object(full, "_check_gym", side_effect=AssertionError("gym reached")), \
+                    patch.object(full, "resolve_student", side_effect=AssertionError("student loaded")), \
+                    self.assertRaisesRegex(ValueError, re.escape(message)):
+                full.run_chunk(argparse.Namespace(**{**base, **change}), Path("/nonexistent/never-created"))
+
+    def test_student_search_actor_boundary(self):
+        """Player 2 receives the bridged public ``CombatFrame`` and the legal list only (no observation, seed or
+        record)."""
+        from spire_learn.neural.contracts import _COMMON_VIEW_FINGERPRINT, BufferArray, CombatFrame
+
+        frames = []
+
+        class FrameBridge(FakeBridge):
+            def __call__(self, dense):
+                frame = CombatFrame({"action_mask": BufferArray("int8", (3,), bytes(dense["action_mask"]))},
+                                    _COMMON_VIEW_FINGERPRINT)
+                frames.append(frame)
+                return dense, frame
+
+        harness = SearchHarness(bridge=FrameBridge())
+        harness.run(self.root / "chunk", SearchHarness.args(search=("student", "/abs/s1b"), seed=987654321))
+        self.assertEqual(len(harness.search_actor.calls), 4)
+        for args, kwargs in harness.search_actor.calls:
+            self.assertEqual(kwargs, {})
+            frame, legal = args
+            self.assertIs(type(frame), CombatFrame)
+            self.assertTrue(any(frame is seen for seen in frames))
+            self.assertIs(type(legal), list)
+            self.assertEqual(legal, [0, 1])
+            self.assertTrue(all(type(action) is int for action in legal))
+            self.assertNotIn("987654321", repr((frame, legal)))
+
+    def test_teacher_search_unchanged(self):
+        """The teacher search chunk's runs, fight rows, aggregates and provenance are the base revision's."""
+        from spire_learn.neural.scenario_support import content_sha256
+
+        harness = SearchHarness()
+        summary = harness.run(self.root / "chunk", SearchHarness.args())
+        provenance = {key: value for key, value in summary["provenance"].items()
+                      if key not in NoSearchPlayerTests.UNPINNED}
+        document = {"runs": _jsonl(self.root / "chunk/runs.jsonl"),
+                    "fights": _untimed(_jsonl(self.root / "chunk/fights.jsonl")),
+                    "aggregates": summary["aggregates"], "provenance": provenance,
+                    "actions": harness.envs[0].actions, "calls": [seed for _, seed in harness.calls],
+                    "player_calls": harness.player.calls}
+        self.assertEqual(content_sha256(document), self.TEACHER_GOLDEN)
+        self.assertEqual((harness.search_contexts, harness.resolved), ([], []))
+
+
+class ActorRun(SearchRun):
+    """A ``SearchRun`` the real ``_resources`` can build its bridge from."""
+
+    def combat_observation_spec(self):
+        return {}
+
+
+def _template_mapping() -> str:
+    return dict(full.student_model()[0].accepted_raw_mode_mappings)["standard-standalone"]
+
+
+class VerifiedConsumerTests(unittest.TestCase):
+    """DISTILL-10X M2 Task 3: in gym-1.2.9 the checkpoint a full run plays is the one its parent verified.
+
+    The chunks run through ``main`` and the real ``_resources`` and ``CheckpointPlayer`` (``NativeWorld``: torch faked,
+    every checkpoint check real); only the Gym, the compact view and the policy's moves are fakes."""
+
+    def setUp(self):
+        self.world = NativeWorld(self)
+        self.out_root = self.world.root / "full-run"
+        self.enterContext(patch.object(full, "OUTPUT_ROOT", self.out_root))
+        self.enterContext(patch.dict(full._CACHE, clear=True))
+        os.environ.pop("SPIRE_LEARN_RUNNER_OUTPUT", None)
+        self.mapping = _template_mapping()
+        self.envs = []
+        self.outputs = 0
+
+    def ff_identity(self):
+        """The ``checkpoint:`` player's identity (``standard_ff_identity`` of the live mapping), with a ppo hash so the
+        saved training metadata validates."""
+        from spire_learn.neural.policy_player import standard_ff_identity
+        from tests.unit.test_checkpoint import DISTILL_HASH
+
+        identity = standard_ff_identity(full.label.MIXED_MODEL_CONFIG, self.mapping)
+        return full.dataclasses.replace(identity, config_hashes={**identity.config_hashes, "ppo": DISTILL_HASH})
+
+    def open_env(self, context):
+        boundaries, _ = _fights_scenario(FOUR_KINDS)
+        env = ActorRun(boundaries, (Boundary("map", floor=9).obs, "death"))
+        self.envs.append(env)
+        return env
+
+    @contextlib.contextmanager
+    def chunk_seams(self, mapping=None):
+        """The Gym and view seams of ``main``/``run_chunk``/``_resources``; the actors and checkpoints stay real."""
+        from spire_learn.neural.policy_player import CheckpointPlayer
+
+        live = types.SimpleNamespace(rules_epoch="gym-1.2.9", standard_combat_fingerprint="fake")
+        compact = {"fingerprint": "fake", "semantics": {"capacity_preset": "fake"}}
+        self.check_gym = Mock(return_value=({}, "fake", live, self.mapping if mapping is None else mapping))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(full, "_check_gym", self.check_gym))
+            stack.enter_context(patch.object(full, "compact_descriptor", return_value=compact))
+            stack.enter_context(patch.object(full.label, "_learner_state", return_value={"revision": "fake"}))
+            stack.enter_context(patch.object(full, "_open_run_env", side_effect=self.open_env))
+            stack.enter_context(patch.object(search_view, "_native_errors",
+                                             return_value=(FakeUnsupported, FakeState, FakeFault)))
+            stack.enter_context(patch("spire_learn.neural.schema.parse_combat_descriptor",
+                                      return_value=types.SimpleNamespace(schema_fingerprint="s" * 64)))
+            stack.enter_context(patch("spire_learn.neural.compact_bridge.CompactBridge",
+                                      side_effect=lambda *args: FakeBridge()))
+            stack.enter_context(patch.object(search_view, "View", side_effect=lambda compact: FakeView()))
+            stack.enter_context(patch.object(full.label, "_turn_column", return_value=6))
+            stack.enter_context(patch.object(CheckpointPlayer, "act", lambda player, frame, legal: legal[0]))
+            yield
+
+    def main(self, *players):
+        self.outputs += 1
+        output = self.out_root / f"chunk-{self.outputs}"
+        argv = [*players, "--runs", "0:1", "--seed", "7", "--panel", "selection-256", "--output", str(output)]
+        with self.chunk_seams(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(full.main(argv), 0)
+        return json.loads((output / "summary.json").read_text()), output
+
+    def test_direct_checkpoint_no_open(self):
+        student = self.world.student(identity=self.ff_identity())
+        checkpoint = student / "checkpoint-best"
+        hashed = []
+
+        def hashing(path):
+            hashed.append(os.fspath(path))
+            raise AssertionError("a checkpoint directory was hashed by path")
+
+        # An alias is refused by read_verified_checkpoint on its raw text; nothing under it is opened or hashed first.
+        for name, alias in self.world.aliases(checkpoint).items():
+            opened = []
+            with self.subTest(alias=name), reader_spy("read_verified_checkpoint") as seen, \
+                    open_spy(self.world.root, opened), \
+                    patch.object(full.label, "checkpoint_sha256", hashing), \
+                    patch.object(checkpoint_digest, "checkpoint_sha256", hashing), \
+                    self.chunk_seams(), self.assertRaises(ei.NativeTrustError):
+                full.main(["--combat-player", f"checkpoint:{alias}", "--runs", "0:1", "--seed", "7", "--panel",
+                           "selection-256", "--output", str(self.out_root / f"alias-{name.replace(' ', '-')}")])
+            self.assertEqual((seen, opened, hashed), ([alias], [], []))
+            self.assertEqual(self.check_gym.call_count, 1)  # the dispatch point: after _check_gym
+        self.assertFalse(self.out_root.exists())
+        # A valid path: the raw text reaches the reader and the actor; the receipt is the verified digest.
+        with patch.object(full.label, "checkpoint_sha256", hashing):
+            summary, _ = self.main("--combat-player", f"checkpoint:{checkpoint}")
+        receipt = summary["provenance"]["checkpoint"]
+        self.assertEqual(set(receipt), {"sha256", "files"})
+        self.assertEqual(receipt, checkpoint_sha256(checkpoint))
+        ((path, kwargs),) = self.world.built
+        self.assertEqual(path, str(checkpoint))
+        self.assertIs(type(kwargs["expected_checkpoint_sha256"]), str)
+        (loaded,) = self.world.loaded
+        self.assertEqual({kwargs["expected_checkpoint_sha256"], receipt["sha256"], loaded.checkpoint_sha256},
+                         {receipt["sha256"]})
+        self.assertEqual(hashed, [])
+
+    def test_historical_paths_unchanged(self):
+        """A gym-1.2.8 ``checkpoint:`` keeps today's resolution, hash and actor path (no expected digest)."""
+        old_mapping = self.mapping.replace("+gym-1.2.9", "+gym-1.2.8")
+        hashed = []
+
+        def hashing(path):
+            hashed.append(path)
+            return {"sha256": "h" * 64, "files": {}}
+
+        harness = SearchHarness()
+        relative = "artifacts/old/../old/checkpoint"
+        contexts = []
+
+        def resources(context, env):
+            contexts.append(context)
+            return (FakeBridge(), FakeView(), NoncombatHeuristic(DESCRIPTOR, CardPriority.load(
+                ROOT / full.PRIORITY_PATH)), FakePlayer(), 6)
+
+        live = types.SimpleNamespace(rules_epoch="gym-1.2.8", standard_combat_fingerprint="fake")
+        with patch.object(full, "_check_gym", return_value=({}, "fake", live, old_mapping)), \
+                patch.object(full, "compact_descriptor",
+                             return_value={"fingerprint": "fake", "semantics": {"capacity_preset": "fake"}}), \
+                patch.object(full.label, "checkpoint_sha256", side_effect=hashing), \
+                patch.object(full.label, "_learner_state", return_value={"revision": "fake"}), \
+                patch.object(full, "_resources", side_effect=resources), \
+                patch.object(full, "_open_run_env", side_effect=harness.open_env), \
+                patch.object(full.ei, "read_verified_checkpoint", side_effect=AssertionError("verified reader")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(full.main(["--combat-player", f"checkpoint:{relative}", "--runs", "0:1", "--seed", "7",
+                                        "--panel", "selection-256", "--output", str(self.out_root / "old")]), 0)
+        resolved = str((full._ROOT / relative).resolve())
+        self.assertEqual(hashed, [Path(resolved)])
+        (context,) = {id(context): context for context in contexts}.values()
+        self.assertEqual((context.checkpoint, context.checkpoint_sha256, context.mapping),
+                         (resolved, None, old_mapping))
+
+    def test_receipts_are_the_loaded_bytes(self):
+        """The full-run summary's checkpoint receipts (combat and search players) are the digests of the bytes the
+        actors loaded, never a second read."""
+        combat = self.world.student()
+        search = self.world.student("artifacts/development/neural-combat/distill/other/train")
+        with patch.object(full.label, "checkpoint_sha256", side_effect=AssertionError("hashed by path")):
+            summary, output = self.main("--combat-player", f"student:{combat}", "--search-player", f"student:{search}",
+                                        "--search-kinds", "elite,boss")
+        provenance = summary["provenance"]
+        self.assertEqual(provenance["checkpoint"], checkpoint_sha256(combat / "checkpoint-best"))
+        built = {path: kwargs["expected_checkpoint_sha256"] for path, kwargs in self.world.built}
+        loaded = [item.checkpoint_sha256 for item in self.world.loaded]
+        self.assertEqual(built, {f"{combat}/checkpoint-best": provenance["checkpoint"]["sha256"],
+                                 f"{search}/checkpoint-best": provenance["search_student"]["checkpoint_sha256"]})
+        self.assertEqual(loaded, list(built.values()))
+        self.assertEqual(provenance["student"]["checkpoint_sha256"], provenance["checkpoint"]["sha256"])
+        self.assertEqual(provenance["search_student"]["checkpoint_sha256"],
+                         checkpoint_sha256(search / "checkpoint-best")["sha256"])
+        self.assertEqual(provenance["search_student"]["admission"], {"route": "admitted", "seq": 2,
+                                                                      "scope": "production"})
+        self.assertEqual([row["player"] for row in _jsonl(output / "fights.jsonl")],
+                         ["combat", "combat", "search", "search"])
+
+    def test_actor_refuses_snapshot_change(self):
+        """``model.pt`` swapped between the parent's resolution and the worker actor's construction is refused, and
+        no summary is written with the parent's receipt; so is a receipt other than the bytes the actor reads."""
+        real = full.resolve_student
+        for name, change in (("swapped model.pt", "swap"), ("another receipt", "receipt")):
+            student = self.world.student(f"artifacts/development/neural-combat/distill/{change}/train")
+
+            def resolve(directory, *args, change=change, student=student, **kwargs):
+                record = real(directory, *args, **kwargs)
+                if change == "swap":
+                    model = student / "checkpoint-best" / "model.pt"
+                    model.write_bytes(model.read_bytes() + b" ")
+                    return record
+                return {**record, "checkpoint_sha256": "0" * 64}
+
+            self.outputs += 1
+            output = self.out_root / f"chunk-{self.outputs}"
+            with self.subTest(change=name), patch.object(full, "resolve_student", side_effect=resolve), \
+                    self.chunk_seams(), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(full.WorkerFault) as raised:
+                full.main(["--combat-player", f"student:{student}", "--runs", "0:1", "--seed", "7", "--panel",
+                           "selection-256", "--output", str(output)])
+            self.assertEqual(raised.exception.error_type, "spire_learn.neural.epoch_import.NativeTrustError")
+            self.assertFalse((output / "summary.json").exists())
+            self.assertEqual(self.world.loaded, [])  # no tensors loaded from either snapshot
+
+    def test_cli_paths_refuse_aliases(self):
+        """``--combat-player student:``, ``checkpoint:`` and ``--search-player student:`` reach the readers verbatim."""
+        student = self.world.student()
+        cases = []
+        for name, alias in self.world.aliases(student).items():
+            cases.append((name, "read_verified_student", alias, ["--combat-player", f"student:{alias}"]))
+            cases.append((name, "read_verified_student", alias,
+                          ["--combat-player", f"student:{student}", "--search-player", f"student:{alias}",
+                           "--search-kinds", "boss"]))
+        for name, alias in self.world.aliases(student / "checkpoint-best").items():
+            cases.append((name, "read_verified_checkpoint", alias, ["--combat-player", f"checkpoint:{alias}"]))
+        for index, (name, reader, alias, players) in enumerate(cases):
+            with self.subTest(alias=name, players=players[:2]), reader_spy(reader) as seen, self.chunk_seams(), \
+                    self.assertRaises(ei.NativeTrustError):
+                full.main([*players, "--runs", "0:1", "--seed", "7", "--panel", "selection-256", "--output",
+                           str(self.out_root / f"alias-{index}")])
+            self.assertEqual(seen[-1], alias)
+        self.assertEqual(self.world.built, [])
 
 
 class PolicyScopeThreadingTests(unittest.TestCase):

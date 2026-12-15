@@ -13,6 +13,8 @@ index is its run number, an RS-129 (or smoke) case's is its annotation's, and th
 ``0 .. size-1`` once each; every summary records the loaded ``panel``. ``DIR`` is a finished ``distill_train_entry``
 output, resolved as ``full_run_entry.resolve_student`` does (``student_eval_entry.load_student``
 against the student-eval template, three value heads), the same resolution the full-run harness used to record RS-256.
+``--student`` is the raw text: in a registry epoch it reaches the verified reader unchanged (an alias is refused), and
+the actor loads the chosen checkpoint with ``expected_checkpoint_sha256``, the digest ``load_student`` verified.
 
 Every case is played once, in panel order, on a one-entry ``StandardCombatEnv`` (compact view, partition
 ``selection``) that loads the case's run record (a Gym input only) and resets at the case's pinned seed. The student
@@ -31,8 +33,9 @@ text. The manifest is read once (its SHA, content and every shard's load share t
 allowlisted identity fields are copied (``distill_label_entry.RUN_CASES_IDENTITY``).
 
 ``summary.json`` (schema ``spire-learn-recipe-eval-v1``, written last) holds, at top level, the panel manifest SHA,
-the checkpoint SHA (``distill_label_entry.checkpoint_sha256`` of the chosen checkpoint directory, as the full-run
-harness records it), the learner and Gym revisions and the learner dirty flag; per case (keyed by case id) the
+the checkpoint SHA (the digest of the chosen checkpoint's bytes ``load_student`` verified, the one the actor loads; in a
+historical epoch the chosen directory's ``checkpoint_sha256``, as the full-run harness records it), the learner and Gym
+revisions and the learner dirty flag; per case (keyed by case id) the
 outcome, terminal and censor reasons, steps and HP and potion fields; per case ``timings`` (load: env construction,
 i.e. recipe admission and prefix replay; reset; fight, which includes its reset; CPU and wall seconds as plain
 numbers); and provenance. It never holds a reset seed, record bytes, a record seed or a run seed: the manifest SHA
@@ -520,11 +523,13 @@ def _open_env(job: Mapping):
                              capacity_preset=STANDARD_COMPACT_PRESET)
 
 
-def _make_player(checkpoint: str, schema, identity, model_config):
+def _make_player(checkpoint: str, schema, identity, model_config, checkpoint_sha256: str):
+    """The student's actor: it loads ``checkpoint`` (the text the parent verified) and refuses any bytes but
+    ``checkpoint_sha256``'s, the digest ``load_student`` verified."""
     from spire_learn.neural.policy_player import CheckpointPlayer
 
     return CheckpointPlayer(checkpoint, schema, seed=0, model_config=model_config, expected_identity=identity,
-                            deterministic=True)
+                            deterministic=True, expected_checkpoint_sha256=checkpoint_sha256)
 
 
 def _default_dependencies() -> dict:
@@ -549,7 +554,8 @@ def _evaluate_case(env, job, state: dict, deps, expected_view, live_revision, re
     if state["schema"] is None:
         state.update(descriptor=spec, schema=deps["parse_schema"](spec, live_revision), view=View(spec),
                      turn_column=label._turn_column(spec))
-        state["player"] = deps["make_player"](record["checkpoint"], state["schema"], identity, model_config)
+        state["player"] = deps["make_player"](record["checkpoint"], state["schema"], identity, model_config,
+                                              record["checkpoint_sha256"])
         state["deck"] = DeckReader(spec) if state["deck_cards"] else None
     return play_case(env, job, state["view"], state["schema"], state["turn_column"], state["player"],
                      snapshot=deps["snapshot"], deck=state["deck"])
@@ -559,7 +565,8 @@ def _student_provenance(record: Mapping) -> dict:
     """The resolved student's fields the summary records (an allowlist; its identity's four ids only)."""
     trained = record.get("identity") or {}
     return {**{key: record.get(key) for key in ("training_output", "training_summary_sha256", "chosen_step",
-                                               "chosen_name", "checkpoint", "final_step")},
+                                               "chosen_name", "checkpoint", "final_step", "checkpoint_sha256",
+                                               "admission")},
             "identity": {key: trained.get(key) for key in ("model_id", "features_id", "action_id", "objective_id")}}
 
 
@@ -598,7 +605,7 @@ def _gate_manifest(manifest: Path, deps: Mapping, teacher) -> tuple:
     return raw, gym_build, live_revision, live, mapping
 
 
-def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependencies: Mapping | None = None,
+def run_eval(manifest: Path, student: str, out: Path, *, kinds=None, dependencies: Mapping | None = None,
              output_created: bool = False) -> dict:
     """Play every case of the rs-eval panel (of ``kinds``, when given) once with the student; writes
     ``summary.json`` last.
@@ -613,11 +620,12 @@ def run_eval(manifest: Path, student: Path, out: Path, *, kinds=None, dependenci
     raw, gym_build, live_revision, live, mapping = _gate_manifest(manifest, deps, None)
     panel = load_panel(manifest, kinds, expected_epoch=live.rules_epoch, manifest_bytes=raw)
     data = panel["data"]
-    record = deps["resolve_student"](str(student))
+    # The raw text: in a registry epoch load_student's verified reader refuses an alias, never a normalised spelling.
+    record = deps["resolve_student"](student)
     identity, model_config = deps["student_model"]()
     if dict(identity.accepted_raw_mode_mappings).get("standard-standalone") != mapping:
         raise RecipeEvalError("the student's compact view mapping is not the live Gym's")
-    checkpoint = label.checkpoint_sha256(Path(record["checkpoint"]))
+    checkpoint = record["checkpoint_digest"]  # the receipt of the bytes load_student verified, never a second read
     template = Path(deps["template"])
     learner = deps["learner"]()
     expected_view = live.standard_compact_fingerprints[STANDARD_COMPACT_PRESET]
@@ -827,7 +835,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, required=True,
                         help="the rs-eval run-cases manifest (RS-256, RS-129 or RS-129-smoke)")
     player = parser.add_mutually_exclusive_group(required=True)
-    player.add_argument("--student", type=Path, help="an absolute finished distill_train output")
+    player.add_argument("--student", type=str, help="an absolute finished distill_train output (as given: never "
+                                                   "normalised)")
     player.add_argument("--teacher", help="a search teacher name in --teachers (teacher mode)")
     parser.add_argument("--teachers", type=Path, help="the teachers file (teacher mode)")
     parser.add_argument("--allow-uncalibrated", action="store_true",
@@ -847,7 +856,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     memory = MemoryEvidence.start()
     if args.student is not None:
-        if not args.student.is_absolute():
+        if not os.path.isabs(args.student):
             parser.error("--student must be an absolute path")
         if args.teachers is not None or args.allow_uncalibrated or args.seed is not None or args.parallel is not None:
             parser.error("--teachers, --allow-uncalibrated, --seed and --parallel go with --teacher, not --student")

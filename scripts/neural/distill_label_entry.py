@@ -52,8 +52,9 @@ type, operation and the case's global shard, local index and case id (``RecordFa
 the shard. ``verify_chunk`` compares the chunk's shard descriptors with ``run_cases_expectation`` (trusted, from the
 pinned manifest). Records replay only on the Gym build that recorded them (the pinned Gym). The mixed player is
 ``--mixed-student DIR`` (the cycle's current student), resolved as ``student_eval_entry.load_student`` does (through
-``full_run_entry.resolve_student`` and its student-eval template) and played as a ``CheckpointPlayer`` that samples
-from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
+``full_run_entry.resolve_student`` and its student-eval template; in a registry epoch the raw text, read once by the
+verified reader, and each worker's player loads only the digest it verified) and played as a ``CheckpointPlayer`` that
+samples from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
 checkpoint SHA (``mixed_checkpoint_sha256``) plus a ``mixed_player`` block. ``report.json`` adds per-fight load (env
 construction, i.e. recipe admission and prefix replay), reset and fight CPU and wall seconds.
 """
@@ -86,6 +87,7 @@ from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.checkpoint_digest import checkpoint_sha256  # noqa: F401  (moved; re-exported)
 from spire_learn.neural.censor import FAULT_CENSOR_REASONS
+from spire_learn.neural import epoch_import as ei
 from spire_learn.neural.contracts import ModelConfig
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.search_one_move import terminal_score
@@ -200,6 +202,7 @@ class LabelContext:
     mixed_mapping: str | None
     mixed_kind: str | None = None  # "checkpoint" (the PPO r1 player) or "student" (--mixed-student)
     student_template: str | None = None  # student: the template whose identity and model config it is built with
+    mixed_checkpoint_sha256: str | None = None  # student: the digest its parent verified; the worker loads only it
 
 
 # --- cases ---------------------------------------------------------------------------------
@@ -550,14 +553,15 @@ def _player_for(context: LabelContext, schema):
     """
     from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
 
-    key = (context.mixed_kind, context.mixed_checkpoint, schema.schema_fingerprint)
+    key = (context.mixed_kind, context.mixed_checkpoint, context.mixed_checkpoint_sha256, schema.schema_fingerprint)
     if key not in _PLAYERS:
         if context.mixed_kind == "student":
             from scripts.neural import full_run_entry as full
 
             identity, model_config = full.student_model(Path(context.student_template))
             _PLAYERS[key] = CheckpointPlayer(context.mixed_checkpoint, schema, seed=0, model_config=model_config,
-                                             expected_identity=identity)
+                                             expected_identity=identity,
+                                             expected_checkpoint_sha256=context.mixed_checkpoint_sha256)
         else:
             _PLAYERS[key] = CheckpointPlayer(
                 context.mixed_checkpoint, schema, seed=0, model_config=MIXED_MODEL_CONFIG,
@@ -759,23 +763,32 @@ def _check_gym(recipe, teacher):
 
 
 def mixed_player(args, mapping: str) -> dict | None:
-    """The mixed-fight player: ``kind``, checkpoint ``path``, its ``digest`` (``checkpoint_sha256``), the model
-    config, the student template (students only) and its provenance block; None when no fight is mixed."""
+    """The mixed-fight player: ``kind``, checkpoint ``path``, its ``digest`` (``checkpoint_sha256``) and, for a
+    student, ``sha256`` (the digest string its worker player must read), the model config, the student template
+    (students only) and its provenance block; None when no fight is mixed.
+
+    ``--mixed-student`` is the raw text. In a registry epoch (the student template identity's) it reaches
+    ``full_run_entry.resolve_student`` unchanged, whose verified reader refuses an alias, and the digests are those
+    of the bytes it read; in a historical epoch it is resolved against the repository root first, as before."""
     if not args.mixed_every:
         return None
     student_dir = getattr(args, "mixed_student", None)
     if student_dir is None:
         return {"kind": "checkpoint", "path": str(args.mixed_checkpoint),
-                "digest": checkpoint_sha256(args.mixed_checkpoint), "model_config": MIXED_MODEL_CONFIG,
+                "digest": checkpoint_sha256(args.mixed_checkpoint), "sha256": None, "model_config": MIXED_MODEL_CONFIG,
                 "template": None, "provenance": None}
     from scripts.neural import full_run_entry as full
 
-    student = full.resolve_student(str(student_dir))
     identity, model_config = full.student_model()
     if dict(identity.accepted_raw_mode_mappings).get("standard-standalone") != mapping:
         raise ValueError("the mixed student's compact view mapping is not the live Gym's")
+    text = os.fspath(student_dir)
+    if ei.identity_epoch(identity.accepted_raw_mode_mappings) not in ei.REGISTRY_EPOCHS:
+        text = str((_ROOT / text).resolve())  # historical: today's resolution
+    student = full.resolve_student(text)
     template = full.STUDENT_TEMPLATE
-    return {"kind": "student", "path": student["checkpoint"], "digest": checkpoint_sha256(Path(student["checkpoint"])),
+    return {"kind": "student", "path": student["checkpoint"], "digest": student["checkpoint_digest"],
+            "sha256": student["checkpoint_sha256"],
             "model_config": model_config, "template": str(template), "provenance": {
                 "kind": "student", "action_selection": "sample", "reseed": "per fight, from the mixed stream",
                 "training_summary_sha256": student["training_summary_sha256"], "chosen_step": student["chosen_step"],
@@ -869,7 +882,8 @@ def run_chunk(args, output: Path) -> dict:
     context = LabelContext(teacher=teacher, gym_revision=live_revision, schema_fingerprint=schema.schema_fingerprint,
                            mixed_checkpoint=None if mixed is None else mixed["path"],
                            mixed_mapping=mapping if mixed else None, mixed_kind=None if mixed is None else mixed["kind"],
-                           student_template=None if mixed is None else mixed["template"])
+                           student_template=None if mixed is None else mixed["template"],
+                           mixed_checkpoint_sha256=None if mixed is None else mixed["sha256"])
 
     output.mkdir(parents=True)
     remaining = Counter(job.shard for job in jobs)
@@ -1090,8 +1104,9 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, required=True)
     mixed = parser.add_mutually_exclusive_group()
     mixed.add_argument("--mixed-checkpoint", type=Path, help="checkpoint directory of the mixed-fight player (--recipe)")
-    mixed.add_argument("--mixed-student", type=Path,
-                       help="distill_train output of the mixed-fight student (--run-cases; the cycle's current student)")
+    mixed.add_argument("--mixed-student", type=str,
+                       help="distill_train output of the mixed-fight student (--run-cases; the cycle's current "
+                            "student; the raw text, never normalised)")
     parser.add_argument("--mixed-every", type=_non_negative, default=MIXED_EVERY)
     parser.add_argument("--output", type=Path, required=True, help=f"a fresh chunk directory under {OUTPUT_ROOT}/")
     parser.add_argument("--parallel", type=entry._positive, default=1)
@@ -1127,8 +1142,7 @@ def main(argv=None):
         args.run_cases = (_ROOT / args.run_cases).resolve()
     if args.mixed_checkpoint is not None:
         args.mixed_checkpoint = (_ROOT / args.mixed_checkpoint).resolve()
-    if args.mixed_student is not None:
-        args.mixed_student = (_ROOT / args.mixed_student).resolve()
+    # --mixed-student stays the raw text: mixed_player dispatches on the student's rules epoch.
     # Spawned workers inherit these before any numeric library starts its thread pools.
     os.environ.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
     manifest = run_chunk(args, output)

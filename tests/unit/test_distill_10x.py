@@ -385,7 +385,9 @@ class GeneratedCommandTests(_Case):
                             self.assertIn(args.kinds, (("boss",), ("elite",)))
                             self.assertEqual(args.out, prepared.job_dir / "eval")
                             if args.student is not None:
-                                self.assertEqual((args.student, args.teacher, args.seed), (env.plan.s1, None, None))
+                                # --student parses as the raw text (DISTILL-10X M2 Task 3): the rendered spelling.
+                                self.assertEqual((args.student, args.teacher, args.seed),
+                                                 (str(env.plan.s1), None, None))
                             else:
                                 self.assertEqual((args.teacher, args.teachers, args.allow_uncalibrated, args.seed,
                                                   args.parallel),

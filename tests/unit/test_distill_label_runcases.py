@@ -424,11 +424,13 @@ class MixedStudentTests(unittest.TestCase):
         with patch("spire_learn.neural.policy_player.CheckpointPlayer", built):
             student = label._player_for(label.LabelContext(
                 teacher=TEACHER, gym_revision=GYM, schema_fingerprint=None, mixed_checkpoint="/s/checkpoint-best",
-                mixed_mapping=student_mapping(), mixed_kind="student", student_template=str(full.STUDENT_TEMPLATE)),
-                schema)
-            # The cycle's student samples (no deterministic flag) with the student-eval template's identity.
+                mixed_mapping=student_mapping(), mixed_kind="student", student_template=str(full.STUDENT_TEMPLATE),
+                mixed_checkpoint_sha256="c" * 64), schema)
+            # The cycle's student samples (no deterministic flag) with the student-eval template's identity, and loads
+            # only the bytes its parent verified.
             self.assertEqual(student.args, ("/s/checkpoint-best", schema))
-            self.assertEqual(student.kwargs, {"seed": 0, "model_config": model_config, "expected_identity": identity})
+            self.assertEqual(student.kwargs, {"seed": 0, "model_config": model_config, "expected_identity": identity,
+                                              "expected_checkpoint_sha256": "c" * 64})
             # The PPO r1 path is unchanged: the r1 model config and the Standard FF identity of the live mapping.
             for kind in ("checkpoint", None):
                 r1 = label._player_for(label.LabelContext(
@@ -447,11 +449,12 @@ class MixedStudentTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             student_dir = write_student(root, self)
-            args = SimpleNamespace(mixed_every=5, mixed_student=student_dir, mixed_checkpoint=None)
-            mixed = label.mixed_player(args, student_mapping())
+            args = SimpleNamespace(mixed_every=5, mixed_student=str(student_dir), mixed_checkpoint=None)
+            with patch.object(label, "checkpoint_sha256", side_effect=AssertionError("hashed by path")):
+                mixed = label.mixed_player(args, student_mapping())
             digest = label.checkpoint_sha256(student_dir / "checkpoint-best")
-            self.assertEqual((mixed["kind"], mixed["path"], mixed["digest"]),
-                             ("student", str(student_dir / "checkpoint-best"), digest))
+            self.assertEqual((mixed["kind"], mixed["path"], mixed["digest"], mixed["sha256"]),
+                             ("student", str(student_dir / "checkpoint-best"), digest, digest["sha256"]))
             self.assertEqual(mixed["model_config"], model_config)
             block = mixed["provenance"]
             self.assertEqual(block["training_summary_sha256"], sha((student_dir / "summary.json").read_bytes()))
@@ -489,6 +492,69 @@ class MixedStudentTests(unittest.TestCase):
             self.assertGreater(manifest["counts"]["fights"]["mixed"], 0)
             self.assertGreater(manifest["counts"]["player_moves"], 0)
             self.assertEqual(manifest["provenance"]["mixed_player"]["kind"], "student")
+
+    def test_mixed_student_receipt_reaches_the_worker(self):
+        """The chunk records the verified digest and every worker's player gets it as its expected digest."""
+        with scratch() as directory:
+            root = Path(directory)
+            manifest_path = build_manifest(root)
+            student = write_student(root, self)
+            contexts = []
+
+            def job(item):
+                contexts.append(item[1])
+                return fake_label_job(item)
+
+            with labelling(), patch.object(label, "_label_job", side_effect=job):
+                label.run_chunk(chunk_args(manifest_path, str(student), (10000, 1)), root / "chunk")
+            digest = label.checkpoint_sha256(student / "checkpoint-best")
+            manifest = json.loads((root / "chunk" / label.CHUNK_MANIFEST).read_text())
+            self.assertEqual(manifest["provenance"]["mixed_checkpoint_sha256"], digest["sha256"])
+            self.assertEqual(manifest["provenance"]["mixed_checkpoint"], digest)
+            self.assertEqual({(context.mixed_checkpoint, context.mixed_checkpoint_sha256) for context in contexts},
+                             {(f"{student}/checkpoint-best", digest["sha256"])})
+
+    def test_cli_paths_refuse_aliases(self):
+        """``--mixed-student`` reaches the verified reader verbatim through the actual parser and ``main``."""
+        from spire_learn.neural.epoch_import import NativeTrustError
+        from tests.unit.test_student_eval import aliases, reader_spy
+
+        with scratch() as directory:
+            root = Path(directory)
+            manifest_path = build_manifest(root)
+            student = write_student(root, self)
+            for index, (name, alias) in enumerate(aliases(student, root).items()):
+                argv = ["--run-cases", str(manifest_path), "--teacher", "current-v2", "--teachers", str(TEACHERS),
+                        "--allow-uncalibrated", "--seed", str(SEED), "--shards", "10000:1", "--mixed-student", alias,
+                        "--output", str(root / "label-out" / f"alias-{index}")]
+                with self.subTest(alias=name), labelling(), reader_spy() as seen, \
+                        patch.object(label, "OUTPUT_ROOT", root / "label-out"), \
+                        patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": ""}), \
+                        self.assertRaises(NativeTrustError):
+                    label.main(argv)
+                self.assertEqual(seen, [alias])
+                self.assertFalse((root / "label-out" / f"alias-{index}").exists())
+
+    def test_historical_paths_unchanged(self):
+        """A gym-1.2.8 student keeps today's resolution (relative to the repository root, resolved)."""
+        identity, model_config = full.student_model()
+        old = {mode: mapping.replace("+gym-1.2.9", "+gym-1.2.8")
+               for mode, mapping in identity.accepted_raw_mode_mappings.items()}
+        resolved = []
+
+        def resolve(directory, *args, **kwargs):
+            resolved.append(directory)
+            return {"checkpoint": f"{directory}/checkpoint-best", "checkpoint_digest": {"sha256": "h" * 64},
+                    "checkpoint_sha256": "h" * 64, "training_summary_sha256": "e" * 64, "chosen_step": 3,
+                    "chosen_name": "checkpoint-best"}
+
+        args = SimpleNamespace(mixed_every=5, mixed_student="students/../students/s", mixed_checkpoint=None)
+        with patch.object(full, "student_model",
+                          return_value=(dataclasses.replace(identity, accepted_raw_mode_mappings=old), model_config)), \
+                patch.object(full, "resolve_student", side_effect=resolve):
+            mixed = label.mixed_player(args, old["standard-standalone"])
+        self.assertEqual(resolved, [str((label._ROOT / "students/../students/s").resolve())])
+        self.assertEqual((mixed["path"], mixed["sha256"]), (f"{resolved[0]}/checkpoint-best", "h" * 64))
 
     def test_cli_pairs_sources_with_mixed_players(self):
         base = ["--teacher", "current-v2", "--teachers", str(TEACHERS), "--allow-uncalibrated", "--seed", "1",

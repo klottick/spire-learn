@@ -5,6 +5,7 @@ Run it through ``runtime_container.py`` (with ``--gpu <uuid>`` for a CUDA config
 
     distill_train_entry.py --config CONFIG.toml --dataset DATASET.json --output OUTPUT
                            [--descriptor COMPACT.json] [--gpu-wait MIN_FREE_BYTES:POLL_SECONDS:MAX_TOTAL_SECONDS]
+                           [--init-student DIR]
 
 ``CONFIG`` is a ``load_distill_config`` TOML. ``DATASET`` is a dataset manifest written by
 ``distill_train.build_dataset_manifest`` on the host: each chunk directory with the sha256 of its
@@ -16,6 +17,12 @@ from ``--descriptor`` (a captured descriptor JSON) or, by default, from the inst
 reset; either way it must match the config's fingerprint and every chunk's observation schema. A config's
 ``[environment] accepted_gym_revisions`` lets chunks record any listed revision of the epoch; the schema ID,
 fingerprint and descriptor digest still match exactly (``distill_train.observation_matches``).
+
+``--init-student DIR`` warm-starts the student (``distill_train.WarmStart``) from a finished distillation output,
+taken as the raw text: ``student_eval_entry.load_student(DIR, <the config's identity>, purpose="warm_start")`` reads it
+once (in a registry epoch through the verified reader, which refuses an alias and allows warm start only from the
+pinned Ruling-1 import, S1), then ``load_checkpoint(..., purpose="warm_start", expected_checkpoint_sha256=<its
+verified digest>)`` loads those tensors; the summary records the initial student (``init_student``).
 
 ``gpu_wait`` yields the shared GPU and is required for a CUDA config: before qualification,
 before training and at every validation interval the entry waits until ``MIN_FREE_BYTES`` are free,
@@ -236,6 +243,22 @@ def _write_summary(output: Path, summary: Mapping[str, object]) -> None:
         handle.write("\n")
 
 
+def warm_start(student: str, config):
+    """``--init-student``: the verified student's chosen checkpoint tensors as a ``distill_train.WarmStart``.
+
+    ``student`` is the raw text (never normalised). ``load_student`` checks it against the config's identity for
+    ``warm_start``; the tensors load from the checkpoint whose bytes have the digest it verified."""
+    from scripts.neural.student_eval_entry import load_student
+    from spire_learn.neural.checkpoint import identity_payload, load_checkpoint
+    from spire_learn.neural.distill_train import WarmStart
+
+    record = load_student(student, identity_payload(config.identity), purpose="warm_start")
+    loaded = load_checkpoint(record["checkpoint"], config.identity, purpose="warm_start", device="cpu",
+                             expected_checkpoint_sha256=record["checkpoint_sha256"])
+    return WarmStart(tensors=loaded.model_tensors, checkpoint_sha256=loaded.checkpoint_sha256,
+                     training_summary_sha256=record["training_summary_sha256"], path=student)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, required=True)
@@ -243,6 +266,8 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--descriptor", type=Path, help="captured compact descriptor JSON (default: the Gym's)")
     parser.add_argument("--gpu-wait", type=parse_gpu_wait, metavar="MIN_FREE_BYTES:POLL_SECONDS:MAX_TOTAL_SECONDS")
+    parser.add_argument("--init-student", type=str, metavar="DIR",
+                        help="warm-start from this finished distillation output (the raw text, never normalised)")
     args = parser.parse_args(argv)
 
     from spire_learn.neural.config import load_distill_config
@@ -255,6 +280,8 @@ def main(argv=None) -> int:
     if config.device.startswith("cuda") and args.gpu_wait is None:
         parser.error("a CUDA config needs --gpu-wait: the GPU is shared, so gating is mandatory")
     _check_output(args.output, config)
+    # Before any dataset work: the initial student is verified and its tensors loaded once.
+    init = None if args.init_student is None else warm_start(args.init_student, config)
     raise_open_file_limit()
     plan = plan_runtime_device(config)
     require_runtime_execution_gate(plan)
@@ -284,7 +311,7 @@ def main(argv=None) -> int:
     args.output.mkdir(parents=True, exist_ok=True)
     try:
         summary = train_student(config, schema, dataset, args.output, device=plan.device, gate=gate,
-                                provenance=provenance)
+                                provenance=provenance, init=init)
     except BaseException as error:
         failure = {"schema": "spire-learn-distill-train-summary-v1", "status": "failed",
                    "error": f"{type(error).__name__}: {error}", "provenance": provenance,

@@ -126,12 +126,16 @@ class Player:
 
 
 def write_student(root: Path) -> dict:
+    """``resolve_student``'s record of a fake student: its receipts are the chosen checkpoint's digests (as
+    ``load_student`` derives them from the bytes it verified)."""
     checkpoint = root / "student" / "checkpoint-best"
     checkpoint.mkdir(parents=True)
     (checkpoint / "model.pt").write_bytes(b"weights")
+    digest = label.checkpoint_sha256(checkpoint)
     return {"training_output": str(root / "student"), "training_summary_sha256": "e" * 64, "chosen_step": 7,
-            "chosen_name": "checkpoint-best", "checkpoint": str(checkpoint), "tied_steps": None, "final_step": 7,
-            "identity": {"model_id": "m"}}
+            "chosen_name": "checkpoint-best", "checkpoint": str(checkpoint), "checkpoint_sha256": digest["sha256"],
+            "checkpoint_digest": digest, "admission": {"route": "pinned", "seq": None, "scope": None},
+            "tied_steps": None, "final_step": 7, "identity": {"model_id": "m"}}
 
 
 def dependencies(root: Path, record: dict, **overrides) -> dict:
@@ -142,7 +146,7 @@ def dependencies(root: Path, record: dict, **overrides) -> dict:
             "resolve_student": lambda directory: record,
             "student_model": lambda: (identity, ModelConfig(16, 64, 10_000_000, 3)), "template": template,
             "open_env": Env, "parse_schema": lambda descriptor, revision: SCHEMA,
-            "make_player": lambda checkpoint, schema, identity, config: Player(),
+            "make_player": lambda checkpoint, schema, identity, config, checkpoint_sha256: Player(),
             "snapshot": lambda observation, schema: observation, "learner": lambda: dict(LEARNER), **overrides}
 
 
@@ -303,6 +307,9 @@ class RecipeEvalTests(PanelTestCase):
         self.assertEqual((provenance["role"], provenance["action_selection"], provenance["partition"]),
                          ("rs-eval", "argmax", "selection"))
         self.assertEqual(provenance["student"]["training_summary_sha256"], "e" * 64)
+        self.assertEqual(provenance["student"]["checkpoint_sha256"], summary["checkpoint_sha256"])
+        self.assertEqual(provenance["student"]["admission"], {"route": "pinned", "seq": None, "scope": None})
+        self.assertEqual(provenance["checkpoint"], self.record["checkpoint_digest"])
         self.assertEqual(provenance["panel_identity"]["policy_summary_sha256"], run_cases.REPAIRED_POLICY_SHA256)
         self.assertEqual(provenance["observation"]["gym_revision"], GYM)
 
@@ -427,6 +434,93 @@ class RecipeEvalTests(PanelTestCase):
                     patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": str(self.root)}):
                 recipe_eval.main(argv)
             self.assertIn(message, err.getvalue())
+
+
+class VerifiedStudentTests(PanelTestCase):
+    """DISTILL-10X M2 Task 3: in gym-1.2.9 the student the evaluator plays is the one ``load_student`` verified.
+
+    ``resolve_student``, ``student_model`` and the actor (``CheckpointPlayer``) are the real ones over a native
+    admitted student (``NativeWorld``: torch faked, every checkpoint check real); the moves are the fixture's."""
+
+    def setUp(self):
+        super().setUp()
+        from scripts.neural import full_run_entry as full
+        from tests.unit.test_student_eval import NativeWorld
+
+        self.world = NativeWorld(self)
+        self.full = full
+        self.mapping = dict(full.student_model()[0].accepted_raw_mode_mappings)["standard-standalone"]
+
+    def verified_dependencies(self, **overrides):
+        full = self.full
+
+        def make_player(checkpoint, schema, identity, config, checkpoint_sha256):
+            recipe_eval._make_player(checkpoint, schema, identity, config, checkpoint_sha256)  # the real actor
+            return Player()
+
+        return {"check_gym": lambda data, teacher: ({"revision": GYM}, GYM, LIVE, self.mapping),
+                "resolve_student": full.resolve_student, "student_model": full.student_model,
+                "make_player": make_player, **overrides}
+
+    def test_receipts_are_the_loaded_bytes(self):
+        student = self.world.student()
+        with patch.object(label, "checkpoint_sha256", side_effect=AssertionError("hashed by path")):
+            summary = recipe_eval.run_eval(self.manifest, str(student), self.root / "verified",
+                                           dependencies=dependencies(self.root, self.record,
+                                                                     **self.verified_dependencies()))
+        from spire_learn.neural.checkpoint_digest import checkpoint_sha256
+
+        receipt = checkpoint_sha256(student / "checkpoint-best")
+        ((path, kwargs),) = self.world.built
+        (loaded,) = self.world.loaded
+        self.assertEqual((path, kwargs["expected_checkpoint_sha256"]),
+                         (f"{student}/checkpoint-best", receipt["sha256"]))
+        self.assertEqual({summary["checkpoint_sha256"], summary["provenance"]["student"]["checkpoint_sha256"],
+                          loaded.checkpoint_sha256}, {receipt["sha256"]})
+        self.assertEqual(summary["provenance"]["checkpoint"], receipt)
+        self.assertEqual(summary["provenance"]["student"]["admission"],
+                         {"route": "admitted", "seq": 1, "scope": "production"})
+        # A model.pt swapped after the parent's resolution: the actor refuses it and no summary is written.
+        real = self.full.resolve_student
+
+        def swapped(directory, *args, **kwargs):
+            record = real(directory, *args, **kwargs)
+            model = student / "checkpoint-best" / "model.pt"
+            model.write_bytes(model.read_bytes() + b" ")
+            return record
+
+        with self.assertRaises(label.RecordFault) as raised:
+            recipe_eval.run_eval(self.manifest, str(student), self.root / "swapped", dependencies=dependencies(
+                self.root, self.record, **self.verified_dependencies(resolve_student=swapped)))
+        self.assertIn("NativeTrustError", str(raised.exception))
+        self.assertFalse((self.root / "swapped" / "summary.json").exists())
+        self.assertEqual(len(self.world.loaded), 1)
+
+    def test_cli_paths_refuse_aliases(self):
+        """``--student`` reaches the verified reader verbatim through the actual parser and ``main``."""
+        from tests.unit.test_student_eval import reader_spy
+
+        student = self.world.student()
+        out_root = self.root / "outputs"
+        out_root.mkdir()
+        panel = {"data": {"role": "rs-eval"}}
+        for index, (name, alias) in enumerate(self.world.aliases(student).items()):
+            with self.subTest(alias=name), reader_spy() as seen, patch.object(recipe_eval, "OUTPUT_ROOT", out_root), \
+                    patch.object(recipe_eval, "_gate_manifest",
+                                 return_value=(b"{}", {"revision": GYM}, GYM, LIVE, self.mapping)), \
+                    patch.object(recipe_eval, "load_panel", return_value=panel), \
+                    patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": ""}), \
+                    self.assertRaises(self.world_error()):
+                recipe_eval.main(["--manifest", str(self.manifest), "--student", alias, "--out",
+                                  str(out_root / f"alias-{index}")])
+            self.assertEqual(seen, [alias])
+        self.assertEqual(self.world.built, [])
+
+    @staticmethod
+    def world_error():
+        from spire_learn.neural.epoch_import import NativeTrustError
+
+        return NativeTrustError
 
 
 class TeacherModeTests(PanelTestCase):
@@ -1208,8 +1302,9 @@ class Rs129EvaluationTests(PanelTestCase):
                                       "teachers": Path("t.json"), "allow_uncalibrated": True,
                                       "seed": RS129_TEACHER_SEED, "parallel": 8, "kinds": ("boss", "elite"),
                                       "out": Path("o"), "exclusive_output": True})
-        args = parser.parse_args(["--manifest", "m.json", "--student", "/s", "--kinds", "boss", "--out", "o"])
-        self.assertEqual(vars(args), {"manifest": Path("m.json"), "student": Path("/s"), "teacher": None,
+        args = parser.parse_args(["--manifest", "m.json", "--student", "//s/./t/", "--kinds", "boss", "--out", "o"])
+        # --student is the raw text (the verified reader refuses an alias; it is never normalised).
+        self.assertEqual(vars(args), {"manifest": Path("m.json"), "student": "//s/./t/", "teacher": None,
                                       "teachers": None, "allow_uncalibrated": False, "seed": None, "parallel": None,
                                       "kinds": ("boss",), "out": Path("o"), "exclusive_output": False})
         for argv in (["--manifest", "m.json", "--out", "o"],
@@ -1289,7 +1384,7 @@ class Rs129EvaluationTests(PanelTestCase):
 
             players = []
 
-            def make_player(checkpoint, schema, identity, config):
+            def make_player(checkpoint, schema, identity, config, checkpoint_sha256):
                 # The real CheckpointPlayer.act on a policy that needs no torch.
                 player = CheckpointPlayer.__new__(CheckpointPlayer)
                 player._policy, player._generator, player.deterministic, player.schema = Policy(), None, True, schema

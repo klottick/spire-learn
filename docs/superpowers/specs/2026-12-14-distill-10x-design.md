@@ -31,6 +31,7 @@
   - **User ruling.** The project cap rises from 205 to 240 core-h for M2. The approved single labelling reservation is kept, with no block scheme. Every booking is checked by the serial forecast in requirement 2, against 240 and against the ledger's 800 separately. The one-step potion escapes stay in the labels and are counted.
   - **Controller ruling R-M2-B.** There is no pre-merge rehearsal. Requirement 7 now asks for a post-merge smoke on disjoint indices. Any smoke failure is a STOP and becomes a fix PR. The production fine-tune, admission and S1b evaluation run once; any admission or evidence failure is a STOP. The label drop is scoped to the verified production collection. M2's pin move follows M1's interactive verified-SHA procedure.
   - M1's lanes keep their 205 checks (M1 is closed).
+  - **Plan fix round 2 (same day).** The labelling reservation is exactly requirement 2's approved term: a supervisor last-launch floor above it is a STOP for a user ruling, never an automatic higher booking. The production fine-tune books a fixed four-hour bound, and the smoke fine-tune only checks warm start and publication. Requirement 7 now credits the live smoke with ordinary label accounting only.
 - **Fixed requirements.** The decision's numbers, gates, budget and abandon rules are copied verbatim below. Anything marked **Proposed** is a design call, with its cost if wrong.
 - **Beads.** Epic `spire_learn-stp`. M1 closes `spire_learn-dj9` for RS-129's pins and the run-sourced-panel part of `spire_learn-dlm`. `spire_learn-2xw` (native combat-checkpoint acceptance) is M2's.
 - **Vocabulary.** STOP halts for the user. FAIL is a verdict. VOID is evidence spoiled by a fault outside Ruling 2 or by malformed or foreign inputs. VOID is never FAIL or PASS.
@@ -380,7 +381,7 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
    - the pinned S1 import.
 6. **Disjoint smoke indices and the actor boundary (Important 7).** The M2 smoke uses indices and reset ordinals disjoint from production, with a disjointness test. The S1b actor is tested to receive only the public frame and the legal mask.
 7. **Post-merge smoke (Important 9, revision 6, ruling R-M2-B).** There is no pre-merge rehearsal. After the merge and the single pin move, a smoke stage runs at M2's revision on disjoint smoke indices before any production lane:
-   - it labels a few smoke fights with the 10× teacher, exercising the fight-count and Ruling-2 accounting;
+   - it labels a few smoke fights with the 10× teacher, exercising the ordinary fight-count accounting. The smoke does not pass the drop flag, so the positive Ruling-2 drop route is covered by the labeller's committed-Capacity and issued-card unit tests;
    - it plays the hybrid with the pinned S1 standing in as the elite/boss student, covering the routing, the combat fallback for other fight kinds and the loaders. It must see at least one elite or boss fight routed to the student and at least one S1 combat fight;
    - it puts one report-shaped argmax chunk per arm through the report validator.
 

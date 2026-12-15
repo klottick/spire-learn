@@ -1217,6 +1217,13 @@ class PinnedManifestTests(unittest.TestCase):
             report["fight_timings"].remove(row)
             report["fights"] -= 1
 
+        def mark(kind, outcome, was=None):
+            """The first shard-020000 fight of ``kind`` (and outcome ``was``) reported with ``outcome``."""
+            def edit(report):
+                next(row for row in report["fight_timings"] if row["shard"] == 20000 and row["fight_class"] == kind
+                     and was in (None, row["outcome"])).update(outcome=outcome)
+            return edit
+
         def reclass_first_emitting(report):
             row = next(row for row in report["fight_timings"] if row["fight_class"] == "emitting")
             row.update(fight_class="zero_row", class_key="no_rows")
@@ -1242,6 +1249,9 @@ class PinnedManifestTests(unittest.TestCase):
             "both levels: one attempt fewer": (one_attempt_fewer, None),
             "both levels and the report: one attempt fewer": (one_attempt_fewer, drop_first_step_cap),
             "a report fight's class alone": (None, reclass_first_emitting),
+            # Balanced at both levels and within the escape bound: only the outcome check refuses these.
+            "a fault drop marked escaped": (both_levels((1, "escaped")), mark("fault_dropped", "escaped")),
+            "an uncensored fight marked censored": (None, mark("emitting", "censored", was="death")),
             "an untyped fault key": (lambda d: d["counts"]["fault_dropped"].update(
                 {"capacity:": d["counts"]["fault_dropped"].pop("capacity:combat_cards")}), None),
             "a missing shard block": (lambda d: d["counts"]["shards"].pop("shard-020001"), None),
@@ -1256,6 +1266,44 @@ class PinnedManifestTests(unittest.TestCase):
         # The rendered mode binds the chunk: the flagged chunk fails an unflagged expectation.
         with self.assertRaisesRegex(label.ChunkError, "drop_fault_censored"):
             label.verify_chunk(output, {**expected, "drop_fault_censored": False})
+
+    def test_recipe_positions_are_unique_and_non_negative(self):
+        """Without pinned entries (a recipe chunk's generator may skip draws) a shard's fights still need non-negative
+        local indices, unique within the shard across both series."""
+        manifest = build_dx_manifest(self.root)
+        output = self.root / "chunk"
+
+        def fight_for(job):  # step caps (zero rows, so a series move keeps the row totals) and victories
+            return Scripted(None) if job.local % 2 == 0 else Scripted(2)
+
+        with labelling(), patch.object(label, "_label_job", side_effect=scripted_jobs(fight_for)), \
+                patch.object(label, "FIGHT_CAP", 4):
+            chunk = label.run_chunk(chunk_args(manifest, str(self.student), (20000, 1)), output)
+        report = json.loads((output / label.REPORT).read_text())
+        recipe_like = {"run_cases_shards": None, "case_limit": None, "drop_fault_censored": False}
+        names = ["shard-020000"]
+        label._check_fight_evidence(output, chunk, names, recipe_like)  # as written: accepted
+
+        def check(name, edit):
+            document, evidence = json.loads(json.dumps(chunk)), json.loads(json.dumps(report))
+            edit(document, evidence)
+            directory = self.root / name
+            directory.mkdir()
+            (directory / label.REPORT).write_text(json.dumps(evidence))
+            with self.subTest(name), self.assertRaisesRegex(label.ChunkError, "outside the chunk's shards|repeats"):
+                label._check_fight_evidence(directory, document, names, recipe_like)
+
+        def negative(document, evidence):
+            evidence["fight_timings"][0]["local"] = -1
+
+        def across_series(document, evidence):  # a zero-row train fight moved to validation at another fight's local
+            capped = [row for row in evidence["fight_timings"] if row["class_key"] == "step_cap"]
+            capped[0].update(series="validation", local=capped[1]["local"])
+            document["counts"]["fights_by_series"]["train"] -= 1
+            document["counts"]["fights_by_series"]["validation"] += 1
+
+        check("negative-local", negative)
+        check("one-local-in-both-series", across_series)
 
     def test_drop_mode_bound_to_the_expectation(self):
         """A forged ``drop_fault_censored`` marker never admits drops into an unflagged (here a smoke) job's chunk."""

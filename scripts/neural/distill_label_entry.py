@@ -1209,11 +1209,14 @@ _CLASS_KEYS = {"emitting": lambda key: key is None, "zero_row": lambda key: key 
 
 
 def _fight_evidence(row: dict, what: str) -> tuple[str, str | None]:
-    """One report fight's count class, once it agrees with its own rows and censor reason."""
+    """One report fight's count class, once it agrees with its own rows, censor reason and outcome (``censored`` exactly
+    when censored, else a public terminal outcome, so a dropped or capped fight is never an escape)."""
     kind, key, rows, censor = row["fight_class"], row["class_key"], row["rows"], row["censor_reason"]
     if (kind not in _CLASS_KEYS or not _CLASS_KEYS[kind](key) or not _count_value(rows)
             or row["series"] not in SERIES or row["fight_type"] not in FIGHT_TYPES):
         raise ChunkError(f"{what} has a malformed count class")
+    if (row["outcome"] != "censored") if censor is not None else (row["outcome"] not in _OUTCOME_LABELS):
+        raise ChunkError(f"{what} has an outcome its censor reason does not allow")
     agrees = {"emitting": rows > 0 and censor in (None, "turn_cap"),
               "zero_row": rows == 0 and censor == (None if key == "no_rows" else key),
               "fault_dropped": rows == 0 and censor in FAULT_CENSOR_REASONS
@@ -1225,9 +1228,10 @@ def _fight_evidence(row: dict, what: str) -> tuple[str, str | None]:
 
 def _check_fight_evidence(path: Path, manifest, names, expected) -> None:
     """The report's per-fight evidence (each fight's position, rows and count class) against the counts: every shard
-    block, the chunk block and the series and fight-type totals must be exactly its tallies. A run-sourced shard's
-    fights must be exactly its scheduled positions, locals ``0 .. n-1`` with ``n`` its pinned entries after
-    ``case_limit``, all in its split."""
+    block, the chunk block and the series and fight-type totals must be exactly its tallies. Every fight's local index
+    is a non-negative integer, unique within its shard across both series. A run-sourced shard's fights must be
+    exactly its scheduled positions, locals ``0 .. n-1`` with ``n`` its pinned entries after ``case_limit``, all in
+    its split; a recipe shard's generator may skip draws, so its positions are not otherwise pinned."""
     report = json.loads((path / REPORT).read_text())
     if report.get("schema") != REPORT_SCHEMA:
         raise ChunkError("the chunk's report is not a v3 labelling report")
@@ -1239,28 +1243,30 @@ def _check_fight_evidence(path: Path, manifest, names, expected) -> None:
     rows_by = {"series": dict.fromkeys(SERIES, 0), "type": dict.fromkeys(FIGHT_TYPES, 0)}
     fights_by = {"series": dict.fromkeys(SERIES, 0), "type": dict.fromkeys(FIGHT_TYPES, 0)}
     positions = {name: [] for name in names}
+    series_of = {name: set() for name in names}
     for row in fights:
         name = shard_name(row["shard"]) if type(row["shard"]) is int else None
-        if name not in shards or type(row["local"]) is not int:
+        if name not in shards or not _count_value(row["local"]):
             raise ChunkError("the report holds a fight outside the chunk's shards")
         what = f"report fight {name} local {row['local']}"
         kind, key = _fight_evidence(row, what)
         for block in (shards[name], total):
             _tally_class(block, kind, key, row["outcome"])
         shards[name]["rows"] += row["rows"]
-        positions[name].append((row["local"], row["series"]))
+        positions[name].append(row["local"])
+        series_of[name].add(row["series"])
         for by, value in (("series", row["series"]), ("type", row["fight_type"])):
             rows_by[by][value] += row["rows"]
             fights_by[by][value] += 1
     for name in names:
-        if len(set(positions[name])) != len(positions[name]):
+        if len(set(positions[name])) != len(positions[name]):  # across series too: a position is one fight
             raise ChunkError(f"the report repeats a fight of {name}")
         if counts["shards"][name] != shards[name]:
             raise ChunkError(f"shard {name} counts disagree with its fights' evidence")
         if expected["run_cases_shards"] is not None:
             pinned = expected["run_cases_shards"][name]
             scheduled = min(pinned["entries"], expected["case_limit"] or pinned["entries"])
-            if sorted(positions[name]) != [(local, pinned["split"]) for local in range(scheduled)]:
+            if sorted(positions[name]) != list(range(scheduled)) or not series_of[name] <= {pinned["split"]}:
                 raise ChunkError(f"shard {name} fights are not its {scheduled} scheduled positions")
     if ({key: counts[key] for key in total} != total or counts["rows"] != rows_by["series"]
             or counts["rows_by_fight_type"] != rows_by["type"] or counts["fights_by_series"] != fights_by["series"]

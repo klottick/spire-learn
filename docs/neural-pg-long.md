@@ -1,5 +1,7 @@
 # PG-LONG: plain S1 run-policy PG in gated blocks (runbook)
 
+**Closed (2026-12-12).** Block 1 passed and block 2 failed Gate PG-LONG, so the project is closed. Results: [`docs/neural-pg-long-results.md`](neural-pg-long-results.md).
+
 PG-LONG continues stage-A run-policy PG from the A2 round-12 policy (`e3574946…`, config `run-search-a2.toml`
 unchanged, 16,384 runs per round, S1 combat, no search lanes). It runs in blocks of 8 rounds, and a pre-registered gate
 on the rollouts themselves ends each block. The decision is `~/scratch/spire-learn/decisions/2026-12-11-next-steps-fable.md`.

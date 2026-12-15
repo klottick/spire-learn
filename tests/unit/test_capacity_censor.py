@@ -1680,6 +1680,7 @@ class LabelFaultDropTests(unittest.TestCase):
             recipe_sha256=None, states_table_sha256=None,
             mixed_checkpoint_sha256=label.checkpoint_sha256(self.student / "checkpoint-best")["sha256"],
             mixed_every=2, roundtrip_every=1, gym_revision=label_tests.GYM, rules_epoch=label_tests.EPOCH,
+            drop_fault_censored=True,
             **label.run_cases_expectation(manifest, first, 1, expected_epoch=label_tests.EPOCH))
 
     def test_malformed_detail_raises(self):

@@ -1168,47 +1168,168 @@ class PinnedManifestTests(unittest.TestCase):
             first_shard=20000, shard_count=2, seed=SEED, teacher="current-v2", config_sha256="c" * 64,
             recipe_sha256=None, states_table_sha256=None,
             mixed_checkpoint_sha256=label.checkpoint_sha256(self.student / "checkpoint-best")["sha256"],
-            mixed_every=2, roundtrip_every=1, gym_revision=GYM, rules_epoch=EPOCH,
+            mixed_every=2, roundtrip_every=1, gym_revision=GYM, rules_epoch=EPOCH, drop_fault_censored=True,
             **label.run_cases_expectation(manifest, 20000, 2, expected_epoch=EPOCH))
         self.assertEqual(label.verify_chunk(output, expected), chunk)
+        # The per-fight evidence: each fight's emitted rows and count class, in the report.
+        by_class = Counter((row["fight_class"], row["class_key"]) for row in report["fight_timings"])
+        self.assertEqual(by_class, Counter({("emitting", None): counts["emitting"],
+                                            ("zero_row", "step_cap"): counts["zero_row"]["step_cap"],
+                                            ("zero_row", "no_rows"): counts["zero_row"]["no_rows"],
+                                            ("fault_dropped", "capacity:combat_cards"):
+                                                counts["fault_dropped"]["capacity:combat_cards"]}))
+        self.assertEqual(sum(row["rows"] for row in report["fight_timings"]), sum(counts["rows"].values()))
 
-        def tampered(name, edit):
+        def tampered(name, edit, report_edit=None):
             import shutil
 
             copy = self.root / f"tampered-{name}"
             shutil.copytree(output, copy)
-            document = json.loads((copy / label.CHUNK_MANIFEST).read_text())
-            edit(document)
-            (copy / label.CHUNK_MANIFEST).write_text(json.dumps(document))
+            for file, change in ((label.CHUNK_MANIFEST, edit), (label.REPORT, report_edit)):
+                if change is not None:
+                    document = json.loads((copy / file).read_text())
+                    change(document)
+                    (copy / file).write_text(json.dumps(document))
             return copy
 
         train, validation = (counts["shards"][name] for name in ("shard-020000", "shard-020001"))
 
-        def bump(*path):
+        def add(n, *path):
             def edit(document):
                 block = document["counts"]
                 for key in path[:-1]:
                     block = block[key]
-                block[path[-1]] += 1
+                block[path[-1]] += n
             return edit
 
+        def bump(*path):
+            return add(1, *path)
+
+        def both_levels(*changes):
+            """Each ``(n, *path)`` change to shard-020000's block and the chunk's alike: both stay internally
+            consistent (each adds up, and the chunk is its shards' sum)."""
+            return lambda d: [add(n, *level, *path)(d) for n, *path in changes for level in (("shards",
+                                                                                            "shard-020000"), ())]
+
+        def drop_first_step_cap(report):
+            row = next(row for row in report["fight_timings"]
+                       if row["shard"] == 20000 and row["class_key"] == "step_cap")
+            report["fight_timings"].remove(row)
+            report["fights"] -= 1
+
+        def reclass_first_emitting(report):
+            row = next(row for row in report["fight_timings"] if row["fight_class"] == "emitting")
+            row.update(fight_class="zero_row", class_key="no_rows")
+
+        def one_attempt_fewer(document):  # the step-capped local 0 (a teacher fight of the train shard), everywhere
+            both_levels((-1, "fights"), (-1, "zero_row", "step_cap"))(document)
+            add(-1, "fights_by_series", "train")(document)
+            add(-1, "fights_by_type", "teacher")(document)
+
         edits = {
-            "a shard's attempted fights": bump("shards", "shard-020000", "fights"),
-            "the chunk's emitting fights": bump("emitting"),
-            "a shard's zero-row fights": bump("shards", "shard-020001", "zero_row", "no_rows"),
-            "a shard's rows": bump("shards", "shard-020001", "rows"),
+            "a shard's attempted fights": (bump("shards", "shard-020000", "fights"), None),
+            "the chunk's emitting fights": (bump("emitting"), None),
+            "a shard's zero-row fights": (bump("shards", "shard-020001", "zero_row", "no_rows"), None),
+            "a shard's rows": (bump("shards", "shard-020001", "rows"), None),
             # Each shard still adds up, but the chunk no longer matches its shards.
-            "a balanced shard": lambda d: (bump("shards", "shard-020000", "fights")(d),
-                                           bump("shards", "shard-020000", "emitting")(d)),
-            "a balanced chunk": lambda d: (bump("fights")(d), bump("zero_row", "step_cap")(d)),
-            "an untyped fault key": lambda d: d["counts"]["fault_dropped"].update(
-                {"capacity:": d["counts"]["fault_dropped"].pop("capacity:combat_cards")}),
-            "a missing shard block": lambda d: d["counts"]["shards"].pop("shard-020001"),
-            "an escape outside its fights": lambda d: d["counts"]["shards"]["shard-020000"].update(
-                escaped=train["fights"] + 1),
-            "a drop without the flag": lambda d: d["provenance"].pop("drop_fault_censored"),
+            "a balanced shard": (lambda d: (bump("shards", "shard-020000", "fights")(d),
+                                            bump("shards", "shard-020000", "emitting")(d)), None),
+            "a balanced chunk": (lambda d: (bump("fights")(d), bump("zero_row", "step_cap")(d)), None),
+            # Both levels changed together, consistent with each other and with the stored rows, against the evidence:
+            # the same rows as one emitting fight fewer, and one attempt fewer than the scheduled positions.
+            "both levels: an emitting fight as zero-row": (
+                both_levels((-1, "emitting"), (1, "zero_row", "no_rows")), None),
+            "both levels: one attempt fewer": (one_attempt_fewer, None),
+            "both levels and the report: one attempt fewer": (one_attempt_fewer, drop_first_step_cap),
+            "a report fight's class alone": (None, reclass_first_emitting),
+            "an untyped fault key": (lambda d: d["counts"]["fault_dropped"].update(
+                {"capacity:": d["counts"]["fault_dropped"].pop("capacity:combat_cards")}), None),
+            "a missing shard block": (lambda d: d["counts"]["shards"].pop("shard-020001"), None),
+            "an escape outside its fights": (lambda d: d["counts"]["shards"]["shard-020000"].update(
+                escaped=train["fights"] + 1), None),
+            "a drop without the flag": (lambda d: d["provenance"].pop("drop_fault_censored"), None),
         }
         self.assertGreater(validation["fights"], 0)
-        for name, edit in edits.items():
+        for name, (edit, report_edit) in edits.items():
             with self.subTest(name), self.assertRaises(label.ChunkError):
-                label.verify_chunk(tampered(name.replace(" ", "-"), edit), expected)
+                label.verify_chunk(tampered(name.replace(" ", "-").replace(":", ""), edit, report_edit), expected)
+        # The rendered mode binds the chunk: the flagged chunk fails an unflagged expectation.
+        with self.assertRaisesRegex(label.ChunkError, "drop_fault_censored"):
+            label.verify_chunk(output, {**expected, "drop_fault_censored": False})
+
+    def test_drop_mode_bound_to_the_expectation(self):
+        """A forged ``drop_fault_censored`` marker never admits drops into an unflagged (here a smoke) job's chunk."""
+        manifest = build_dx_manifest(self.root)
+        output = self.root / "smoke"
+
+        def fight_for(job):  # step caps and victories: zero-row and emitting fights, no fault
+            return Scripted(None) if job.local % 2 == 0 else Scripted(2)
+
+        with labelling(), patch.object(label, "_label_job", side_effect=scripted_jobs(fight_for)), \
+                patch.object(label, "FIGHT_CAP", 4):
+            chunk = label.run_chunk(chunk_args(manifest, str(self.student), (20000, 1), case_limit=4), output)
+        expected = label.chunk_expectation(
+            first_shard=20000, shard_count=1, seed=SEED, teacher="current-v2", config_sha256="c" * 64,
+            recipe_sha256=None, states_table_sha256=None,
+            mixed_checkpoint_sha256=label.checkpoint_sha256(self.student / "checkpoint-best")["sha256"],
+            mixed_every=2, roundtrip_every=1, gym_revision=GYM, rules_epoch=EPOCH, case_limit=4,
+            **label.run_cases_expectation(manifest, 20000, 1, expected_epoch=EPOCH))
+        self.assertIs(expected["drop_fault_censored"], False)
+        self.assertEqual(label.verify_chunk(output, expected), chunk)  # exactly the 4 scheduled positions
+        self.assertEqual(chunk["counts"]["zero_row"]["step_cap"], 2)
+        with self.assertRaisesRegex(label.ChunkError, "drop_fault_censored"):
+            label.verify_chunk(output, {**expected, "drop_fault_censored": True})
+
+        def forge(name, *, markers):
+            """A balanced drop claim: a step-capped fight recounted as a committed Capacity drop at every level and
+            in the report; ``markers`` forges a true marker in no provenance, the chunk's, or the chunk's and every
+            shard's (re-hashed)."""
+            import shutil
+
+            copy = self.root / name
+            shutil.copytree(output, copy)
+            document = json.loads((copy / label.CHUNK_MANIFEST).read_text())
+            for block in (document["counts"], document["counts"]["shards"]["shard-020000"]):
+                block["zero_row"]["step_cap"] -= 1
+                block["fault_dropped"] = {"capacity:combat_cards": 1}
+            if markers != "none":
+                document["provenance"]["drop_fault_censored"] = True
+            if markers == "all":
+                for series in label.SERIES:
+                    shard = copy / series / "shard-020000" / "manifest.json"
+                    data = json.loads(shard.read_text())
+                    data["provenance"]["drop_fault_censored"] = True
+                    shard.write_text(json.dumps(data))
+                    document["shards"][series]["shard-020000"]["manifest_sha256"] = label._file_sha256(shard)
+            (copy / label.CHUNK_MANIFEST).write_text(json.dumps(document))
+            report = json.loads((copy / label.REPORT).read_text())
+            row = next(row for row in report["fight_timings"] if row["class_key"] == "step_cap")
+            row.update(fight_class="fault_dropped", class_key="capacity:combat_cards", censor_reason="capacity")
+            (copy / label.REPORT).write_text(json.dumps(report))
+            return copy
+
+        for markers, reason in (("none", "expected without --drop-fault-censored counts fault-dropped"),
+                                ("chunk", "chunk drop_fault_censored is True, expected False"),
+                                ("all", "chunk drop_fault_censored is True, expected False")):
+            forged = forge(f"forged-{markers}", markers=markers)
+            with self.subTest(markers=markers), self.assertRaisesRegex(label.ChunkError, reason):
+                label.verify_chunk(forged, expected)
+        # A shard alone that claims the mode is refused too.
+        import shutil
+
+        lone = self.root / "lone-shard"
+        shutil.copytree(output, lone)
+        document = json.loads((lone / label.CHUNK_MANIFEST).read_text())
+        shard = lone / "validation" / "shard-020000" / "manifest.json"
+        data = json.loads(shard.read_text())
+        data["provenance"]["drop_fault_censored"] = True
+        shard.write_text(json.dumps(data))
+        document["shards"]["validation"]["shard-020000"]["manifest_sha256"] = label._file_sha256(shard)
+        (lone / label.CHUNK_MANIFEST).write_text(json.dumps(document))
+        with self.assertRaisesRegex(label.ChunkError, "validation/shard-020000 drop_fault_censored"):
+            label.verify_chunk(lone, expected)
+        # The expected mode is a bool, true only for a run-sourced expectation.
+        recipe = {**expected, "run_cases_sha256": None, "run_cases_shards": None}
+        for wrong in ({**expected, "drop_fault_censored": None}, {**recipe, "drop_fault_censored": True}):
+            with self.assertRaisesRegex(ValueError, "drop_fault_censored"):
+                label.verify_chunk(output, wrong)

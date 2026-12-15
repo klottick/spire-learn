@@ -123,6 +123,7 @@ MIXED_MODEL_CONFIG = ModelConfig(embedding_width=16, hidden_width=64, max_parame
 CHUNK_SCHEMA = "spire-learn-distill-label-chunk-v1"
 CHUNK_MANIFEST = "chunk-manifest.json"
 REPORT = "report.json"
+REPORT_SCHEMA = "spire-learn-distill-label-report-v3"  # v3: each fight's emitted rows and count class
 # Per-fight phases beside the fight's own cpu/wall seconds (which include its reset): env construction (for a
 # run-sourced recipe, admission and prefix replay) and the reset (vector and standalone).
 _PHASE_TIMINGS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", "reset_wall_seconds")
@@ -146,7 +147,9 @@ EXPECTED_PROVENANCE = ("seed", "teacher", "config_sha256", "recipe_sha256", "sta
 # Recipe chunks (dataset-v1, written before stage 3) carry no run_cases_sha256; absent reads as None.
 _OPTIONAL_PROVENANCE = ("run_cases_sha256",)
 # A run-sourced chunk is also checked against its trusted shard descriptors (``run_cases_expectation``).
-EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE, "run_cases_shards")
+# ``drop_fault_censored``: the mode the controller rendered (--drop-fault-censored), compared in the chunk's and every
+# shard's provenance, where only a flagged job records it (absent reads as False).
+EXPECTED_KEYS = ("first_shard", "shard_count", *EXPECTED_PROVENANCE, "run_cases_shards", "drop_fault_censored")
 # A run-sourced case id: ``s3-c<cycle>/run-NNN/fight-NNN`` (run_cases); the run id is its first two parts.
 _RUN_CASE_ID = re.compile(r"(s3-c[0-9]+/run-[0-9]{3,})/fight-[0-9]{3,}")
 
@@ -758,15 +761,27 @@ def _fight_counts() -> dict:
             "escaped": 0}
 
 
-def _tally_fight(block: dict, result: dict) -> None:
-    block["fights"] += 1
+def fight_class(result: dict) -> tuple[str, str | None]:
+    """A labelled fight's count class: ``("fault_dropped", detail key)``, ``("emitting", None)`` (at least one row) or
+    ``("zero_row", step_cap | turn_cap | no_rows)``."""
     if result.get("fault_dropped") is not None:
-        block["fault_dropped"][result["fault_dropped"]] = block["fault_dropped"].get(result["fault_dropped"], 0) + 1
-    elif result["rows"]:
+        return "fault_dropped", result["fault_dropped"]
+    if result["rows"]:
+        return "emitting", None
+    return "zero_row", result["censor_reason"] if result["censor_reason"] in CAPS else "no_rows"
+
+
+def _tally_class(block: dict, kind: str, key: str | None, outcome: str) -> None:
+    block["fights"] += 1
+    if kind == "emitting":
         block["emitting"] += 1
     else:
-        block["zero_row"][result["censor_reason"] if result["censor_reason"] in CAPS else "no_rows"] += 1
-    block["escaped"] += result["outcome"] == "escaped"
+        block[kind][key] = block[kind].get(key, 0) + 1
+    block["escaped"] += outcome == "escaped"
+
+
+def _tally_fight(block: dict, result: dict) -> None:
+    _tally_class(block, *fight_class(result), result["outcome"])
 
 
 def _empty_counts(shards=()) -> dict:
@@ -1055,6 +1070,7 @@ def run_chunk(args, output: Path) -> dict:
             "shard": result["shard"], "local": result["local"], "series": result["series"],
             "fight_type": result["fight_type"], "outcome": result["outcome"],
             "censor_reason": result["censor_reason"], "decisions": result["decisions"],
+            "rows": len(result["rows"]), **dict(zip(("fight_class", "class_key"), fight_class(result))),
             "cpu_seconds": result["cpu_seconds"], "wall_seconds": result["wall_seconds"], **phases})
         remaining[result["shard"]] -= 1
         while pending_close and remaining[pending_close[0]] == 0:
@@ -1077,7 +1093,7 @@ def run_chunk(args, output: Path) -> dict:
     if run_cases_path is not None:
         manifest["run_cases"] = run_cases_block(source)
     _write_json_atomic(output / REPORT, {
-        "schema": "spire-learn-distill-label-report-v2", "parallel": args.parallel,
+        "schema": REPORT_SCHEMA, "parallel": args.parallel,
         "fight_cpu_seconds": fight_cpu, "fight_wall_seconds": fight_wall,
         **{f"total_{name}": value for name, value in phase_totals.items()},
         "run_wall_seconds": perf_counter() - wall_start, "gpu_seconds": 0,
@@ -1090,22 +1106,28 @@ def run_chunk(args, output: Path) -> dict:
 def chunk_expectation(*, first_shard, shard_count, seed, teacher, config_sha256, recipe_sha256,
                       states_table_sha256, mixed_checkpoint_sha256, mixed_every, roundtrip_every,
                       gym_revision, rules_epoch, case_limit=None, run_cases_sha256=None,
-                      run_cases_shards=None) -> dict:
+                      run_cases_shards=None, drop_fault_censored=False) -> dict:
     """What a driver means to produce for one chunk (``case_limit`` stays None for real labels).
 
     A run-sourced chunk names its run-cases manifest's ``run_cases_sha256`` and trusted ``run_cases_shards`` (both from
-    ``run_cases_expectation`` over the pinned manifest), with None recipe and table hashes."""
+    ``run_cases_expectation`` over the pinned manifest), with None recipe and table hashes. ``drop_fault_censored`` is
+    the job's rendered mode (True only for a job the controller rendered with --drop-fault-censored); a chunk of the
+    other mode, and any fault drop in an unflagged chunk, is refused."""
     return dict(first_shard=first_shard, shard_count=shard_count, seed=seed, teacher=teacher,
                 config_sha256=config_sha256, recipe_sha256=recipe_sha256, states_table_sha256=states_table_sha256,
                 mixed_checkpoint_sha256=mixed_checkpoint_sha256, mixed_every=mixed_every,
                 roundtrip_every=roundtrip_every, case_limit=case_limit, gym_revision=gym_revision,
-                rules_epoch=rules_epoch, run_cases_sha256=run_cases_sha256, run_cases_shards=run_cases_shards)
+                rules_epoch=rules_epoch, run_cases_sha256=run_cases_sha256, run_cases_shards=run_cases_shards,
+                drop_fault_censored=drop_fault_censored)
 
 
 def _check_provenance(what, provenance, expected):
     for key in EXPECTED_PROVENANCE:
         if (key not in provenance and key not in _OPTIONAL_PROVENANCE) or provenance.get(key) != expected[key]:
             raise ChunkError(f"{what} {key} is {provenance.get(key)!r}, expected {expected[key]!r}")
+    mode = provenance.get("drop_fault_censored", False)
+    if mode is not expected["drop_fault_censored"]:
+        raise ChunkError(f"{what} drop_fault_censored is {mode!r}, expected {expected['drop_fault_censored']!r}")
 
 
 def _check_run_cases(manifest, names, expected):
@@ -1155,9 +1177,9 @@ def _check_fight_block(block, what) -> None:
         raise ChunkError(f"{what} counts more escapes than its emitting and zero-row fights")
 
 
-def _check_fight_counts(manifest, names) -> None:
+def _check_fight_counts(manifest, names, expected) -> None:
     """The chunk's and every scheduled shard's disjoint fight counts; each shard's rows are its emitting fights' rows,
-    and the chunk's blocks are its shards' sums. Fault-dropped fights need ``--drop-fault-censored``."""
+    and the chunk's blocks are its shards' sums. Fault-dropped fights need an expected ``drop_fault_censored``."""
     counts = manifest["counts"]
     shards = counts["shards"]
     if not isinstance(shards, dict) or set(shards) != set(names):
@@ -1178,8 +1200,72 @@ def _check_fight_counts(manifest, names) -> None:
             total.update(shards[name][key])
         if {item: n for item, n in counts[key].items() if n} != {item: n for item, n in total.items() if n}:
             raise ChunkError(f"the chunk's {key} fights are not its shards' sum")
-    if counts["fault_dropped"] and manifest["provenance"].get("drop_fault_censored") is not True:
-        raise ChunkError("a chunk labelled without --drop-fault-censored counts fault-dropped fights")
+    if counts["fault_dropped"] and expected["drop_fault_censored"] is not True:
+        raise ChunkError("a chunk expected without --drop-fault-censored counts fault-dropped fights")
+
+
+_CLASS_KEYS = {"emitting": lambda key: key is None, "zero_row": lambda key: key in ZERO_ROW_REASONS,
+               "fault_dropped": lambda key: type(key) is str and _FAULT_KEY.fullmatch(key) is not None}
+
+
+def _fight_evidence(row: dict, what: str) -> tuple[str, str | None]:
+    """One report fight's count class, once it agrees with its own rows and censor reason."""
+    kind, key, rows, censor = row["fight_class"], row["class_key"], row["rows"], row["censor_reason"]
+    if (kind not in _CLASS_KEYS or not _CLASS_KEYS[kind](key) or not _count_value(rows)
+            or row["series"] not in SERIES or row["fight_type"] not in FIGHT_TYPES):
+        raise ChunkError(f"{what} has a malformed count class")
+    agrees = {"emitting": rows > 0 and censor in (None, "turn_cap"),
+              "zero_row": rows == 0 and censor == (None if key == "no_rows" else key),
+              "fault_dropped": rows == 0 and censor in FAULT_CENSOR_REASONS
+              and (key == "issued_combat_cards") == (censor == "issued_combat_cards")}[kind]
+    if not agrees:
+        raise ChunkError(f"{what} rows or censor reason disagree with its count class")
+    return kind, key
+
+
+def _check_fight_evidence(path: Path, manifest, names, expected) -> None:
+    """The report's per-fight evidence (each fight's position, rows and count class) against the counts: every shard
+    block, the chunk block and the series and fight-type totals must be exactly its tallies. A run-sourced shard's
+    fights must be exactly its scheduled positions, locals ``0 .. n-1`` with ``n`` its pinned entries after
+    ``case_limit``, all in its split."""
+    report = json.loads((path / REPORT).read_text())
+    if report.get("schema") != REPORT_SCHEMA:
+        raise ChunkError("the chunk's report is not a v3 labelling report")
+    fights, counts = report["fight_timings"], manifest["counts"]
+    if not isinstance(fights, list) or report["fights"] != len(fights) or counts["fights"] != len(fights):
+        raise ChunkError("the report's fights disagree with the chunk's attempted fights")
+    shards = {name: {**_fight_counts(), "rows": 0} for name in names}
+    total = _fight_counts()
+    rows_by = {"series": dict.fromkeys(SERIES, 0), "type": dict.fromkeys(FIGHT_TYPES, 0)}
+    fights_by = {"series": dict.fromkeys(SERIES, 0), "type": dict.fromkeys(FIGHT_TYPES, 0)}
+    positions = {name: [] for name in names}
+    for row in fights:
+        name = shard_name(row["shard"]) if type(row["shard"]) is int else None
+        if name not in shards or type(row["local"]) is not int:
+            raise ChunkError("the report holds a fight outside the chunk's shards")
+        what = f"report fight {name} local {row['local']}"
+        kind, key = _fight_evidence(row, what)
+        for block in (shards[name], total):
+            _tally_class(block, kind, key, row["outcome"])
+        shards[name]["rows"] += row["rows"]
+        positions[name].append((row["local"], row["series"]))
+        for by, value in (("series", row["series"]), ("type", row["fight_type"])):
+            rows_by[by][value] += row["rows"]
+            fights_by[by][value] += 1
+    for name in names:
+        if len(set(positions[name])) != len(positions[name]):
+            raise ChunkError(f"the report repeats a fight of {name}")
+        if counts["shards"][name] != shards[name]:
+            raise ChunkError(f"shard {name} counts disagree with its fights' evidence")
+        if expected["run_cases_shards"] is not None:
+            pinned = expected["run_cases_shards"][name]
+            scheduled = min(pinned["entries"], expected["case_limit"] or pinned["entries"])
+            if sorted(positions[name]) != [(local, pinned["split"]) for local in range(scheduled)]:
+                raise ChunkError(f"shard {name} fights are not its {scheduled} scheduled positions")
+    if ({key: counts[key] for key in total} != total or counts["rows"] != rows_by["series"]
+            or counts["rows_by_fight_type"] != rows_by["type"] or counts["fights_by_series"] != fights_by["series"]
+            or counts["fights_by_type"] != fights_by["type"]):
+        raise ChunkError("the chunk's counts disagree with its fights' evidence")
 
 
 def verify_chunk(path: Path, expected) -> dict:
@@ -1187,8 +1273,9 @@ def verify_chunk(path: Path, expected) -> dict:
 
     ``expected`` (see ``chunk_expectation``) names every key of ``EXPECTED_KEYS``. The chunk and every shard
     must record that range and provenance, every shard file must match its hash, the chunk's per-shard
-    rows and row counts must agree with the shard manifests, and its fight counts must add up per shard and in
-    total (``_check_fight_counts``).
+    rows and row counts must agree with the shard manifests, its fight counts must add up per shard and in
+    total (``_check_fight_counts``) and be exactly the report's per-fight evidence (``_check_fight_evidence``), and
+    its drop mode must be the expected one.
     """
     path = Path(path)
     if set(expected) != set(EXPECTED_KEYS):
@@ -1196,6 +1283,9 @@ def verify_chunk(path: Path, expected) -> dict:
     if (expected["run_cases_sha256"] is None) != (expected["run_cases_shards"] is None):
         raise ValueError("a run-sourced expectation names both its manifest SHA and its trusted shard descriptors "
                          "(run_cases_expectation); a recipe expectation names neither")
+    if type(expected["drop_fault_censored"]) is not bool or (expected["drop_fault_censored"]
+                                                          and expected["run_cases_sha256"] is None):
+        raise ValueError("drop_fault_censored is a bool, true only for a run-sourced expectation")
     try:
         manifest = json.loads((path / CHUNK_MANIFEST).read_text())
         if manifest.get("schema") != CHUNK_SCHEMA:
@@ -1236,7 +1326,8 @@ def verify_chunk(path: Path, expected) -> dict:
                 or not (counts["fights"] == sum(counts["fights_by_type"].values())
                         == sum(counts["fights_by_series"].values()))):
             raise ChunkError("chunk counts are inconsistent")
-        _check_fight_counts(manifest, names)
+        _check_fight_counts(manifest, names, expected)
+        _check_fight_evidence(path, manifest, names, expected)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         if isinstance(error, ChunkError):
             raise

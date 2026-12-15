@@ -444,7 +444,7 @@ class LabelChunkNativeTests(unittest.TestCase):
         self.assertIn("revision", provenance["learner"])
 
         report = json.loads((whole / label.REPORT).read_text())
-        self.assertEqual(report["schema"], "spire-learn-distill-label-report-v2")
+        self.assertEqual(report["schema"], "spire-learn-distill-label-report-v3")
         timings = report["fight_timings"]
         self.assertEqual(len(timings), 4)
         self.assertEqual([(row["shard"], row["local"]) for row in timings],

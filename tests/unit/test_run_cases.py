@@ -1414,5 +1414,238 @@ class Rs129ConsumerTests(unittest.TestCase):
         with self.assertRaises(run_cases.RunCasesError):
             label.load_run_cases(manifest, 0, 1, expected_epoch=EPOCH, manifest_bytes=json.dumps(data).encode())
 
+
+# --- elite-boss-v1 (DISTILL-10X M2 Task 4) ------------------------------------------------------------------------
+
+# The s3 manifest of ``selection_chunks`` (manifest.json, chunk paths as <root>), built at 5e73a53 before the change.
+S3_MANIFEST_GOLDEN = "239e17befa0ee38da4d5f3c8bb3934a1fea47067c78f16b6f4d7514d8060525b"
+DX_RULE = "supported starts of kind elite or boss, kept iff sha256('dx-keep:' + case_id)[0] < 78"
+
+
+def selection_fights(index: int) -> list[dict]:
+    return [{"kind": "hallway", "act": 1}, {"kind": "elite", "act": 1}, {"kind": "event", "act": 1},
+            {"kind": "boss", "act": 1, "start_class": "censored" if index % 5 == 0 else "supported"},
+            {"kind": "hallway", "act": 2},
+            {"kind": "elite", "act": 2, "start_class": "unsupported_boundary" if index % 3 else "supported"},
+            {"kind": "boss", "act": 2, "encounter": "champ",
+             "start_class": "incompatible_replay" if index % 4 == 1 else "supported"}]
+
+
+def selection_chunks(root: Path) -> list[Path]:
+    """Round-34 chunks: runs 0..89 (every sixth run validation) and run 91, whose record is over the Gym's cap (its
+    supported boss start, fight 3, is dx-kept)."""
+    splits = lambda index: "validation" if index % 6 == 0 else "train"  # noqa: E731
+    over = write_chunk(root, "b", first=91, count=1, fights=selection_fights, record_size=8 * MIB + 1,
+                       round_index=34)
+    return [over, write_chunk(root, "a", first=0, count=90, fights=selection_fights, splits=splits, round_index=34)]
+
+
+def golden_text(path: Path, root: Path) -> str:
+    text = path.read_text()
+    for prefix in sorted({str(root.resolve()), str(root)}, key=len, reverse=True):
+        text = text.replace(prefix, "<root>")
+    return sha(text.encode())
+
+
+def plan_inputs(chunks) -> tuple[list[dict], dict]:
+    """Every chunk's fight starts and its record sizes by SHA-256, read straight from the files."""
+    starts, sizes = [], {}
+    for chunk in chunks:
+        starts += [json.loads(line) for line in (chunk / "fight_starts.jsonl").read_text().splitlines()]
+        for record in (chunk / "records").iterdir():
+            sizes[sha(record.read_bytes())] = record.stat().st_size
+    return starts, sizes
+
+
+def shard_case_ids(out: Path) -> list[tuple[str, list[str]]]:
+    return [(shard["split"], [case.case_id.split("/", 1)[1] for case in run_cases.load_shard(
+                out / "manifest.json", shard["name"], role="train", expected_epoch=EPOCH)])
+            for shard in manifest_of(out)["shards"]]
+
+
+class EliteBossSelectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_dx_selected_rule(self):
+        self.assertEqual(run_cases.SELECTIONS, ("s3", "elite-boss-v1"))
+        self.assertEqual((run_cases.DX_KEEP_BELOW, run_cases.DX_UNSELECTED), (78, "dx_unselected"))
+        # First bytes of sha256("dx-keep:" + id): 0, 77, 21 and 20 are kept; 78, 255, 242 and 87 are not.
+        for case_id, keep in (("run-010/fight-001", True), ("run-039/fight-001", True), ("run-042/fight-007", True),
+                              ("run-1234/fight-012", True), ("run-004/fight-001", False),
+                              ("run-005/fight-005", False), ("run-000/fight-000", False),
+                              ("run-007/fight-004", False)):
+            with self.subTest(case_id):
+                self.assertIs(run_cases.dx_selected(case_id), keep)
+        ids = [f"run-{run:03d}/fight-{fight:03d}" for run in range(1000) for fight in range(4)]
+        for case_id in ids:
+            self.assertIs(run_cases.dx_selected(case_id),
+                          hashlib.sha256(("dx-keep:" + case_id).encode()).digest()[0] < 78)
+        kept = sum(map(run_cases.dx_selected, ids))
+        self.assertTrue(0.28 < kept / len(ids) < 0.33, kept)  # 78/256, about 30%
+
+    def test_elite_boss_selection(self):
+        chunks = selection_chunks(self.root)
+        manifest = run_cases.build_train_shards(chunks, cycle=2, out=self.root / "out", selection="elite-boss-v1")
+        self.assertEqual((manifest["selection"], manifest["cycle"], manifest["round"]), ("elite-boss-v1", 2, 34))
+        self.assertEqual(manifest["rules"], {"selection_elite_boss": DX_RULE,
+                                             "validation": run_cases._RULES["validation"],
+                                             "shard_identity": run_cases._RULES["shard_identity"],
+                                             "reset_seed": run_cases._RULES["reset_seed"]})
+        starts, _ = plan_inputs(chunks)
+        expected, excluded = [], Counter()
+        for start in starts:
+            if start["start_class"] != "supported":
+                excluded[start["start_class"]] += 1
+            elif start["kind"] not in ("elite", "boss") or not run_cases.dx_selected(start["case_id"]):
+                excluded["dx_unselected"] += 1
+            elif start["run_id"] == "run-091":
+                excluded["record_over_cap"] += 1
+            else:
+                expected.append(start)
+        self.assertEqual(excluded["record_over_cap"], 1)
+        self.assertEqual(manifest["exclusions"], {"unsupported_boundary": excluded["unsupported_boundary"],
+                                                  "incompatible_replay": excluded["incompatible_replay"],
+                                                  "censored": excluded["censored"],
+                                                  "dx_unselected": excluded["dx_unselected"],
+                                                  "record_over_cap": 1})
+        self.assertEqual(sum(manifest["exclusions"].values()) + manifest["counts"]["fights"]["total"], len(starts))
+        # Exactly the dx-kept supported elite and boss starts, in (run, fight) order within each split, train first.
+        by_id = {start["case_id"]: start for start in starts}
+        order = lambda start: (int(start["run_id"][4:]), int(start["case_id"][-3:]))  # noqa: E731
+        split = lambda start: run_cases.validation_split(start["record_sha256"])  # noqa: E731
+        layout = shard_case_ids(self.root / "out")
+        self.assertEqual([case for _, cases in layout for case in cases],
+                         [start["case_id"] for name in ("train", "validation")
+                          for start in sorted(expected, key=order) if split(start) == name])
+        self.assertTrue(all(split(by_id[case]) == name for name, cases in layout for case in cases))
+        self.assertEqual(manifest["counts"]["fights"]["by_kind"],
+                         dict(sorted(Counter(start["kind"] for start in expected).items())))
+        self.assertEqual(set(manifest["counts"]["fights"]["by_split"]), {"train", "validation"})
+        # The stage-3 rules are unchanged: shard identity, reset seeds, cohorts and case ids.
+        for j, shard in enumerate(manifest["shards"]):
+            self.assertEqual((shard["index"], shard["name"]), (20000 + j, f"shard-{20000 + j:06d}"))
+            cases = run_cases.load_shard(self.root / "out" / "manifest.json", shard["name"], role="train",
+                                         expected_epoch=EPOCH)
+            for local, case in enumerate(cases):
+                self.assertEqual(case.environment_seed, run_cases.train_reset_seed(2, j, local))
+                self.assertEqual(case.cohort, f"s3-{shard['split']}")
+                self.assertTrue(case.case_id.startswith("s3-c2/run-"))
+        # The parse reads the selection back.
+        parsed = run_cases.read_manifest(self.root / "out" / "manifest.json", role="train", expected_epoch=EPOCH)
+        self.assertEqual(run_cases.manifest_selection(parsed), "elite-boss-v1")
+
+    def test_plan_train_shards_matches_build(self):
+        chunks = selection_chunks(self.root)
+        starts, sizes = plan_inputs(chunks)
+        for selection in run_cases.SELECTIONS:
+            with self.subTest(selection):
+                out = self.root / f"out-{selection}"
+                manifest = run_cases.build_train_shards(chunks, cycle=2, out=out, selection=selection)
+                frozen = json.dumps(starts, sort_keys=True)
+                plan, excluded = run_cases.plan_train_shards(starts, sizes, selection=selection)
+                self.assertEqual(json.dumps(starts, sort_keys=True), frozen)  # pure: the input is untouched
+                self.assertIsInstance(excluded, Counter)
+                self.assertEqual(dict(excluded), manifest["exclusions"])
+                self.assertEqual([(split, [start["case_id"] for start in shard]) for split, shard in plan],
+                                 shard_case_ids(out))
+                self.assertEqual([split for split, _ in plan], [shard["split"] for shard in manifest["shards"]])
+                for (split, shard), block in zip(plan, manifest["shards"], strict=True):
+                    cases = run_cases.load_shard(out / "manifest.json", block["name"], role="train",
+                                                 expected_epoch=EPOCH)
+                    self.assertEqual([(start["entry_id"], start["record_sha256"], start["steps"]) for start in shard],
+                                     [(case.entry_id, case.entry["recipe"]["record_sha256"],
+                                       case.entry["recipe"]["steps"]) for case in cases])
+                    self.assertEqual(sorted({start["record_sha256"] for start in shard}), block["records"])
+                # The input order does not matter: the plan sorts by (run, fight).
+                self.assertEqual(run_cases.plan_train_shards(list(reversed(starts)), sizes, selection=selection),
+                                 (plan, excluded))
+        # Packing is the stage-3 packing: 256 entries per shard, then the rest; a start with no record size is refused.
+        plan, _ = run_cases.plan_train_shards(starts, sizes, selection="s3")
+        self.assertEqual([len(shard) for _, shard in plan], [256, 115, 91])
+        missing = {digest: size for digest, size in sizes.items() if digest != starts[1]["record_sha256"]}
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.plan_train_shards(starts, missing, selection="s3")
+
+    def test_s3_manifests_unchanged(self):
+        chunks = selection_chunks(self.root)
+        for name, options in (("default", {}), ("explicit", {"selection": "s3"})):
+            with self.subTest(name):
+                out = self.root / f"out-{name}"
+                manifest = run_cases.build_train_shards(chunks, cycle=2, out=out, **options)
+                self.assertEqual(golden_text(out / "manifest.json", self.root), S3_MANIFEST_GOLDEN)
+                self.assertNotIn("selection", manifest)
+                parsed = run_cases.read_manifest(out / "manifest.json", role="train", expected_epoch=EPOCH)
+                self.assertEqual(run_cases.manifest_selection(parsed), "s3")
+
+    def test_unknown_selection_refused(self):
+        chunks = selection_chunks(self.root)
+        for selection in ("s4", "S3", "elite-boss", None, 1):
+            with self.subTest(selection=selection):
+                with self.assertRaises(run_cases.RunCasesError):
+                    run_cases.build_train_shards(chunks, cycle=2, out=self.root / "refused", selection=selection)
+                self.assertFalse((self.root / "refused").exists())
+                with self.assertRaises(run_cases.RunCasesError):
+                    run_cases.plan_train_shards([], {}, selection=selection)
+        run_cases.build_train_shards(chunks, cycle=2, out=self.root / "dx", selection="elite-boss-v1")
+        run_cases.build_train_shards(chunks, cycle=2, out=self.root / "s3")
+        path = self.root / "dx" / "manifest.json"
+        dx, s3 = manifest_of(self.root / "dx"), manifest_of(self.root / "s3")
+
+        def parse(data):
+            return run_cases.parse_manifest(json.dumps(data).encode(), path, role="train", expected_epoch=EPOCH)
+
+        self.assertEqual(run_cases.manifest_selection(parse(dx)), "elite-boss-v1")
+        self.assertEqual(run_cases.manifest_selection(parse(s3)), "s3")  # absent reads as s3
+        for name, data in (("unknown", {**dx, "selection": "s4"}), ("explicit s3", {**s3, "selection": "s3"}),
+                           ("null", {**dx, "selection": None}), ("not text", {**dx, "selection": 1}),
+                           ("s3 rules", {**dx, "rules": s3["rules"]}),
+                           ("dx rules without the selection", {key: value for key, value in dx.items()
+                                                               if key != "selection"})):
+            with self.subTest(name), self.assertRaises(run_cases.RunCasesError):
+                parse(data)
+        # An rs-eval manifest names no selection.
+        one = lambda index: [{"kind": "elite", "act": 1}]  # noqa: E731
+        chunk = rs129_chunk(self.root, "rs", first=0, count=4, fights=one)
+        with _patched_quotas([("elite", 1, None, 4)]):
+            run_cases.build_rs129_panel([chunk], out=self.root / "rs129")
+        rs = manifest_of(self.root / "rs129")
+        run_cases.parse_manifest(json.dumps(rs).encode(), path, role="rs-eval", expected_epoch=EPOCH)
+        with self.assertRaises(run_cases.RunCasesError):
+            run_cases.parse_manifest(json.dumps({**rs, "selection": "elite-boss-v1"}).encode(), path,
+                                     role="rs-eval", expected_epoch=EPOCH)
+
+    def test_selection_cli(self):
+        from scripts.neural import run_cases_entry
+
+        chunks = [str(chunk) for chunk in selection_chunks(self.root)]
+        original = run_cases_entry.ARTIFACTS
+        run_cases_entry.ARTIFACTS = self.root
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(run_cases_entry.main(["train", "--cycle", "2", "--selection", "elite-boss-v1",
+                                                       "--chunks", *chunks, "--out", str(self.root / "dx")]), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(run_cases_entry.main(["train", "--cycle", "2", "--chunks", *chunks,
+                                                       "--out", str(self.root / "s3")]), 0)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run_cases_entry.main(["train", "--cycle", "2", "--selection", "s4", "--chunks", *chunks,
+                                      "--out", str(self.root / "refused")])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # train only
+                run_cases_entry.main(["rs129", "--selection", "elite-boss-v1", "--chunks", *chunks,
+                                      "--out", str(self.root / "refused")])
+        finally:
+            run_cases_entry.ARTIFACTS = original
+        self.assertFalse((self.root / "refused").exists())
+        dx, s3 = manifest_of(self.root / "dx"), manifest_of(self.root / "s3")
+        self.assertEqual(dx["selection"], "elite-boss-v1")
+        self.assertEqual(json.loads(stdout.getvalue())["exclusions"], dx["exclusions"])
+        self.assertNotIn("selection", s3)
+        self.assertEqual(dx["builder"]["command"], "train")
+        self.assertNotIn("selection", s3["builder"])
+
+
 if __name__ == "__main__":
     unittest.main()

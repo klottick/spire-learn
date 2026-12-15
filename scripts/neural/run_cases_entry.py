@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build run-sourced recipe case manifests (stage 3): a cycle's training shards, the RS-256 panel or RS-129.
 
-``train --cycle C --chunks DIR... --out DIR`` builds cycle C's training shards from successful ``stage2-train``
-recording chunks of round ``COLLECT_ROUND(C)`` (``spire_learn.neural.run_cases.build_train_shards``).
+``train --cycle C [--selection {s3,elite-boss-v1}] --chunks DIR... --out DIR`` builds cycle C's training shards from
+successful ``stage2-train`` recording chunks of round ``COLLECT_ROUND(C)``
+(``spire_learn.neural.run_cases.build_train_shards``), by the stage-3 selection (``s3``, the default) or DISTILL-10X's
+``elite-boss-v1``.
 ``rs --chunks DIR... --out DIR`` builds RS-256 from the 256 recorded ``selection-256`` runs (``build_rs_panel``).
 ``rs129 [--smoke] --chunks DIR... --out DIR`` builds RS-129 (DISTILL-10X) from the 16 recorded ``stage2-train`` round-36
 chunks of runs 0..4,095, or with ``--smoke`` RS-129-smoke from the one chunk of runs 65,280..65,311
@@ -40,6 +42,8 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", help="a cycle's training shards")
     train.add_argument("--cycle", type=int, required=True, help=f"1..{run_cases.C_MAX}")
+    train.add_argument("--selection", choices=run_cases.SELECTIONS, default=run_cases.S3_SELECTION,
+                       help="the fight selection (default s3)")
     rs = commands.add_parser("rs", help="the RS-256 evaluation panel")
     rs129 = commands.add_parser("rs129", help="the RS-129 evaluation panel (DISTILL-10X)")
     rs129.add_argument("--smoke", action="store_true", help="RS-129-smoke, from the smoke recording")
@@ -62,7 +66,8 @@ def main(argv=None) -> int:
         builder["smoke"] = args.smoke
     try:
         if args.command == "train":
-            manifest = run_cases.build_train_shards(chunks, cycle=args.cycle, out=out, builder=builder)
+            manifest = run_cases.build_train_shards(chunks, cycle=args.cycle, out=out, builder=builder,
+                                                    selection=args.selection)
         elif args.command == "rs129":
             manifest = run_cases.build_rs129_panel(chunks, out=out, builder=builder, smoke=args.smoke)
         else:

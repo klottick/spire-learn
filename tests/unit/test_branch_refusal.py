@@ -590,7 +590,7 @@ class BranchRootsEndToEndTests(unittest.TestCase):
         self.assertEqual([row.research_seed for row in labels],
                          [entry.decision_research_seed(11, step, label.FIGHT_CAP) for step in (0, 2)])
         self.assertTrue(all(row.value_ok for row in labels))  # a settled teacher fight: values on emitted rows only
-        counts = label._empty_counts()
+        counts = label._empty_counts([1000])  # the job's scheduled shard
         label._count(counts, result)
         self.assertEqual((counts["refusal_classes"], counts["branch_censor_refusals"]),
                          ({DRAW: 1}, {"capacity:combat_cards": 1}))

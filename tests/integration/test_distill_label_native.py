@@ -431,8 +431,8 @@ class LabelChunkNativeTests(unittest.TestCase):
 
         manifest = label.verify_chunk(whole, self.expect(1000, 2))
         counts = manifest["counts"]
-        self.assertEqual(sum(counts["fights"].values()), 4)
-        self.assertGreaterEqual(counts["fights"]["mixed"], 1)
+        self.assertEqual(counts["fights"], 4)
+        self.assertGreaterEqual(counts["fights_by_type"]["mixed"], 1)
         rows = sum(counts["rows"].values())
         self.assertGreater(rows, 0)
         self.assertEqual(sum(counts["roots"].values()), rows)

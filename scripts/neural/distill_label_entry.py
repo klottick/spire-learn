@@ -57,6 +57,19 @@ verified reader, and each worker's player loads only the digest it verified) and
 samples from its own generator, reseeded per fight from the mixed stream exactly as the r1 player is; it is recorded by
 checkpoint SHA (``mixed_checkpoint_sha256``) plus a ``mixed_player`` block. ``report.json`` adds per-fight load (env
 construction, i.e. recipe admission and prefix replay), reset and fight CPU and wall seconds.
+
+DISTILL-10X (M2). ``--run-cases-sha256 SHA`` pins the manifest: the bytes the labeller reads, once, must hash to SHA,
+or it exits before any play; the chunk's ``run_cases`` block records the manifest's ``selection``.
+``--drop-fault-censored`` (only with both, and only for DISTILL-10X's verified collection: ``elite-boss-v1``, cycle 2,
+round 34, recorded by the sampled round-28 policy and S1 on Gym 7130cd19, ``check_drop_manifest``; anything else is a
+parse error) is DISTILL-10X's truncation rule for user Ruling 2: a fight censored by a committed live step's Capacity or
+``issued_combat_cards`` fault (the ``step_fault_censor`` evidence, with a detail ``censor.detail_key`` and
+``censor.censor_from_json`` accept; a malformed one raises) emits no rows and is counted under ``fault_dropped`` by its
+detail key. Without the flag such a fight is refused, as before (``refuse_fault_censor``); every other fault is an
+error. Fight counts, per chunk and per scheduled shard (``counts.shards``): ``fights`` (attempted) is the disjoint sum
+of ``emitting`` (wrote at least one row), ``zero_row`` (no row and no fault: ``step_cap``, ``turn_cap`` or ``no_rows``,
+such as a fight whose every root a search branch refused) and ``fault_dropped`` (by detail key); ``escaped`` counts the
+escapes among the first two, and a shard's ``rows`` are its emitting fights' rows. ``verify_chunk`` checks these sums.
 """
 
 from __future__ import annotations
@@ -86,7 +99,7 @@ if __package__ in (None, ""):
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural.config import model_config_hash_payload
 from spire_learn.neural.checkpoint_digest import checkpoint_sha256  # noqa: F401  (moved; re-exported)
-from spire_learn.neural.censor import FAULT_CENSOR_REASONS
+from spire_learn.neural.censor import FAULT_CENSOR_REASONS, censor_from_json, detail_key
 from spire_learn.neural import epoch_import as ei
 from spire_learn.neural.contracts import ModelConfig
 from spire_learn.neural.scenario_support import content_sha256, json_value
@@ -116,6 +129,13 @@ _PHASE_TIMINGS = ("load_cpu_seconds", "load_wall_seconds", "reset_cpu_seconds", 
 SERIES = ("train", "validation")
 FIGHT_TYPES = ("teacher", "mixed")
 CAPS = ("turn_cap", "step_cap")
+# A fight that emits no row and no fault: by its cap, or ``no_rows`` (uncapped: every root branch-refused, or none).
+ZERO_ROW_REASONS = ("step_cap", "turn_cap", "no_rows")
+# A ``fault_dropped`` key: ``censor.detail_key``'s ``capacity:<group>`` or ``issued_combat_cards``.
+_FAULT_KEY = re.compile(r"capacity:[A-Za-z_][A-Za-z0-9_]{0,63}|issued_combat_cards")
+# The only collection --drop-fault-censored accepts (DISTILL-10X M2): its selection, cycle and round. Its identity pins
+# are run_cases' RS-129 ones (the round-28 policy, sampled, and S1 on Gym 7130cd19), checked by check_drop_manifest.
+DROP_SELECTION, DROP_CYCLE, DROP_ROUND = "elite-boss-v1", 2, 34
 _OUTCOME_LABELS = {"victory": "win", "death": "death", "escaped": "escaped"}
 _THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/distill")
@@ -203,6 +223,7 @@ class LabelContext:
     mixed_kind: str | None = None  # "checkpoint" (the PPO r1 player) or "student" (--mixed-student)
     student_template: str | None = None  # student: the template whose identity and model config it is built with
     mixed_checkpoint_sha256: str | None = None  # student: the digest its parent verified; the worker loads only it
+    drop_fault_censored: bool = False  # --drop-fault-censored: Ruling 2's committed-step faults drop the fight
 
 
 # --- cases ---------------------------------------------------------------------------------
@@ -371,12 +392,35 @@ def run_cases_expectation(path: Path, first: int, count: int, *, sha256: str | N
 
 
 def run_cases_block(source: dict) -> dict:
-    """The chunk manifest's ``run_cases`` block: the manifest SHA, the allowlisted identity and each labelled shard's
-    descriptor (no seeds)."""
+    """The chunk manifest's ``run_cases`` block: the manifest SHA, its selection, the allowlisted identity and each
+    labelled shard's descriptor (no seeds)."""
+    from spire_learn.neural import run_cases
+
     data = source["data"]
     return {"manifest_sha256": source["sha256"], "role": data["role"], "cycle": data["cycle"], "round": data["round"],
-            "identity": dict(source["identity"]),
+            "selection": run_cases.manifest_selection(data), "identity": dict(source["identity"]),
             "shards": {block["name"]: _shard_descriptor(block) for block, _ in source["shards"]}}
+
+
+def check_drop_manifest(data: Mapping) -> None:
+    """Refuse (ValueError, naming the field, never its value) a parsed train manifest other than DISTILL-10X's
+    production collection: selection ``elite-boss-v1``, cycle 2, round 34, recorded by the sampled round-28 policy
+    (605f5366…) and S1 (checkpoint b67d1cd7…, summary d83917db…) on Gym 7130cd19. ``--drop-fault-censored`` needs it."""
+    from spire_learn.neural import run_cases
+
+    identity = run_cases_identity(data.get("identity"))
+    pins = {"selection": (run_cases.manifest_selection(data), DROP_SELECTION),
+            "cycle": (data.get("cycle"), DROP_CYCLE), "round": (data.get("round"), DROP_ROUND),
+            "policy_summary_sha256": (identity["policy_summary_sha256"], run_cases.RS129_POLICY_SHA256),
+            "checkpoint_sha256": (identity["checkpoint_sha256"], run_cases.RS129_S1_CHECKPOINT_SHA256),
+            "student_training_summary_sha256": (identity["student_training_summary_sha256"],
+                                                run_cases.RS129_S1_SUMMARY_SHA256),
+            "policy_sample": (identity["policy_sample"], True),
+            "gym_revision": (identity["gym_revision"], run_cases.RS129_GYM_REVISION)}
+    for name, (value, pinned) in pins.items():
+        if type(value) is not type(pinned) or value != pinned:
+            raise ValueError(f"--drop-fault-censored accepts only DISTILL-10X's verified collection; this run-cases "
+                             f"manifest's {name} is not its")
 
 
 # --- one fight -----------------------------------------------------------------------------
@@ -419,15 +463,54 @@ def _end_values(rule, view, records, final_observation, info, outcome):
 
 
 def refuse_fault_censor(fight: dict) -> None:
-    """Labels are training data: a fight censored by a committed step's fault (user Ruling 2) is refused until a
-    training plan implements the ruling's truncation (controller ruling R5); turn and step caps keep their rules."""
+    """Labels are training data: without ``--drop-fault-censored`` (DISTILL-10X's truncation rule) a fight censored by
+    a committed step's fault (user Ruling 2) is refused until a training plan implements the ruling's truncation
+    (controller ruling R5); turn and step caps keep their rules."""
     if fight.get("censor_reason") in FAULT_CENSOR_REASONS:
         raise RuntimeError(f"{fight.get('case_id')}: fault-censored fights ({fight['censor_reason']}) need the "
                            "training plan's truncation rule")
 
 
-def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, player=None) -> dict:
-    """Play and label one fight; returns its stored rows ``(encoded arrays, labels, Gym frame digest)``."""
+class _StepCensorWitness:
+    """``env`` as ``play_fight`` sees it, keeping the ``FaultCensor`` its live-step hook (``entry.step_fault_censor``)
+    returned: Ruling 2's committed-step evidence for ``fault_drop_key``. Everything else is ``env``'s own."""
+
+    def __init__(self, env):
+        self._env, self.censor = env, None
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+    def step_fault_censor(self, error):
+        self.censor = entry.step_fault_censor(self._env, error)
+        return self.censor
+
+
+def fault_drop_key(fight: dict, witness: _StepCensorWitness, decisions: int) -> str:
+    """DISTILL-10X's truncation rule for one fault-censored fight: its ``detail_key``, once the evidence checks out.
+
+    The fight must have ended ``censored`` on its last decision with the reason the live step's own hook reported
+    (``witness.censor``, so never a read, reset or search-branch fault) and exactly that detail, which must pass
+    ``censor.detail_key`` and ``censor.censor_from_json`` (the allow-listed fields only). A gap raises: RuntimeError
+    without the evidence, ValueError for a malformed detail (never echoed)."""
+    reason, detail = fight.get("censor_reason"), fight.get("censor_detail")
+    seen = witness.censor
+    if (seen is None or getattr(seen, "reason", None) != reason or fight.get("outcome") != "censored"
+            or not decisions or fight.get("steps") != decisions):
+        raise RuntimeError(f"{fight.get('case_id')}: a {reason} censor without its committed live step's evidence")
+    key = detail_key(reason, detail)
+    parsed = censor_from_json({"reason": reason, "detail": detail, "gameplay_recorded": None})
+    if parsed is None or parsed.key != key or seen.detail_dict() != detail:
+        raise ValueError(f"{fight.get('case_id')}: fault censor {reason!r} has malformed detail")
+    return key
+
+
+def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, player=None,
+                drop_fault_censored: bool = False) -> dict:
+    """Play and label one fight; returns its stored rows ``(encoded arrays, labels, Gym frame digest)``.
+
+    A Ruling-2 fault-censored fight raises (``refuse_fault_censor``) unless ``drop_fault_censored``; then it emits no
+    rows and its result names its ``fault_dropped`` key (``fault_drop_key``), None for every other fight."""
     from spire_learn.neural.distill_data import CHOICE_NONE, DecisionLabels, encode_decision
     from spire_learn.neural.snapshot import snapshot_common
 
@@ -483,12 +566,17 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
         if censor_reason is None and not job.mixed and records:
             end["cleanup"], end["realised_v2"] = _end_values(rule, view, records, final_observation, info, outcome)
 
-    fight, _ = entry.play_fight(env, job.case, view, turn_column, teacher, research_seed=job.research_seed,
+    witness = _StepCensorWitness(env)
+    fight, _ = entry.play_fight(witness, job.case, view, turn_column, teacher, research_seed=job.research_seed,
                                 max_steps=FIGHT_CAP, max_turn_actions=TURN_CAP,
                                 chooser=chooser, observer=observer, finisher=finisher)
-    refuse_fault_censor(fight)
     censor = fight["censor_reason"]
-    if censor == "step_cap":
+    fault_dropped = None
+    if censor in FAULT_CENSOR_REASONS:
+        if not drop_fault_censored:
+            refuse_fault_censor(fight)
+        fault_dropped = fault_drop_key(fight, witness, len(records))
+    if censor == "step_cap" or fault_dropped is not None:
         kept = []
     elif censor == "turn_cap":
         capped = records[-1]["turn"]
@@ -515,7 +603,7 @@ def label_fight(env, job: FightJob, view, schema, turn_column, teacher, *, playe
     return {
         "shard": job.shard, "local": job.local, "series": job.series,
         "fight_type": "mixed" if job.mixed else "teacher", "outcome": fight["outcome"], "censor_reason": censor,
-        "decisions": len(records), "dropped": len(records) - len(kept), "rows": rows,
+        "fault_dropped": fault_dropped, "decisions": len(records), "dropped": len(records) - len(kept), "rows": rows,
         "roots": dict(Counter(record["root"] for record in emitted)),
         "refusals": dict(Counter(record["refusal"] for record in emitted if record["refusal"])),
         # Every branch refusal of the fight, emitted or not (a capped fight's dropped decisions included).
@@ -585,7 +673,7 @@ def _play_label_job(job, context, record, phase: list) -> dict:
         schema = _schema_for(descriptor, context.gym_revision, context.schema_fingerprint)
         player = _player_for(context, schema) if job.mixed else None
         result = label_fight(env, job, View(descriptor), schema, _turn_column(descriptor), context.teacher,
-                             player=player)
+                             player=player, drop_fault_censored=context.drop_fault_censored)
         reset = getattr(env, "reset_timing", None) or {}
         phase[0] = "close"
     result.update(load, reset_cpu_seconds=reset.get("cpu_seconds"), reset_wall_seconds=reset.get("wall_seconds"))
@@ -664,9 +752,28 @@ def _learner_state() -> dict:
     return {"revision": head, "dirty": bool(status), "dirty_paths": sorted(status), "source": "git"}
 
 
-def _empty_counts() -> dict:
+def _fight_counts() -> dict:
+    """A block of disjoint fight counts: ``fights`` = ``emitting`` + Σ ``zero_row`` + Σ ``fault_dropped``."""
+    return {"fights": 0, "emitting": 0, "zero_row": dict.fromkeys(ZERO_ROW_REASONS, 0), "fault_dropped": {},
+            "escaped": 0}
+
+
+def _tally_fight(block: dict, result: dict) -> None:
+    block["fights"] += 1
+    if result.get("fault_dropped") is not None:
+        block["fault_dropped"][result["fault_dropped"]] = block["fault_dropped"].get(result["fault_dropped"], 0) + 1
+    elif result["rows"]:
+        block["emitting"] += 1
+    else:
+        block["zero_row"][result["censor_reason"] if result["censor_reason"] in CAPS else "no_rows"] += 1
+    block["escaped"] += result["outcome"] == "escaped"
+
+
+def _empty_counts(shards=()) -> dict:
+    """The chunk's counts; ``shards`` (global indices) are the scheduled shards, each with its own fight block."""
     return {
-        "fights": dict.fromkeys(FIGHT_TYPES, 0), "fights_by_series": dict.fromkeys(SERIES, 0),
+        **_fight_counts(), "shards": {shard_name(index): {**_fight_counts(), "rows": 0} for index in shards},
+        "fights_by_type": dict.fromkeys(FIGHT_TYPES, 0), "fights_by_series": dict.fromkeys(SERIES, 0),
         "decisions": dict.fromkeys(FIGHT_TYPES, 0), "rows": dict.fromkeys(SERIES, 0),
         "rows_by_fight_type": dict.fromkeys(FIGHT_TYPES, 0), "value_rows": 0,
         "roots": {"searched": 0, "single_legal": 0, "refused": 0}, "refusal_classes": {},
@@ -679,7 +786,11 @@ def _empty_counts() -> dict:
 
 def _count(counts: dict, result: dict) -> None:
     kind, rows = result["fight_type"], len(result["rows"])
-    counts["fights"][kind] += 1
+    shard = counts["shards"][shard_name(result["shard"])]
+    _tally_fight(counts, result)
+    _tally_fight(shard, result)
+    shard["rows"] += rows
+    counts["fights_by_type"][kind] += 1
     counts["fights_by_series"][result["series"]] += 1
     counts["decisions"][kind] += result["decisions"]
     counts["rows"][result["series"]] += rows
@@ -693,7 +804,7 @@ def _count(counts: dict, result: dict) -> None:
         counts["branch_censor_refusals"][key] = counts["branch_censor_refusals"].get(key, 0) + n
     outcomes = counts["outcomes"][kind]
     outcomes[result["outcome"]] = outcomes.get(result["outcome"], 0) + 1
-    if result["censor_reason"] is not None:
+    if result["censor_reason"] in CAPS:  # a fault-dropped fight is counted in fault_dropped alone
         cell = counts["censored"][result["censor_reason"]][kind]
         cell["fights"] += 1
         cell["kept"] += rows
@@ -814,16 +925,27 @@ def run_chunk(args, output: Path) -> dict:
         raise ValueError("distillation labels need a resource-v2 teacher")
     first, count = args.shards
     run_cases_path = getattr(args, "run_cases", None)
+    pinned_sha = getattr(args, "run_cases_sha256", None)
+    drop = bool(getattr(args, "drop_fault_censored", False))
+    if drop and (run_cases_path is None or pinned_sha is None):
+        raise ValueError("--drop-fault-censored needs --run-cases and --run-cases-sha256")
     if run_cases_path is not None:
         from spire_learn.neural import run_cases
         from spire_learn.neural.gym_contracts import require_epoch
 
-        # Before any shard loads: the manifest header against the live contract's rules epoch (a mismatch names both
-        # epochs), then the exact-build replay check on the same bytes; the shards then load from those bytes.
+        # Before any shard loads: the pinned SHA (main's one read, when it pinned them), the manifest header against
+        # the live contract's rules epoch (a mismatch names both epochs), the drop flag's collection, then the
+        # exact-build replay check on the same bytes; the shards then load from those bytes.
         manifest_path = Path(run_cases_path).resolve()
-        raw = manifest_path.read_bytes()
+        raw = getattr(args, "run_cases_bytes", None)
+        if raw is None:
+            raw = manifest_path.read_bytes()
+        if pinned_sha is not None and sha256(raw).hexdigest() != pinned_sha:
+            raise ValueError("the run-cases manifest bytes do not hash to --run-cases-sha256")
         live_epoch = _live_contract().rules_epoch
         header = run_cases.parse_manifest(raw, manifest_path, role=run_cases.TRAIN_ROLE, expected_epoch=live_epoch)
+        if drop:
+            check_drop_manifest(header)
         gym_build, live_revision, live, mapping = _check_gym(header, teacher)
         require_epoch(live.rules_epoch, live_epoch, what=f"the live Gym {live_revision}")
         source = load_run_cases(manifest_path, first, count, expected_epoch=live.rules_epoch, manifest_bytes=raw)
@@ -866,6 +988,7 @@ def run_chunk(args, output: Path) -> dict:
         "label_schema": CHUNK_SCHEMA, "teacher": args.teacher, "config_sha256": teacher_sha,
         "teacher_config": entry._teacher_config(teacher), "teachers_sha256": _file_sha256(args.teachers),
         "calibrated": calibrated, **({"uncalibrated_allowed": True} if args.allow_uncalibrated else {}),
+        **({"drop_fault_censored": True} if drop else {}),
         "recipe_sha256": origin["recipe_sha256"], "states_table_sha256": origin["states_table_sha256"],
         "gym_revision": live_revision, "rules_epoch": live.rules_epoch, "capacity_preset": STANDARD_COMPACT_PRESET,
         "seed": args.seed, "research_seed_rule": "H(seed, shard, local); decision: (fight seed * 1024 + step) mod 2**64",
@@ -883,13 +1006,14 @@ def run_chunk(args, output: Path) -> dict:
                            mixed_checkpoint=None if mixed is None else mixed["path"],
                            mixed_mapping=mapping if mixed else None, mixed_kind=None if mixed is None else mixed["kind"],
                            student_template=None if mixed is None else mixed["template"],
-                           mixed_checkpoint_sha256=None if mixed is None else mixed["sha256"])
+                           mixed_checkpoint_sha256=None if mixed is None else mixed["sha256"],
+                           drop_fault_censored=drop)
 
     output.mkdir(parents=True)
     remaining = Counter(job.shard for job in jobs)
     open_shards: dict = {}
     written = {series: {} for series in SERIES}
-    counts = _empty_counts()
+    counts = _empty_counts(range(first, first + count))
     fight_cpu = fight_wall = 0.0
     phase_totals = dict.fromkeys(_PHASE_TIMINGS, 0.0)
     fight_timings = []
@@ -957,7 +1081,7 @@ def run_chunk(args, output: Path) -> dict:
         "fight_cpu_seconds": fight_cpu, "fight_wall_seconds": fight_wall,
         **{f"total_{name}": value for name, value in phase_totals.items()},
         "run_wall_seconds": perf_counter() - wall_start, "gpu_seconds": 0,
-        "searched_rows": searched, "fights": sum(counts["fights"].values()),
+        "searched_rows": searched, "fights": counts["fights"],
         "fight_timings": sorted(fight_timings, key=lambda row: (row["shard"], row["local"]))})
     _write_json_atomic(output / CHUNK_MANIFEST, manifest)
     return manifest
@@ -1013,12 +1137,58 @@ def _check_run_cases(manifest, names, expected):
             raise ChunkError(f"{other}/{name} holds rows of a {split} shard")
 
 
+def _count_value(value, least: int = 0) -> bool:
+    return type(value) is int and value >= least
+
+
+def _check_fight_block(block, what) -> None:
+    """One block's disjoint fight counts: well-typed, ``fights`` their exact sum, ``escaped`` within its fights."""
+    zero, dropped = block["zero_row"], block["fault_dropped"]
+    if (not isinstance(zero, dict) or set(zero) != set(ZERO_ROW_REASONS) or not isinstance(dropped, dict)
+            or any(type(key) is not str or _FAULT_KEY.fullmatch(key) is None for key in dropped)
+            or not all(map(_count_value, (block["fights"], block["emitting"], block["escaped"], *zero.values())))
+            or not all(_count_value(value, 1) for value in dropped.values())):
+        raise ChunkError(f"{what} fight counts are malformed")
+    if block["fights"] != block["emitting"] + sum(zero.values()) + sum(dropped.values()):
+        raise ChunkError(f"{what} fights are not the sum of their emitting, zero-row and fault-dropped fights")
+    if block["escaped"] > block["emitting"] + sum(zero.values()):
+        raise ChunkError(f"{what} counts more escapes than its emitting and zero-row fights")
+
+
+def _check_fight_counts(manifest, names) -> None:
+    """The chunk's and every scheduled shard's disjoint fight counts; each shard's rows are its emitting fights' rows,
+    and the chunk's blocks are its shards' sums. Fault-dropped fights need ``--drop-fault-censored``."""
+    counts = manifest["counts"]
+    shards = counts["shards"]
+    if not isinstance(shards, dict) or set(shards) != set(names):
+        raise ChunkError("the chunk's fight counts do not cover exactly its shards")
+    _check_fight_block(counts, "chunk")
+    for name in names:
+        block = shards[name]
+        _check_fight_block(block, f"shard {name}")
+        rows = sum(manifest["shards"][series][name]["rows"] for series in SERIES)
+        if block["rows"] != rows or block["emitting"] > rows or (rows > 0) != (block["emitting"] > 0):
+            raise ChunkError(f"shard {name} rows are not its emitting fights' rows")
+    for key in ("fights", "emitting", "escaped"):
+        if counts[key] != sum(shards[name][key] for name in names):
+            raise ChunkError(f"the chunk's {key} are not its shards' sum")
+    for key in ("zero_row", "fault_dropped"):
+        total = Counter()
+        for name in names:
+            total.update(shards[name][key])
+        if {item: n for item, n in counts[key].items() if n} != {item: n for item, n in total.items() if n}:
+            raise ChunkError(f"the chunk's {key} fights are not its shards' sum")
+    if counts["fault_dropped"] and manifest["provenance"].get("drop_fault_censored") is not True:
+        raise ChunkError("a chunk labelled without --drop-fault-censored counts fault-dropped fights")
+
+
 def verify_chunk(path: Path, expected) -> dict:
     """A finished chunk's manifest, once it holds exactly what ``expected`` describes (stdlib only, no numpy).
 
     ``expected`` (see ``chunk_expectation``) names every key of ``EXPECTED_KEYS``. The chunk and every shard
-    must record that range and provenance, every shard file must match its hash, and the chunk's per-shard
-    rows and row counts must agree with the shard manifests.
+    must record that range and provenance, every shard file must match its hash, the chunk's per-shard
+    rows and row counts must agree with the shard manifests, and its fight counts must add up per shard and in
+    total (``_check_fight_counts``).
     """
     path = Path(path)
     if set(expected) != set(EXPECTED_KEYS):
@@ -1062,9 +1232,11 @@ def verify_chunk(path: Path, expected) -> dict:
         _check_run_cases(manifest, names, expected)
         total = sum(counts["rows"].values())
         if (sum(counts["rows_by_fight_type"].values()) != total or sum(counts["roots"].values()) != total
-                or counts["fights"] != {kind: counts["fights"][kind] for kind in FIGHT_TYPES}
-                or sum(counts["fights"].values()) != sum(counts["fights_by_series"].values())):
+                or counts["fights_by_type"] != {kind: counts["fights_by_type"][kind] for kind in FIGHT_TYPES}
+                or not (counts["fights"] == sum(counts["fights_by_type"].values())
+                        == sum(counts["fights_by_series"].values()))):
             raise ChunkError("chunk counts are inconsistent")
+        _check_fight_counts(manifest, names)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         if isinstance(error, ChunkError):
             raise
@@ -1083,6 +1255,36 @@ def _shards(text):
     return int(first), int(count)
 
 
+def _sha256_text(text):
+    if not _is_sha(text):
+        raise argparse.ArgumentTypeError("must be 64 lowercase hex digits")
+    return text
+
+
+def _pinned_manifest(parser, args) -> bytes:
+    """The ``--run-cases`` bytes, read once, hashing to ``--run-cases-sha256``; with ``--drop-fault-censored`` they must
+    be DISTILL-10X's verified collection. Any failure is a parse error, before any play."""
+    from spire_learn.neural import run_cases
+
+    try:
+        raw = args.run_cases.read_bytes()
+    except OSError:
+        parser.error("--run-cases cannot be read")
+    if sha256(raw).hexdigest() != args.run_cases_sha256:
+        parser.error("the --run-cases manifest bytes do not hash to --run-cases-sha256")
+    if args.drop_fault_censored:
+        try:  # the collection's epoch (its pinned Gym's); run_chunk still checks the live Gym's on the same bytes
+            header = run_cases.parse_manifest(raw, args.run_cases, role=run_cases.TRAIN_ROLE,
+                                              expected_epoch=run_cases.RS129_RULES_EPOCH)
+        except ValueError as error:
+            parser.error(f"--drop-fault-censored: {error}")
+        try:
+            check_drop_manifest(header)
+        except ValueError as error:
+            parser.error(str(error))
+    return raw
+
+
 def _non_negative(value):
     number = int(value)
     if number < 0:
@@ -1096,6 +1298,11 @@ def main(argv=None):
     source.add_argument("--recipe", type=Path)
     source.add_argument("--run-cases", type=Path, metavar="MANIFEST",
                         help="a train-role run-cases manifest (stage 3); --shards then names global shard indices")
+    parser.add_argument("--run-cases-sha256", type=_sha256_text, metavar="SHA",
+                        help="the --run-cases manifest's SHA-256: its bytes, read once, must hash to it")
+    parser.add_argument("--drop-fault-censored", action="store_true",
+                        help="drop and count Ruling-2 fault-censored fights (DISTILL-10X's verified collection only; "
+                             "needs --run-cases and --run-cases-sha256)")
     parser.add_argument("--teacher", required=True, help="a teacher name in --teachers (current-v2)")
     parser.add_argument("--teachers", type=Path, required=True)
     parser.add_argument("--allow-uncalibrated", action="store_true",
@@ -1129,6 +1336,11 @@ def main(argv=None):
         parser.error("--run-cases mixes with --mixed-student (the cycle's current student), not --mixed-checkpoint")
     if args.recipe is not None and args.mixed_student is not None:
         parser.error("--mixed-student is for --run-cases; --recipe mixes with --mixed-checkpoint")
+    if args.drop_fault_censored and (args.run_cases is None or args.run_cases_sha256 is None):
+        parser.error("--drop-fault-censored needs --run-cases and --run-cases-sha256 (DISTILL-10X's verified "
+                     "collection)")
+    if args.run_cases_sha256 is not None and args.run_cases is None:
+        parser.error("--run-cases-sha256 pins a --run-cases manifest")
     player = "--mixed-student" if args.run_cases is not None else "--mixed-checkpoint"
     given = args.mixed_student if args.run_cases is not None else args.mixed_checkpoint
     if args.mixed_every and given is None:
@@ -1140,6 +1352,7 @@ def main(argv=None):
         args.recipe = _ROOT / args.recipe
     else:
         args.run_cases = (_ROOT / args.run_cases).resolve()
+    args.run_cases_bytes = None if args.run_cases_sha256 is None else _pinned_manifest(parser, args)
     if args.mixed_checkpoint is not None:
         args.mixed_checkpoint = (_ROOT / args.mixed_checkpoint).resolve()
     # --mixed-student stays the raw text: mixed_player dispatches on the student's rules epoch.

@@ -9,7 +9,8 @@ script, and the fight by a scripted env over ``_search_fakes`` observations. ``l
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import Counter
+from contextlib import contextmanager, nullcontext
 import dataclasses
 import io
 import json
@@ -26,6 +27,7 @@ from scripts.neural import distill_label_entry as label
 from scripts.neural import full_run_entry as full
 from scripts.neural import search_teacher_entry as entry
 from spire_learn.neural import run_cases
+from spire_learn.neural.censor import FaultCensor
 from spire_learn.neural.policy_player import standard_ff_identity
 from spire_learn.neural.search_value import ValueRule
 from spire_learn.neural.search_view import View
@@ -489,7 +491,7 @@ class MixedStudentTests(unittest.TestCase):
             # Each mixed fight reseeds the player once, from its own mixed stream, independent of scheduling.
             self.assertEqual(reseeds[0], [random.Random(job.mixed_seed).getrandbits(63) for job in jobs if job.mixed])
             manifest = json.loads((root / "a" / label.CHUNK_MANIFEST).read_text())
-            self.assertGreater(manifest["counts"]["fights"]["mixed"], 0)
+            self.assertGreater(manifest["counts"]["fights_by_type"]["mixed"], 0)
             self.assertGreater(manifest["counts"]["player_moves"], 0)
             self.assertEqual(manifest["provenance"]["mixed_player"]["kind"], "student")
 
@@ -897,3 +899,316 @@ class PrivacyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- DISTILL-10X M2 Task 5: the pinned manifest, the Ruling-2 drop and disjoint fight counts --------------------
+
+# The identity DISTILL-10X's collection is recorded with: the sampled round-28 policy and S1 (run_cases' RS-129 pins).
+PRODUCTION_IDENTITY = {"policy": run_cases.RS129_POLICY_SHA256, "student": run_cases.RS129_S1_SUMMARY_SHA256,
+                       "checkpoint": run_cases.RS129_S1_CHECKPOINT_SHA256, "sample": True}
+CAPACITY_CAUSE = {"kind": "capacity", "capacity": {"group": "combat_cards", "required": 1025, "capacity": 1024}}
+BRANCH_CENSOR = FaultCensor("capacity", (("group", "combat_cards"), ("required", 1025), ("capacity", 1024)))
+NO_ZERO_ROWS = {"step_cap": 0, "turn_cap": 0, "no_rows": 0}
+
+
+def dx_fights(index):
+    return [{"kind": "elite", "act": 1}, {"kind": "boss", "act": 1}, {"kind": "elite", "act": 2},
+            {"kind": "boss", "act": 2, "encounter": "champ"}, {"kind": "hallway", "act": 2}]
+
+
+def build_dx_manifest(root: Path, name="dx", *, cycle=2, selection="elite-boss-v1", runs=24, **identity) -> Path:
+    """A cycle-``cycle`` ``selection`` train manifest of DISTILL-10X's recording identity unless ``identity``
+    overrides a ``write_chunk`` pin (``policy``, ``student``, ``checkpoint``, ``sample``); every fourth run is a
+    validation run."""
+    splits = lambda index: "validation" if index % 4 == 1 else "train"  # noqa: E731
+    chunk = write_chunk(root, f"{name}-source", first=0, count=runs, splits=splits, round_index=32 + cycle,
+                        fights=dx_fights, **{**PRODUCTION_IDENTITY, **identity})
+    run_cases.build_train_shards([chunk], cycle=cycle, out=root / name, selection=selection)
+    return root / name / "manifest.json"
+
+
+class RunFaultError(RuntimeError):
+    """The Gym's ``RunFaultError`` (recognised by class name, as ``censor.is_native_run_fault`` does)."""
+
+
+class Scripted(Fight):
+    """A scripted fight of ``length`` decisions (None: it never ends) ending ``outcome``, whose step-n public turn is
+    ``turn(n)``. With ``fault_at`` the step committing decision ``fault_at`` raises a Capacity ``RunFaultError`` whose
+    cause ``fault_cause()`` reads afterwards (the scalar commit rule, ``censor.scalar_step_censor``). ``refuse``: a
+    search branch refuses every root (``branch_decision``)."""
+
+    def __init__(self, length, outcome="victory", *, turn=lambda n: n, fault_at=None, refuse=False):
+        super().__init__(length, outcome)
+        self.turn, self.fault_at, self.refuse, self.faulted = turn, fault_at, refuse, False
+
+    def reset(self, case):
+        return public(self.turn(0), verbs=("play_card", "end_turn")), {"phase": "combat"}
+
+    def step(self, action):
+        self.actions.append(action)
+        n = len(self.actions)
+        if n == self.fault_at:
+            self.faulted = True
+            raise RunFaultError("post-step combat encoding failed")
+        if n == self.length:
+            info = {"phase": "terminal", "terminal_reason": self.outcome}
+            return (public(self.turn(n), hp=0 if self.outcome == "death" else 30, cleanup=30),
+                    float(entry.TERMINAL_REWARDS[self.outcome]), True, False, info)
+        return public(self.turn(n), verbs=("play_card", "end_turn")), 0.0, False, False, {"phase": "combat"}
+
+    def fault_cause(self):
+        return CAPACITY_CAUSE if self.faulted else None
+
+
+def branch_decision(env, observation, legal, view, teacher, rng, seed):
+    """``scripted_decision``, except that a search branch refuses every root of a ``refuse`` fight, and every other
+    root of a ``refuse == "some"`` fight."""
+    refuse = getattr(env, "refuse", False)
+    if refuse is True or refuse == "some" and len(env.actions) % 2:
+        return entry.DecisionResult("branch_capacity", legal[0], None, None, 0, None, BRANCH_CENSOR)
+    return scripted_decision(env, observation, legal, view, teacher, rng, seed)
+
+
+def scripted_jobs(fight_for):
+    """A ``_label_job`` stand-in: the real ``label_fight`` on ``fight_for(job)``, with the context's drop flag."""
+    def job(item):
+        job, context = item
+        return label.label_fight(fight_for(job), job, VIEW, SCHEMA, TURN, context.teacher,
+                                 player=FakePlayer() if job.mixed else None,
+                                 drop_fault_censored=context.drop_fault_censored)
+    return job
+
+
+def first_shard(manifest: Path) -> int:
+    return json.loads(manifest.read_text())["shards"][0]["index"]
+
+
+class PinnedManifestTests(unittest.TestCase):
+    """``--run-cases-sha256``, ``--drop-fault-censored`` and the disjoint fight counts (DISTILL-10X M2 Task 5)."""
+
+    def setUp(self):
+        directory = scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.student = write_student(self.root, self)
+
+    def argv(self, manifest, output, *extra):
+        return ["--run-cases", str(manifest), "--teacher", "current-v2", "--teachers", str(TEACHERS),
+                "--allow-uncalibrated", "--seed", str(SEED), "--shards", f"{first_shard(manifest)}:1",
+                "--mixed-student", str(self.student), "--output", str(self.root / "label-out" / output), *extra]
+
+    @contextmanager
+    def cli(self):
+        """``main`` over the faked labeller seams; yields ``(preflight calls, stderr)``."""
+        with labelling() as calls, patch.object(label, "OUTPUT_ROOT", self.root / "label-out"), \
+                patch.dict("os.environ", {"SPIRE_LEARN_RUNNER_OUTPUT": ""}), patch("sys.stdout", io.StringIO()), \
+                patch("sys.stderr", io.StringIO()) as err:
+            yield calls, err
+
+    def refused(self, argv, message):
+        with self.cli() as (calls, err), self.assertRaises(SystemExit):
+            label.main(argv)
+        self.assertIn(message, err.getvalue())
+        self.assertEqual(calls, [])  # exits before any preflight or play
+        self.assertFalse((self.root / "label-out").exists() and any((self.root / "label-out").iterdir()))
+
+    def test_run_cases_sha_pinned(self):
+        manifest = build_dx_manifest(self.root)
+        digest = label._file_sha256(manifest)
+        # Other bytes: a parse error before any play. A malformed SHA, and a pin without --run-cases, too.
+        self.refused(self.argv(manifest, "wrong", "--run-cases-sha256", "0" * 64), "--run-cases-sha256")
+        self.refused(self.argv(manifest, "short", "--run-cases-sha256", digest[:-1]), "--run-cases-sha256")
+        recipe = ["--recipe", "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json", "--teacher", "current-v2",
+                  "--teachers", str(TEACHERS), "--seed", "1", "--shards", "1000:1", "--mixed-checkpoint", "/r1",
+                  "--output", str(self.root / "label-out" / "recipe"), "--run-cases-sha256", digest]
+        self.refused(recipe, "--run-cases-sha256 pins a --run-cases manifest")
+
+        # The pinned bytes are read once; the chunk's run_cases block records the selection.
+        reads, read_bytes = [], Path.read_bytes
+
+        def counted(path):
+            if Path(path).resolve() == manifest.resolve():
+                reads.append(path)
+            return read_bytes(path)
+
+        with self.cli() as (calls, _), patch.object(Path, "read_bytes", counted):
+            self.assertEqual(label.main(self.argv(manifest, "pinned", "--run-cases-sha256", digest)), 0)
+        self.assertEqual(len(reads), 1)
+        self.assertTrue(calls)
+        chunk = json.loads((self.root / "label-out" / "pinned" / label.CHUNK_MANIFEST).read_text())
+        self.assertEqual((chunk["run_cases"]["manifest_sha256"], chunk["run_cases"]["selection"]),
+                         (digest, "elite-boss-v1"))
+        self.assertNotIn("drop_fault_censored", chunk["provenance"])
+        # Without the pin, as before; an s3 manifest records its selection too.
+        s3 = build_dx_manifest(self.root, "s3", selection="s3")
+        with self.cli():
+            label.main(self.argv(s3, "s3"))
+        chunk = json.loads((self.root / "label-out" / "s3" / label.CHUNK_MANIFEST).read_text())
+        self.assertEqual(chunk["run_cases"]["selection"], "s3")
+        # A programmatic run_chunk checks the pin as well, before any preflight.
+        with labelling() as calls, self.assertRaisesRegex(ValueError, "--run-cases-sha256"):
+            label.run_chunk(chunk_args(manifest, str(self.student), (20000, 1), run_cases_sha256="0" * 64),
+                            self.root / "direct")
+        self.assertEqual(calls, [])
+        self.assertFalse((self.root / "direct").exists())
+
+    def test_drop_flag_needs_production_manifest(self):
+        production = build_dx_manifest(self.root)
+        digest = label._file_sha256(production)
+        refused = {
+            "s3": build_dx_manifest(self.root, "s3", selection="s3"),
+            "cycle 3": build_dx_manifest(self.root, "cycle-3", cycle=3),
+            "another policy": build_dx_manifest(self.root, "policy", policy="d" * 64),
+            "an unsampled policy": build_dx_manifest(self.root, "unsampled", sample=False),
+            "another checkpoint": build_dx_manifest(self.root, "checkpoint", checkpoint="c" * 64),
+            "another S1 summary": build_dx_manifest(self.root, "summary", student="e" * 64),
+        }
+        for what, manifest in refused.items():
+            with self.subTest(what):
+                self.refused(self.argv(manifest, what.replace(" ", "-"), "--run-cases-sha256",
+                                       label._file_sha256(manifest), "--drop-fault-censored"), "--drop-fault-censored")
+        self.refused(self.argv(production, "unpinned", "--drop-fault-censored"), "--drop-fault-censored needs")
+        recipe = ["--recipe", "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json", "--teacher", "current-v2",
+                  "--teachers", str(TEACHERS), "--seed", "1", "--shards", "1000:1", "--mixed-checkpoint", "/r1",
+                  "--output", str(self.root / "label-out" / "recipe"), "--drop-fault-censored"]
+        self.refused(recipe, "--drop-fault-censored needs")
+        # The production collection: accepted, and recorded in the provenance.
+        with self.cli() as (calls, _):
+            self.assertEqual(label.main(self.argv(production, "production", "--run-cases-sha256", digest,
+                                                  "--drop-fault-censored")), 0)
+        chunk = json.loads((self.root / "label-out" / "production" / label.CHUNK_MANIFEST).read_text())
+        self.assertIs(chunk["provenance"]["drop_fault_censored"], True)
+        self.assertEqual(chunk["counts"]["fault_dropped"], {})
+        # A programmatic run_chunk refuses the same inputs, before any preflight.
+        for what, overrides in {"s3": dict(run_cases=refused["s3"],
+                                           run_cases_sha256=label._file_sha256(refused["s3"])),
+                                "no pin": dict(run_cases=production, run_cases_sha256=None),
+                                "a recipe": dict(run_cases=None, recipe=Path("/nonexistent/recipe.json"),
+                                                 run_cases_sha256=None)}.items():
+            with self.subTest(what), labelling() as calls, self.assertRaisesRegex(ValueError, "drop-fault-censored"):
+                label.run_chunk(chunk_args(production, str(self.student), (20000, 1), drop_fault_censored=True,
+                                           **overrides), self.root / "direct")
+            self.assertEqual(calls, [])
+
+    def label_one(self, fight, decide=scripted_decision, **patches):
+        job = label.FightJob(case={"case_id": "s3-c2/run-000/fight-001", "entry": {"id": "x"}, "environment_seed": 1},
+                             run_id="s3-c2/run-000", shard=20000, local=0, series="train", mixed=False,
+                             research_seed=11, mixed_seed=12)
+        with labelling(), patch.object(entry, "_decision", side_effect=decide), \
+                patch.multiple(label, **patches) if patches else nullcontext():
+            return label.label_fight(fight, job, VIEW, SCHEMA, TURN, TEACHER)
+
+    def test_zero_row_and_branch_refusals(self):
+        results = {
+            "step cap": self.label_one(Scripted(None), FIGHT_CAP=4),
+            # Turns 0, 1, 2, then three moves in turn 3: a three-decision prefix, over a kept maximum of two.
+            "over-long turn-cap prefix": self.label_one(Scripted(None, turn=lambda n: min(n, 3)), TURN_CAP=3,
+                                                        KEPT_PREFIX_MAX=2),
+            "kept turn-cap prefix": self.label_one(Scripted(None, turn=lambda n: min(n, 3)), TURN_CAP=3,
+                                                   KEPT_PREFIX_MAX=3),
+            "all branch-refused": self.label_one(Scripted(3, refuse=True), branch_decision),
+            "all branch-refused escape": self.label_one(Scripted(1, "escaped", refuse=True), branch_decision),
+            "partly branch-refused": self.label_one(Scripted(4, refuse="some"), branch_decision),
+            "escape": self.label_one(Scripted(2, "escaped")),
+        }
+        rows = {what: len(result["rows"]) for what, result in results.items()}
+        self.assertEqual(rows, {"step cap": 0, "over-long turn-cap prefix": 0, "kept turn-cap prefix": 3,
+                                "all branch-refused": 0, "all branch-refused escape": 0, "partly branch-refused": 2,
+                                "escape": 2})
+        self.assertEqual({what: result["censor_reason"] for what, result in results.items() if result["censor_reason"]},
+                         {"step cap": "step_cap", "over-long turn-cap prefix": "turn_cap",
+                          "kept turn-cap prefix": "turn_cap"})
+        self.assertTrue(all(result["fault_dropped"] is None for result in results.values()))
+        counts = label._empty_counts([20000])
+        for result in results.values():
+            label._count(counts, result)
+        block = {"fights": 7, "emitting": 3, "zero_row": {"step_cap": 1, "turn_cap": 1, "no_rows": 2},
+                 "fault_dropped": {}, "escaped": 2}
+        self.assertEqual({key: counts[key] for key in block}, block)
+        self.assertEqual(counts["shards"], {"shard-020000": {**block, "rows": 7}})
+        # Branch refusals are counted as before, emitted or not.
+        self.assertEqual(counts["branch_censor_refusals"], {"capacity:combat_cards": 3 + 1 + 2})
+        self.assertEqual(sum(counts["rows"].values()), 7)
+
+    def test_counts_disjoint_per_shard(self):
+        manifest = build_dx_manifest(self.root)
+        data = json.loads(manifest.read_text())
+        self.assertEqual([(shard["index"], shard["split"]) for shard in data["shards"]],
+                         [(20000, "train"), (20001, "validation")])
+
+        def fight_for(job):  # by local: step cap, Ruling-2 drop, escape, death, all branch-refused, victory
+            return [Scripted(None), Scripted(2, fault_at=2), Scripted(2, "escaped"), Scripted(3, "death"),
+                    Scripted(2, refuse=True), Scripted(2)][job.local % 6]
+
+        output = self.root / "chunk"
+        args = chunk_args(manifest, str(self.student), (20000, 2), run_cases_sha256=label._file_sha256(manifest),
+                          drop_fault_censored=True)
+        with labelling(), patch.object(entry, "_decision", side_effect=branch_decision), \
+                patch.object(label, "_label_job", side_effect=scripted_jobs(fight_for)), \
+                patch.object(label, "FIGHT_CAP", 4):
+            chunk = label.run_chunk(args, output)
+        counts = chunk["counts"]
+        for shard in data["shards"]:
+            kinds = Counter(local % 6 for local in range(shard["entries"]))
+            emitting = kinds[2] + kinds[3] + kinds[5]
+            expected = {"fights": shard["entries"], "emitting": emitting,
+                        "zero_row": {"step_cap": kinds[0], "turn_cap": 0, "no_rows": kinds[4]},
+                        "fault_dropped": {"capacity:combat_cards": kinds[1]} if kinds[1] else {},
+                        "escaped": kinds[2], "rows": 2 * kinds[2] + 3 * kinds[3] + 2 * kinds[5]}
+            self.assertEqual(counts["shards"][shard["name"]], expected)
+        self.assertEqual(counts["fights"], sum(shard["entries"] for shard in data["shards"]))
+        self.assertEqual(counts["fights"], counts["emitting"] + sum(counts["zero_row"].values())
+                         + sum(counts["fault_dropped"].values()))
+        self.assertGreater(counts["fault_dropped"]["capacity:combat_cards"], 0)
+        self.assertEqual(sum(counts["fights_by_type"].values()), counts["fights"])
+        report = json.loads((output / label.REPORT).read_text())
+        self.assertEqual(report["fights"], counts["fights"])
+
+        expected = label.chunk_expectation(
+            first_shard=20000, shard_count=2, seed=SEED, teacher="current-v2", config_sha256="c" * 64,
+            recipe_sha256=None, states_table_sha256=None,
+            mixed_checkpoint_sha256=label.checkpoint_sha256(self.student / "checkpoint-best")["sha256"],
+            mixed_every=2, roundtrip_every=1, gym_revision=GYM, rules_epoch=EPOCH,
+            **label.run_cases_expectation(manifest, 20000, 2, expected_epoch=EPOCH))
+        self.assertEqual(label.verify_chunk(output, expected), chunk)
+
+        def tampered(name, edit):
+            import shutil
+
+            copy = self.root / f"tampered-{name}"
+            shutil.copytree(output, copy)
+            document = json.loads((copy / label.CHUNK_MANIFEST).read_text())
+            edit(document)
+            (copy / label.CHUNK_MANIFEST).write_text(json.dumps(document))
+            return copy
+
+        train, validation = (counts["shards"][name] for name in ("shard-020000", "shard-020001"))
+
+        def bump(*path):
+            def edit(document):
+                block = document["counts"]
+                for key in path[:-1]:
+                    block = block[key]
+                block[path[-1]] += 1
+            return edit
+
+        edits = {
+            "a shard's attempted fights": bump("shards", "shard-020000", "fights"),
+            "the chunk's emitting fights": bump("emitting"),
+            "a shard's zero-row fights": bump("shards", "shard-020001", "zero_row", "no_rows"),
+            "a shard's rows": bump("shards", "shard-020001", "rows"),
+            # Each shard still adds up, but the chunk no longer matches its shards.
+            "a balanced shard": lambda d: (bump("shards", "shard-020000", "fights")(d),
+                                           bump("shards", "shard-020000", "emitting")(d)),
+            "a balanced chunk": lambda d: (bump("fights")(d), bump("zero_row", "step_cap")(d)),
+            "an untyped fault key": lambda d: d["counts"]["fault_dropped"].update(
+                {"capacity:": d["counts"]["fault_dropped"].pop("capacity:combat_cards")}),
+            "a missing shard block": lambda d: d["counts"]["shards"].pop("shard-020001"),
+            "an escape outside its fights": lambda d: d["counts"]["shards"]["shard-020000"].update(
+                escaped=train["fights"] + 1),
+            "a drop without the flag": lambda d: d["provenance"].pop("drop_fault_censored"),
+        }
+        self.assertGreater(validation["fights"], 0)
+        for name, edit in edits.items():
+            with self.subTest(name), self.assertRaises(label.ChunkError):
+                label.verify_chunk(tampered(name.replace(" ", "-"), edit), expected)

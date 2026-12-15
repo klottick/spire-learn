@@ -29,7 +29,8 @@ FR=$A/full-run/gym-1.2.9/run-search    # recording jobs: $FR/<lane>/<lane>.c-NNN
 
 ## Before every step: `spire-5ir`
 
-Before every step below, including after H and before `dx-col`, read (only) `spire-5ir`:
+Before every step below, including after H and before `dx-col`, read (only) `spire-5ir`. In a step with two lanes
+(R4), check again after the first lane settles and before the second lane's `spec`:
 
 ```bash
 (cd ~/repos/spire-lab && bd show spire-5ir)
@@ -60,22 +61,72 @@ commitment, the reservation and the reserve fit the 205 core-h project cap, and 
 ## The steps
 
 **R0. Revision and cap.**
-- Merge the M1 PR. Then move `$G` and `spire-learn-steps` to the merge, detached (the one pin move; nothing else
-  touches `$G`):
+- Merge the M1 PR. Then, in the shell that defined `dx` and the roots, define and run `r0_move` (the block below
+  does both; it is the one pin move, and nothing else touches `$G`). It returns nonzero at the first failed check,
+  and it switches nothing before every preflight check has passed:
+  1. It fetches once (the three checkouts share `/home/klottick/repos/spire-learn/.git`). It takes `origin/main` as
+     the merge SHA and verifies that it is a 40-hex commit whose subject is the M1 PR's merge (`… from
+     klottick/distill-10x/m1`). If anything else merged after it, it stops for the user.
+  2. Both `$G` and `spire-learn-steps` must be clean.
+  3. The ledger must be idle. Its `status` must show no open lane, no live job (running or orphaned) and no HALT.
+  4. No container may mount `$G`. The runner (`runtime_container.docker_command`) bind-mounts the repo live, as
+     `-v $G:$G:ro`, so a container that is running, created, restarting or paused must not have `$G` as a mount
+     source.
+  5. It switches both checkouts to the merge SHA, detached, and stops if either switch fails.
+  6. Both checkouts must then be detached and clean at the SHA. Only then does it set `G_1`.
 
   ```bash
-  git -C /home/klottick/repos/spire-learn fetch origin
-  git -C /home/klottick/repos/spire-learn-gated switch --detach <merge SHA>
-  git -C /home/klottick/repos/spire-learn-steps switch --detach <merge SHA>
-  G_1="$(git -C /home/klottick/repos/spire-learn-gated rev-parse HEAD)"
-  git -C /home/klottick/repos/spire-learn-gated status --porcelain    # must print nothing
+  r0_move() {
+    local repo=/home/klottick/repos/spire-learn steps=/home/klottick/repos/spire-learn-steps
+    local state="$HOME/scratch/spire-learn/run-search" sha subject tree out ids mounts
+    unset G_1
+    git -C "$repo" fetch origin || return 1
+    sha="$(git -C "$repo" rev-parse --verify 'origin/main^{commit}')" || return 1
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "R0: origin/main is not a 40-hex commit: $sha" >&2; return 1; }
+    subject="$(git -C "$repo" log -1 --format=%s "$sha")" || return 1
+    [[ "$subject" == *" from klottick/distill-10x/m1" ]] \
+      || { echo "R0: origin/main $sha is not the M1 merge ($subject)" >&2; return 1; }
+    for tree in "$G" "$steps"; do
+      out="$(git -C "$tree" status --porcelain)" || return 1
+      [ -z "$out" ] || { echo "R0: $tree is dirty" >&2; return 1; }
+    done
+    out="$(python3.12 "$G/scripts/neural/cpu_budget.py" status --state-dir "$state" --cap 700)" || return 1
+    python3.12 -c '
+  import json, sys
+  s = json.load(sys.stdin)
+  busy = [name for name, lane in s["lanes"].items() if lane["status"] == "open"]
+  live, halt = s["live_jobs"], s["halt"]
+  if busy or live or s["halted"] or halt:
+      sys.exit(f"R0: the ledger is not idle: open lanes {busy}, live jobs {live}, halt {halt!r}")
+  ' <<<"$out" || return 1
+    ids="$(docker ps -aq --no-trunc --filter status=running --filter status=created --filter status=restarting \
+      --filter status=paused)" || return 1
+    if [ -n "$ids" ]; then
+      mounts="$(docker inspect --format '{{.Name}}{{range .Mounts}} {{.Source}}{{end}}' $ids)" || return 1
+      if grep -F -e " $G" <<<"$mounts"; then
+        echo "R0: a container mounts $G" >&2; return 1
+      fi
+    fi
+    git -C "$G" switch --detach "$sha" || return 1
+    git -C "$steps" switch --detach "$sha" || return 1
+    for tree in "$G" "$steps"; do
+      [ "$(git -C "$tree" rev-parse HEAD)" = "$sha" ] || { echo "R0: $tree is not at $sha" >&2; return 1; }
+      if git -C "$tree" symbolic-ref -q HEAD >/dev/null; then echo "R0: $tree is not detached" >&2; return 1; fi
+      out="$(git -C "$tree" status --porcelain)" || return 1
+      [ -z "$out" ] || { echo "R0: $tree is dirty after the switch" >&2; return 1; }
+    done
+    G_1="$(git -C /home/klottick/repos/spire-learn-gated rev-parse HEAD)"
+    echo "R0: G_1=$G_1"
+  }
+  r0_move
   ```
 
-  Check that `G_1` is the merge SHA and record it. `dx` refuses (exit 2) unless `$G` is clean at `G_1`.
-- Raise the ledger cap, once, from 750 to exactly 800:
+  Record the printed `G_1`. `dx` refuses (exit 2) unless `$G` is clean at `G_1`. Any nonzero `r0_move` is a STOP.
+- Only after `r0_move` returned 0, raise the ledger cap, once, from 750 to exactly 800:
 
   ```bash
-  python3.12 $G/scripts/neural/cpu_budget.py set-cap --state-dir "$HOME/scratch/spire-learn/run-search" --cap 700 \
+  [ -n "${G_1:-}" ] && python3.12 "$G/scripts/neural/cpu_budget.py" set-cap \
+    --state-dir "$HOME/scratch/spire-learn/run-search" --cap 700 \
     --core-h 800 --reason "DISTILL-10X: user approval 2026-12-14 (Q1)"
   ```
 
@@ -88,15 +139,18 @@ pass. Its `spec` output shows `ledger.cap_core_h` 800 and `room_core_h` of at le
 - Build the smoke panel from the one recorded chunk, then check it:
 
   ```bash
-  python3.12 $G/scripts/neural/run_cases_entry.py rs129 --smoke \
-    --chunks $FR/dx-smoke-rec/dx-smoke-rec.c-000.a1/run --out $DX/panels/rs129-smoke
-  dx panel --smoke --manifest $DX/panels/rs129-smoke/manifest.json
+  python3.12 "$G/scripts/neural/run_cases_entry.py" rs129 --smoke \
+    --chunks "$FR/dx-smoke-rec/dx-smoke-rec.c-000.a1/run" --out "$DX/panels/rs129-smoke" \
+    && dx panel --smoke --manifest "$DX/panels/rs129-smoke/manifest.json"
   ```
+
+  `dx panel` runs only if the build exited 0. Any nonzero build exit is a STOP: don't check, and don't open the next
+  lane.
 
 - Lane `dx-smoke-eval` (its `spec` checks the smoke panel first), then:
 
   ```bash
-  dx headroom --smoke --manifest $DX/panels/rs129-smoke/manifest.json
+  dx headroom --smoke --manifest "$DX/panels/rs129-smoke/manifest.json"
   ```
 
   It must exit 0 with verdict `SMOKE`. It writes `$DX/gates/headroom-smoke.json` once.
@@ -107,27 +161,28 @@ pass. Its `spec` output shows `ledger.cap_core_h` 800 and `room_core_h` of at le
 - Build RS-129 from the 16 recorded chunks, then check it:
 
   ```bash
-  python3.12 $G/scripts/neural/run_cases_entry.py rs129 \
-    --chunks $FR/dx-rss/dx-rss.c-{000..015}.a1/run --out $DX/panels/rs129
-  dx panel --manifest $DX/panels/rs129/manifest.json
+  python3.12 "$G/scripts/neural/run_cases_entry.py" rs129 \
+    --chunks "$FR"/dx-rss/dx-rss.c-{000..015}.a1/run --out "$DX/panels/rs129" \
+    && dx panel --manifest "$DX/panels/rs129/manifest.json"
   ```
 
-  Record the panel SHA (`panel_sha256`).
-- A short stratum (`run_cases_entry: refused: …`, exit 2) is a STOP for a ruling.
+  `dx panel` runs only if the build exited 0. Record the panel SHA (`panel_sha256`).
+- Any nonzero build exit is a STOP. A short stratum (`run_cases_entry: refused: …`, exit 2) is a STOP for a ruling.
 
 **R4. The arms.** Lane `dx-rs-s1`, then lane `dx-rs-10x`, in that order. Each `spec` checks RS-129 against `dx-rss`
-first; `dx-rs-10x`'s also checks the pinned teachers file.
+first; `dx-rs-10x`'s also checks the pinned teachers file. Repeat the `spire-5ir` check after `dx-rs-s1` settles and
+before `dx spec dx-rs-10x`. If `spire-5ir` was delivered while S1 ran, don't book the 10× lane.
 
 **R5. H.**
 
 ```bash
-dx headroom --manifest $DX/panels/rs129/manifest.json
+dx headroom --manifest "$DX/panels/rs129/manifest.json"
 ```
 
 It writes `$DX/gates/headroom.json` once, by exclusive create.
 - **Exit 0, PASS:** go to R6, after the `spire-5ir` check.
-- **Exit 5, FAIL:** stop. Write the results doc, close the epic as FAIL, and Learn pauses until `spire-5ir`. Raise
-  open question 1 (the two-arm report panel) with the user.
+- **Exit 5, FAIL:** stop (the user's ruling of 2026-12-14: on an H FAIL, just stop, with no report panel). Record the
+  FAIL, write the results doc (R7) and close the epic as FAIL. Learn pauses until `spire-5ir`.
 - **Exit 2, VOID:** STOP for the user.
 
 **R6. Collection (PASS only).** Lane `dx-col`. Its `spec` re-derives H and refuses without a matching PASS document
@@ -139,7 +194,12 @@ It writes `$DX/gates/headroom.json` once, by exclusive create.
   - the panel SHA;
   - the H document;
   - every lane's spend;
-  - the collection's measured c and supply;
+  - the collection's measured c: `dx-col`'s reconciled charge (`cpu_budget.py status`, its
+    `lanes."dx-col".reconciled_cpu_s`) divided by its completed runs (the 16,384 runs its 64 chunk summaries tile, as
+    `dx sources dx-col` checks);
+  - the collection's supply: the elite and boss fight starts with `start_class` `supported`, counted from the 64
+    attested `run/fight_starts.jsonl` files, each read against the digest `dx sources dx-col` prints
+    (`fight_starts_sha256`);
   - the RNG-001 and TIME-001 qualifications;
   - that results are simulator results, not original-game transfer.
 - Update beads `spire_learn-stp`, `-dj9` and `-dlm`.
@@ -152,6 +212,7 @@ These are STOPs:
 - a C11 trip (supervisor exit 6: 82 censored runs in `dx-rss`, 328 in `dx-col`, or more than 5 CPU-s per completed
   run);
 - any other nonzero `lane` exit;
+- any nonzero `run_cases_entry.py` build exit (R2, R3), and any nonzero `r0_move` (R0);
 - a controller exit 2 or 6;
 - the project cap (205 core-h, with the 53.8 M2 reserve) or the ledger cap (800).
 

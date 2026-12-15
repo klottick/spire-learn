@@ -1,4 +1,4 @@
-# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 4)
+# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 6)
 
 ## Authority
 
@@ -26,6 +26,12 @@
   - The runbook calls the controller through a shell function that expands `$HOME` and reads `G_1` at invocation.
   - PG-LONG's `check_failures` is unchanged; DISTILL-10X checks a closed lane's exact scheduled jobs itself.
   - The recipe evaluator's entry validation stays in `main`.
+- **Revision 5 (2026-12-15).** After the H PASS, the "M2 outline" takes M1's measured costs ("Measured costs, revision 5"). Nothing else changes. The M2 plan is `docs/superpowers/plans/2026-12-15-distill-10x-m2.md`.
+- **Revision 6 (2026-12-15).** It answers `~/scratch/spire-learn/reviews/distill-10x-m2-plan-sol-r1.md` under two rulings.
+  - **User ruling.** The project cap rises from 205 to 240 core-h for M2. The approved single labelling reservation is kept, with no block scheme. Every booking is checked by the serial forecast in requirement 2, against 240 and against the ledger's 800 separately. The one-step potion escapes stay in the labels and are counted.
+  - **Controller ruling R-M2-B.** There is no pre-merge rehearsal. Requirement 7 now asks for a post-merge smoke on disjoint indices. Any smoke failure is a STOP and becomes a fix PR. The production fine-tune, admission and S1b evaluation run once; any admission or evidence failure is a STOP. The label drop is scoped to the verified production collection. M2's pin move follows M1's interactive verified-SHA procedure.
+  - M1's lanes keep their 205 checks (M1 is closed).
+  - **Plan fix round 2 (same day).** The labelling reservation is exactly requirement 2's approved term: a supervisor last-launch floor above it is a STOP for a user ruling, never an automatic higher booking. The production fine-tune books a fixed four-hour bound, and the smoke fine-tune only checks warm start and publication. Requirement 7 now credits the live smoke with ordinary label accounting only.
 - **Fixed requirements.** The decision's numbers, gates, budget and abandon rules are copied verbatim below. Anything marked **Proposed** is a design call, with its cost if wrong.
 - **Beads.** Epic `spire_learn-stp`. M1 closes `spire_learn-dj9` for RS-129's pins and the run-sourced-panel part of `spire_learn-dlm`. `spire_learn-2xw` (native combat-checkpoint acceptance) is M2's.
 - **Vocabulary.** STOP halts for the user. FAIL is a verdict. VOID is evidence spoiled by a fault outside Ruling 2 or by malformed or foreign inputs. VOID is never FAIL or PASS.
@@ -331,6 +337,17 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
 - Gate DISTILL-10X on RS-129. The S1 and 10× arms are replayed at M2's revision, and S1b plays once.
 - Then the three-arm report panel, `stage2-train` round 37 (never played), indices 0–511, argmax, played after the gate on either verdict.
 
+**Measured costs, revision 5** (M1's ledger and job records; M2's plan has the derivations).
+- **H.** PASS at `G_1` = `cada1af05b54a4eeca0e3527c47164f4f2988e24`: W₁₀ 647, W₁ 573 of 1,024, a 116, b 42, p 3.29e-9, no censors.
+- **M1 spend.** 28.713 core-h reconciled, so 176.29 of the 205 remain. The ledger stands at 595.40 of 800.
+- **Replay.** The 10× arm cost 11.756 core-h (boss 29,820 CPU-s over 562 cases, wall 3,920 s; elite 12,500 CPU-s over 462, wall 1,606 s), and the S1 arm 0.093. M2's 10× replay takes timeouts of 3 × those walls (11,820 s and 4,860 s), so its reservation is 38.4 core-h, not 49.4. With S1's 4.4 the replay books 42.8, not 53.8, and is expected to cost about 11.85.
+- **10× cost per fight on RS-129.** Act 1 boss 47.85, Act 1 elite 26.44, Act 2 boss 65.59, Act 2 elite 27.94 CPU-s.
+- **Supply.** `dx-col` holds 31,577 supported elite and boss starts. The `dx-keep` rule keeps exactly 9,714 (none over the record cap): 9,177 train fights in 36 shards and 537 validation fights in 3 shards.
+- **Labelling.** Weighted by that mix, labelling projects 39.72 CPU-s per fight, 107.2 core-h in all (the decision estimated 115), and about 247k rows (about 233k train).
+- **Booking (revision 6).** The approved single-lane reservation is 1.5 × c₁ × F_rest / 3,600 = 156.53 core-h at c₁ = 39.72 (F_rest = 9,458). It did not fit under 205, so the user raised the cap to 240. The serial forecast then peaks at 201.7 core-h at the label booking, with the ledger at 768.4 of 800. The ledger binds first, at c₁ ≈ 47.6 CPU-s per fight, and the project cap at about 49.3.
+- **Report.** The 10× report arm reserves 17.76 core-h when its 64 chunks of 8 runs run one at a time (c 83.03 CPU-s per run from `a2-gate`; timeout 2,460 s from `a1-gate-2`'s slowest chunk). That is not the 35.04 of requirement 2's example, which assumed two chunks live at once.
+- **Expected M2 total (revision 6).** About 139.9 core-h, smoke included, for a project total near 168.6 of 240 and a ledger near 735 of 800.
+
 **Binding requirements.**
 1. **Checkpoint publication (Critical).** `save_checkpoint` preflights its temporary directory with `purpose="resume"`, which gym-1.2.9 refuses, so the trainer cannot publish its first checkpoint. M2 must give the writer a private format, identity and payload verification path. It must keep the experimental-trim checks and every public load guard. A gym-1.2.9 test must cover the whole chain:
    - load the pinned S1 for `warm_start`;
@@ -340,8 +357,9 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
    - still refuse resume.
 2. **Booking feasibility (Important 2).**
    - **Arithmetic.** The labelling reservation is 1.5 × c₁ × F_rest / 3,600 core-h, where c₁ is the first chunk's reconciled CPU-s per attempted fight.
+   - **Serial forecast (revision 6).** Booking lane k with project commitment C needs `max(C + R_k, C + E_k + max_j(Σ_{k<i<j} E_i + R_j))` over the later lanes j, where R is a reservation and E an expected or measured charge. It must be at most 240, and the ledger's commitment plus the need above C at most 800.
    - **Feasibility.** In execution order, every later booking must be computed with its actual bounds and the charges before it: training, the S1, 10× and S1b RS-129 arms, and the three report arms. The 10× report arm alone needs at least 35.04 core-h of room at booking (83 CPU-s/run from `a2-gate`, with two 8-CPU, 3,900-second bounds).
-   - **Stop.** If the approved reservation and the remaining work do not fit 205, STOP before bulk labelling and ask whether to proceed with a smaller booking.
+   - **Stop.** If the approved reservation and the remaining work do not fit 240 (or the ledger's 800), STOP before bulk labelling and ask whether to proceed with a smaller booking.
    - **Test.** A projection below 170 that still cannot fund the rest.
 3. **The labeller's Ruling-2 drop (Important 4).** Fights whose live step is fault-censored are dropped and counted, but only on DISTILL-10X's input route (a cycle-2 `elite-boss-v1` manifest). Every other labeller caller keeps the existing refusal.
    - Committed Capacity and `issued_combat_cards` faults are tested.
@@ -361,8 +379,13 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
    - a changed payload;
    - another dataset or config;
    - the pinned S1 import.
-6. **Disjoint smoke indices and the actor boundary (Important 7).** Any M2 rehearsal uses indices and reset ordinals disjoint from production, with a disjointness test. The S1b actor is tested to receive only the public frame and the legal mask.
-7. **Acceptance before merge (Important 9).** Before M2's code is accepted, an authorised small gated rehearsal runs the real chain at the PR head: publication, admission, recipe evaluation, and the hybrid with the generated argv. The hybrid test must see at least one elite or boss fight routed to S1b and at least one S1 fight. The full suite's failure IDs are compared with a fresh base run of the same checkout and artifacts, with the exit status kept.
+6. **Disjoint smoke indices and the actor boundary (Important 7).** The M2 smoke uses indices and reset ordinals disjoint from production, with a disjointness test. The S1b actor is tested to receive only the public frame and the legal mask.
+7. **Post-merge smoke (Important 9, revision 6, ruling R-M2-B).** There is no pre-merge rehearsal. After the merge and the single pin move, a smoke stage runs at M2's revision on disjoint smoke indices before any production lane:
+   - it labels a few smoke fights with the 10× teacher, exercising the ordinary fight-count accounting. The smoke does not pass the drop flag, so the positive Ruling-2 drop route is covered by the labeller's committed-Capacity and issued-card unit tests;
+   - it plays the hybrid with the pinned S1 standing in as the elite/boss student, covering the routing, the combat fallback for other fight kinds and the loaders. It must see at least one elite or boss fight routed to the student and at least one S1 combat fight;
+   - it puts one report-shaped argmax chunk per arm through the report validator.
+
+   No smoke student is admitted. Any smoke failure is a STOP and becomes a fix PR. The real fine-tune, admission and S1b evaluation run once in production, and any admission or evidence failure is a STOP. Before merge, the full suite's failure IDs are still compared with a fresh base run of the same checkout and artifacts, with the exit status kept.
 8. **Step count (Minor 1).** M2's plan states whether the 224k planning rows are total or train-only. It reports the realised passes over the train rows. A pre-fixed step count stays a user question.
 9. **CPU only (R-B).** There is no GPU path. If M2 ever needs one, it must enforce the named window at launch, budget the full start-to-termination interval, and give the concrete `--gpu-wait` value.
 10. **The gate,** verbatim from the decision, with exact arithmetic. W_b is S1b's wins, c the cases only S1b wins, d the cases only S1 wins, and W^A2 the wins on the 324 Act 2 cases.

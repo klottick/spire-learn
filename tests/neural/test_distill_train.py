@@ -6,6 +6,7 @@ with ``gated_tests_entry.py --distill-train``. Shards are written with the real 
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -607,7 +608,11 @@ class DistillTrainTests(unittest.TestCase):
         kept = sorted(path.name for path in output.iterdir() if path.is_dir())
         self.assertEqual(kept, ["checkpoint-final"] if chosen == 5 else ["checkpoint-best", "checkpoint-final"])
         self.assertIn(chosen, summary["chosen"]["tied_steps"])
+        # A cold start records no initial student, and a config built in code has no file digest.
+        self.assertIsNone(summary["init_student"])
+        self.assertIsNone(summary["run_metadata"]["config_file_sha256"])
         loaded = load_checkpoint(output / "checkpoint-final", config.identity, purpose="resume", device="cpu")
+        self.assertIsNone(loaded.metadata["parent_checkpoint"])
         state = loaded.metadata["training_state"]
         self.assertEqual((state["optimizer_step"], state["next_environment_seed_ordinal"]), (5, 0))
         self.assertEqual(state["hyperparameter_id"], config.identity.config_hashes["distill"])
@@ -624,6 +629,84 @@ class DistillTrainTests(unittest.TestCase):
         self.assertEqual(repeat["evaluations"], summary["evaluations"])
         with self.assertRaises(Exception):
             self.train.train_student(config, self.schema, dataset, output)
+
+
+    # --- warm start --------------------------------------------------------------------------
+
+    def warm_start(self, tensors):
+        return self.train.WarmStart(tensors=tensors, checkpoint_sha256="2" * 64, training_summary_sha256="3" * 64,
+                                    path="/students/s1")
+
+    def test_warm_start_weights_before_first_step(self):
+        from spire_learn.neural import checkpoint as checkpoint_module
+
+        torch = self.torch
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=3e-4, batch_rows=4, gradient_steps=3,
+                                       data_fraction=1.0, microbatch_rows=2)
+        config = replace(distill_config(hyper, eval_every=2), source_sha256="1" * 64)
+        donor = self.train.build_student(replace(config, seed=99), self.schema, device="cpu")
+        tensors = {name: tensor.detach().clone() for name, tensor in donor.state_dict().items()}
+        fresh = self.train.build_student(config, self.schema, device="cpu").state_dict()
+        self.assertFalse(all(torch.equal(fresh[name], tensors[name]) for name in tensors))
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(self.shard_a, self.shard_b),
+                                     validation=(self.validation,))
+        first, parents = [], []
+        real_step, real_save = self.train.train_step, checkpoint_module.save_checkpoint
+
+        def recording_step(policy, optimizer, *args, **kwargs):
+            if not first:  # the student as step 1 sees it, and the optimizer it steps
+                first.append(({name: tensor.detach().clone() for name, tensor in policy.state_dict().items()},
+                              len(optimizer.state), [group["lr"] for group in optimizer.param_groups]))
+            return real_step(policy, optimizer, *args, **kwargs)
+
+        def recording_save(path, **kwargs):
+            parents.append(kwargs["metadata"]["parent_checkpoint"])
+            return real_save(path, **kwargs)
+
+        output = self.root / "warm-run"
+        with mock.patch.object(self.train, "train_step", recording_step), \
+                mock.patch.object(checkpoint_module, "save_checkpoint", recording_save):
+            summary = self.train.train_student(config, self.schema, dataset, output, log_every=1,
+                                               init=self.warm_start(tensors))
+        state, optimizer_entries, rates = first[0]
+        self.assertEqual(set(state), set(tensors))
+        for name, tensor in tensors.items():
+            self.assertTrue(torch.equal(state[name], tensor), name)
+        self.assertEqual((optimizer_entries, rates), (0, [3e-4]))  # a fresh optimizer at the config's rate
+        parent = {"sha256": "2" * 64, "purpose": "warm_start"}
+        self.assertEqual(parents, [parent, parent])  # steps 2 and 3
+        for kept in (path for path in output.iterdir() if path.is_dir()):
+            metadata = json.loads((kept / "metadata.json").read_text())
+            self.assertEqual(metadata["parent_checkpoint"], parent, kept.name)
+        self.assertEqual(summary["init_student"], {"path": "/students/s1", "checkpoint_sha256": "2" * 64,
+                                                   "training_summary_sha256": "3" * 64})
+        self.assertEqual(summary["run_metadata"]["config_file_sha256"], "1" * 64)
+
+    def test_warm_start_refuses_another_model(self):
+        torch = self.torch
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=3e-4, batch_rows=4, gradient_steps=2,
+                                       data_fraction=1.0, microbatch_rows=2)
+        config = distill_config(hyper, eval_every=2)
+        tensors = {name: tensor.detach().clone()
+                   for name, tensor in self.train.build_student(config, self.schema, device="cpu").state_dict().items()}
+        name = next(key for key, value in tensors.items() if value.dim())
+        others = {
+            "missing tensor": {key: value for key, value in tensors.items() if key != name},
+            "renamed tensor": {("renamed." + key if key == name else key): value for key, value in tensors.items()},
+            "extra tensor": {**tensors, "extra.weight": torch.zeros(2)},
+            "other shape": {**tensors, name: torch.zeros(*(size + 1 for size in tensors[name].shape))},
+        }
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(self.shard_a, self.shard_b),
+                                     validation=(self.validation,))
+        for index, (case, other) in enumerate(others.items()):
+            output = self.root / f"refused-{index}"
+            step = mock.Mock(side_effect=AssertionError("train_step was called"))
+            with self.subTest(case=case), mock.patch.object(self.train, "train_step", step), \
+                    self.assertRaises(RuntimeError):
+                self.train.train_student(config, self.schema, dataset, output, log_every=1,
+                                         init=self.warm_start(other))
+            step.assert_not_called()
+            self.assertEqual(list((output / "candidates").iterdir()), [])
 
 
 if __name__ == "__main__":

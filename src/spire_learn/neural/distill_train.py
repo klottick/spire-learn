@@ -50,6 +50,17 @@ states, recorded only so the training-state contract stays explicit. All four de
 one student ``seed`` (``domain_seed``). There is no resume path yet: checkpoints validate for
 ``purpose="resume"``, but nothing restores the batch order or optimizer from them.
 
+**Warm start.** ``train_student(..., init=WarmStart(...))`` copies a verified student's named tensors into the
+freshly built student (``load_state_dict(strict=True)``: the same tensor names and shapes, or a ``RuntimeError``
+before step 1). The optimizer is fresh and the batch order is the config seed's. Every checkpoint of a warm-started
+run names its parent, ``{"sha256": <checkpoint digest>, "purpose": "warm_start"}``, and the summary records the
+initial student (``init_student``). The caller verifies the source; ``WarmStart`` only carries what it read.
+
+**Publication.** ``checkpoint.save_checkpoint`` verifies the format, identity, payloads and experimental trim of what
+it writes, not its loadability, so a run publishes native checkpoints in a receipt-only epoch (gym-1.2.9); every
+public load of them is still refused until they are admitted. The summary's ``run_metadata.config_file_sha256`` is
+the SHA-256 of the config file's parsed bytes (``DistillConfig.source_sha256``; None for a config built in code).
+
 Importing this module imports neither numpy nor torch; the dataset manifest, discovery and the
 checkpoint choice are pure Python.
 """
@@ -97,6 +108,19 @@ OUTCOME_TARGETS = {"win": 1.0, "death": -1.0, "escaped": 0.0}
 
 class DistillError(ContractError):
     """The dataset, its labels or a training invariant is malformed."""
+
+
+@dataclass(frozen=True)
+class WarmStart:
+    """A verified initial student for ``train_student``: its named tensors and the digests they were read under.
+
+    ``checkpoint_sha256`` and ``training_summary_sha256`` are the source checkpoint's and training summary's
+    digests; ``path`` is the source as given. The trainer copies the tensors and records the rest."""
+
+    tensors: Mapping[str, Any]
+    checkpoint_sha256: str
+    training_summary_sha256: str
+    path: str
 
 
 def domain_seed(seed: int, domain: str) -> int:
@@ -1114,7 +1138,8 @@ def build_student(config: DistillConfig, schema, *, device: str):
 
 
 def _save(path: Path, *, policy, optimizer, policy_generator, batch_order, config: DistillConfig,
-          step: int, counters: Mapping[str, int], run_metadata: Mapping[str, object]) -> None:
+          step: int, counters: Mapping[str, int], run_metadata: Mapping[str, object],
+          parent_checkpoint: Mapping[str, object] | None = None) -> None:
     from spire_learn.neural.checkpoint import identity_payload, save_checkpoint
 
     if config.identity.objective_id != DISTILL_OBJECTIVE_ID:
@@ -1136,7 +1161,7 @@ def _save(path: Path, *, policy, optimizer, policy_generator, batch_order, confi
                 "next_decision_sequence": 0,
                 "saved_inflight_record_count": 0,
             },
-            "parent_checkpoint": None,
+            "parent_checkpoint": None if parent_checkpoint is None else dict(parent_checkpoint),
         })
 
 
@@ -1147,11 +1172,13 @@ def _json_line(handle, event: Mapping[str, object]) -> None:
 
 def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path, *, device: str = "cpu",
                   gate=None, log_every: int = 50, clock: Callable[[], float] = time.perf_counter,
-                  provenance: Mapping[str, object] | None = None) -> dict[str, object]:
+                  provenance: Mapping[str, object] | None = None,
+                  init: WarmStart | None = None) -> dict[str, object]:
     """Train one student; writes ``train_log.jsonl``, the kept checkpoints and returns the summary.
 
     ``output`` must be a fresh or empty directory. ``gate`` (``wait(stage)``/``release()``) is consulted before
-    training and at every validation interval. Faults raise; nothing is retried.
+    training and at every validation interval. ``init`` warm-starts the student from a verified one (see the
+    module's "Warm start"). Faults raise; nothing is retried.
     """
     import torch
 
@@ -1186,6 +1213,7 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
         "train_shards": [ref.index for ref in train_refs],
         "dataset_sha256": dataset.identity()["dataset_sha256"],
         "dataset_manifest_sha256": dataset.manifest_sha256,
+        "config_file_sha256": config.source_sha256,
     }
     if accepted is not None:  # absent without a policy, so default runs record exactly what they did
         run_metadata["accepted_gym_revisions"] = list(accepted)
@@ -1203,7 +1231,11 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
                     "train_prefix_rows_by_gym_revision": rows_by_gym_revision(train_refs)},
         "seeds": {domain: domain_seed(config.seed, domain) for domain in RNG_DOMAINS},
         "provenance": dict(provenance or {}),
+        "init_student": None if init is None else {
+            "path": init.path, "checkpoint_sha256": init.checkpoint_sha256,
+            "training_summary_sha256": init.training_summary_sha256},
     }
+    parent_checkpoint = None if init is None else {"sha256": init.checkpoint_sha256, "purpose": "warm_start"}
     log = (output / "train_log.jsonl").open("x", encoding="utf-8")
     # GPU wait events go to the log as they happen (earlier ones, e.g. before qualification, first).
     attach = getattr(gate, "set_journal", None)
@@ -1217,6 +1249,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
     try:
         gate.wait("train-start")
         policy = build_student(config, schema, device=device)
+        if init is not None:  # strict: the same tensor names and shapes, before the optimizer and step 1
+            policy.load_state_dict(dict(init.tensors), strict=True)
         summary["parameter_count"] = int(sum(parameter.numel() for parameter in policy.parameters()))
         optimizer = torch.optim.Adam(policy.parameters(), lr=hyper.learning_rate, eps=ADAM_EPS)
         policy_generator = torch.Generator(device="cpu")
@@ -1258,7 +1292,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
                 eval_model += result.model_seconds
                 path = candidates / f"step-{step:08d}"
                 _save(path, policy=policy, optimizer=optimizer, policy_generator=policy_generator,
-                      batch_order=order, config=config, step=step, counters=counters, run_metadata=run_metadata)
+                      batch_order=order, config=config, step=step, counters=counters, run_metadata=run_metadata,
+                      parent_checkpoint=parent_checkpoint)
                 records.append(EvalRecord(step, result.metrics["regret"], result.metrics["value_loss"],
                                           result.regret_rows, result.run_hashes))
                 evaluation = {"step": step, **result.metrics}
@@ -1310,7 +1345,7 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
 __all__ = [
     "ADAM_EPS", "BATCH_ROWS", "EVAL_EVERY", "MAX_GRAD_NORM", "OPEN_SHARD_LIMIT", "RNG_DOMAINS",
     "SHUFFLE_WINDOW_SHARDS", "VALUE_HEADS", "VALUE_HEAD_WEIGHT", "BatchOrder", "BatchTargets", "Dataset",
-    "DistillError", "EvalRecord", "LossTerms", "ShardLabels", "ShardRef", "ShardSet", "ValidationResult",
+    "DistillError", "EvalRecord", "LossTerms", "ShardLabels", "ShardRef", "ShardSet", "ValidationResult", "WarmStart",
     "batch_targets", "build_student", "choose_checkpoint", "collate_observations",
     "build_dataset_manifest", "timing_summary", "label_codes", "load_dataset_manifest", "open_dataset", "verify_dataset", "OUTCOME_TARGETS",
     "discover_dataset", "domain_seed", "evaluate", "loss_terms", "observation_matches", "open_shard",

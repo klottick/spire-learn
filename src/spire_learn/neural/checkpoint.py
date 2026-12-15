@@ -503,11 +503,17 @@ def preflight_checkpoint(
                       admit=True)
 
 
-def _structural_preflight(path: Path, expected: NeuralIdentity, *, purpose: str) -> CheckpointPreflight:
-    """Format and identity only, without the loadability check: ``epoch_import``'s self-verification of an import it
-    is still building (before its receipt exists or is pinned). Private to the importer; it grants no runtime use,
-    and every runtime load goes through ``preflight_checkpoint``."""
-    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=False, admit=False)
+def _structural_preflight(
+    path: Path, expected: NeuralIdentity, *, purpose: str, experimental_trim_compute: bool = False,
+) -> CheckpointPreflight:
+    """Format, identity, payloads and experimental trim, without the loadability check.
+
+    The writers' self-verification of a directory they are still building: ``epoch_import`` before its receipt
+    exists or is pinned, and ``save_checkpoint`` before it publishes (so a trainer can publish a native checkpoint
+    in a receipt-only epoch). Private to those writers; it grants no runtime use, and every runtime load goes
+    through ``preflight_checkpoint``."""
+    return _preflight(path, expected, purpose=purpose, experimental_trim_compute=experimental_trim_compute,
+                      admit=False)
 
 
 def _preflight(
@@ -941,7 +947,9 @@ def save_checkpoint(
             stream.flush()
             os.fsync(stream.fileno())
         (temporary / "metadata.json").chmod(0o600)
-        preflight_checkpoint(temporary, identity, purpose="resume", experimental_trim_compute=experimental)
+        # The writer's own check: format, identity, payloads and trim. Loadability is the reader's: in a
+        # receipt-only epoch a published native checkpoint loads only once admitted (preflight_checkpoint).
+        _structural_preflight(temporary, identity, purpose="resume", experimental_trim_compute=experimental)
         _fsync_directory(temporary)
         _rename_directory_noreplace(temporary, destination)
         _fsync_directory(parent)

@@ -175,7 +175,8 @@ class Env:
 
     def record(self, lane: str, job: dict, *, build="real", status: str = "success", timed_out: bool = False,
                revision: str = G_1, charge: float = CHARGE, wall: float = 90.0, attempt: int = 1,
-               args: list[str] | None = None, write: bool = True, label: str | None = None) -> dict:
+               args: list[str] | None = None, write: bool = True, label: str | None = None,
+               trip: str | None = None) -> dict:
         """Book, "run" and reconcile one job of ``lane`` as the supervisor would: its record renders ``args`` (default
         the job's), its output is written by ``build`` before the supervisor digests it."""
         label = job["label"] if label is None else label
@@ -225,7 +226,7 @@ class Env:
                     "removal_proven": True, "absence_t": 200.0 + wall, "charge_start_t": 102.0,
                     "charge_end_t": 102.0 + wall, "id_confirmed": True, "charge_cpu_s": charge,
                     "verified_peak_cpu_s": 4.0, "charged_cpu_s": charge, "digests": digests, "digest_errors": [],
-                    "c11": {"t": 201.0 + wall, "trip": None}}}
+                    "c11": {"t": 201.0 + wall, "trip": trip}}}
         checked = cb.validate_job_record(record, jid, None, logs_dir=logs)
         assert isinstance(checked, cb.ValidRecord), checked
         if write:
@@ -242,14 +243,15 @@ class Env:
 
     # -- lanes ---------------------------------------------------------------------------------------------------
 
-    def play(self, lane: str, *, close: bool = True, real: bool = True, record=None) -> dict:
-        """A lane as its three commands leave it: the stored spec (as ``spec`` writes it), the admitted lane, every
-        scheduled job recorded (``record(job)``, when given, records it instead) and the lane closed."""
+    def play(self, lane: str, *, close: bool = True, real: bool = True, record=None, limits=None) -> dict:
+        """A lane as its three commands leave it: the stored spec (as ``spec`` writes it), the admitted lane (with
+        the spec's C11 limits, or ``limits``), every scheduled job recorded (``record(job)``, when given, records it
+        instead) and the lane closed."""
         spec, reservation, _ = self.build(lane)
         path = dx.spec_path(self.plan, lane)
         if not path.exists():
             dx.write_spec(path, spec)
-        stop, abandon = spec.get("stop_censored_at"), spec.get("abandon_cpu_s_per_run")
+        stop, abandon = limits or (spec.get("stop_censored_at"), spec.get("abandon_cpu_s_per_run"))
         with self.ledger() as ledger:
             ledger.admit_lane(lane, reservation, stop_censored_at=stop, abandon_cpu_s_per_run=abandon)
         for job in spec["jobs"]:
@@ -862,6 +864,17 @@ class SourcesContractTests(_Case):
                 env, edit=_summary_edit("provenance.stage2.sample", False))),
             "record_replay off": (dx.EXIT_VOID, lambda env: self.smoke(
                 env, edit=_summary_edit("provenance.record_replay", False))),
+            # Fix round 1 (I2, I3): A20, the aggregates' shape and exact booleans.
+            "another ascension": (dx.EXIT_VOID, lambda env: self.smoke(
+                env, edit=_summary_edit("provenance.ascension", 0))),
+            "aggregates a list": (dx.EXIT_VOID, lambda env: self.smoke(env, edit=_summary_edit("aggregates", [1]))),
+            "learner dirty 0": (dx.EXIT_VOID, lambda env: self.smoke(
+                env, edit=_summary_edit("provenance.learner.dirty", 0))),
+            "record_replay 1": (dx.EXIT_VOID, lambda env: self.smoke(
+                env, edit=_summary_edit("provenance.record_replay", 1))),
+            "smoke 0": (dx.EXIT_VOID, lambda env: self.smoke(env, edit=_summary_edit("provenance.smoke", 0))),
+            "run-policy sample 1": (dx.EXIT_VOID, lambda env: self.smoke(
+                env, edit=_summary_edit("provenance.noncombat_player.sample", 1))),
         }
         with self.env() as env:
             self.smoke(env)
@@ -871,6 +884,61 @@ class SourcesContractTests(_Case):
                 setup(env)
                 result, _, err = env.call("sources", "dx-smoke-rec")
                 self.assertEqual(result, code, err)
+
+    def test_c11_settlement(self):
+        """A closed recording lane is settled only if it was admitted with its spec's C11 limits and nothing tripped:
+        no job's end records a C11 trip and the ledger never HALTed for the lane (fix round 1, I1)."""
+        def final_trip(env):
+            spec = env.build("dx-rss")[0]
+            last = spec["jobs"][-1]["label"]
+            env.play("dx-rss", record=lambda job: env.record("dx-rss", job, trip=(
+                "lane dx-rss: 82 censored runs reach the STOP at 82 (C11)" if job["label"] == last else None)))
+
+        def halted(env):
+            env.play("dx-rss")
+            with env.ledger() as ledger:
+                ledger.halt("lane dx-rss: abandon, 6.1 CPU-s per completed run exceeds 5 (C11)")
+                ledger.clear_halt("test: cleared, the lane still stopped")
+
+        cases = {"an all-success lane whose final job tripped": final_trip,
+                 "a lane admitted without the C11 limits": lambda env: env.play("dx-rss", limits=(None, None)),
+                 "a lane admitted with another abandon limit": lambda env: env.play("dx-rss", limits=(82, 6.0)),
+                 "a lane admitted with another stop": lambda env: env.play("dx-rss", limits=(83, 5.0)),
+                 "a lane that HALTed the ledger": halted}
+        for name, setup in cases.items():
+            with self.subTest(name), self.env() as env, patch.dict(dx.RECORDING, {"dx-rss": (36, 0, 16, 2)}):
+                env.play_predecessor()
+                setup(env)
+                with env.facts() as facts:
+                    self.assertTrue(all((rec["end"] or {}).get("status") == "success"
+                                        for rec in facts.records("dx-rss")))
+                    with self.assertRaises(pl.Stop):
+                        dx.settled(facts, "dx-rss")
+                result, _, err = env.call("sources", "dx-rss")
+                self.assertEqual(result, dx.EXIT_STOP, err)
+        with self.env() as env, patch.dict(dx.RECORDING, {"dx-rss": (36, 0, 16, 2)}):
+            env.play_predecessor()
+            env.play("dx-rss")
+            self.assertEqual(env.call("sources", "dx-rss")[0], dx.EXIT_OK)
+
+    def test_out_of_range_reconciled_charge(self):
+        """A predecessor whose reconciled total is not a finite CPU-s figure is an input error (exit 2) before the
+        recording rule, never an escaped decimal error (fix round 1, I3)."""
+        real = pl.Facts.lanes
+        for value in (math.inf, math.nan, 1e308, -1.0):
+            with self.subTest(value=value), self.env() as env:
+                walk(self, env, until="dx-rss")
+
+                def lanes(facts, value=value):
+                    out = real(facts)
+                    out["pl-r29"]["reconciled_cpu_s"] = value
+                    return out
+
+                with patch.object(pl.Facts, "lanes", lanes), prerequisites_met():
+                    result, _, err = env.call("spec", "dx-rss")
+                self.assertEqual(result, dx.EXIT_VOID, err)
+                self.assertIn("reconciled charge", err)
+                self.assertFalse(dx.spec_path(env.plan, "dx-rss").exists())
 
     def test_tiling(self):
         real = dx.recording_jobs
@@ -984,6 +1052,34 @@ class PanelContractTests(_Case):
                 with self.subTest(name):
                     self.assertEqual(env.call("panel", "--manifest", str(path))[0], dx.EXIT_VOID)
 
+    def test_panel_ascension(self):
+        """A digest-consistent panel declaring A0 in its manifest identity and every case (its sources' digests
+        intact) is VOID: the recording is A20, and the panel identity must be too (fix round 1, I2)."""
+        with self.rss_env() as env:
+            manifest = self.panel(env, env.outputs)
+            self.assertEqual(env.call("panel", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            data = json.loads(manifest.read_text())
+            data["identity"]["ascension"] = 0
+            for block in data["shards"]:
+                path = manifest.parent / "shards" / block["name"] / "cases.json"
+                cases = json.loads(path.read_text())
+                for row in cases["cases"]:
+                    row["ascension"] = 0
+                text = (json.dumps(cases, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode()
+                path.write_bytes(text)
+                block["cases_sha256"] = sha(text)
+            sources = [(source["summary_sha256"], source["fight_starts_sha256"]) for source in data["sources"]]
+            manifest.write_text(json.dumps(data, sort_keys=True, indent=1, ensure_ascii=False) + "\n")
+            with env.facts():  # the shards themselves still load: only the pinned A20 refuses them
+                for block in data["shards"]:
+                    loaded = run_cases.load_shard(manifest, block["name"], role="rs-eval", expected_epoch="gym-1.2.9")
+                    self.assertEqual({case.ascension for case in loaded}, {0})
+            self.assertEqual(sources, [(source["summary_sha256"], source["fight_starts_sha256"])
+                                       for source in json.loads(manifest.read_text())["sources"]])
+            result, _, err = env.call("panel", "--manifest", str(manifest))
+            self.assertEqual(result, dx.EXIT_VOID, err)
+            self.assertIn("ascension", err)
+
     def test_panel_annotations(self):
         def swap_stratum(notes):
             elite = next(n for n in notes.values() if (n["act"], n["kind"]) == (1, "elite"))
@@ -1064,6 +1160,7 @@ class ConstantsTests(unittest.TestCase):
         self.assertEqual((dx.POLICY28, dx.S1CK, dx.S1_SUMMARY), (POLICY28, S1CK, S1_SUMMARY))
         self.assertEqual(dx.S1CK, rss.S1CK)
         self.assertEqual(dx.TEACHERS_SHA256, sha((REPO / rss.TEACHERS).read_bytes()))
+        self.assertEqual(dx.ASCENSION, full.ASCENSION)
         self.assertEqual((dx.EXIT_OK, dx.EXIT_VOID, dx.EXIT_STOP), (pl.EXIT_OK, pl.EXIT_ERROR, pl.EXIT_STOP))
 
 

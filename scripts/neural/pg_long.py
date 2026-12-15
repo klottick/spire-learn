@@ -254,18 +254,29 @@ def rollout_limits(walls_s, reconciled_cpu_s: float, runs: int, *, target_runs: 
         c = reconciled_cpu_s / runs
         last_launch = (CHUNKS - 1) * rss.ROLLOUT_CHUNK_RUNS * c / cb.CORE_H_CPU_S + 2 * bound
         charge = CHARGE_FACTOR * reconciled_cpu_s / cb.CORE_H_CPU_S
+        reservation = rss.ceil_core_h(max(charge, last_launch))
     else:
         if type(target_runs) is not int or target_runs <= 0:
             raise _error(f"target_runs must be a positive int, got {target_runs!r}")
         if not (math.isfinite(cost_factor) and cost_factor > 0):
             raise _error(f"cost_factor must be positive and finite, got {cost_factor!r}")
+        if not (math.isfinite(reconciled_cpu_s) and reconciled_cpu_s >= 0):
+            raise _error(f"the previous rollout round's reconciled charge {reconciled_cpu_s!r} is not a finite "
+                         "nonnegative CPU-s total")
         c = cost_factor * reconciled_cpu_s / runs
         last_launch = (target_runs - rss.ROLLOUT_CHUNK_RUNS) * c / cb.CORE_H_CPU_S + 2 * bound
         charge = CHARGE_FACTOR * target_runs * c / cb.CORE_H_CPU_S
+        try:  # a finite total can still put the reservation past what ceil_core_h can round
+            reservation = rss.ceil_core_h(max(charge, last_launch)) if math.isfinite(max(charge, last_launch)) \
+                else math.inf
+        except ArithmeticError:
+            reservation = math.inf
+        if not math.isfinite(reservation):
+            raise _error(f"the recording rule is out of range for the reconciled charge {reconciled_cpu_s!r} CPU-s")
         target = {"target_runs": target_runs, "cost_factor": cost_factor}
     return {"slowest_wall_s": max(walls), "reconciled_cpu_s": reconciled_cpu_s, "runs": runs, "cpu_s_per_run": c,
             "timeout_s": timeout, "bound_core_h": bound, "last_launch_core_h": last_launch, "charge_core_h": charge,
-            "reservation_core_h": rss.ceil_core_h(max(charge, last_launch)), **target}
+            "reservation_core_h": reservation, **target}
 
 
 def measure(facts, lanes: dict, lane: str, **limits) -> dict:

@@ -355,6 +355,10 @@ class HelperParameterTests(unittest.TestCase):
         slow = pl.rollout_limits([250.0], 11800.0, 4096, target_runs=16384)
         self.assertEqual(slow["timeout_s"], 780)
         self.assertEqual(slow["bound_core_h"], 8 * (780 + 300) / 3600)
+        # A reconciled total that is not finite, or puts the rule out of range, is refused before the arithmetic.
+        for bad in (math.inf, math.nan, -1.0, 1e308):
+            with self.subTest(reconciled=bad), self.assertRaises(rss.StepsError):
+                pl.rollout_limits(walls, bad, runs, target_runs=4096, cost_factor=1.06)
         # The factor applies only with a target (today's formulas have no factor).
         with self.assertRaises(rss.StepsError):
             pl.rollout_limits(walls, reconciled, runs, cost_factor=1.06)

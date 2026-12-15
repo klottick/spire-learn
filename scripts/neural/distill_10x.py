@@ -73,6 +73,7 @@ EPOCH = run_cases.RS129_RULES_EPOCH
 POLICY28 = run_cases.RS129_POLICY_SHA256
 S1CK = run_cases.RS129_S1_CHECKPOINT_SHA256
 S1_SUMMARY = run_cases.RS129_S1_SUMMARY_SHA256
+ASCENSION = 20  # every recording and panel case is A20 (full_run_entry.ASCENSION)
 TEACHER, TEACHER_SEED = "onemove-10x-v2", 2026121402
 TEACHERS_SHA256 = "68443fc43ebe3ac3959467f8348bba88c047094b2a429a9aa5e4101f56d3bf75"
 GATED_SELECTORS = ("--repin-129-gym", "--repin-129-censor")
@@ -179,8 +180,17 @@ def build_lane(plan: rss.Plan, facts, lane: str, lanes: dict) -> tuple[dict, flo
 
 def ledger_view(plan: rss.Plan) -> dict:
     with cb.Ledger.open(plan.state_dir / cb.LEDGER_NAME, cap_core_h=plan.base_cap) as ledger:
+        snap = ledger.snapshot()
         return {"header": ledger.header, "cap_core_h": ledger.cap_core_h, "committed_cpu_s": ledger.committed_cpu_s(),
-                "halted": ledger.halted, "cap_reached": ledger.cap_reached}
+                "halted": ledger.halted, "cap_reached": ledger.cap_reached, "lanes": snap["lanes"],
+                "halts": [entry.get("reason") for entry in snap["log"] if entry.get("event") == "halt"]}
+
+
+def _halted_lane(reasons, lane: str) -> str | None:
+    """The first ledger HALT reason that names ``lane`` (the supervisor's ``lane <name>: ...`` or ``lane <name> is
+    at its reservation``), even after the HALT was cleared."""
+    named = re.compile(rf"lane {re.escape(lane)}[: ]")
+    return next((reason for reason in reasons if isinstance(reason, str) and named.match(reason)), None)
 
 
 def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
@@ -210,7 +220,15 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
     if len(found) != len(records) or set(found) != set(scheduled):
         raise Stop(f"lane {lane}: its host records {sorted(found)} are not exactly its scheduled jobs "
                    f"{sorted(scheduled)}")
-    header = {key: ledger_view(plan)["header"][key] for key in ("profile", "root", "authority")}
+    ledger = ledger_view(plan)
+    header = {key: ledger["header"][key] for key in ("profile", "root", "authority")}
+    admitted = ledger["lanes"][lane]
+    for key in ("stop_censored_at", "abandon_cpu_s_per_run"):  # the C11 limits the supervisor enforced
+        if admitted.get(key) != spec.get(key) or type(admitted.get(key)) is bool:
+            raise Stop(f"lane {lane} was admitted with {key} {admitted.get(key)!r}, not its spec's {spec.get(key)!r}")
+    halt = _halted_lane(ledger["halts"], lane)
+    if halt is not None:
+        raise Stop(f"lane {lane} HALTed the ledger ({halt}): it is not settled")
     for jid, job in scheduled.items():
         rec = found[jid]
         try:
@@ -226,6 +244,9 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
         if (rec["kind"], rec["scope"], rec["expect"], rec["runner_argv"]) != (job["kind"], job["scope"], expect,
                                                                               rendered):
             raise Stop(f"lane {lane}: job {jid} is not the rendering of the job its spec schedules under that ID")
+        trip = (rec["end"].get("c11") or {}).get("trip")
+        if trip is not None:
+            raise Stop(f"lane {lane}: job {jid}'s end records a C11 trip ({trip}): the lane stopped")
     return spec, found
 
 
@@ -262,6 +283,8 @@ def recording_contract(facts, lane: str) -> list[dict]:
             nr.require_current_digests(rec)
             summary = nr.attested_chunk_summary(rec, round_index=round_index, parent_sha256=POLICY28,
                                                 rules_epoch=EPOCH, combat_checkpoint_sha256=S1CK, what="lane")
+            if not isinstance(summary.get("aggregates"), dict):  # before the shared checker reads it
+                raise nr.AdmissionRefused(f"job {jid}: its chunk summary's aggregates are not an object")
             nr.check_rollout_chunk(rec, summary, span, round_index, None)
         except nr.AdmissionRefused as error:
             raise _void(f"lane {lane}: {error}") from None
@@ -270,13 +293,13 @@ def recording_contract(facts, lane: str) -> list[dict]:
                                        for key in ("learner", "student", "noncombat_player"))
         found = {"learner": (learner.get("revision"), learner.get("dirty")),
                  "record_replay": provenance.get("record_replay"), "smoke": provenance.get("smoke"),
-                 "combat player": provenance.get("combat_player"),
+                 "combat player": provenance.get("combat_player"), "ascension": provenance.get("ascension"),
                  "S1 summary": student.get("training_summary_sha256"),
                  "run policy": (noncombat.get("kind"), noncombat.get("sample"))}
         wanted = {"learner": (g_run, False), "record_replay": True, "smoke": False, "combat player": "student",
-                  "S1 summary": S1_SUMMARY, "run policy": ("stage2", True)}
+                  "ascension": ASCENSION, "S1 summary": S1_SUMMARY, "run policy": ("stage2", True)}
         for name in found:
-            if found[name] != wanted[name]:
+            if not _exact(found[name], wanted[name]):
                 raise _void(f"lane {lane}: job {jid}'s chunk records {name} {found[name]!r}, not {wanted[name]!r}")
         rel, digests = _output_relative(rec), rec["end"]["digests"]
         starts = digests.get(f"{rel}/fight_starts.jsonl")
@@ -293,6 +316,13 @@ def recording_contract(facts, lane: str) -> list[dict]:
     if cursor != first + size * chunks:
         raise _void(f"lane {lane}: its runs end at {cursor}, not {first + size * chunks}")
     return jobs
+
+
+def _exact(found, wanted) -> bool:
+    """Equal with the same types (so ``0`` is not ``False`` and ``1`` not ``True`` or ``1.0``), tuples item by item."""
+    if isinstance(wanted, tuple):
+        return isinstance(found, tuple) and len(found) == len(wanted) and all(map(_exact, found, wanted))
+    return type(found) is type(wanted) and found == wanted
 
 
 def _read_output(rec: dict, name: str, digest: str) -> bytes:
@@ -337,14 +367,15 @@ def panel_contract(facts, manifest: Path, *, smoke: bool) -> dict:
     panel = run_cases.RS129_SMOKE_PANEL if smoke else run_cases.RS129_PANEL
     if m["panel"] != panel:
         raise _void(f"{manifest} is panel {m['panel']!r}, not {panel}")
-    identity = {key: m["identity"].get(key) for key in ("gym_revision", "character", "combat_player",
+    identity = {key: m["identity"].get(key) for key in ("gym_revision", "character", "ascension", "combat_player",
                                                          "checkpoint_sha256", "student_training_summary_sha256",
                                                          "noncombat_player", "policy_sample",
                                                          "policy_summary_sha256")}
-    pinned = {"gym_revision": run_cases.RS129_GYM_REVISION, "character": "ironclad", "combat_player": "student",
+    pinned = {"gym_revision": run_cases.RS129_GYM_REVISION, "character": "ironclad", "ascension": ASCENSION,
+              "combat_player": "student",
               "checkpoint_sha256": S1CK, "student_training_summary_sha256": S1_SUMMARY, "noncombat_player": "stage2",
               "policy_sample": True, "policy_summary_sha256": POLICY28}
-    if identity != pinned:
+    if not all(_exact(identity[key], pinned[key]) for key in pinned):
         raise _void(f"{manifest}: its identity {identity} is not the pinned {pinned}")
     by_digests = {(job["summary_sha256"], job["fight_starts_sha256"]): job for job in jobs}
     sources = m["sources"]

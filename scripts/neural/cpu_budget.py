@@ -927,6 +927,7 @@ _CHECKS = "run-search-checks"
 _PROD_SMOKE = ("production", "smoke")
 _QUALIFICATION = ("qualification",)
 _RECIPE_EVAL = "runs/gym-1.2.9/recipe-eval/distill-10x"
+_DISTILL_10X = "distill/gym-1.2.9/distill-10x"
 
 KINDS = {
     "rollout-chunk": KindSpec(_FR, "run", "--output", "24g", "full_run_entry.py", _PROD_SMOKE, True),
@@ -941,6 +942,11 @@ KINDS = {
     "qual-pg": KindSpec(_QUAL, "policy", "--output", "24g", "run_search_qual_entry.py", _QUALIFICATION, False),
     # DISTILL-10X: recipe_eval_entry plays one rs-eval panel (a student or a search teacher) into --out.
     "recipe-eval": KindSpec(_RECIPE_EVAL, "eval", "--out", "24g", "recipe_eval_entry.py", ("production",), False),
+    # DISTILL-10X M2: distill_label_entry labels one run-cases shard into --output; distill_train_entry fine-tunes S1.
+    "label-chunk": KindSpec(f"{_DISTILL_10X}/label", "label", "--output", "24g", "distill_label_entry.py",
+                            ("production",), False),
+    "distill-train": KindSpec(f"{_DISTILL_10X}/train", "train", "--output", "24g", "distill_train_entry.py",
+                              ("production",), False),
 }
 
 

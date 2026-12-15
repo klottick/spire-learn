@@ -847,6 +847,39 @@ class LedgerTests(LedgerCase):
         with self.assertRaises(ValueError):
             cpu_budget.check_scope("recipe-eval", "smoke", [])
 
+    def test_distill_10x_m2_kinds_render(self):
+        """DISTILL-10X M2: label-chunk (distill_label_entry) and distill-train (distill_train_entry) render like
+        recipe-eval: their pinned entry, the designated output with its --output flag, 24g, production, not gameplay."""
+        header = {"profile": PROFILE, "root": REPO, "authority": AUTHORITY}
+        a = f"{REPO}/{cpu_budget.NEURAL_COMBAT}"
+        for kind, lane, jid, entry, output, args in (
+                ("label-chunk", "dx2-lab1", "dx2-lab1.s-20000.a1", "distill_label_entry.py", "label",
+                 ["--run-cases", "/abs/manifest.json", "--shards", "20000:1"]),
+                ("distill-train", "dx2-train", "dx2-train.fit.a1", "distill_train_entry.py", "train",
+                 ["--config", "/abs/s1b.toml", "--dataset", "/abs/dataset.json", "--init-student", "/abs/s1"])):
+            with self.subTest(kind=kind):
+                spec = cpu_budget.KINDS[kind]
+                self.assertEqual((spec.root, spec.output, spec.output_flag, spec.memory, spec.entry, spec.scopes,
+                                  spec.gameplay),
+                                 (f"distill/gym-1.2.9/distill-10x/{output}", output, "--output", "24g", entry,
+                                  ("production",), False))
+                argv = render_argv(header, kind, lane, jid, 8, 3600, entry, {}, [*args, "--output",
+                                                                                f"{{job_dir}}/{output}"])
+                job_dir = f"{a}/distill/gym-1.2.9/distill-10x/{output}/{lane}/{jid}"
+                self.assertEqual(argv[argv.index("--output") + 1], job_dir)
+                self.assertEqual(argv[argv.index("--memory") + 1], "24g")
+                self.assertNotIn("--gpu", argv)
+                self.assertEqual(argv[argv.index("--") + 1:], [*args, "--output", f"{job_dir}/{output}"])
+                self.assertEqual(cpu_budget.entry_output_path(header, kind, lane, jid), Path(job_dir) / output)
+                with self.assertRaises(ValueError):  # the pinned entry
+                    render_argv(header, kind, lane, jid, 8, 3600, "full_run_entry.py", {},
+                                ["--output", f"{{job_dir}}/{output}"])
+                with self.assertRaises(ValueError):  # the designated output, with its flag
+                    render_argv(header, kind, lane, jid, 8, 3600, entry, {}, ["--out", f"{{job_dir}}/{output}"])
+                cpu_budget.check_scope(kind, "production", [])
+                with self.assertRaises(ValueError):
+                    cpu_budget.check_scope(kind, "smoke", [])
+
     def test_set_cap_help_names_both_raises(self):
         sub = next(a for a in cpu_budget._build_parser()._actions if hasattr(a, "_choices_actions"))
         text = next(c.help for c in sub._choices_actions if c.dest == "set-cap")

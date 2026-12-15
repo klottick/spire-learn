@@ -18,7 +18,7 @@ All results come from the simulator. None is an original-game transfer claim.
 
   10× won more cases than S1 in every stratum. On the 324 Act 2 cases it won 118 against 87.
 - **What ran.** Seven lanes at one clean revision `G_1` = `cada1af0`. They were the gated selectors, a smoke, the 4,096-run RS-129 source recording, the S1 and 10× arms, and, after the PASS, the 16,384-run training collection `dx-col`. Every lane exited 0, and all 91 jobs succeeded at attempt 1. No job timed out, no C11 limit tripped, nothing was replayed and the CPU ledger logged no HALT.
-- **The collection.** `dx-col` recorded 16,384 round-34 runs. They hold **31,577 supported elite and boss fight starts**: 25,312 in Act 1, 6,121 in Act 2 and 144 in Acts 3 and 4. This is what M2 labels. The plan expected about 31,670, the elite and boss fight count of `pl-r29`. The collection cost 2.872 CPU-s per run.
+- **The collection.** `dx-col` recorded 16,384 round-34 runs. They hold **31,577 supported elite and boss fight starts**: 25,312 in Act 1, 6,121 in Act 2 and 144 in Acts 3 and 4. This is the pool available for M2 to sample and label; the plan targets about 9,700 of them. The plan expected about 31,670, the elite and boss fight count of `pl-r29`. The collection cost 2.872 CPU-s per run.
 - **Spend.** 28.71 core-h reconciled, against 110.12 reserved and the decision's 35 for these items. The 10× arm cost 11.76 core-h against its 49.4 reservation. The ledger stands at 595.40 of 800 core-h, and the project at 28.71 of 205.
 - **Next.** M2's plan, under the spec's "M2 outline". The measured costs it should use are under "What's next".
 
@@ -41,6 +41,10 @@ All results come from the simulator. None is an original-game transfer claim.
   | `dx-col` | 34 | 0–16,383 | M2's training collection |
 
   Neither round had been played before, at any index (spec, "Seeds and panels"). RS-129's reset seeds are `environment_seed_for("selection", replica=0, ordinal=2**33 + 2**21 + i)`, and the smoke panel's use ordinal `2**33 + 2**22 + i`.
+- **Rewards.** Three distinct reward uses appear in M1's evidence. H scores none of them directly: it counts wins.
+  - **The H arms.** Both arms' summaries (all four jobs) record `provenance.reward` as `{victory: 1, death: -1, escaped: 0}`, the recipe evaluator's terminal fight reward. H itself counts only `win` outcomes; `loss`, `escaped` and censored cases are non-wins.
+  - **The recordings.** `dx-smoke-rec`, `dx-rss` and `dx-col` record the Gym's Standard Run step rewards, per run, in `episode_return` and `reward_events`. The event kinds present are `new_floor`, `first_key`, `death` and, in `dx-col`, `new_act4_floor` (2 runs). Every run's `episode_return` equals the sum of its `reward_events`. Nothing in M1 trained on them.
+  - **The round-28 policy's training reward.** The frozen policy `605f5366…` was trained in PG-LONG with reward `floors+wins-v1`, under `configs/neural/run-decisions/run-search-a2.toml`. Its pinned summary records `provenance.reward` and `pg_config.reward` `floors+wins-v1` and `input_config_sha256` `4825edbd8973432752df8ddae51ce75215308180dc47bb3f23412d54c12f08c8`, which is the sha256 of that file at `G_1`. See the [PG-LONG setup](neural-pg-long-results.md#setup-and-provenance) for the inherited config.
 - **Schemas.** Chunk summaries `spire-learn-full-run-v1`; panels `spire-learn-run-cases-v1` (role `rs-eval`); arm summaries `spire-learn-recipe-eval-v2`; H documents `spire-learn-distill-10x-headroom-v1`; job manifests `spire-learn-runtime-container-final-v1`; job records `spire-learn-run-search-job-v1`; CPU ledger `spire-learn-run-search-budget-v2`.
 - **Paths.** With `A = spire-learn-gated/artifacts/development/neural-combat`:
   - the gate documents are `$A/distill/gym-1.2.9/distill-10x/gates/headroom.json` (sha256 `397d64ef549c799c70a8806e109d846c3034ab0bae9ff3f62b69802f6ac27397`) and `headroom-smoke.json` (`f3a274e0…f4f`);
@@ -113,7 +117,7 @@ The document is `$DX/gates/headroom.json` (`DX = $A/distill/gym-1.2.9/distill-10
 | 10× | 647 | 372 | 5 | 0 |
 | S1 | 573 | 446 | 5 | 0 |
 
-- **The escapes** are the same five Act 1 elite cases in both arms. Each ended `escaped` after one step, with one potion spent, so they are non-wins in both arms and count in neither a nor b. I did not investigate them further.
+- **The escapes** are the same five Act 1 elite cases in both arms. Each ended `escaped` after one step, with one potion spent, so both arms counted them as non-wins, and they contributed no discordant pairs (neither a nor b). I did not investigate them further.
 - **Censors.** Both arms report empty `censored_by_reason` and `censored_by_detail`. No Ruling-2 fault, turn cap or fight cap arose in either arm, and no other fault.
 
 **The smoke** (`headroom-smoke.json`, verdict `SMOKE`): 7 cases (4 Act 1 boss, 2 Act 1 elite, 1 Act 2 elite), W₁ 4, W₁₀ 5, a 1, b 0. It ran every §5 evidence check on the four production job shapes. It is not evidence for H.
@@ -153,21 +157,21 @@ The document is `$DX/gates/headroom.json` (`DX = $A/distill/gym-1.2.9/distill-10
 
 **Cost.** `dx-col` reconciled 47,051.81 CPU-s (`lanes."dx-col".reconciled_cpu_s` in the close-lane log; also the sum of its 64 jobs' `charge_cpu_s`). Over its 16,384 completed runs that is **c = 2.872 CPU-s per run**, or 13.07 core-h. Chunks charged 682.8–784.5 CPU-s each.
 - The lane was reserved at 19.55 core-h, from `dx-rss`'s c = 2.864 (11,732.16 CPU-s / 4,096 runs) with no factor; the spend at that c would have been 13.04 core-h.
-- Recording overhead: c is 1.057 × `pl-r29`'s unrecorded 2.716 CPU-s per run. Stage 3 measured 1.06, which the spec applied to `dx-rss`'s reservation.
+- Observed per-run cost ratio: c is 1.057 × `pl-r29`'s 2.716 CPU-s per run. The two batches differ in round, seeds and the fights reached as well as in recording (`pl-r29` was unrecorded), so this ratio is not a measurement of recording overhead alone. The separate 1.06 planning factor is stage 3's measured recording overhead, which the spec applied once, to `dx-rss`'s reservation.
 - The C11 abandon limit was 5 CPU-s per completed run.
 
 ## Budget (core-h)
 
-Reconciled from `budget.json`: the sum of `charge_cpu_s` over each lane's jobs, divided by 3,600. Every DISTILL-10X lane is `closed`, and every job is `reconciled` with `end_status` `success`. Bound = cpus × (timeout + 300) / 3,600. The "Spec" column is the spec's expected spend (M1 budget).
+Reconciled from `budget.json`: the sum of `charge_cpu_s` over each lane's jobs, divided by 3,600. Every DISTILL-10X lane is `closed`, and every job is `reconciled` with `end_status` `success`. Bound = cpus × (timeout + 300) / 3,600. Job walls are `charge_end_t − charge_start_t` from the job records, to 0.1 s. The "Spec" column is the spec's expected spend (M1 budget).
 
 | Lane | Jobs | CPUs | Timeout (s) | Reserved | Reconciled | Spec | Lane wall | Job walls (s) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
-| `dx-gated` | 2 | 4 | 3,600 | 6.00 | 0.43 | 0.05 | 6.7 min | 391 (`gym`), 1 (`censor`) |
-| `dx-smoke-rec` | 1 | 8 | 600 | 2.00 | 0.03 | 0.03 | 16 s | 15 |
-| `dx-smoke-eval` | 4 | 2, 8 | 3,600 | 21.70 | 0.07 | 0.3 | 53 s | 2.6, 2.1 (S1); 43, 35 (10×) |
+| `dx-gated` | 2 | 4 | 3,600 | 6.00 | 0.43 | 0.05 | 6.7 min | 391.1 (`gym`), 1.0 (`censor`) |
+| `dx-smoke-rec` | 1 | 8 | 600 | 2.00 | 0.03 | 0.03 | 16 s | 14.8 |
+| `dx-smoke-eval` | 4 | 2, 8 | 3,600 | 21.70 | 0.07 | 0.3 | 53 s | 2.6, 2.1 (S1); 42.8, 35.0 (10×) |
 | `dx-rss` | 16 | 8 | 600 | 7.07 | 3.26 | 3.3 | 12.8 min | 88.0–104.4 |
-| `dx-rs-s1` | 2 | 2 | 3,600 | 4.40 | 0.09 | 0.3 | 3.8 min | 222 (boss), 110 (elite) |
-| `dx-rs-10x` | 2 | 8 | 14,400 / 7,200 | 49.40 | 11.76 | 12–15 | 65.4 min | 3,920 (boss), 1,606 (elite) |
+| `dx-rs-s1` | 2 | 2 | 3,600 | 4.40 | 0.09 | 0.3 | 3.8 min | 222.1 (boss), 109.9 (elite) |
+| `dx-rs-10x` | 2 | 8 | 14,400 / 7,200 | 49.40 | 11.76 | 12–15 | 65.4 min | 3,920.1 (boss), 1,605.5 (elite) |
 | `dx-col` | 64 | 8 | 600 | 19.55 | 13.07 | 13.2 | 51.3 min | 85.8–100.6 |
 | **M1 total** | 91 | | | **110.12** | **28.71** | about 30 | | |
 
@@ -180,7 +184,7 @@ The smoke lanes together cost 0.10. Reconciled CPU-s: `dx-gated` 1,554.02, `dx-s
   | 10× | 29,819.61 CPU-s: **53.06 per case** | 12,500.26: **27.06** | 41.33 |
   | S1 | 224.31: **0.399** | 112.00: **0.242** | 0.328 |
 
-  The 10× fight CPU per case, by stratum, from the arm summaries' `timings`, was: Act 1 boss 47.85 (largest 264.9), Act 1 elite 26.44, Act 2 boss 65.59 (largest 601.7), Act 2 elite 27.94. The 10× boss job used 7.6 cores on average over its 3,920 s wall.
+  The 10× fight CPU per case, by stratum, from the arm summaries' `timings`, was: Act 1 boss 47.85 (largest 264.9), Act 1 elite 26.44, Act 2 boss 65.59 (largest 601.7), Act 2 elite 27.94. The 10× boss job used 7.6 cores on average over its 3,920.1 s wall.
 - **Against the decision's §3.** The collection and smoke were costed at 23 core-h and spent 13.17 (`dx-col` plus both smoke lanes). The 10× arm was costed at 12 and spent 11.76.
 - **Reservations.** The ratio of reconciled spend to reservation was 0.24 for the 10× arm and 0.67 for `dx-col`. Recipe-evaluation reservations are bounds at the full timeout: `dx-rs-10x`'s was 8 × 14,700 / 3,600 + 8 × 7,500 / 3,600 = 49.33, booked as 49.4.
 - **The project.** 28.71 of the 205 core-h cap, leaving 176.29 for M2, which includes M2's 53.8 replay reserve. At booking, `dx-col`'s `spec` printed a commitment of 15.64 and room of 169.80.
@@ -194,7 +198,7 @@ The smoke lanes together cost 0.10. Reconciled CPU-s: `dx-gated` 1,554.02, `dx-s
 - **The strata are quotas, not the supply mix.** Act 2 makes up 31.6% of RS-129's cases (324 of 1,024) but 19.4% of `dx-col`'s elite and boss starts (6,121 of 31,577). The pooled win rates are panel rates, not per-run or per-fight rates.
 - **Other limits.**
   - The per-stratum and per-boss figures, and their p-values, are descriptive. Only the pooled rule was pre-registered.
-  - The five shared escapes are unexplained; they count against neither arm.
+  - The five shared escapes are unexplained. Both arms counted them as non-wins, so they contributed no discordant pairs.
   - The teacher config comes from the gym-1.2.4 config directory, is uncalibrated in gym-1.2.9 (`--allow-uncalibrated`), and is pinned by SHA.
 - **Ruling V.** M1's H arms are evidence for H only. M2 replays the S1 and 10× RS-129 arms at its own revision, so every arm its gate compares shares one revision.
 
@@ -205,11 +209,11 @@ The smoke lanes together cost 0.10. Reconciled CPU-s: `dx-gated` 1,554.02, `dx-s
   - **Labelling supply.** 31,577 supported elite and boss starts, of which 31,433 are in Acts 1–2 (table above). At 78/256 that is about 9,621 fights, and 9,714 under the `dx-keep` rule with run-local case ids. Whether to thin uniformly or keep every Act 2 start is the user's question.
   - **Labelling cost.**
     - The 10× teacher's measured playing cost is 53.06 CPU-s per boss fight and 27.06 per elite fight (on RS-129's mix).
-    - Weighted by `dx-col`'s supply, by stratum, it is about 39.7 CPU-s per fight. That is about 107 core-h for 9,700 fights, against the decision's 115.
+    - Weighted by `dx-col`'s supply, by stratum, it is about 39.65 CPU-s per fight. That is about 107 core-h for 9,700 fights, against the decision's 115. The weighting uses RS-129's per-stratum means (fight CPU from `timings`) and assumes the Act 2 means for the 144 Act 3 and Act 4 starts, which RS-129 does not cover.
     - This is the play-through cost only. The labeller's row-writing overhead was not measured. M2's requirement 2 sets c₁ from the first label chunk's reconciled CPU-s per attempted fight, and the decision's 170 core-h abandon rule applies to that projection.
   - **The RS-129 replays.**
-    - S1 charged 0.09 core-h (walls 222 s and 110 s), and 10× charged 11.76 (walls 3,920 s and 1,606 s). An S1b arm should cost about what S1 did, since it has the same architecture.
-    - Under the current timeouts the bounds are 4.33 and 49.33 core-h. The 53.8 reserve is therefore about 4.5× the 11.85 spent, but it equals the current bounds. Shrinking it needs shorter timeouts, derived from these walls in M2's plan.
-  - **Recording.** c = 2.872 CPU-s per recorded run (`dx-col`) and 2.864 (`dx-rss`), with chunk walls of 86–104 s at 8 CPUs.
+    - S1 charged 0.09 core-h (job walls 222.1 s and 109.9 s), and 10× charged 11.76 (3,920.1 s and 1,605.5 s). An S1b arm should cost about what S1 did, since it has the same architecture.
+    - Under the current timeouts the exact bounds are 4.33 and 49.33 core-h, 53.67 together. The 53.8 reserve, the sum of the rounded bookings 4.4 and 49.4, is about 4.5× the 11.85 spent, and it covers the current bounds. Shrinking it needs shorter timeouts, derived from these walls in M2's plan.
+  - **Recording.** c = 2.872 CPU-s per recorded run (`dx-col`) and 2.864 (`dx-rss`), with chunk walls of 85.8–104.4 s at 8 CPUs.
   - **Room.** 176.29 core-h under the project cap, and 204.60 under the ledger's 800. At booking the 10× report arm alone needs at least 35.04 (spec, requirement 2).
 - **Beads.** R7 also updates `spire_learn-stp`, `-dj9` and `-dlm`. That is left to the coordinator, with this document as the reference.

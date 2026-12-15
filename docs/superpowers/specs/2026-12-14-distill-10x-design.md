@@ -1,4 +1,4 @@
-# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 4)
+# DISTILL-10X: distil the 10× search teacher into S1b on elite and boss fights, design (2026-12-14, revision 5)
 
 ## Authority
 
@@ -26,6 +26,7 @@
   - The runbook calls the controller through a shell function that expands `$HOME` and reads `G_1` at invocation.
   - PG-LONG's `check_failures` is unchanged; DISTILL-10X checks a closed lane's exact scheduled jobs itself.
   - The recipe evaluator's entry validation stays in `main`.
+- **Revision 5 (2026-12-15).** After the H PASS, the "M2 outline" takes M1's measured costs ("Measured costs, revision 5"). Nothing else changes. The M2 plan is `docs/superpowers/plans/2026-12-15-distill-10x-m2.md`.
 - **Fixed requirements.** The decision's numbers, gates, budget and abandon rules are copied verbatim below. Anything marked **Proposed** is a design call, with its cost if wrong.
 - **Beads.** Epic `spire_learn-stp`. M1 closes `spire_learn-dj9` for RS-129's pins and the run-sourced-panel part of `spire_learn-dlm`. `spire_learn-2xw` (native combat-checkpoint acceptance) is M2's.
 - **Vocabulary.** STOP halts for the user. FAIL is a verdict. VOID is evidence spoiled by a fault outside Ruling 2 or by malformed or foreign inputs. VOID is never FAIL or PASS.
@@ -330,6 +331,17 @@ M2 is planned only after an H PASS. Its plan must meet every requirement below. 
 - Fine-tune S1 once on the new rows only (S1's architecture, stage 3's settings, one config, one seed), on CPU.
 - Gate DISTILL-10X on RS-129. The S1 and 10× arms are replayed at M2's revision, and S1b plays once.
 - Then the three-arm report panel, `stage2-train` round 37 (never played), indices 0–511, argmax, played after the gate on either verdict.
+
+**Measured costs, revision 5** (M1's ledger and job records; M2's plan has the derivations).
+- **H.** PASS at `G_1` = `cada1af05b54a4eeca0e3527c47164f4f2988e24`: W₁₀ 647, W₁ 573 of 1,024, a 116, b 42, p 3.29e-9, no censors.
+- **M1 spend.** 28.713 core-h reconciled, so 176.29 of the 205 remain. The ledger stands at 595.40 of 800.
+- **Replay.** The 10× arm cost 11.756 core-h (boss 29,820 CPU-s over 562 cases, wall 3,920 s; elite 12,500 CPU-s over 462, wall 1,606 s), and the S1 arm 0.093. M2's 10× replay takes timeouts of 3 × those walls (11,820 s and 4,860 s), so its reservation is 38.4 core-h, not 49.4. With S1's 4.4 the replay books 42.8, not 53.8, and is expected to cost about 11.85.
+- **10× cost per fight on RS-129.** Act 1 boss 47.85, Act 1 elite 26.44, Act 2 boss 65.59, Act 2 elite 27.94 CPU-s.
+- **Supply.** `dx-col` holds 31,577 supported elite and boss starts. The `dx-keep` rule keeps exactly 9,714 (none over the record cap): 9,177 train fights in 36 shards and 537 validation fights in 3 shards.
+- **Labelling.** Weighted by that mix, labelling projects 39.72 CPU-s per fight, 107.2 core-h in all (the decision estimated 115), and about 247k rows (about 233k train).
+- **Booking.** The approved single-lane reservation, 1.5 × c₁ × F_rest / 3,600 ≈ 156.5 core-h, cannot fit beside the rest of M2 under 205. Booking needs a user ruling before bulk labelling; the M2 plan's default books labels in blocks of four shards.
+- **Report.** The 10× report arm reserves 17.76 core-h when its 64 chunks of 8 runs run one at a time (c 83.03 CPU-s per run from `a2-gate`; timeout 2,460 s from `a1-gate-2`'s slowest chunk). That is not the 35.04 of requirement 2's example.
+- **Expected M2 total.** About 141 core-h, for a project total near 169 of 205.
 
 **Binding requirements.**
 1. **Checkpoint publication (Critical).** `save_checkpoint` preflights its temporary directory with `purpose="resume"`, which gym-1.2.9 refuses, so the trainer cannot publish its first checkpoint. M2 must give the writer a private format, identity and payload verification path. It must keep the experimental-trim checks and every public load guard. A gym-1.2.9 test must cover the whole chain:

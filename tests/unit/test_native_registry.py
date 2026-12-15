@@ -1333,7 +1333,7 @@ class GuardTests(_Registry):
         stand_in = {"boss-init": "run_policy_repair_entry.py", "check": "boss_rows_check.py"}
         kinds = [kind for kind, spec in cb.KINDS.items() if "production" in spec.scopes]
         self.assertEqual(set(kinds), {"rollout-chunk", "selection-chunk", "final-chunk", "pg-update", "boss-init",
-                                      "check", "gated-selector"})
+                                      "check", "gated-selector", "recipe-eval"})
         for kind in kinds:
             with self.subTest(kind=kind):
                 spec = cb.KINDS[kind]

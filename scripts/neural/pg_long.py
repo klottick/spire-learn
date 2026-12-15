@@ -234,32 +234,62 @@ def batch_jobs(facts, lane: str) -> tuple[list[str], list[str]]:
 
 # -- limits and the block cap --------------------------------------------------------------------------------------
 
-def rollout_limits(walls_s, reconciled_cpu_s: float, runs: int) -> dict:
+def rollout_limits(walls_s, reconciled_cpu_s: float, runs: int, *, target_runs: int | None = None,
+                   cost_factor: float = 1.0) -> dict:
     """A rollout lane's chunk timeout and reservation from the previous rollout round: its slowest chunk wall, its
-    reconciled charge and its completed runs."""
+    reconciled charge and its completed runs.
+
+    With ``target_runs`` (DISTILL-10X's recording rule) the lane plays that many runs at c = ``cost_factor`` x the
+    previous round's CPU-s per completed run: the charge is 1.5 x ``target_runs`` x c and the last launch
+    (``target_runs`` - 256) x c + 2 x bound. Without it, PG-LONG's 64-chunk formulas apply (and no factor)."""
     walls = [float(wall) for wall in walls_s]
     if not walls or runs <= 0 or not all(math.isfinite(w) and w >= 0 for w in walls):
         raise _error("the previous rollout round has no measured chunk")
+    if target_runs is None and cost_factor != 1.0:
+        raise _error("a cost factor applies only with target_runs")
     timeout = max(MIN_TIMEOUT_S, math.ceil(TIMEOUT_FACTOR * max(walls) / TIMEOUT_STEP_S) * TIMEOUT_STEP_S)
-    c = reconciled_cpu_s / runs
     bound = rss.bound_core_h(rss.GAMEPLAY_CPUS, timeout)
-    last_launch = (CHUNKS - 1) * rss.ROLLOUT_CHUNK_RUNS * c / cb.CORE_H_CPU_S + 2 * bound
-    charge = CHARGE_FACTOR * reconciled_cpu_s / cb.CORE_H_CPU_S
+    target = {}
+    if target_runs is None:
+        c = reconciled_cpu_s / runs
+        last_launch = (CHUNKS - 1) * rss.ROLLOUT_CHUNK_RUNS * c / cb.CORE_H_CPU_S + 2 * bound
+        charge = CHARGE_FACTOR * reconciled_cpu_s / cb.CORE_H_CPU_S
+        reservation = rss.ceil_core_h(max(charge, last_launch))
+    else:
+        if type(target_runs) is not int or target_runs <= 0:
+            raise _error(f"target_runs must be a positive int, got {target_runs!r}")
+        if not (math.isfinite(cost_factor) and cost_factor > 0):
+            raise _error(f"cost_factor must be positive and finite, got {cost_factor!r}")
+        if not (math.isfinite(reconciled_cpu_s) and reconciled_cpu_s >= 0):
+            raise _error(f"the previous rollout round's reconciled charge {reconciled_cpu_s!r} is not a finite "
+                         "nonnegative CPU-s total")
+        c = cost_factor * reconciled_cpu_s / runs
+        last_launch = (target_runs - rss.ROLLOUT_CHUNK_RUNS) * c / cb.CORE_H_CPU_S + 2 * bound
+        charge = CHARGE_FACTOR * target_runs * c / cb.CORE_H_CPU_S
+        try:  # a finite total can still put the reservation past what ceil_core_h can round
+            reservation = rss.ceil_core_h(max(charge, last_launch)) if math.isfinite(max(charge, last_launch)) \
+                else math.inf
+        except ArithmeticError:
+            reservation = math.inf
+        if not math.isfinite(reservation):
+            raise _error(f"the recording rule is out of range for the reconciled charge {reconciled_cpu_s!r} CPU-s")
+        target = {"target_runs": target_runs, "cost_factor": cost_factor}
     return {"slowest_wall_s": max(walls), "reconciled_cpu_s": reconciled_cpu_s, "runs": runs, "cpu_s_per_run": c,
             "timeout_s": timeout, "bound_core_h": bound, "last_launch_core_h": last_launch, "charge_core_h": charge,
-            "reservation_core_h": rss.ceil_core_h(max(charge, last_launch))}
+            "reservation_core_h": reservation, **target}
 
 
-def measure(facts, lanes: dict, lane: str) -> dict:
+def measure(facts, lanes: dict, lane: str, **limits) -> dict:
     """``rollout_limits`` of a closed rollout lane: walls of its successful chunks (``charge_end_t -
-    charge_start_t``), the ledger's reconciled charge (failed work included) and 256 runs per successful chunk."""
+    charge_start_t``), the ledger's reconciled charge (failed work included) and 256 runs per successful chunk.
+    ``limits`` (``target_runs``, ``cost_factor``) pass through to ``rollout_limits``."""
     if (lanes.get(lane) or {}).get("status") != "closed":
         raise _error(f"the previous rollout lane {lane} is not closed")
     ends = [rec.get("end") or {} for rec in facts.records(lane)]
     walls = [end["charge_end_t"] - end["charge_start_t"] for end in ends
              if end.get("charge_start_t") is not None and end.get("charge_end_t") is not None]
     runs = sum(end.get("status") == "success" for end in ends) * rss.ROLLOUT_CHUNK_RUNS
-    return {"lane": lane, **rollout_limits(walls, lanes[lane]["reconciled_cpu_s"], runs)}
+    return {"lane": lane, **rollout_limits(walls, lanes[lane]["reconciled_cpu_s"], runs, **limits)}
 
 
 def timed_out(rec: dict) -> bool:
@@ -346,12 +376,16 @@ def spec_file(plan: rss.Plan, lane: str) -> Path:
     return plan.state_dir / "state" / "specs" / f"pg-long-{lane}.json"
 
 
-def lane_commands(plan: rss.Plan, spec: dict, reservation: float) -> list[list[str]]:
-    """M1's lane step: admit (with the spec's stop rule), run the spec, close."""
+def lane_commands(plan: rss.Plan, spec: dict, reservation: float, *, spec_path: Path | None = None) -> list[list[str]]:
+    """M1's lane step: admit (with the spec's stop rule and abandon limit), run the spec (at ``spec_path``, default
+    PG-LONG's ``spec_file``), close."""
     name = spec["lane"]
     limits = ["--stop-censored-at", spec["stop_censored_at"]] if spec.get("stop_censored_at") is not None else []
+    if spec.get("abandon_cpu_s_per_run") is not None:
+        limits += ["--abandon-cpu-s-per-run", rss._fmt(spec["abandon_cpu_s_per_run"])]
     return [plan.budget("admit-lane", "--name", name, "--reservation", rss._fmt(reservation), *limits),
-            plan.budget("lane", "--spec", spec_file(plan, name)), plan.budget("close-lane", "--name", name)]
+            plan.budget("lane", "--spec", spec_file(plan, name) if spec_path is None else spec_path),
+            plan.budget("close-lane", "--name", name)]
 
 
 def acceptance_command(plan: rss.Plan, state: dict, k: int, sel_seq: int, policy_sha: str) -> list[str]:

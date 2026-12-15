@@ -314,6 +314,81 @@ class LimitsTests(unittest.TestCase):
                                    "failed" if failed else "success")
 
 
+class HelperParameterTests(unittest.TestCase):
+    """DISTILL-10X's parameters on the shared helpers: their defaults reproduce PG-LONG's outputs exactly."""
+
+    PL_R29 = ([103.01053595542908, 80.0], 44503.32579156567, 16384)  # pl-r29 as played (closed, 64 chunks)
+
+    def test_rollout_limits_defaults_unchanged(self):
+        walls, reconciled, runs = self.PL_R29
+        c = reconciled / runs
+        bound = 8 * (600 + 300) / 3600
+        before = {"slowest_wall_s": 103.01053595542908, "reconciled_cpu_s": reconciled, "runs": runs,
+                  "cpu_s_per_run": c, "timeout_s": 600, "bound_core_h": bound,
+                  "last_launch_core_h": 63 * 256 * c / 3600 + 2 * bound, "charge_core_h": 1.5 * reconciled / 3600,
+                  "reservation_core_h": 18.543053}
+        self.assertEqual(pl.rollout_limits(walls, reconciled, runs), before)
+        self.assertEqual(pl.rollout_limits(walls, reconciled, runs, target_runs=None, cost_factor=1.0), before)
+        records = [record(f"c-{i:03d}", wall=103.01053595542908 if i == 12 else 80.0, cpu=0.0, lane="pl-r29")
+                   for i in range(64)]
+        lanes = {"pl-r29": ledger_lane(reconciled, reservation=18.404955)}
+        measured = pl.measure(FakeFacts(records={"pl-r29": records}), lanes, "pl-r29")
+        wall = (1000.0 + 103.01053595542908) - 1000.0  # as measure reads it: charge_end_t - charge_start_t
+        self.assertEqual(measured, {"lane": "pl-r29", **before, "slowest_wall_s": wall})
+
+    def test_rollout_limits_target_runs(self):
+        walls, reconciled, runs = self.PL_R29
+        rss_limits = pl.rollout_limits(walls, reconciled, runs, target_runs=4096, cost_factor=1.06)
+        c = 1.06 * reconciled / runs
+        self.assertEqual(rss_limits["timeout_s"], 600)
+        self.assertEqual(rss_limits["cpu_s_per_run"], c)
+        self.assertEqual(rss_limits["charge_core_h"], 1.5 * 4096 * c / 3600)
+        self.assertEqual(rss_limits["last_launch_core_h"], (4096 - 256) * c / 3600 + 2 * 2.0)
+        self.assertEqual(rss_limits["reservation_core_h"], 7.071194)
+        self.assertEqual((rss_limits["target_runs"], rss_limits["cost_factor"]), (4096, 1.06))
+        # dx-col from a dx-rss-like closed lane: 16 chunks of 256 runs, no factor.
+        col = pl.rollout_limits([95.0, 101.5], 11800.0, 4096, target_runs=16384, cost_factor=1.0)
+        c = 11800.0 / 4096
+        self.assertEqual(col["timeout_s"], 600)
+        self.assertEqual(col["reservation_core_h"], rss.ceil_core_h(max(1.5 * 16384 * c / 3600,
+                                                                        (16384 - 256) * c / 3600 + 4.0)))
+        slow = pl.rollout_limits([250.0], 11800.0, 4096, target_runs=16384)
+        self.assertEqual(slow["timeout_s"], 780)
+        self.assertEqual(slow["bound_core_h"], 8 * (780 + 300) / 3600)
+        # A reconciled total that is not finite, or puts the rule out of range, is refused before the arithmetic.
+        for bad in (math.inf, math.nan, -1.0, 1e308):
+            with self.subTest(reconciled=bad), self.assertRaises(rss.StepsError):
+                pl.rollout_limits(walls, bad, runs, target_runs=4096, cost_factor=1.06)
+        # The factor applies only with a target (today's formulas have no factor).
+        with self.assertRaises(rss.StepsError):
+            pl.rollout_limits(walls, reconciled, runs, cost_factor=1.06)
+        records = [record(f"c-{i:03d}", wall=101.5 if i == 3 else 95.0, cpu=0.0, lane="dx-rss") for i in range(16)]
+        lanes = {"dx-rss": ledger_lane(11800.0, reservation=7.071194)}
+        measured = pl.measure(FakeFacts(records={"dx-rss": records}), lanes, "dx-rss", target_runs=16384)
+        self.assertEqual(measured, {"lane": "dx-rss", **col})
+        lanes["dx-rss"]["status"] = "open"
+        with self.assertRaises(rss.StepsError):
+            pl.measure(FakeFacts(records={"dx-rss": records}), lanes, "dx-rss", target_runs=16384)
+
+    def test_lane_commands_emit_abandon(self):
+        plan = rss.Plan(root=REPO, state_dir=Path("/state"), g_run=G_RUN)
+        spec = rss.lane_spec("dx-rss", [], stop_censored_at=82, abandon=5.0)
+        admit, lane, close = pl.lane_commands(plan, spec, 7.071194)
+        self.assertEqual(admit[admit.index("--stop-censored-at") + 1], "82")
+        self.assertEqual(admit[admit.index("--abandon-cpu-s-per-run") + 1:], ["5"])
+        self.assertEqual(lane[-2:], ["--spec", "/state/state/specs/pg-long-dx-rss.json"])
+        _, lane, _ = pl.lane_commands(plan, spec, 7.071194, spec_path=Path("/state/state/specs/dx-rss.json"))
+        self.assertEqual(lane[-2:], ["--spec", "/state/state/specs/dx-rss.json"])
+        bare = pl.lane_commands(plan, rss.lane_spec("pl-r13", [], stop_censored_at=328), 16.9)
+        self.assertNotIn("--abandon-cpu-s-per-run", bare[0])
+        self.assertEqual(bare[0][-2:], ["--stop-censored-at", "328"])
+        plain = pl.lane_commands(plan, rss.lane_spec("pl-u13", []), 4.0)
+        self.assertEqual(plain[0], plan.budget("admit-lane", "--name", "pl-u13", "--reservation", "4"))
+        for command in pl.lane_commands(plan, spec, 7.071194):
+            self.assertNotIn("--gpu", command)
+            cb._build_parser().parse_args(command[2:])
+
+
 # -- the round driver -------------------------------------------------------------------------------------------------
 
 class FakeFacts:

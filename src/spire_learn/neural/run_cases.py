@@ -18,6 +18,14 @@ Pinned rules (plan "Pinned constants"):
   ``R3_SEED``): the supported boss or elite start with the smallest ``sha256("rs256:" + case_id)``, else the smallest
   over all supported starts. Run i resets with ``environment_seed_for("selection", replica=0, ordinal=2**33 + 2**20 + i)``.
   A run with no supported start stops the build for a ruling.
+- **RS-129** (DISTILL-10X). 1,024 cases from ``stage2-train`` round 36 runs 0..4,095 (sampled, recorded, the round-28
+  policy and S1 in gym-1.2.9), at most one per run. Strata fill in ``RS129_QUOTAS`` order (the three Act 2 bosses by
+  encounter, Act 2 elite, Act 1 elite, Act 1 boss), each from the supported starts of runs not yet used, smallest
+  ``sha256("rs129:" + case_id)`` first; a stratum that cannot fill stops the build for a ruling. Panel index i is the
+  position after sorting the chosen cases by (run index, fight number), and case i resets with
+  ``environment_seed_for("selection", replica=0, ordinal=2**33 + 2**21 + i)``. Its smoke ``RS-129-smoke`` draws on
+  runs 65,280..65,311 with ``RS129_SMOKE_QUOTAS`` and resets at ``2**33 + 2**22 + i``. Each source also records the
+  SHA-256 of the ``fight_starts.jsonl`` bytes the build parsed.
 
 A shard is ``shards/<name>/``: ``catalog.json`` (the ``standard-combat-v1`` recipe catalog), ``cases.json`` (a
 ``spire-learn-neural-cases-v1`` manifest), ``annotations.json`` (public per-entry metadata: act, floor, kind, encounter)
@@ -82,12 +90,34 @@ RS_PANEL, RS_PARTITION, RS_PANEL_SIZE = "selection-256", "selection", 256
 R3_SEED = 2026120101
 RS_ORDINAL_BASE = 2**33 + 2**20
 RS_PREFERRED_KINDS = frozenset({"boss", "elite"})
+RS256_PANEL = "RS-256"
 # RS-256 is recorded with the repaired policy (s2-round8-emerald/train summary) and S1: its training summary and its
 # checkpoint digest. The chunk records the digest as ``provenance.checkpoint.sha256``, ``label.checkpoint_sha256`` of
 # the chosen checkpoint directory (content_sha256 of its file listing); for S1's checkpoint-best that is dc05eaf0...
 REPAIRED_POLICY_SHA256 = "a0710439eb2e0da01a9a3dbcd7f255d4c22ac7329c36fbdaffb67c9ad5d3e0cc"
 S1_TRAINING_SUMMARY_SHA256 = "2140e04d32967c831b066d964835d52186faf300b78100f8864f876ecfe10c1c"
 S1_CHECKPOINT_SHA256 = "dc05eaf0f516bffc9c09acfcf83b7c1a9f171903436182e968ac4eaff64159d6"
+# These three are RS-256's gym-1.2.4 source values and stay so (Ruling F3): re-pinning RS-256 is deferred, and the
+# gym-1.2.9 pins dj9 asked for are RS-129's own, below.
+
+# RS-129 (DISTILL-10X M1; plan "Pinned constants"): stage2-train round 36, sampled and recorded, played by the round-28
+# run policy (pl-u28.update.a1/policy, its summary SHA) with S1's gym-1.2.9 import (checkpoint and summary SHAs) on
+# the pinned Gym. Quotas are (kind, act, encounter or None, count) in fill order.
+RS129_PANEL, RS129_SMOKE_PANEL = "RS-129", "RS-129-smoke"
+RS129_ROUND = 36
+RS129_SIZE = 1024
+RS129_SOURCE_INDICES = range(0, 4096)
+RS129_SMOKE_INDICES = range(65280, 65312)
+RS129_ORDINAL_BASE = 2**33 + 2**21
+RS129_SMOKE_ORDINAL_BASE = 2**33 + 2**22
+RS129_QUOTAS = (("boss", 2, "bronze_automaton", 54), ("boss", 2, "champ", 54), ("boss", 2, "collector", 54),
+                ("elite", 2, None, 162), ("elite", 1, None, 300), ("boss", 1, None, 400))
+RS129_SMOKE_QUOTAS = (("boss", 2, "bronze_automaton", 0), ("boss", 2, "champ", 0), ("boss", 2, "collector", 0),
+                      ("elite", 2, None, 1), ("elite", 1, None, 2), ("boss", 1, None, 4))
+RS129_POLICY_SHA256 = "605f53668a6e66aef9911d0fc7bc834e5984882d0c7255e93a9c900a2971e4bf"
+RS129_S1_CHECKPOINT_SHA256 = "b67d1cd76baf96cb2a1c5c448e4c9a8295c336f4e3b53d4dca96ec632bdb45da"
+RS129_S1_SUMMARY_SHA256 = "d83917db5633260fa7cbfbc1301c0e9e5964334664ccbbc77f24cc7561aafa0e"
+RS129_GYM_REVISION, RS129_RULES_EPOCH = "7130cd19d52d5af6d19c87ed84bf268258029173", "gym-1.2.9"
 # Records and recipes come only from the pinned Gym (gym_contracts.PINNED_CONTRACT); a recipe replays only on the
 # build that recorded it.
 RECIPE_GYM_REVISIONS = pinned_revisions()
@@ -231,6 +261,72 @@ def rs_choice(starts: Sequence[Mapping]) -> dict:
     return dict(min(preferred or supported, key=lambda start: _rs_rank(start["case_id"])))
 
 
+def _rs129_panel(smoke: bool) -> tuple[str, str, tuple, range]:
+    """(panel, case prefix, quotas, source indices) of RS-129 or its smoke."""
+    if type(smoke) is not bool:
+        raise RunCasesError("smoke must be True or False")
+    if smoke:
+        return RS129_SMOKE_PANEL, "rs129s", RS129_SMOKE_QUOTAS, RS129_SMOKE_INDICES
+    return RS129_PANEL, "rs129", RS129_QUOTAS, RS129_SOURCE_INDICES
+
+
+def _rs129_size(smoke: bool) -> int:
+    """RS-129's 1,024 cases, or the smoke's: the sum of its quotas."""
+    _rs129_panel(smoke)  # the flag's type
+    return sum(row[3] for row in RS129_SMOKE_QUOTAS) if smoke else RS129_SIZE
+
+
+def rs129_reset_seed(i: int, *, smoke: bool = False) -> int:
+    """RS-129 case i resets with ``environment_seed_for("selection", replica=0, ordinal=2**33 + 2**21 + i)``; the
+    smoke's case i with ordinal ``2**33 + 2**22 + i``."""
+    panel, size = _rs129_panel(smoke)[0], _rs129_size(smoke)
+    if type(i) is not int or not 0 <= i < size:
+        raise RunCasesError(f"an {panel} index must be in 0..{size - 1}")
+    return environment_seed_for("selection", replica=0,
+                                ordinal=(RS129_SMOKE_ORDINAL_BASE if smoke else RS129_ORDINAL_BASE) + i)
+
+
+def rs129_strata(annotation: Mapping) -> tuple:
+    """A fight start's (or annotation's) RS-129 stratum ``(act, kind, encounter)``: the encounter where a quota names
+    one for that act and kind (the Act 2 bosses), else None. The smoke's quotas name the same strata."""
+    if not isinstance(annotation, Mapping) or any(key not in annotation for key in ("act", "kind", "encounter")):
+        raise RunCasesError("an RS-129 stratum needs a start's act, kind and encounter")
+    act, kind = annotation["act"], annotation["kind"]
+    named = any(row[0] == kind and row[1] == act and row[2] is not None for row in RS129_QUOTAS)
+    return act, kind, annotation["encounter"] if named else None
+
+
+def _rs129_rank(case_id: str) -> str:
+    return hashlib.sha256(("rs129:" + case_id).encode("utf-8")).hexdigest()
+
+
+def _stratum_name(act: int, kind: str, encounter: str | None) -> str:
+    return f"Act {act} {kind}" + (f" {encounter}" if encounter is not None else "")
+
+
+def _rs129_rules(smoke: bool) -> dict:
+    _, _, quotas, _ = _rs129_panel(smoke)
+    strata = ", ".join(f"{_stratum_name(act, kind, encounter)} {count}" for kind, act, encounter, count in quotas)
+    base = "2**33 + 2**22" if smoke else "2**33 + 2**21"
+    return {"selection": f"strata in fill order ({strata}); a stratum takes supported starts of runs not yet used, "
+                         "smallest sha256('rs129:' + case_id) first, one case per run; panel index i = position "
+                         "by (run index, fight number)",
+            "reset_seed": f"environment_seed_for('selection', replica=0, ordinal={base} + i), i = panel index"}
+
+
+def _rs_panel_rules(panel: object, manifest: Path) -> tuple[str, int, object, range | None]:
+    """An ``rs-eval`` panel's case prefix (case id, lineage and cohort), size, reset-seed function and source run
+    indices (None: RS-256, whose panel index is its run number); any other panel is refused unechoed."""
+    if panel == RS256_PANEL:
+        return "rs256", RS_PANEL_SIZE, rs_reset_seed, None
+    if panel in (RS129_PANEL, RS129_SMOKE_PANEL):
+        smoke = panel == RS129_SMOKE_PANEL
+        return (_rs129_panel(smoke)[1], _rs129_size(smoke), lambda i: rs129_reset_seed(i, smoke=smoke),
+                _rs129_panel(smoke)[3])
+    raise RunCasesError(f"{manifest} names no known rs-eval panel ({RS256_PANEL}, {RS129_PANEL} or "
+                        f"{RS129_SMOKE_PANEL})")
+
+
 # --- source chunks ---------------------------------------------------------------------------------------------
 
 def _unique_object(pairs):
@@ -320,6 +416,7 @@ class _Chunk:
     records: dict  # run_id -> record SHA-256
     record_sizes: dict  # run_id -> bytes
     starts: tuple[dict, ...]
+    fight_starts_sha256: str  # of the exact fight_starts.jsonl bytes parsed into ``starts``
 
     def source(self) -> dict:
         return {"chunk": str(self.path), "summary_sha256": self.summary_sha256, "panel_identity": self.panel_identity,
@@ -458,10 +555,10 @@ def _read_chunk(path: Path, *, panel: str, partition: str, seed: int) -> _Chunk:
         if _file_sha256(record_path) != records[run_id]:
             raise RunCasesError(f"{path}: {run_id}'s record does not match its SHA-256 in the summary")
         sizes[run_id] = record_path.stat().st_size
-    starts_path = path / "fight_starts.jsonl"
+    starts_bytes = _read_bytes(path / "fight_starts.jsonl", "fight starts")  # hashed and parsed from the same bytes
     try:
         rows = [json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-                for line in _read_bytes(starts_path, "fight starts").decode("utf-8").splitlines()]
+                for line in starts_bytes.decode("utf-8").splitlines()]
     except (UnicodeError, ValueError) as error:
         raise RunCasesError(f"{path}: cannot parse fight_starts.jsonl: {type(error).__name__}") from None
     starts = tuple(_check_start(row, number, path, records, partition) for number, row in enumerate(rows))
@@ -477,7 +574,8 @@ def _read_chunk(path: Path, *, panel: str, partition: str, seed: int) -> _Chunk:
             or any(declared.get(name, 0) != classes.get(name, 0) for name in run_recipes.START_CLASSES)):
         raise RunCasesError(f"{path}: fight_starts.jsonl does not match the summary's start classes")
     return _Chunk(path, hashlib.sha256(summary_bytes).hexdigest(), checked["identity"], checked["panel_identity"],
-                  checked["round"], checked["runs"], checked["learner"], run_ids, dict(records), sizes, starts)
+                  checked["round"], checked["runs"], checked["learner"], run_ids, dict(records), sizes, starts,
+                  hashlib.sha256(starts_bytes).hexdigest())
 
 
 def _read_chunks(chunks: Sequence[Path], *, panel: str, partition: str, seed: int) -> list[_Chunk]:
@@ -757,6 +855,109 @@ def build_rs_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None
     return _publish(out, build)
 
 
+def build_rs129_panel(chunks: Sequence[Path], *, out: Path, builder: Mapping | None = None,
+                      smoke: bool = False) -> dict:
+    """RS-129 (``smoke``: RS-129-smoke) from successful ``stage2-train`` round-36 recording chunks, sampled and played
+    by the round-28 policy with S1 on the pinned Gym: at most one case per run, the strata filled in quota order.
+
+    ``builder`` (optional) is recorded as is, for the build's own learner revision and dirty state."""
+    panel, prefix, quotas, indices = _rs129_panel(smoke)
+    size = _rs129_size(smoke)
+    if sum(row[3] for row in quotas) != size:
+        raise RunCasesError(f"the {panel} quotas do not sum to its {size} cases")
+    read = _read_chunks(chunks, panel=TRAIN_PANEL, partition=TRAIN_PARTITION, seed=S2_TRAIN_SEED)
+    epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
+    if epoch != RS129_RULES_EPOCH:
+        raise RunCasesError(f"{panel} is built only in {RS129_RULES_EPOCH}")
+    for chunk in read:  # partition, replica 200, the research seed, record_replay and not smoke: with the summary
+        if chunk.round != RS129_ROUND:
+            raise RunCasesError(f"{chunk.path}: not stage2-train round {RS129_ROUND} ({panel})")
+        first, count = chunk.runs
+        if first < indices.start or first + count > indices.stop:
+            raise RunCasesError(f"{chunk.path}: runs {first}..{first + count - 1} are outside {panel}'s source "
+                                f"indices {indices.start}..{indices.stop - 1}")
+    identity = read[0].identity  # every chunk agrees (_read_chunks)
+    if identity["gym_revision"] != RS129_GYM_REVISION:
+        raise RunCasesError(f"{panel} chunks must be recorded on Gym {RS129_GYM_REVISION}")
+    if identity["policy_sample"] is not True:
+        raise RunCasesError(f"{panel} chunks must be sampled (noncombat_player.sample is not true)")
+    if identity["policy_summary_sha256"] != RS129_POLICY_SHA256:
+        raise RunCasesError(f"{panel} chunks must be played by the round-28 policy (summary 605f5366...)")
+    if identity["student_training_summary_sha256"] != RS129_S1_SUMMARY_SHA256:
+        raise RunCasesError(f"{panel} chunks must be played by S1 (gym-1.2.9 summary d83917db...)")
+    if identity["checkpoint_sha256"] != RS129_S1_CHECKPOINT_SHA256:
+        raise RunCasesError(f"{panel} chunks must be played by S1's checkpoint (gym-1.2.9 b67d1cd7...)")
+    excluded = Counter(dict.fromkeys((NOT_CHOSEN, *(name for name in run_recipes.START_CLASSES
+                                                    if name != run_recipes.SUPPORTED)), 0))
+    supported = []
+    for fight in _fights(read, lambda chunk: chunk.starts):
+        if fight.start["start_class"] == run_recipes.SUPPORTED:
+            supported.append(fight)
+        else:
+            excluded[fight.start["start_class"]] += 1
+    used, chosen = set(), []
+    for kind, act, encounter, count in quotas:
+        candidates = sorted((fight for fight in supported if fight.start["run_id"] not in used
+                             and rs129_strata(fight.start) == (act, kind, encounter)),
+                            key=lambda fight: _rs129_rank(fight.start["case_id"]))
+        supply = len({fight.start["run_id"] for fight in candidates})
+        if supply < count:
+            raise RunCasesError(f"{panel} stratum {_stratum_name(act, kind, encounter)} needs {count} cases but only "
+                                f"{supply} unused runs have a supported start in it; the {panel} build stops for a "
+                                "ruling")
+        taken = 0
+        for fight in candidates:
+            if taken == count:
+                break
+            if fight.start["run_id"] not in used:
+                used.add(fight.start["run_id"])
+                chosen.append(fight)
+                taken += 1
+    excluded[NOT_CHOSEN] = len(supported) - len(chosen)
+    fights = sorted(chosen, key=lambda fight: fight.key)  # the panel order: (run index, fight number)
+    for fight in fights:
+        if fight.record_size > MAX_RECORD_BYTES:
+            raise RunCasesError(f"{fight.start['run_id']}'s record exceeds the Gym's 8 MiB cap; "
+                                f"the {panel} build stops for a ruling")
+    packed = _pack(fights)
+
+    def build(staging: Path) -> dict:
+        shards, i = [], 0
+        for k, shard in enumerate(packed):
+            name = f"rs-{k:03d}"
+            rows, annotations = [], {}
+            for local, fight in enumerate(shard):
+                case_id = fight.start["case_id"]
+                rows.append({"case_id": f"{prefix}/{case_id}", "lineage_id": f"{prefix}:{case_id}:{k}.{local}",
+                             "mode": "standard-standalone", "environment_seed": rs129_reset_seed(i, smoke=smoke),
+                             "cohort": prefix, "character": identity["character"],
+                             "ascension": identity["ascension"],
+                             "entry": {"id": fight.start["entry_id"],
+                                       "recipe": {"record_sha256": fight.start["record_sha256"],
+                                                  "steps": fight.start["steps"]}}})
+                annotations[fight.start["entry_id"]] = {**_annotation(fight), "panel_index": i}
+                i += 1
+            block = _write_shard(staging / "shards" / name, rows, shard, annotations, RS_PARTITION,
+                                 identity["character"], identity["ascension"])
+            shards.append({"name": name, "index": k, "split": RS_PARTITION, **block})
+        return {
+            "schema": SCHEMA, "role": RS_ROLE, "panel": panel, "identity": identity,
+            "rules_epoch": epoch, "gym_revision": identity["gym_revision"],
+            "sources": [{**chunk.source(), "fight_starts_sha256": chunk.fight_starts_sha256} for chunk in read],
+            "rules": _rs129_rules(smoke),
+            "caps": {"entries": MAX_SHARD_ENTRIES, "shard_record_bytes": MAX_SHARD_RECORD_BYTES,
+                     "record_bytes": MAX_RECORD_BYTES},
+            "counts": {"starts": sum(len(chunk.starts) for chunk in read),
+                       "runs": {"source": sum(len(chunk.run_ids) for chunk in read), RS_PARTITION: len(fights)},
+                       "fights": _counts(fights, lambda fight: RS_PARTITION), "shards": {RS_PARTITION: len(packed)},
+                       "record_bytes": sum(shard["record_bytes"] for shard in shards)},
+            "exclusions": dict(sorted(excluded.items())), "shards": shards,
+            "builder": None if builder is None else dict(builder),
+        }
+
+    return _publish(out, build)
+
+
 # --- loading ---------------------------------------------------------------------------------------------------
 
 def read_manifest(manifest: Path, *, role: str, expected_epoch: str) -> dict:
@@ -835,6 +1036,17 @@ def parse_manifest(data: bytes, manifest: Path, *, role: str, expected_epoch: st
         cycle = _cycle(data.get("cycle"))
         if data.get("round") != collect_round(cycle):
             raise RunCasesError(f"{manifest}: round is not COLLECT_ROUND({cycle})")
+    else:
+        # Dispatch on the panel (RS-256 manifests carry "panel": "RS-256"); an unknown panel is refused.
+        _rs_panel_rules(data.get("panel"), Path(manifest))
+        if data["panel"] != RS256_PANEL:
+            # RS-129 and its smoke exist only in gym-1.2.9 on the pinned Gym, whatever epoch the caller expects.
+            _require_epoch(data.get("rules_epoch"), RS129_RULES_EPOCH, what=f"{data['panel']} manifest {manifest}")
+            if data.get("gym_revision") != RS129_GYM_REVISION:
+                raise RunCasesError(f"{manifest}: a {data['panel']} manifest must be recorded on Gym "
+                                    f"{RS129_GYM_REVISION}")
+            if any(not _is_sha(source.get("fight_starts_sha256")) for source in data["sources"]):
+                raise RunCasesError(f"{manifest}: a {data['panel']} source does not bind its fight starts by SHA-256")
     return data
 
 
@@ -940,9 +1152,12 @@ def load_shard(manifest: Path, shard: str, *, role: str, expected_epoch: str,
         if not 0 <= j < SHARDS_PER_CYCLE or block.get("split") not in ("train", "validation") \
                 or shard != f"shard-{index:06d}":
             raise RunCasesError(f"{directory}: not a cycle-{cycle} shard")
-    elif (block.get("split") != RS_PARTITION or type(block.get("index")) is not int
-          or shard != f"rs-{block['index']:03d}"):
-        raise RunCasesError(f"{directory}: not an RS-256 shard")
+    else:
+        panel = data["panel"]  # one parse_manifest knows (each rs-eval panel's own ids, cohort, seeds and indices)
+        prefix, panel_size, reset_seed, source_indices = _rs_panel_rules(panel, manifest)
+        if (block.get("split") != RS_PARTITION or type(block.get("index")) is not int
+                or shard != f"rs-{block['index']:03d}"):
+            raise RunCasesError(f"{directory}: not an {panel} shard")
     for local, case in enumerate(cases):
         note = annotations[case.entry_id]
         source = note.get("case_id") if isinstance(note, dict) else None
@@ -955,10 +1170,12 @@ def load_shard(manifest: Path, shard: str, *, role: str, expected_epoch: str,
                              train_reset_seed(cycle, j, local), f"s3-{block['split']}")
         else:
             panel_index = note.get("panel_index")
-            if type(panel_index) is not int or not 0 <= panel_index < RS_PANEL_SIZE:
-                raise RunCasesError(f"{directory}: an RS-256 annotation has no panel index")
-            expected_case = (f"rs256/{source}", f"rs256:{source}:{block['index']}.{local}",
-                             rs_reset_seed(panel_index), "rs256")
+            if type(panel_index) is not int or not 0 <= panel_index < panel_size:
+                raise RunCasesError(f"{directory}: an {panel} annotation has no panel index")
+            if source_indices is not None and _run_index(source.split("/", 1)[0]) not in source_indices:
+                raise RunCasesError(f"{directory}: case {local} is not from {panel}'s source runs")
+            expected_case = (f"{prefix}/{source}", f"{prefix}:{source}:{block['index']}.{local}",
+                             reset_seed(panel_index), prefix)
         if ((case.case_id, case.lineage_id, case.environment_seed, case.cohort) != expected_case
                 or case.entry_id != entry_id
                 or (case.character, case.ascension) != (identity.get("character"), identity.get("ascension"))):
@@ -988,6 +1205,7 @@ __all__ = [
     "EpochMismatchError",
     "RunCasesEpochError",
     "RunCasesError",
+    "build_rs129_panel",
     "build_rs_panel",
     "build_train_shards",
     "collect_round",
@@ -996,6 +1214,8 @@ __all__ = [
     "parse_manifest",
     "read_manifest",
     "record_rules_id",
+    "rs129_reset_seed",
+    "rs129_strata",
     "rs_choice",
     "rs_reset_seed",
     "select_fights",

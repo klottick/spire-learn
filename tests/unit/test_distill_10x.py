@@ -473,6 +473,30 @@ class GeneratedCommandTests(_Case):
                 self.assertEqual(args.state_dir, str(state))
             self.assertEqual((state / cb.LEDGER_NAME).read_bytes(), ledger_bytes)  # spec never admits
 
+            # M2 (Task 8): the M2 part's dx is M1's with G_1 replaced by G_2, and runs `dx spec dx2-gated` from the
+            # same clean shell. This ledger holds no M1 lane, so the controller, reached at G_2, STOPs on M1's
+            # evidence (dx-rss unsettled at G_1) and writes nothing.
+            m2 = re.search(r"```bash\n(.*?)```", text.split("## M2 shell setup", 1)[1], re.S).group(1)
+            self.assertEqual(m2, block.replace("G_1", "G_2").replace("recorded at R0", "recorded at M2-R0"))
+            spec2 = state / "state/specs/dx2-gated.json"
+            after_m1 = (state / cb.LEDGER_NAME).read_bytes()
+
+            def run2(env: dict) -> subprocess.CompletedProcess:
+                return subprocess.run(["bash", "--noprofile", "--norc", "-c", m2 + "\ndx spec dx2-gated"], env=env,
+                                      cwd=base, capture_output=True, text=True, timeout=120)
+
+            unset = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_1": head})
+            self.assertNotEqual(unset.returncode, 0)
+            self.assertIn("set G_2 to the merge SHA recorded at M2-R0", unset.stderr)
+            other = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": "0" * 40})
+            self.assertEqual(other.returncode, dx.EXIT_VOID, other.stderr)  # $G is not clean at that G_2
+            reached = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": head})
+            self.assertEqual(reached.returncode, dx.EXIT_STOP, reached.stderr)
+            self.assertIn("lane dx-rss is not admitted, not closed", reached.stderr)
+            self.assertEqual(reached.stdout, "")
+            self.assertFalse(spec2.exists())
+            self.assertEqual((state / cb.LEDGER_NAME).read_bytes(), after_m1)
+
     def test_cli_option_order(self):
         with self.env() as env:
             state = str(env.state)
@@ -1931,7 +1955,6 @@ M1_GOLDENS = {
 }
 # The lanes whose own prerequisite is Task 7's (the smoke and the gate documents): they stand met here.
 TASK7_LANES = ("dx2-rs-s1", "dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x")
-DISTILL_10X_SELECTOR = {"--distill-10x": "tests.integration.test_distill_10x_native"}  # Task 8 registers it
 
 
 def dx_split(index: int) -> str:
@@ -1974,7 +1997,6 @@ class M2Env(Env):
         for config in (dx.S1B_CONFIG, dx.S1B_SMOKE_CONFIG):
             (self.root / config).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / config, self.root / config)
-        self.stack.enter_context(patch.dict(gated_tests_entry.NATIVE_SUITES, DISTILL_10X_SELECTOR))
 
     def call2(self, *argv) -> tuple[int, dict | None, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -2262,6 +2284,10 @@ class M2LaneTests(_M2Case):
                         kinds.add(job["kind"])
                         self.assertNotIn("--gpu", entry_args)
                         self.check_job(env, lane, job, entry_args, prepared, selectors)
+            # dx2-gated runs, serially, the chain test, the trainer, the two label selectors (coordinator ruling) and
+            # the two re-pin selectors.
+            self.assertEqual(selectors, ["--distill-10x", "--distill-train", "--distill-native", "--distill-runcases",
+                                         "--repin-129-gym", "--repin-129-censor"])
             self.assertEqual(selectors, list(dx.M2_SELECTORS))
             self.assertEqual(kinds, {"gated-selector", "rollout-chunk", "label-chunk", "distill-train",
                                      "recipe-eval"})

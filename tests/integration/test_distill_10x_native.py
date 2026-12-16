@@ -106,7 +106,7 @@ class Distill10xChainTests(registry_fixture._Registry):
             **dict(config.identity.config_hashes), "distill": distill_config_hash(hyper)})
         return dataclasses.replace(config, distill=hyper, identity=identity, eval_every=1)
 
-    def labels(self, frame, index: int, kind: str, *, shard: int, run: str):
+    def decision_labels(self, frame, index: int, kind: str, *, shard: int, run: str):
         np = self.np
         legal = [int(action) for action in np.flatnonzero(np.frombuffer(frame.tensors["action_mask"].data, np.int8))]
         values = None
@@ -140,7 +140,8 @@ class Distill10xChainTests(registry_fixture._Registry):
             path.parent.mkdir(exist_ok=True)
             writer = self.data.ShardWriter(path, schema, {"fixture": "distill-10x chain"})
             for frame in order:
-                writer.add(frames[frame], self.labels(frames[frame], frame, FRAMES[frame][1], shard=index, run=run))
+                labels = self.decision_labels(frames[frame], frame, FRAMES[frame][1], shard=index, run=run)
+                writer.add(frames[frame], labels)
             manifest = writer.close()
             refs.setdefault(series, []).append(self.train.ShardRef(series, index, path, manifest["rows"], "f" * 64))
         return self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=tuple(refs["train"]),

@@ -411,7 +411,9 @@ or exit 2 when the evidence it reads is breached) unless:
   - `G_2`, its clean state and the Gym pin;
   - every document's SHA;
   - the label counts;
-  - the realised passes over the train rows;
+  - the realised passes over the train rows: `counters.rows_seen / dataset.train_prefix_rows`, from the train
+    `summary.json`. Do not use its `passes`, which counts the permutations started: it reads 6 where about 5.77
+    passes were consumed;
   - the gate and the report;
   - spend by lane;
   - RNG-001 and TIME-001, and that these are simulator results, not transfer to the original game.

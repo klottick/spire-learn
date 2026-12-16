@@ -34,7 +34,11 @@ Only that checkpoint and the final one are kept.
 chunk directory with the sha256 of its ``chunk-manifest.json``. At start-up every chunk-manifest
 hash is checked and ``verify_dataset`` runs ``ShardReader.verify`` on every shard (structure and
 file hashes: one read of the data); any mismatch refuses the run. The manifest's own sha256 is
-run metadata.
+run metadata. Verification records a ``ShardPin`` per shard (its manifest sha256 and each hashed file's
+identity, ``file_identity``) and the trainer's later reads are bound to them: each label column is
+hashed as it is copied into RAM, each open or LRU reopen maps a file only from a descriptor whose
+identity is the verified one, and after the fit ``reverify_pins`` rehashes every shard before any
+summary is returned. Any difference fails the job; the dataset is never copied.
 
 **Revision policy.** By default every chunk and shard must record exactly the live observation
 schema: schema ID, fingerprint, descriptor digest and Gym revision. A config's
@@ -237,6 +241,76 @@ def _file_sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+# --- verified-file pins (stdlib) -------------------------------------------------------------
+
+IDENTITY_FIELDS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+class FileChangedError(OSError):
+    """A file's identity changed while it was read, or differs from the identity it was verified under."""
+
+
+def file_identity(status: os.stat_result) -> tuple[int, ...]:
+    """``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``: a replaced file (new inode) or a write in place
+    (new mtime and ctime; a user cannot set ctime back) changes it."""
+    return tuple(int(getattr(status, name)) for name in IDENTITY_FIELDS)
+
+
+def sha256_unchanged(handle) -> tuple[str, tuple[int, ...]]:
+    """The sha256 of an open binary file's bytes and its identity, unchanged from before the first read to after
+    the last (``FileChangedError`` otherwise)."""
+    before = file_identity(os.fstat(handle.fileno()))
+    handle.seek(0)
+    digest = hashlib.sha256()
+    for block in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(block)
+    if file_identity(os.fstat(handle.fileno())) != before:
+        raise FileChangedError(f"{getattr(handle, 'name', 'a file')} changed while it was hashed")
+    return digest.hexdigest(), before
+
+
+@dataclass(frozen=True)
+class ShardPin:
+    """What ``verify_dataset`` verified of one shard: its manifest's sha256 and the identity of every file it hashed.
+
+    A pinned reader parses only manifest bytes with that sha256 and maps only files with those identities, and
+    ``reverify_pins`` rehashes them after the fit."""
+
+    manifest_sha256: str
+    files: Mapping[str, tuple[int, ...]]
+
+
+def reverify_pins(pins: Mapping[ShardRef, ShardPin]) -> int:
+    """Every pinned shard rehashed after a fit (stdlib only); returns its rows.
+
+    The manifest bytes must still have the pinned sha256 and list exactly the pinned files, and every file must
+    still have its pinned identity and its manifest sha256. Any difference, a file swapped and restored included,
+    raises ``DistillError``.
+    """
+    rows = 0
+    for ref, pin in pins.items():
+        try:
+            data = (ref.path / "manifest.json").read_bytes()
+            if hashlib.sha256(data).hexdigest() != pin.manifest_sha256:
+                raise DistillError("its manifest differs from the verified one")
+            files = json.loads(data)["files"]
+            if not isinstance(files, dict) or set(files) != set(pin.files):
+                raise DistillError("its manifest lists other files than were verified")
+            for name in sorted(files):
+                with (ref.path / f"{name}.npy").open("rb") as handle:
+                    digest, identity = sha256_unchanged(handle)
+                if identity != tuple(pin.files[name]):
+                    raise DistillError(f"file {name} is not the verified file (its identity changed)")
+                if digest != files[name]["sha256"]:
+                    raise DistillError(f"file {name} fails its sha256")
+        except DistillError as error:
+            raise DistillError(f"{ref.path} changed after verification: {error}") from None
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise DistillError(f"{ref.path} changed after verification: {type(error).__name__}: {error}") from None
+        rows += ref.rows
+    return rows
 
 
 def build_dataset_manifest(chunk_dirs: Sequence[Path | str], *, relative_to: Path | str | None = None) -> dict:
@@ -503,18 +577,23 @@ def label_codes() -> tuple[int, dict[int, float]]:
     return ROOT_KINDS.index("searched"), {OUTCOMES.index(name): value for name, value in OUTCOME_TARGETS.items()}
 
 
-def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | None = None):
+def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | None = None, *,
+               manifest_sha256: str | None = None, pin: ShardPin | None = None):
     """A ``ShardReader`` for ``ref`` whose observation identity is accepted for ``schema``.
 
     Without a policy this is ``ShardReader(path, schema)`` (exact identity). With one, the shard's
     identity passes ``observation_matches`` and its revision is the one its chunk recorded;
-    ``ShardError`` otherwise.
+    ``ShardError`` otherwise. ``manifest_sha256`` makes the reader parse only manifest bytes with that
+    sha256; a ``pin`` binds the manifest and every mapped file to what ``verify_dataset`` verified.
     """
     from spire_learn.neural.distill_data import ShardError, ShardReader
 
+    if pin is not None:
+        manifest_sha256 = pin.manifest_sha256
+    bound = {"manifest_sha256": manifest_sha256, "pins": None if pin is None else pin.files}
     if accepted_gym_revisions is None:
-        return ShardReader(ref.path, schema)
-    reader = ShardReader(ref.path)
+        return ShardReader(ref.path, schema, **bound)
+    reader = ShardReader(ref.path, **bound)
     recorded = reader.manifest.get("observation")
     if (not observation_matches(recorded, schema, accepted_gym_revisions)
             or recorded["gym_revision"] != ref.gym_revision):
@@ -525,11 +604,14 @@ def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | 
 
 
 def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES,
-                   accepted_gym_revisions: tuple[str, ...] | None = None) -> int:
+                   accepted_gym_revisions: tuple[str, ...] | None = None,
+                   pins: dict[ShardRef, ShardPin] | None = None) -> int:
     """``ShardReader.verify`` on every shard (structure and every file hash); returns the rows checked.
 
     Refuses (``DistillError``) on any mismatch, including a shard manifest that differs from the one
-    its chunk recorded, or a shard observation schema the revision policy does not accept.
+    its chunk recorded, or a shard observation schema the revision policy does not accept. The manifest
+    parsed is the one hashed. Given ``pins``, each verified shard's ``ShardPin`` is stored in it under its
+    ref, for ``train_student`` to bind its reads to.
     """
     from spire_learn.neural.distill_data import ShardError
 
@@ -538,10 +620,12 @@ def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES
         if _file_sha256(ref.path / "manifest.json") != ref.manifest_sha256:
             raise DistillError(f"{ref.path} manifest differs from its chunk manifest")
         try:
-            with open_shard(ref, schema, accepted_gym_revisions) as reader:
+            with open_shard(ref, schema, accepted_gym_revisions, manifest_sha256=ref.manifest_sha256) as reader:
                 reader.verify(schema)
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
+                if pins is not None:
+                    pins[ref] = ShardPin(ref.manifest_sha256, dict(reader.verified_identities))
         except ShardError as error:
             raise DistillError(f"{ref.path} fails verification: {error}") from None
         rows += ref.rows
@@ -566,8 +650,9 @@ class ShardLabels:
 
     @classmethod
     def read(cls, reader) -> "ShardLabels":
+        """Copies every label column from the exact bytes read, each checked against its manifest sha256."""
         np = _np()
-        a = lambda name: np.array(reader.array(f"labels.{name}"))  # noqa: E731 - copies out of the map
+        a = lambda name: reader.read_verified(f"labels.{name}")  # noqa: E731 - a hashed in-memory copy
         labels = cls(rows=reader.rows, legal_offsets=a("legal_offsets").astype(np.int64), values=a("values"),
                      choice=a("choice"), root=a("root"), outcome=a("outcome"), hp_kept=a("hp_kept"),
                      realised_v2=a("realised_v2"), value_ok=a("value_ok").astype(bool),
@@ -606,31 +691,41 @@ class ShardSet:
     """Labels of every shard in RAM; observation files mapped lazily, at most ``open_limit`` shards.
 
     Every shard's observation identity is checked against ``schema`` under ``accepted_gym_revisions``
-    (``open_shard``; exact when None).
+    (``open_shard``; exact when None). With ``pins`` (``verify_dataset``'s, one per ref) every open,
+    the first and each LRU reopen, parses only the verified manifest bytes and maps only files with
+    their verified identities (``ShardError`` otherwise); labels are always hashed as they are copied.
     """
 
     def __init__(self, refs: Sequence[ShardRef], schema, *, open_limit: int = OPEN_SHARD_LIMIT,
-                 accepted_gym_revisions: tuple[str, ...] | None = None):
+                 accepted_gym_revisions: tuple[str, ...] | None = None,
+                 pins: Mapping[ShardRef, ShardPin] | None = None):
         if open_limit < 1:
             raise ValueError("open_limit must be positive")
         self.refs = tuple(refs)
         self.schema = schema
         self.accepted_gym_revisions = accepted_gym_revisions
+        if pins is not None and (missing := [str(ref.path) for ref in self.refs if ref not in pins]):
+            raise DistillError(f"shards without a verification pin: {missing}")
+        self.pins = None if pins is None else tuple(pins[ref] for ref in self.refs)
         self._open_limit = open_limit
         self._readers: OrderedDict[int, Any] = OrderedDict()
         self.labels: list[ShardLabels] = []
-        for ref in self.refs:
-            with open_shard(ref, schema, accepted_gym_revisions) as reader:
+        for position, ref in enumerate(self.refs):
+            with self._open(position) as reader:
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
                 self.labels.append(ShardLabels.read(reader) if reader.rows else None)
         self.row_counts = tuple(ref.rows for ref in self.refs)
         self.peak_open = 0
 
+    def _open(self, position: int):
+        return open_shard(self.refs[position], self.schema, self.accepted_gym_revisions,
+                          pin=None if self.pins is None else self.pins[position])
+
     def reader(self, position: int):
         reader = self._readers.pop(position, None)
         if reader is None:
-            reader = open_shard(self.refs[position], self.schema, self.accepted_gym_revisions)
+            reader = self._open(position)
             while len(self._readers) >= self._open_limit:
                 _, oldest = self._readers.popitem(last=False)
                 oldest.close()
@@ -1191,12 +1286,15 @@ def _json_line(handle, event: Mapping[str, object]) -> None:
 def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path, *, device: str = "cpu",
                   gate=None, log_every: int = 50, clock: Callable[[], float] = time.perf_counter,
                   provenance: Mapping[str, object] | None = None,
-                  init: WarmStart | None = None) -> dict[str, object]:
+                  init: WarmStart | None = None,
+                  pins: Mapping[ShardRef, ShardPin] | None = None) -> dict[str, object]:
     """Train one student; writes ``train_log.jsonl``, the kept checkpoints and returns the summary.
 
     ``output`` must be a fresh or empty directory. ``gate`` (``wait(stage)``/``release()``) is consulted before
     training and at every validation interval. ``init`` warm-starts the student from a verified one (see the
-    module's "Warm start"). Faults raise; nothing is retried.
+    module's "Warm start"). ``pins`` (``verify_dataset``'s) bind every shard read to the verified files and, after
+    the fit, ``reverify_pins`` rehashes them before any summary is returned (see the module's "Dataset"). Faults
+    raise; nothing is retried.
     """
     import torch
 
@@ -1215,8 +1313,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
     if not dataset.validation or not any(ref.rows for ref in dataset.validation):
         raise DistillError("the dataset has no validation rows")
     accepted = config.accepted_gym_revisions
-    train_set = ShardSet(train_refs, schema, accepted_gym_revisions=accepted)
-    validation_set = ShardSet(dataset.validation, schema, accepted_gym_revisions=accepted)
+    train_set = ShardSet(train_refs, schema, accepted_gym_revisions=accepted, pins=pins)
+    validation_set = ShardSet(dataset.validation, schema, accepted_gym_revisions=accepted, pins=pins)
     run_metadata = {
         "operation": "distill-train",
         "config_sha256": config.config_sha256,
@@ -1318,6 +1416,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
                 evaluations.append(evaluation)
                 _json_line(log, {"event": "validation", **evaluation, "peak_rss_bytes": _peak_rss_bytes()})
                 gate.release()
+        if pins is not None:  # after the fit: the shards read are still the verified bytes, or no summary
+            _json_line(log, {"event": "reverified", "shards": len(pins), "rows": reverify_pins(pins)})
         chosen, tied = choose_checkpoint(records)
         final_step = hyper.gradient_steps
         final = output / "checkpoint-final"
@@ -1363,7 +1463,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
 __all__ = [
     "ADAM_EPS", "BATCH_ROWS", "EVAL_EVERY", "MAX_GRAD_NORM", "OPEN_SHARD_LIMIT", "RNG_DOMAINS",
     "SHUFFLE_WINDOW_SHARDS", "VALUE_HEADS", "VALUE_HEAD_WEIGHT", "BatchOrder", "BatchTargets", "Dataset",
-    "DistillError", "EvalRecord", "LossTerms", "ShardLabels", "ShardRef", "ShardSet", "ValidationResult", "WarmStart",
+    "DistillError", "EvalRecord", "FileChangedError", "LossTerms", "ShardLabels", "ShardPin", "ShardRef", "ShardSet",
+    "ValidationResult", "WarmStart", "file_identity", "reverify_pins", "sha256_unchanged",
     "batch_targets", "build_student", "choose_checkpoint", "collate_observations",
     "build_dataset_manifest", "timing_summary", "label_codes", "load_dataset_manifest", "open_dataset", "verify_dataset", "OUTCOME_TARGETS",
     "discover_dataset", "domain_seed", "evaluate", "loss_terms", "observation_matches", "open_shard",

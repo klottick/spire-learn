@@ -10,7 +10,9 @@ Run it through ``runtime_container.py`` (with ``--gpu <uuid>`` for a CUDA config
 ``CONFIG`` is a ``load_distill_config`` TOML. ``DATASET`` is a dataset manifest written by
 ``distill_train.build_dataset_manifest`` on the host: each chunk directory with the sha256 of its
 ``chunk-manifest.json``. At start-up every chunk-manifest hash is checked and every shard is
-verified (structure and file hashes); any mismatch refuses the run before training. The manifest's
+verified (structure and file hashes); any mismatch refuses the run before training. The trainer's
+later reads are bound to the verified files and every shard is rehashed after the fit, before any
+summary is complete (``distill_train.ShardPin``); a difference fails the run. The manifest's
 sha256 is run metadata. ``OUTPUT`` is a fresh (or empty) directory under the config's ``output_root``; when
 ``SPIRE_LEARN_RUNNER_OUTPUT`` is set it must be inside that directory. The compact combat descriptor comes
 from ``--descriptor`` (a captured descriptor JSON) or, by default, from the installed Gym without a
@@ -292,7 +294,9 @@ def main(argv=None) -> int:
     dataset = open_dataset(args.dataset, accepted_gym_revisions=accepted, expected_epoch=config_epoch(config))
     schema = load_schema(config, args.descriptor)
     check_observation(dataset, schema, accepted)
-    verified_rows = verify_dataset(dataset, schema, accepted_gym_revisions=accepted)
+    # The pins bind the trainer's later reads, and its post-fit rehash, to the files verified here.
+    pins = {}
+    verified_rows = verify_dataset(dataset, schema, accepted_gym_revisions=accepted, pins=pins)
 
     import torch
 
@@ -311,7 +315,7 @@ def main(argv=None) -> int:
     args.output.mkdir(parents=True, exist_ok=True)
     try:
         summary = train_student(config, schema, dataset, args.output, device=plan.device, gate=gate,
-                                provenance=provenance, init=init)
+                                provenance=provenance, init=init, pins=pins)
     except BaseException as error:
         failure = {"schema": "spire-learn-distill-train-summary-v1", "status": "failed",
                    "error": f"{type(error).__name__}: {error}", "provenance": provenance,

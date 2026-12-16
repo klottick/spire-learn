@@ -67,6 +67,10 @@ distill_10x.py ... report                                 # the three-arm report
   max(C + R_k, C + E_k + max_j(sum E_i (k < i < j) + R_j))`` within ``PROJECT_CAP_M2`` and, separately, the ledger
   (``ledger_committed + need_k - C`` within its cap), the ledger also admitting R_k. ``dx2-lab`` books exactly the
   approved term ``ceil_core_h(1.5 x c1 x F_rest / 3600)``; a last-launch floor above it is a STOP for a user ruling.
+- **A replay** (``spec <L>-2``, plan fix 1): a failed M2 lane L, closed, whose HALT the ledger's history names and the
+  user's ruling cleared, is replayed once as ``<L>-2``, exactly L's spec under that name (job IDs ``<L>-2.<label>.a1``)
+  at ``--g-run``, after L's predecessors, prerequisite and forecast. Every later M2 read of L reads ``<L>-2``
+  (``effective_lane``); L itself is never settled. ``<L>-3`` is a STOP.
 - **The collection** (I5): the manifest read once (its SHA-256 is the collection SHA), ``elite-boss-v1`` of cycle 2
   round 34 (the smoke: 3, 35) with the identity pins, its sources exactly the recording lane's jobs by recorded
   digest, and every shard exactly ``run_cases.plan_train_shards`` recomputed from the jobs' recorded fight starts and
@@ -232,9 +236,12 @@ def arm_job(plan: rss.Plan, label: str, player: str, kinds: str, cpus: int, time
 
 def build_lane(plan: rss.Plan, facts, lane: str, lanes: dict) -> tuple[dict, float, dict | None]:
     """The lane's spec, its reservation and (a recording lane under the recording rule) its measured limits; an M2
-    lane's from ``build_m2_lane``."""
+    lane's from ``build_m2_lane`` (a replay ``<L>-2``: exactly L's under the replay's name)."""
     if lane in M2_ORDER:
         return build_m2_lane(plan, facts, lane, lanes)
+    if lane in M2_REPLAYS:
+        spec, reservation, built = build_m2_lane(plan, facts, M2_REPLAYS[lane], lanes)
+        return {**spec, "lane": lane}, reservation, built
     if lane == "dx-gated":
         cpus, timeout = SELECTOR
         jobs = [rss.job(selector.lstrip("-"), "gated-selector", cpus, timeout, "gated_tests_entry.py", [selector])
@@ -355,9 +362,10 @@ def recording_contract(facts, lane: str) -> list[dict]:
     ``run/summary.json`` and ``run/fight_starts.jsonl`` (with its record). Any breach is VOID."""
     if lane not in RECORDING:
         raise _void(f"{lane} is not a recording lane ({', '.join(RECORDING)})")
+    round_index, first, size, chunks = RECORDING[lane]
+    lane = effective_lane(facts, lane)
     spec, records = _settled(facts, lane)
     g_run = facts.plan.g_run
-    round_index, first, size, chunks = RECORDING[lane]
     jobs = []
     for job in spec["jobs"]:
         jid = cb.job_id(lane, job["label"])
@@ -701,9 +709,10 @@ def arm_contract(facts, lane: str, panel: dict, cases: dict, *, student: dict | 
     and its ``eval/summary.json`` read once against its recorded digest and checked (``_arm_summary``). Returns
     ``{player: {"lane", "jobs": {job ID: record SHA}, "rows": {case id: row}}}``. Raises a STOP for an unsettled
     lane, VOID for any other breach."""
+    rows_of = ARMS[lane] if lane in ARMS else M2_ARMS[lane]
+    lane = effective_lane(facts, lane)
     spec, records = _settled(facts, lane)
     out = {}
-    rows_of = ARMS[lane] if lane in ARMS else M2_ARMS[lane]
     for job, (label, player, kinds, _, _) in zip(spec["jobs"], rows_of, strict=True):
         jid = cb.job_id(lane, label)
         rec = records[jid]
@@ -865,7 +874,7 @@ def write_exclusive(path: Path, document: dict, what: str) -> None:
 
 def cmd_spec(facts, lane: str) -> dict:
     plan = facts.plan
-    if lane in M2_ORDER:
+    if lane in (*M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS):
         return cmd_spec_m2(facts, lane)
     if lane not in LANE_ORDER:
         raise _void(f"{lane!r} is not a DISTILL-10X lane ({', '.join(LANE_ORDER)})")
@@ -910,12 +919,13 @@ def cmd_sources(facts, lane: str) -> dict:
     """A closed recording lane's evidence (M1's at ``G_1``, through ``m1_facts``; ``dx2-smoke-rec`` at ``--g-run``),
     or a report lane's chunks (``report_jobs``)."""
     if lane in REPORT_LANES:
-        return {"lane": lane, "jobs": [{key: job[key] for key in ("job", "arm", "runs", "summary_sha256")}
-                                       for job in report_jobs(facts, lane)]}
+        return {"lane": effective_lane(facts, lane),
+                "jobs": [{key: job[key] for key in ("job", "arm", "runs", "summary_sha256")}
+                         for job in report_jobs(facts, lane)]}
     if lane in M1_RECORDING:
         facts = m1_facts(facts.plan)
     jobs = recording_contract(facts, lane)
-    out = {"lane": lane, "runs": [job["runs"] for job in jobs],
+    out = {"lane": effective_lane(facts, lane), "runs": [job["runs"] for job in jobs],
            "jobs": [{key: job[key] for key in ("job", "runs", "summary_sha256", "fight_starts_sha256")}
                     for job in jobs]}
     if lane == RSS:  # dx-col's limits, measured from this closed lane
@@ -942,6 +952,10 @@ TRAIN_JOB = "dx2-train.fit.a1"
 M2_ORDER = ("dx2-gated", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-smoke-train", "dx2-smoke-rep", "dx2-rs-s1",
             "dx2-rs-10x", "dx2-lab1", "dx2-lab", "dx2-train", "dx2-rs-s1b", "dx2-rep-s1", "dx2-rep-s1b",
             "dx2-rep-10x")
+# A failed M2 lane L may be replayed once, on a user ruling, as L-2: exactly L's spec under that name, at the current
+# --g-run (``replay_refusal``); every later read of L reads L-2 (``effective_lane``). L-3 parses only to be refused.
+M2_REPLAYS = {f"{lane}-2": lane for lane in M2_ORDER}
+M2_SECOND_REPLAYS = {f"{lane}-3": lane for lane in M2_ORDER}
 # dx2-gated's selectors, serial. The historical label selectors (--distill-native, --distill-runcases) read gym-1.2.4
 # inputs and cannot pass on gym-1.2.9 (docs/gym-repin.md); the live dx2-smoke-lab lane exercises the native labeller.
 M2_SELECTORS = ("--distill-10x", "--distill-train", "--repin-129-gym", "--repin-129-censor")
@@ -999,6 +1013,39 @@ def m1_evidence(plan: rss.Plan) -> dict:
     for lane in (RSS, "dx-col"):
         _settled(m1, lane, lanes)
     return {"g_1": M1_REVISION, "settled": [RSS, "dx-col"], "headroom": collection_handoff(m1.plan, m1)}
+
+
+# -- a failed M2 lane's one replay -----------------------------------------------------------------------------------
+
+def effective_lane(facts, lane: str, lanes: dict | None = None) -> str:
+    """The lane that stands for M2 lane ``lane``: its replay ``<lane>-2`` once that was admitted to the ledger or
+    specced, else ``lane`` itself (an M1 lane is always itself). A failed lane is never settled (its HALT stays in the
+    ledger's history), so before its replay every read of it STOPs."""
+    replay = f"{lane}-2"
+    if lane not in M2_ORDER:
+        return lane
+    lanes = facts.lanes() if lanes is None else lanes
+    return replay if replay in lanes or os.path.lexists(spec_path(facts.plan, replay)) else lane
+
+
+def replay_refusal(facts, lane: str, lanes: dict) -> None:
+    """Raise a STOP unless ``lane`` (``<L>-2``) may replay M2 lane L now: L closed in the ledger, the ledger's HALT
+    history naming L (``_halted_lane``), the ledger not HALTed now (the user's ruling cleared it) and ``<L>-2`` never
+    admitted or specced. ``<L>-3`` is always refused: each lane is replayed once."""
+    if lane in M2_SECOND_REPLAYS:
+        base = M2_SECOND_REPLAYS[lane]
+        raise Stop(f"lane {base} is replayed at most once, as {base}-2: {lane} is for the user")
+    base = M2_REPLAYS[lane]
+    status = (lanes.get(base) or {}).get("status")
+    if status != "closed":
+        raise Stop(f"lane {lane} replays {base}, which is {'not admitted' if status is None else status}, not closed")
+    ledger = ledger_view(facts.plan)
+    if _halted_lane(ledger["halts"], base) is None:
+        raise Stop(f"lane {base} never HALTed the ledger: only a failed lane is replayed")
+    if ledger["halted"]:
+        raise Stop(f"the ledger is HALTed: {base}'s replay needs the user's ruling recorded by clear-halt first")
+    if lane in lanes or os.path.lexists(spec_path(facts.plan, lane)):
+        raise Stop(f"lane {base} was replayed as {lane} already: each M2 lane is replayed once")
 
 
 # -- the label rule and the serial booking forecast ------------------------------------------------------------------
@@ -1231,7 +1278,7 @@ def report_job(plan: rss.Plan, label: str, arm: str, first: int, timeout: int, *
 
 
 def student_pin(facts) -> str:
-    """The admitted S1b's raw path (the one production ``student`` entry citing ``TRAIN_JOB``), for its lanes' specs;
+    """The admitted S1b's raw path (the one production ``student`` entry citing ``train_job_id``), for its lanes' specs;
     ``student`` is its contract."""
     entry = _student_entry(facts)
     return str(facts.plan.root / entry["path"])
@@ -1471,6 +1518,7 @@ def labels_contract(facts, lane: str) -> list[dict]:
     if lane not in (*LABEL_LANES[False], *LABEL_LANES[True]):
         raise _void(f"{lane} is not a label lane ({', '.join((*LABEL_LANES[True], *LABEL_LANES[False]))})")
     smoke = lane in LABEL_LANES[True]
+    lane = effective_lane(facts, lane)
     spec, records = _settled(facts, lane)
     pin = collection_pin(facts.plan, smoke=smoke)
     out = []
@@ -1520,11 +1568,12 @@ def c1_of(facts) -> dict:
     chunk was labelled from (``collection_sha256``: the chunk's ``run_cases_sha256``)."""
     (job,) = labels_contract(facts, "dx2-lab1")
     rec = facts.record(job["job"])
-    charge = facts.lanes()["dx2-lab1"]["reconciled_cpu_s"]
+    lane = effective_lane(facts, "dx2-lab1")
+    charge = facts.lanes()[lane]["reconciled_cpu_s"]
     fights = job["counts"]["fights"]
     end = rec["end"]
     if type(fights) is not int or fights <= 0 or end.get("charge_start_t") is None or end.get("charge_end_t") is None:
-        raise _void(f"lane dx2-lab1: job {job['job']} has no attempted fights or no charged wall")
+        raise _void(f"lane {lane}: job {job['job']} has no attempted fights or no charged wall")
     return {"job": job["job"], "c1": charge / fights, "charge_cpu_s": charge, "fights": fights,
             "wall_s": end["charge_end_t"] - end["charge_start_t"], "collection_sha256": job["run_cases_sha256"]}
 
@@ -1684,18 +1733,26 @@ def _dataset_evidence(facts, *, smoke: bool = False) -> tuple[dict, dict]:
 
 # -- admission and the student ---------------------------------------------------------------------------------------
 
+def train_job_id(facts) -> str:
+    """The fine-tune's job ID: ``TRAIN_JOB``, or its replay's (``dx2-train-2.fit.a1``) once ``dx2-train`` was
+    replayed."""
+    return cb.job_id(effective_lane(facts, "dx2-train"), TRAIN_LABEL)
+
+
 def _student_entry(facts) -> dict:
-    """The one production ``student`` entry citing ``TRAIN_JOB``: none is a STOP, more than one VOID."""
+    """The one production ``student`` entry citing the fine-tune's job (``train_job_id``): none is a STOP, more than
+    one VOID."""
+    jid = train_job_id(facts)
     try:
         entries = ei.registry_entries(EPOCH)
     except ei.NativeTrustError as error:
         raise _void(str(error)) from None
     found = [entry for entry in entries if entry.get("kind") == "student" and entry.get("scope") == "production"
-             and entry.get("job") == TRAIN_JOB]
+             and entry.get("job") == jid]
     if not found:
-        raise Stop(f"no production student entry cites {TRAIN_JOB}: run dx admit first")
+        raise Stop(f"no production student entry cites {jid}: run dx admit first")
     if len(found) > 1:
-        raise _void(f"{len(found)} production student entries cite {TRAIN_JOB}, not exactly one")
+        raise _void(f"{len(found)} production student entries cite {jid}, not exactly one")
     return found[0]
 
 
@@ -1707,26 +1764,27 @@ def _once(args: list[str], flag: str, jid: str) -> str:
 
 
 def admission_evidence(facts) -> dict:
-    """``admit``'s checks, before any registry write: ``dx2-train`` settled (exactly ``TRAIN_JOB``, the rendering of
-    its regenerated spec, successful at the clean ``--g-run``, from the ledger's header), ``dx2-gated`` settled at
-    that revision, the dataset document re-derived with its file's current bytes, the train argv naming that file,
-    the pinned config and ``$S1``, the summary attesting the consumed bytes (the dataset manifest, and in its
-    ``dataset`` receipt that manifest and exactly the re-derived, job-attested chunk manifests by path; the config
-    file and canonical config; S1 as the warm start), and ``native_registry.student_evidence``. Returns the entry
-    fields."""
+    """``admit``'s checks, before any registry write: ``dx2-train`` settled (exactly its one job, ``TRAIN_JOB`` or its
+    replay's, the rendering of its regenerated spec, successful at the clean ``--g-run``, from the ledger's header),
+    ``dx2-gated`` (or its replay) settled at that revision, the dataset document re-derived with its file's current
+    bytes, the train argv naming that file, the pinned config and ``$S1``, the summary attesting the consumed bytes
+    (the dataset manifest, and in its ``dataset`` receipt that manifest and exactly the re-derived, job-attested chunk
+    manifests by path; the config file and canonical config; S1 as the warm start), and
+    ``native_registry.student_evidence``. Returns the entry fields."""
     plan = facts.plan
-    spec, records = _settled(facts, "dx2-train")
-    if set(records) != {TRAIN_JOB}:
-        raise Stop(f"lane dx2-train holds {sorted(records)}, not exactly {TRAIN_JOB}")
-    _settled(facts, "dx2-gated")
+    lane, jid = effective_lane(facts, "dx2-train"), train_job_id(facts)
+    spec, records = _settled(facts, lane)
+    if set(records) != {jid}:
+        raise Stop(f"lane {lane} holds {sorted(records)}, not exactly {jid}")
+    _settled(facts, effective_lane(facts, "dx2-gated"))
     dataset, chunks = _dataset_evidence(facts)
-    rec = records[TRAIN_JOB]
+    rec = records[jid]
     config = plan.root / S1B_CONFIG
     wanted = {"--dataset": str(dataset_path(plan, smoke=False)), "--config": str(config),
               "--init-student": str(plan.s1)}
     for flag, value in wanted.items():
-        if _once(rec["entry_args"], flag, TRAIN_JOB) != value:
-            raise _void(f"job {TRAIN_JOB}: its {flag} is not {value}")
+        if _once(rec["entry_args"], flag, jid) != value:
+            raise _void(f"job {jid}: its {flag} is not {value}")
     config_bytes = _read_trusted(config, "the pinned S1b config")
     if hashlib.sha256(config_bytes).hexdigest() != S1B_CONFIG_SHA256:
         raise _void(f"{config} is not the pinned S1b config {S1B_CONFIG_SHA256}")
@@ -1739,7 +1797,7 @@ def admission_evidence(facts) -> dict:
     try:
         designated, _ = nr.require_designated_output(rec)
         nr.require_current_digests(rec)
-        _, summary = nr.read_output_summary(designated, nr._output_digests(rec), TRAIN_JOB)
+        _, summary = nr.read_output_summary(designated, nr._output_digests(rec), jid)
     except nr.AdmissionRefused as error:
         raise _void(str(error)) from None
     run_metadata, provenance, init, opened = (summary.get(key) if isinstance(summary.get(key), dict) else {}
@@ -1754,9 +1812,9 @@ def admission_evidence(facts) -> dict:
                 "warm start": S1CK}
     for name, value in attested.items():
         if not _exact(found[name], value):
-            raise _void(f"job {TRAIN_JOB}: its summary attests {name} {found[name]!r}, not {value!r}")
+            raise _void(f"job {jid}: its summary attests {name} {found[name]!r}, not {value!r}")
     try:
-        fields = nr.student_evidence(job=TRAIN_JOB, g_run=plan.g_run, config_sha=S1B_CONFIG_SHA256,
+        fields = nr.student_evidence(job=jid, g_run=plan.g_run, config_sha=S1B_CONFIG_SHA256,
                                      dataset_sha=dataset["dataset_sha256"])
     except nr.AdmissionRefused as error:
         raise _void(str(error)) from None
@@ -1771,14 +1829,14 @@ def cmd_admit(facts) -> dict:
         seq = nr.append_student(evidence["fields"])
     except nr.AdmissionRefused as error:
         raise _void(str(error)) from None
-    return {"seq": seq, "job": TRAIN_JOB, "path": str(facts.plan.root / evidence["fields"]["path"]),
+    return {"seq": seq, "job": evidence["fields"]["job"], "path": str(facts.plan.root / evidence["fields"]["path"]),
             "dataset_sha256": evidence["dataset_sha256"], "config_sha256": evidence["config_sha256"]}
 
 
 def student_contract(facts) -> dict:
     """The admitted S1b, for every S1b lane, ``gate`` and ``report``: exactly one production ``student`` entry citing
-    ``TRAIN_JOB``, ``admit``'s evidence checks rerun (not its absence check), the entry's fields exactly what
-    ``student_evidence`` derives, ``native_registry.recheck_entry`` and the student re-read through
+    the fine-tune's job (``train_job_id``), ``admit``'s evidence checks rerun (not its absence check), the entry's
+    fields exactly what ``student_evidence`` derives, ``native_registry.recheck_entry`` and the student re-read through
     ``read_verified_student``."""
     entry = _student_entry(facts)
     evidence = admission_evidence(facts)
@@ -1793,7 +1851,7 @@ def student_contract(facts) -> dict:
         ei.read_verified_student(path, expected_epoch=EPOCH, purpose="evaluate")
     except (nr.AdmissionRefused, ei.NativeTrustError) as error:
         raise _void(f"the admitted student seq {entry['seq']}: {error}") from None
-    return {"seq": entry["seq"], "path": path, "job": TRAIN_JOB, "digests": entry["digests"],
+    return {"seq": entry["seq"], "path": path, "job": entry["job"], "digests": entry["digests"],
             "dataset_sha256": evidence["dataset_sha256"]}
 
 
@@ -2045,10 +2103,12 @@ def report_jobs(facts, lane: str, *, student: dict | None = None) -> list[dict]:
     against the pinned S1, ``dx2-rep-s1b`` against ``student``, S1b's receipt, derived from ``student_contract`` when
     not given), and the runs tiling the lane's schedule exactly once."""
     plan = facts.plan
-    spec, records = _settled(facts, lane)
     arms = {label: arm for label, arm, _, _ in SMOKE_REPORT} if lane == "dx2-smoke-rep" else None
     if lane == "dx2-rep-s1b" and student is None:
         student = admitted_student(student_contract(facts))
+    arm_of = None if arms else REPORT_LANES[lane][0]
+    lane = effective_lane(facts, lane)
+    spec, records = _settled(facts, lane)
     jobs = []
     for job in spec["jobs"]:
         jid = cb.job_id(lane, job["label"])
@@ -2064,7 +2124,7 @@ def report_jobs(facts, lane: str, *, student: dict | None = None) -> list[dict]:
         summary = rec["end"]["digests"].get(f"{_output_relative(rec)}/{ei.SUMMARY}")
         if summary is None:
             raise _void(f"lane {lane}: job {jid}'s record digests no {ei.SUMMARY}")
-        arm = arms[job["label"]] if arms else REPORT_LANES[lane][0]
+        arm = arms[job["label"]] if arms else arm_of
         span = rb.parse_span(_flag(job["args"], "--runs"), f"job {jid} --runs")
         player = pinned_s1_student(plan) if arm == "s1-student" else student if arm == "s1b" else None
         chunk = report_chunk_contract(rec, span, arm=arm, student=player, g_run=plan.g_run)
@@ -2202,11 +2262,12 @@ def derive_smoke(facts) -> dict:
     plan = facts.plan
     try:
         lanes = facts.lanes()
-        records = {lane: _settled(facts, lane, lanes)[1] for lane in SMOKE_LANES}
+        names = {lane: effective_lane(facts, lane, lanes) for lane in SMOKE_LANES}  # a replayed lane's L-2
+        records = {lane: _settled(facts, names[lane], lanes)[1] for lane in SMOKE_LANES}
         dataset, chunks = _dataset_evidence(facts, smoke=True)  # dataset_handoff's document and its chunk map
         train = records["dx2-smoke-train"]
         if len(train) != 1:
-            raise _void(f"lane dx2-smoke-train holds {sorted(train)}, not exactly one train job")
+            raise _void(f"lane {names['dx2-smoke-train']} holds {sorted(train)}, not exactly one train job")
         receipt = smoke_train_receipt(next(iter(train.values())), dataset_sha256=dataset["dataset_sha256"],
                                       chunks=chunks)
         chunks = report_jobs(facts, "dx2-smoke-rep")
@@ -2227,7 +2288,7 @@ def derive_smoke(facts) -> dict:
         raise _void("the M2 smoke: the s1-student chunk plays no hallway or event fight by its combat player")
     return {
         "schema": SMOKE_SCHEMA, "g_run": plan.g_run,
-        "lanes": {lane: _record_shas(lane, records[lane]) for lane in SMOKE_LANES},
+        "lanes": {names[lane]: _record_shas(names[lane], records[lane]) for lane in SMOKE_LANES},
         "dataset": {key: dataset[key] for key in ("dataset", "dataset_sha256", "collection_sha256", "fights",
                                                   "emitting", "rows", "fault_dropped", "zero_row", "escaped")},
         "train": receipt,
@@ -2492,7 +2553,7 @@ def derive_report(facts) -> dict:
                       "policy_sha256": POLICY28, "action_selection": "argmax"},
             "gate": {"document": gate["document"], "sha256": gate["sha256"], "result": gate["verdict"]},
             "student": {key: student[key] for key in ("seq", "path", "checkpoint_sha256", "training_summary_sha256")},
-            "arms": {arm: report_arm(lane, jobs[arm]) for arm, lane in REPORT_LANE_ARMS},
+            "arms": {arm: report_arm(effective_lane(facts, lane), jobs[arm]) for arm, lane in REPORT_LANE_ARMS},
             "against_s1": {arm: report_paired(jobs[arm], jobs["s1"]) for arm in REPORT_SEARCH_ARMS},
             "note": "descriptive: the paired floor signs and each search arm's boss-clear McNemar against S1 settle "
                     "PG-LONG's owed search report; nothing here is a gate"}
@@ -2562,21 +2623,28 @@ def cmd_spec_m2(facts, lane: str) -> dict:
     and the ledger cap checked separately, and the ledger admitting the reservation) and, for ``dx2-lab``, the
     last-launch floor. A label lane's jobs must pin the collection its prerequisite checked (``dx2-lab``: also the one
     its ``dx2-lab1`` chunk was labelled from, in the GO projection and as the builder read it); otherwise VOID. Only
-    then is the spec written (exclusive create) and its three commands printed."""
+    then is the spec written (exclusive create) and its three commands printed.
+
+    A replay ``<L>-2`` first passes ``replay_refusal`` (``<L>-3`` never does), then runs exactly L's checks: L's
+    predecessors, L's prerequisite and L's forecast, for L's spec under the replay's name. Every earlier lane is read
+    as its effective lane (``effective_lane``)."""
     plan = facts.plan
     lanes = facts.lanes()
-    for earlier in M2_ORDER[:M2_ORDER.index(lane)]:
-        _settled(facts, earlier, lanes)
+    if lane in M2_REPLAYS or lane in M2_SECOND_REPLAYS:
+        replay_refusal(facts, lane, lanes)
+    base = M2_REPLAYS.get(lane, lane)
+    for earlier in M2_ORDER[:M2_ORDER.index(base)]:
+        _settled(facts, effective_lane(facts, earlier, lanes), lanes)
     m1 = m1_evidence(plan)
     if lane in lanes:
         raise Stop(f"lane {lane} was already admitted ({lanes[lane]['status']}); lane names are never reused")
     path = spec_path(plan, lane)
     if os.path.lexists(path):
         raise _void(f"{path} exists: a spec is never written twice")
-    checked = m2_prerequisite(plan, facts, lane)
+    checked = m2_prerequisite(plan, facts, base)
     spec, reservation, built = build_lane(plan, facts, lane, lanes)
-    if lane in ("dx2-smoke-lab", "dx2-lab1", "dx2-lab"):  # the jobs pin the one collection every read saw
-        seen = {"its prerequisite checked": checked["sha256"]} if lane != "dx2-lab" else {
+    if base in ("dx2-smoke-lab", "dx2-lab1", "dx2-lab"):  # the jobs pin the one collection every read saw
+        seen = {"its prerequisite checked": checked["sha256"]} if base != "dx2-lab" else {
             "its prerequisite checked": checked["checked_collection_sha256"],
             "dx2-lab1's chunk was labelled from (the GO projection's)": checked["collection_sha256"],
             "dx2-lab1's chunk was labelled from (read by the lane builder)": built["lab1"]["collection_sha256"]}
@@ -2584,7 +2652,7 @@ def cmd_spec_m2(facts, lane: str) -> dict:
             if built["collection_sha256"] != value:
                 raise _void(f"lane {lane}'s label jobs would pin collection {built['collection_sha256']}, not the "
                             f"collection {value} {what}: the manifest changed in between")
-    fc = forecast(facts, lane, reservation=reservation)
+    fc = forecast(facts, base, reservation=reservation)
     if not fc["project_fits"]:
         raise Stop(f"the project cap: booking {lane} needs {fc['need_core_h']:.6f} core-h (peak at "
                    f"{fc['peak_lane']}), past {PROJECT_CAP_M2:g}")
@@ -2597,7 +2665,7 @@ def cmd_spec_m2(facts, lane: str) -> dict:
     if ledger["committed_cpu_s"] + reservation * cb.CORE_H_CPU_S > ledger["cap_core_h"] * cb.CORE_H_CPU_S:
         raise Stop(f"the ledger cap: {ledger['committed_cpu_s'] / cb.CORE_H_CPU_S:.6f} core-h committed plus "
                    f"{lane}'s reservation {reservation:g} exceeds its {ledger['cap_core_h']:g} core-h cap")
-    if lane == "dx2-lab" and not built["label_rule"]["floor_fits"]:
+    if base == "dx2-lab" and not built["label_rule"]["floor_fits"]:
         rule = built["label_rule"]
         raise Stop(f"last-launch floor above the approved reservation: {rule['last_launch_floor_core_h']:.6f} core-h "
                    f"against {rule['reservation_core_h']:.6f} at c1 {rule['c1_cpu_s_per_fight']:g} and timeout "
@@ -2614,6 +2682,8 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         out["built_from"] = built
     if checked is not None:
         out["prerequisite"] = checked
+    if base != lane:
+        out["replay_of"] = base
     return out
 
 
@@ -2626,7 +2696,8 @@ def build_parser() -> argparse.ArgumentParser:
                                                         "M1, G_2 for M2)")
     sub = parser.add_subparsers(dest="command", required=True)
     spec = sub.add_parser("spec", help="write a lane's spec and print its three commands")
-    spec.add_argument("lane", choices=(*LANE_ORDER, *M2_ORDER))
+    spec.add_argument("lane", metavar="LANE", choices=(*LANE_ORDER, *M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS),
+                      help=f"a lane of {', '.join((*LANE_ORDER, *M2_ORDER))}, or a failed M2 lane's replay <lane>-2")
     sources = sub.add_parser("sources", help="check a closed recording lane's (or a report lane's) evidence")
     sources.add_argument("lane", choices=(*RECORDING, *REPORT_LANES))
     panel = sub.add_parser("panel", help="check the RS-129 (or smoke) manifest against its recording lane")

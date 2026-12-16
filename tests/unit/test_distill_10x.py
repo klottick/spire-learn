@@ -473,11 +473,14 @@ class GeneratedCommandTests(_Case):
                 self.assertEqual(args.state_dir, str(state))
             self.assertEqual((state / cb.LEDGER_NAME).read_bytes(), ledger_bytes)  # spec never admits
 
-            # M2 (Task 8): the M2 part's dx is M1's with G_1 replaced by G_2, and runs `dx spec dx2-gated` from the
-            # same clean shell. This ledger holds no M1 lane, so the controller, reached at G_2, STOPs on M1's
-            # evidence (dx-rss unsettled at G_1) and writes nothing.
-            m2 = re.search(r"```bash\n(.*?)```", text.split("## M2 shell setup", 1)[1], re.S).group(1)
-            self.assertEqual(m2, block.replace("G_1", "G_2").replace("recorded at R0", "recorded at M2-R0"))
+            # M2 (Task 8; fix 1's G_RUN): the M2 part's dx is M1's with G_1 replaced by G_RUN (M2's latest pin, G_3
+            # after a replay's pin move, else G_2), and runs `dx spec dx2-gated` from the same clean shell. This
+            # ledger holds no M1 lane, so the controller, reached at G_RUN, STOPs on M1's evidence (dx-rss unsettled
+            # at G_1) and writes nothing.
+            setup = text.split("## M2 shell setup", 1)[1]
+            m2, pick = re.findall(r"```bash\n(.*?)```", setup, re.S)[:2]
+            self.assertEqual(m2, block.replace("G_1", "G_RUN").replace(
+                "the merge SHA recorded at R0", "the latest M2 pin recorded at M2-R0: G_3 if recorded, else G_2"))
             spec2 = state / "state/specs/dx2-gated.json"
             after_m1 = (state / cb.LEDGER_NAME).read_bytes()
 
@@ -485,12 +488,23 @@ class GeneratedCommandTests(_Case):
                 return subprocess.run(["bash", "--noprofile", "--norc", "-c", m2 + "\ndx spec dx2-gated"], env=env,
                                       cwd=base, capture_output=True, text=True, timeout=120)
 
-            unset = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_1": head})
+            unset = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_1": head, "G_2": head})
             self.assertNotEqual(unset.returncode, 0)
-            self.assertIn("set G_2 to the merge SHA recorded at M2-R0", unset.stderr)
-            other = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": "0" * 40})
-            self.assertEqual(other.returncode, dx.EXIT_VOID, other.stderr)  # $G is not clean at that G_2
-            reached = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": head})
+            self.assertIn("set G_RUN to the latest M2 pin recorded at M2-R0: G_3 if recorded, else G_2", unset.stderr)
+            other = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_RUN": "0" * 40})
+            self.assertEqual(other.returncode, dx.EXIT_VOID, other.stderr)  # $G is not clean at that G_RUN
+            # The later-shell pick: G_3 when it is recorded, else G_2.
+            self.assertEqual(pick, 'G_RUN="$(cat ~/scratch/spire-learn/distill-10x/G_3 2>/dev/null '
+                                   '|| cat ~/scratch/spire-learn/distill-10x/G_2)"\n')
+            pins = home / "scratch/spire-learn/distill-10x"
+            pins.mkdir(parents=True)
+            for name, wanted in (("G_2", "2" * 40), ("G_3", "3" * 40)):
+                (pins / name).write_text(wanted + "\n")
+                picked = subprocess.run(["bash", "--noprofile", "--norc", "-c", pick + 'printf %s "$G_RUN"'],
+                                        env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True,
+                                        text=True, timeout=60, check=True)
+                self.assertEqual(picked.stdout, wanted, name)
+            reached = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_RUN": head})
             self.assertEqual(reached.returncode, dx.EXIT_STOP, reached.stderr)
             self.assertIn("lane dx-rss is not admitted, not closed", reached.stderr)
             self.assertEqual(reached.stdout, "")
@@ -2114,12 +2128,38 @@ class M2Env(Env):
             self.budget(closing)
         return out
 
+    def fail(self, case: unittest.TestCase, lane: str) -> dict:
+        """``spec <lane>`` at ``G_2`` and its admission; its first job fails and the supervisor HALTs the ledger on it
+        (the lane stays open, its other jobs never booked). Returns the spec's output."""
+        code, out, err = self.call2("spec", lane)
+        case.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+        self.budget(out["commands"][0])
+        job = out["lane_spec"]["jobs"][0]
+        self.record(lane, job, build=self.trivial_output(job), status="failed")
+        with self.ledger() as ledger:
+            ledger.halt(f"lane {lane}: job {cb.job_id(lane, job['label'])} failed (failed)")
+        return out
+
+    def rule(self, out: dict, ruling: str = "test: the user's replay ruling") -> None:
+        """The runbook's replay ruling on a failed lane: its printed close-lane, then ``cpu_budget.py clear-halt``."""
+        self.budget(out["commands"][2])
+        self.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(self.state), "--cap", "700",
+                     "--reason", ruling])
+
+    def replay(self, case: unittest.TestCase, lane: str, **options) -> dict:
+        """``lane`` fails (``fail``), the user rules (``rule``), then lane ``<lane>-2`` runs as ``lane`` would."""
+        self.rule(self.fail(case, lane))
+        return self.lane(case, f"{lane}-2", **options)
+
     def jobs_of(self, lane: str) -> list[dict]:
         return [json.loads(path.read_text()) for path in sorted((self.state / cb.JOBS_SUBDIR).glob(f"{lane}.*.json"))]
 
     def build_collection(self, *, smoke: bool = False, out: Path | None = None) -> Path:
-        """``run_cases_entry.py train --selection elite-boss-v1`` over the collection lane's chunks."""
-        chunks = [Path(rec["entry_output"]) for rec in self.jobs_of(dx.COLLECTION_LANES[smoke])]
+        """``run_cases_entry.py train --selection elite-boss-v1`` over the collection lane's chunks (a replayed lane's
+        replay's)."""
+        with self.facts2() as facts:
+            lane = dx.effective_lane(facts, dx.COLLECTION_LANES[smoke])
+        chunks = [Path(rec["entry_output"]) for rec in self.jobs_of(lane)]
         out = dx.collection_manifest(self.plan2, smoke=smoke).parent if out is None else out
         out.parent.mkdir(parents=True, exist_ok=True)
         run_cases.build_train_shards(chunks, cycle=dx.COLLECTION[smoke][0], out=out,
@@ -2423,6 +2463,132 @@ class M2LaneTests(_M2Case):
             self.assertEqual([job["timeout"] for job in env.build2("dx2-rs-s1")[0]["jobs"]], [3600, 3600])
 
 
+# -- a failed M2 lane's one replay (fix 1) ---------------------------------------------------------------------------
+
+class LaneReplayTests(_M2Case):
+    def refused(self, env: M2Env, lane: str, text: str) -> None:
+        """``spec <lane>`` STOPs, naming ``text``, and writes no spec."""
+        path = dx.spec_path(env.plan2, lane)
+        before = path.read_bytes() if path.exists() else None
+        code, out, err = env.call2("spec", lane)
+        self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+        self.assertIn(text, err)
+        self.assertEqual(path.read_bytes() if path.exists() else None, before)
+
+    def test_replay_spec(self):
+        with self.env() as env, m2_fakes(env):
+            walk(self, env)
+            env.git.head = G_2
+            self.refused(env, "dx2-gated-2", "dx2-gated, which is not admitted, not closed")
+            failed = env.fail(self, "dx2-gated")
+            self.refused(env, "dx2-gated-2", "dx2-gated, which is open, not closed")  # HALTed, the lane open
+            env.budget(failed["commands"][2])
+            self.refused(env, "dx2-gated-2", "the ledger is HALTed")  # closed, the ruling not yet recorded
+            env.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(env.state), "--reason",
+                        "test: the user's replay ruling"])
+            self.refused(env, "dx2-gated-3", "replayed at most once")
+            code, out, err = env.call2("spec", "dx2-gated-2")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            # Exactly dx2-gated's spec under the replay's name, at --g-run, with the same reservation and forecast.
+            original = failed["lane_spec"]
+            self.assertEqual(out["lane_spec"], {**original, "lane": "dx2-gated-2"})
+            self.assertEqual(json.loads(dx.spec_path(env.plan2, "dx2-gated-2").read_text()), out["lane_spec"])
+            self.assertEqual(out["replay_of"], "dx2-gated")
+            self.assertEqual([cb.job_id("dx2-gated-2", job["label"]) for job in out["lane_spec"]["jobs"]],
+                             ["dx2-gated-2.distill-10x.a1", "dx2-gated-2.distill-train.a1",
+                              "dx2-gated-2.repin-129-gym.a1", "dx2-gated-2.repin-129-censor.a1"])
+            admit, run, close = (cb._build_parser().parse_args(command[2:]) for command in out["commands"])
+            self.assertEqual((admit.name, admit.reservation, close.name),
+                             ("dx2-gated-2", failed["reservation_core_h"], "dx2-gated-2"))
+            self.assertEqual(Path(run.spec), dx.spec_path(env.plan2, "dx2-gated-2"))
+            self.assertEqual(out["reservation_core_h"], failed["reservation_core_h"])
+            self.assertEqual(out["forecast"]["lane"], "dx2-gated")
+            # The failed lane's reconciled charge stays in the project commitment C (every dx2-* lane counts).
+            with env.facts2() as facts:
+                lanes = facts.lanes()
+            self.assertEqual(lanes["dx2-gated"]["reconciled_cpu_s"], CHARGE)
+            self.assertAlmostEqual(dx.project_commitment(lanes) - dx.project_commitment(
+                {name: lane for name, lane in lanes.items() if name != "dx2-gated"}), CHARGE / cb.CORE_H_CPU_S)
+            self.assertEqual(out["forecast"]["commitment_core_h"], dx.project_commitment(lanes))
+            # A second replay spec, before and after its admission, and a third replay are refused.
+            self.refused(env, "dx2-gated-2", "replayed as dx2-gated-2 already")
+            env.budget(out["commands"][0])
+            self.refused(env, "dx2-gated-2", "replayed as dx2-gated-2 already")
+            self.refused(env, "dx2-gated-3", "replayed at most once")
+            self.assertEqual(env.call2("spec", "dx2-gated-4")[0], dx.EXIT_VOID)  # no such lane
+            self.assertEqual(env.call2("spec", "dx-gated-2")[0], dx.EXIT_VOID)  # M1 lanes have no replay
+
+    def test_replay_refused_without_a_halt(self):
+        with self.env() as env, m2_fakes(env):
+            walk(self, env)
+            env.git.head = G_2
+            code, out, err = env.call2("spec", "dx2-gated")  # a failed job, but the ledger never HALTed on it
+            self.assertEqual(code, dx.EXIT_OK, err)
+            env.budget(out["commands"][0])
+            job = out["lane_spec"]["jobs"][0]
+            env.record("dx2-gated", job, build=None, status="failed")
+            env.budget(out["commands"][2])
+            self.refused(env, "dx2-gated-2", "dx2-gated never HALTed the ledger")
+        with self.env() as env, m2_fakes(env):  # a settled lane is never replayed
+            outs = walk2(self, env, until="dx2-smoke-rec")
+            self.assertEqual(outs["dx2-gated"]["lane"], "dx2-gated")
+            self.refused(env, "dx2-gated-2", "dx2-gated never HALTed the ledger")
+
+    def test_later_lanes_settle_through_the_replay(self):
+        with self.env() as env, m2_fakes(env):
+            walk(self, env)
+            env.git.head = G_2
+            env.rule(env.fail(self, "dx2-gated"))
+            self.refused(env, "dx2-smoke-rec", "lane dx2-gated: ")  # the failed lane never settles
+            code, out, err = env.call2("spec", "dx2-gated-2")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.refused(env, "dx2-smoke-rec", "lane dx2-gated-2 is not admitted")  # specced: the replay stands in
+            env.run_printed(out)
+            with env.facts2() as facts:
+                self.assertEqual(dx.effective_lane(facts, "dx2-gated"), "dx2-gated-2")
+                self.assertEqual(dx.effective_lane(facts, "dx2-smoke-rec"), "dx2-smoke-rec")
+                self.assertEqual(dx.effective_lane(facts, "dx-gated"), "dx-gated")
+                with self.assertRaisesRegex(dx.Stop, "lane dx2-gated[: ]"):  # never settled, even after its replay
+                    dx.settled(facts, "dx2-gated")
+                dx.settled(facts, "dx2-gated-2")
+            outs = {}
+            for lane in dx.M2_ORDER[1:]:  # every later lane specs, settles and is read through dx2-gated-2
+                code, outs[lane], err = env.call2("spec", lane)
+                self.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+                env.run_printed(outs[lane])
+            with env.ledger() as ledger:
+                self.assertEqual({name for name in ledger.snapshot()["lanes"] if name.startswith("dx2-")},
+                                 {*dx.M2_ORDER, "dx2-gated-2"})
+            # M1's lanes still regenerate their byte-identical specs and settle at G_1.
+            with env.facts2() as facts:
+                m1 = dx.m1_facts(facts.plan)
+                for lane in dx.LANE_ORDER:
+                    spec, _ = dx._settled(m1, lane)
+                    self.assertEqual(sha(dx.spec_text(spec).replace(str(env.base), "$BASE").encode()),
+                                     M1_GOLDENS[lane], lane)
+
+    def test_admit_reads_the_effective_lanes(self):
+        """``admit`` settles the effective ``dx2-gated`` and ``dx2-train``, and cites the replay's train job."""
+        with self.env() as env:
+            with env.facts2() as facts:
+                self.assertEqual(dx.train_job_id(facts), dx.TRAIN_JOB)
+            for lane in ("dx2-gated-2", "dx2-train-2"):  # specced: each replay stands in for its lane
+                dx.write_spec(dx.spec_path(env.plan2, lane), {"lane": lane})
+            settled = []
+
+            def recording(facts, lane, lanes=None):
+                settled.append(lane)
+                if len(settled) == 2:
+                    raise dx.Stop("recorded")
+                return {}, {"dx2-train-2.fit.a1": {}}
+
+            with env.facts2() as facts, patch.object(dx, "_settled", recording), \
+                    self.assertRaisesRegex(dx.Stop, "recorded"):
+                self.assertEqual(dx.train_job_id(facts), "dx2-train-2.fit.a1")
+                dx.admission_evidence(facts)
+            self.assertEqual(settled, ["dx2-train-2", "dx2-gated-2"])
+
+
 # -- the forecast, the label rule and the projection -----------------------------------------------------------------
 
 C_LAB = 45.187  # the worksheet's commitment at dx2-lab
@@ -2632,7 +2798,7 @@ class ChainEnv(M2Env):
         return manifest
 
     def label_lane(self, case, lane: str, *, charge_for=None, close: bool = True):
-        smoke = lane == "dx2-smoke-lab"
+        smoke = dx.M2_REPLAYS.get(lane, lane) == "dx2-smoke-lab"
         return self.lane(case, lane, close=close, charge_for=charge_for,
                          build_for=lambda job: self.label_output(int(flag(job["args"], "--shards").split(":")[0]),
                                                                  smoke=smoke))
@@ -2643,38 +2809,45 @@ class ChainEnv(M2Env):
         c1 = 2.2 * 2 * rss.bound_core_h(8, 3600) * 3600 / (0.5 * figures["rest"] + figures["last2"])
         return c1 * figures["first"]
 
-    def through(self, case, stage: str) -> dict:
-        """The chain up to ``stage``: ``m1``, ``collection``, ``lab1``, ``lab``, ``dataset``, ``train``, ``admit``."""
+    def through(self, case, stage: str, *, replays=()) -> dict:
+        """The chain up to ``stage``: ``m1``, ``collection``, ``lab1``, ``lab``, ``dataset``, ``train``, ``admit``.
+        Each lane in ``replays`` fails first (``M2Env.fail``), the user rules (``rule``) and its replay runs."""
         stages = ("m1", "collection", "lab1", "lab", "dataset", "train", "admit")
         got = {}
+
+        def run(lane: str, step=None, **options):
+            if lane in replays:
+                self.rule(self.fail(case, lane))
+                lane = f"{lane}-2"
+            return (step or self.lane)(case, lane, **options)
+
         self.m1(case)
         if stage == "m1":
             return got
-        self.lane(case, "dx2-gated")
-        self.lane(case, "dx2-smoke-rec", build_for=self.output_for)
+        run("dx2-gated")
+        run("dx2-smoke-rec", build_for=self.output_for)
         got["smoke_manifest"] = self.collection(case, smoke=True)
-        self.label_lane(case, "dx2-smoke-lab")
+        run("dx2-smoke-lab", self.label_lane)
         code, got["smoke_dataset"], err = self.call2("dataset", "--smoke")
         case.assertEqual(code, dx.EXIT_OK, err)
         for lane in ("dx2-smoke-train", "dx2-smoke-rep", "dx2-rs-s1", "dx2-rs-10x"):
-            self.lane(case, lane)
+            run(lane)
         got["manifest"] = self.collection(case)
         if stage == "collection":
             return got
-        self.label_lane(case, "dx2-lab1", charge_for=lambda job: self.lab1_charge())
+        run("dx2-lab1", self.label_lane, charge_for=lambda job: self.lab1_charge())
         code, got["projection"], err = self.call2("projection")
         case.assertEqual(code, dx.EXIT_OK, err)
         if stage == "lab1":
             return got
-        got["lab"] = self.label_lane(case, "dx2-lab")
+        got["lab"] = run("dx2-lab", self.label_lane)
         if stage == "lab":
             return got
         code, got["dataset"], err = self.call2("dataset")
         case.assertEqual(code, dx.EXIT_OK, err)
         if stage == "dataset":
             return got
-        got["train"] = self.lane(case, "dx2-train",
-                                 build_for=lambda job: self.train_output(got["dataset"]["dataset_sha256"]))
+        got["train"] = run("dx2-train", build_for=lambda job: self.train_output(got["dataset"]["dataset_sha256"]))
         if stage == "train":
             return got
         code, got["admit"], err = self.call2("admit")
@@ -3215,6 +3388,50 @@ class AdmissionTests(_ChainCase):
             self.assertEqual([job["runs"] for job in out["jobs"]], [[8 * i, 8] for i in range(64)])
             code, out, err = env.call2("sources", "dx-col")  # M1's evidence, at G_1
             self.assertEqual(code, dx.EXIT_OK, err)
+
+    def test_bulk_label_replay_stops_on_its_projection(self):
+        """dx2-lab's replay runs dx2-lab's prerequisite, which re-derives the projection: the failed lane's booking
+        changed the ledger the projection recorded, so it STOPs for a user ruling (the runbook says so)."""
+        with self.chain() as env:
+            env.through(self, "lab1")
+            env.rule(env.fail(self, "dx2-lab"))
+            code, out, err = env.call2("spec", "dx2-lab-2")
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            self.assertIn("is not the projection re-derived now", err)
+            self.assertFalse(dx.spec_path(env.plan2, "dx2-lab-2").exists())
+
+    def test_admit_through_replays(self):
+        """The chain with failed lanes replayed (the recording, the smoke labels, c1's dx2-lab1, the gate lane and
+        the fine-tune): every read goes through the replays, and S1b is admitted from dx2-train-2's job."""
+        with self.chain() as env:
+            replays = ("dx2-gated", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-lab1", "dx2-train")
+            got = env.through(self, "admit", replays=replays)
+            job = cb.job_id("dx2-train-2", dx.TRAIN_LABEL)
+            output = cb.entry_output_path(env.header, "distill-train", "dx2-train-2", job)
+            self.assertEqual((got["admit"]["seq"], got["admit"]["job"], got["admit"]["path"]), (1, job, str(output)))
+            with rss.bind_root(env.root):
+                (entry,) = ei.registry_entries(dx.EPOCH)
+            self.assertEqual(entry["job"], "dx2-train-2.fit.a1")
+            self.assertEqual(got["projection"]["lab1"]["job"], "dx2-lab1-2.s-20000.a1")
+            self.assertEqual(got["projection"]["lab1"]["charge_cpu_s"], env.lab1_charge())
+            self.assertTrue(got["smoke_dataset"]["jobs"])
+            self.assertTrue(all(jid.startswith("dx2-smoke-lab-2.") for jid in got["smoke_dataset"]["jobs"]))
+            code, student, err = env.call2("student")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((student["job"], student["path"]), (job, str(output)))
+            out = env.lane(self, "dx2-rs-s1b")
+            for arm_job in out["lane_spec"]["jobs"]:
+                self.assertEqual(flag(arm_job["args"], "--student"), str(output))
+            code, labels, err = env.call2("labels", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual([item["job"] for item in labels["jobs"]], ["dx2-lab1-2.s-20000.a1"])
+            code, sources, err = env.call2("sources", "dx2-smoke-rec")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(sources["lane"], "dx2-smoke-rec-2")
+            with env.ledger() as ledger:
+                lanes = ledger.snapshot()["lanes"]
+            for lane in replays:  # each failed lane stays closed with its charge, and its replay settled
+                self.assertEqual((lanes[lane]["status"], lanes[f"{lane}-2"]["status"]), ("closed", "closed"))
 
 
 # == DISTILL-10X M2 Task 7: report chunks, the smoke, gate DISTILL-10X and the report =================================
@@ -3762,6 +3979,32 @@ def smoke_rep_build(env, *, story=None, edit=None, arm_story=None):
 
 
 class SmokeTests(_M2Case):
+    def test_smoke_through_replays(self):
+        """``SMOKE_LANES`` and the smoke's report chunks are read through the replays of the failed lanes."""
+        with self.env() as env, m2_fakes(env), patch.object(dx, "_dataset_evidence", smoke_dataset):
+            walk(self, env)
+            env.git.head = G_2
+            env.replay(self, "dx2-gated")
+            for lane in ("dx2-smoke-rec", "dx2-smoke-lab"):
+                env.lane(self, lane)
+            env.lane(self, "dx2-smoke-train", build_for=lambda job: smoke_train_build("d" * 64, chosen_step=50))
+            env.replay(self, "dx2-smoke-rep", build_for=smoke_rep_build(env))
+            code, out, err = env.call2("smoke")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(set(out["lanes"]), {"dx2-gated-2", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-smoke-train",
+                                                 "dx2-smoke-rep-2"})
+            self.assertEqual(set(out["lanes"]["dx2-smoke-rep-2"]), {cb.job_id("dx2-smoke-rep-2", label)
+                                                                    for label, _, _, _ in dx.SMOKE_REPORT})
+            self.assertEqual(set(out["report_chunks"]), set(out["lanes"]["dx2-smoke-rep-2"]))
+            code, sources, err = env.call2("sources", "dx2-smoke-rep")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((sources["lane"], {job["job"] for job in sources["jobs"]}),
+                             ("dx2-smoke-rep-2", set(out["report_chunks"])))
+            with patch.dict(dx.M2_PREREQUISITES, {"dx2-rs-s1": lambda plan, facts: dx.smoke_handoff(facts)}):
+                code, spec, err = env.call2("spec", "dx2-rs-s1")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(spec["prerequisite"]["verdict"], "SMOKE")
+
     def test_smoke(self):
         with self.env() as env, m2_fakes(env), patch.object(dx, "_dataset_evidence", smoke_dataset):
             walk2(self, env, until="dx2-smoke-train")

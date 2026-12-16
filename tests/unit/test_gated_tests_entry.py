@@ -531,6 +531,34 @@ class StandardTurnCapGateTests(unittest.TestCase):
              patch.dict(sys.modules, {"numpy": None, "torch": None}), redirect_stderr(io.StringIO()):
             self.assertEqual(entry.main(["--distill-10x"]), 1)
 
+    def test_distill_10x_chain_shadows_no_fixture_attribute(self):
+        """The chain test subclasses ``test_native_registry._Registry``, and it first runs only in the container: no
+        name it defines or sets on ``self`` may be one the fixture sets in ``setUp`` or defines (``dx2-gated``'s
+        first run failed on its ``labels`` helper, shadowed by the fixture's ``self.labels`` job counter)."""
+        import ast
+
+        from tests.integration import test_distill_10x_native as chain
+        from tests.unit import test_native_registry as fixture
+
+        def instance_names(cls) -> set[str]:
+            tree = ast.parse(Path(sys.modules[cls.__module__].__file__).read_text())
+            (node,) = [item for item in ast.walk(tree) if isinstance(item, ast.ClassDef) and item.name == cls.__name__]
+            names = set()
+            for item in ast.walk(node):
+                if isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    for target in (item.targets if isinstance(item, ast.Assign) else [item.target]):
+                        for leaf in (target.elts if isinstance(target, ast.Tuple) else [target]):
+                            if (isinstance(leaf, ast.Attribute) and isinstance(leaf.value, ast.Name)
+                                    and leaf.value.id == "self"):
+                                names.add(leaf.attr)
+            return names
+
+        ours, theirs = chain.Distill10xChainTests, fixture._Registry
+        defined = {name for name in vars(ours) if not name.startswith("__")} - {"setUp"}
+        self.assertEqual(defined & instance_names(theirs), set())
+        self.assertEqual(instance_names(ours) & (instance_names(theirs) | set(dir(theirs))), set())
+        self.assertIn("labels", instance_names(theirs))  # the counter the old helper name collided with
+
     def test_repin_129_gym_selects_the_v1_2_9_smoke_tests_across_modules(self):
         from scripts.neural import gated_tests_entry as entry
         from spire_learn.neural.gym_contracts import GYM_V1_2_9_CONTRACT

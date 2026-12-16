@@ -271,6 +271,12 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
 
     Every chunk's ``chunk-manifest.json`` must still have its recorded sha256.
     """
+    chunks, _, digest = _read_dataset_manifest(path)
+    return chunks, digest
+
+
+def _read_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], dict[str, str], str]:
+    """``load_dataset_manifest``, also returning each chunk's recorded chunk-manifest sha256 by chunk path."""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -285,7 +291,7 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
                        and isinstance(item["chunk_manifest_sha256"], str) for item in entries)):
         raise DistillError(f"a dataset manifest is {{schema: {DISTILL_DATASET_SCHEMA}, "
                            "chunks: [{path, chunk_manifest_sha256}]}")
-    chunks = []
+    chunks, recorded = [], {}
     for item in entries:
         chunk = Path(item["path"])
         chunk = (chunk if chunk.is_absolute() else path.parent / chunk).resolve()
@@ -296,9 +302,10 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
         if actual != item["chunk_manifest_sha256"]:
             raise DistillError(f"{chunk} chunk manifest differs from the dataset manifest")
         chunks.append(chunk)
+        recorded[str(chunk)] = item["chunk_manifest_sha256"]
     if len(set(chunks)) != len(chunks):
         raise DistillError("the dataset manifest lists a chunk twice")
-    return tuple(chunks), hashlib.sha256(raw).hexdigest()
+    return tuple(chunks), recorded, hashlib.sha256(raw).hexdigest()
 
 
 def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | None = None,
@@ -306,8 +313,10 @@ def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | 
     """Load a dataset manifest, check its chunk hashes and discover the shards (stdlib only).
 
     ``expected_epoch``: see ``discover_dataset``."""
-    chunks, digest = load_dataset_manifest(path)
-    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions, expected_epoch=expected_epoch)
+    chunks, recorded, digest = _read_dataset_manifest(path)
+    # The chunk manifests discovery parses must be the bytes the dataset manifest names (one read each, hashed there).
+    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions, expected_epoch=expected_epoch,
+                               expected_chunk_sha256=recorded)
     return Dataset(dataset.chunks, dataset.chunk_manifest_sha256, dataset.train, dataset.validation,
                    manifest_sha256=digest)
 
@@ -330,7 +339,8 @@ def _require_chunk_epoch(chunk: Path, manifest: Mapping, expected_epoch: str) ->
 
 
 def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[str, ...] | None = None,
-                     expected_epoch: str | None = None) -> Dataset:
+                     expected_epoch: str | None = None,
+                     expected_chunk_sha256: Mapping[str, str] | None = None) -> Dataset:
     """Finished chunks' train and validation shards, sorted by shard index (stdlib only).
 
     Each chunk must hold its ``chunk-manifest.json`` (written last by the labeller); every shard
@@ -344,6 +354,10 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
     With ``expected_epoch`` (the trainer's: its config's rules epoch) each chunk is admitted only from that epoch,
     checked first, before the observation and revision-policy checks. Without it no epoch is checked: only the
     read-only ``distill_tau_entry`` omits it (``distill_export``'s critic scale checks the epoch itself).
+
+    Each ``chunk-manifest.json`` is read once: its sha256 (``chunk_manifest_sha256``) is of the bytes parsed. With
+    ``expected_chunk_sha256`` (``open_dataset``: the dataset manifest's digests by chunk path) those bytes must hash to
+    the chunk's expected digest, so the receipt names exactly the chunk manifests the run opened.
     """
     accepted = _policy(accepted_gym_revisions)
     shards: dict[str, dict[int, ShardRef]] = {series: {} for series in SERIES}
@@ -353,9 +367,13 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
         chunk = Path(chunk)
         path = chunk / CHUNK_MANIFEST
         try:
-            manifest = json.loads(path.read_text())
+            raw = path.read_bytes()
+            manifest = json.loads(raw)
         except (OSError, ValueError) as error:
             raise DistillError(f"{chunk} is not a finished label chunk: {error}") from None
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_chunk_sha256 is not None and expected_chunk_sha256.get(str(chunk)) != digest:
+            raise DistillError(f"{chunk} chunk manifest differs from the dataset manifest")
         if not isinstance(manifest, dict) or manifest.get("schema") != CHUNK_SCHEMA:
             raise DistillError(f"{chunk} is not a distillation label chunk")
         if expected_epoch is not None:
@@ -378,7 +396,7 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
                 raise DistillError(f"{chunk} gym_revision {recorded['gym_revision']} is not an accepted Gym revision")
         revision = recorded.get("gym_revision") if isinstance(recorded, dict) else None
         revision = revision if isinstance(revision, str) else None
-        manifests[str(chunk)] = _file_sha256(path)
+        manifests[str(chunk)] = digest
         for series in SERIES:
             listed = manifest["shards"][series]
             on_disk = {item.name for item in (chunk / series).iterdir()} if (chunk / series).is_dir() else set()

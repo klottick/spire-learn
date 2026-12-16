@@ -2039,16 +2039,19 @@ class M2Env(Env):
 
     def train_output(self, dataset_sha: str, **summary_changes):
         """A trainer-shaped warm-started S1b output attesting ``dataset_sha``, the pinned config file and its
-        canonical config and S1 (``summary_changes`` override the attested fields)."""
+        canonical config and S1, with the trainer's own ``dataset`` receipt (``distill_train.open_dataset`` of the
+        dataset manifest); ``summary_changes`` override the attested fields."""
         canonical = load_distill_config(REPO / dx.S1B_CONFIG).config_sha256
 
         def build(output: Path) -> None:
+            opened = distill_train.open_dataset(dx.dataset_path(self.plan2, smoke=False)).identity()
             student = epoch_tests.write_native_student(self.root, output.relative_to(self.root).as_posix())
             summary = json.loads((student / "summary.json").read_text())
             summary["run_metadata"] = {"operation": "distill-train", "config_sha256": canonical,
                                        "config_file_sha256": dx.S1B_CONFIG_SHA256,
                                        "dataset_manifest_sha256": dataset_sha}
             summary["provenance"] = {"dataset_manifest_sha256": dataset_sha}
+            summary["dataset"] = opened
             for key, value in summary_changes.items():
                 summary[key] = {**summary[key], **value}
             (student / "summary.json").write_text(json.dumps(summary, indent=1))
@@ -2106,8 +2109,9 @@ def planned_of(manifest: Path) -> dict:
 
 @contextlib.contextmanager
 def m2_fakes(env: M2Env):
-    """Every M2 prerequisite stands met (each is tested on its own) and H's PASS at G_1; the collection pins, c1 and
-    the admitted student are fakes, and the dataset manifest exists."""
+    """Every M2 prerequisite stands met (each is tested on its own; the label lanes' returns the fake collection pin)
+    and H's PASS at G_1; the collection pins, c1 and the admitted student are fakes, and the dataset manifest
+    exists."""
     def pin(plan, *, smoke):
         if smoke:
             shards = [(30000, "train", 3), (30001, "train", 3), (30002, "validation", 2)]
@@ -2122,7 +2126,10 @@ def m2_fakes(env: M2Env):
     dataset.parent.mkdir(parents=True, exist_ok=True)
     dataset.write_text('{"schema": "fake"}\n')
     with patch.object(dx, "collection_handoff", lambda plan, facts: None), \
-            patch.dict(dx.M2_PREREQUISITES, clear=True), patch.object(dx, "collection_pin", pin), \
+            patch.dict(dx.M2_PREREQUISITES, {  # the label lanes' collection check returns the collection it checked
+                "dx2-smoke-lab": lambda plan, facts: pin(plan, smoke=True),
+                "dx2-lab1": lambda plan, facts: pin(plan, smoke=False)}, clear=True), \
+            patch.object(dx, "collection_pin", pin), \
             patch.object(dx, "c1_of", lambda facts: {"job": "dx2-lab1.s-20000.a1", "c1": 39.72,
                                                      "charge_cpu_s": 10168.32, "fights": 256, "wall_s": 1462.0}), \
             patch.object(dx, "student_pin", lambda facts: student):
@@ -2680,6 +2687,11 @@ def forge_shard(manifest: Path, name: str, edit) -> None:
     manifest.write_text(json.dumps(data, sort_keys=True, indent=1) + "\n")
 
 
+def reindented(data: bytes) -> bytes:
+    """The same JSON document in other bytes (another indent): a same-shape manifest with another SHA-256."""
+    return (json.dumps(json.loads(data), sort_keys=True, indent=2) + "\n").encode()
+
+
 def reposition(rows: list[dict], name: str, cycle: int = 2) -> None:
     """Each row's lineage and reset seed for its (possibly new) position, as the builder writes them."""
     index = int(name.split("-")[1])
@@ -2774,6 +2786,36 @@ class CollectionTests(_ChainCase):
             # Only the scheduled manifest; the smoke one is not production's.
             self.assertEqual(env.call2("collection", "--manifest", str(honest / "manifest.json"))[0], dx.EXIT_VOID)
             self.assertEqual(env.call2("collection", "--smoke", "--manifest", str(manifest))[0], dx.EXIT_VOID)
+
+    def test_label_spec_pins_the_collection_its_prerequisite_checked(self):
+        with self.chain() as env:
+            env.through(self, "collection")
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # the same collection, other bytes: it passes the join
+            manifest.write_bytes(variant)
+            self.assertEqual(env.call2("collection", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            manifest.write_bytes(original)
+            real = dx.M2_PREREQUISITES["dx2-lab1"]
+
+            def swapped_after(plan, facts):
+                checked = real(plan, facts)
+                manifest.write_bytes(variant)  # replaced between the check and the lane builder's read
+                return checked
+
+            with patch.dict(dx.M2_PREREQUISITES, {"dx2-lab1": swapped_after}):
+                code, out, err = env.call2("spec", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIn("its prerequisite checked", err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, "dx2-lab1")))
+            with env.facts2() as facts:
+                self.assertNotIn("dx2-lab1", facts.lanes())
+            manifest.write_bytes(original)
+            code, out, err = env.call2("spec", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            spec = json.loads(dx.spec_path(env.plan2, "dx2-lab1").read_text())
+            self.assertIn(sha(original), json.dumps(spec))
 
     def test_production_numbers(self):
         self.assertEqual(dx.PLANNED, {"train": (256,) * 35 + (217,), "validation": (256, 256, 25)})
@@ -2889,6 +2931,62 @@ class LabelsAndDatasetTests(_ChainCase):
                 self.assertEqual(dx.derive_dataset(facts), (document, data))
             self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)  # never written twice
 
+    def test_dataset_joins_each_chunk_to_the_collection_checked_now(self):
+        with self.chain() as env:
+            env.through(self, "lab")
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # same shape, passes the join; the labels pin the original
+            manifest.write_bytes(variant)
+            self.assertEqual(env.call2("collection", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            # Left in place, the label lanes' settlement refuses it (their specs regenerate with another SHA).
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_STOP)
+            manifest.write_bytes(original)
+            real = dx.collection_contract
+
+            def swapped_during(facts, path, *, smoke=False):  # the variant checked, the original read by the labels
+                manifest.write_bytes(variant)
+                try:
+                    return real(facts, path, smoke=smoke)
+                finally:
+                    manifest.write_bytes(original)
+
+            with patch.object(dx, "collection_contract", swapped_during):
+                code, out, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIn("labelled from collection", err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+            self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "dataset.json")))
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_OK)
+
+    def test_interrupted_dataset_publication_resumes(self):
+        with self.chain() as env:
+            env.through(self, "lab")
+            path, doc = dx.dataset_path(env.plan2, smoke=False), dx.gate_document(env.plan2, "dataset.json")
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            data, written = path.read_bytes(), doc.read_bytes()
+            # Interrupted after the manifest's link: exactly the derived bytes, no document.
+            doc.unlink()
+            code, resumed, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((resumed, doc.read_bytes(), path.read_bytes()), (document, written, data))
+            # A manifest that is not the derived one, or a document already written, is refused.
+            doc.unlink()
+            path.write_bytes(data + b" ")
+            code, out, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(doc))
+            self.assertEqual(path.read_bytes(), data + b" ")
+            path.write_bytes(data)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_OK)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)
+            self.assertEqual((path.read_bytes(), doc.read_bytes()), (data, written))
+            with env.facts2() as facts:
+                self.assertEqual(dx.dataset_handoff(facts), document)
+
     def test_smoke_and_production_destinations(self):
         with self.chain() as env:
             got = env.through(self, "lab")
@@ -2943,6 +3041,10 @@ class AdmissionTests(_ChainCase):
             other_args = [str(other_config) if arg == str(env.root / dx.S1B_CONFIG) else arg for arg in job["args"]]
             # A valid dataset manifest of other chunks: the smoke's chunks.
             foreign_dataset = sha(dx.dataset_path(env.plan2, smoke=True).read_bytes())
+            opened = distill_train.open_dataset(dx.dataset_path(env.plan2, smoke=False)).identity()
+            smoke_chunks = distill_train.open_dataset(dx.dataset_path(env.plan2, smoke=True)).chunk_manifest_sha256
+            first = next(iter(opened["chunk_manifest_sha256"]))
+            foreign_chunks = {**opened["chunk_manifest_sha256"], first: next(iter(smoke_chunks.values()))}
             cases = {
                 "another config file, its own config_file_sha256": (
                     dict(args=other_args, build=env.train_output(dataset_sha, run_metadata={
@@ -2955,6 +3057,16 @@ class AdmissionTests(_ChainCase):
                     dx.EXIT_VOID),
                 "a foreign dataset (a valid manifest of other chunks)": (
                     dict(build=env.train_output(foreign_dataset)), dx.EXIT_VOID),
+                "the right dataset manifest, a foreign chunk manifest opened": (
+                    dict(build=env.train_output(dataset_sha, dataset={"chunk_manifest_sha256": foreign_chunks})),
+                    dx.EXIT_VOID),
+                "the right dataset manifest, another chunk path opened": (
+                    dict(build=env.train_output(dataset_sha, dataset={"chunk_manifest_sha256": {
+                        **{key: value for key, value in opened["chunk_manifest_sha256"].items() if key != first},
+                        first + "-elsewhere": opened["chunk_manifest_sha256"][first]}})), dx.EXIT_VOID),
+                "a receipt naming another dataset manifest": (
+                    dict(build=env.train_output(dataset_sha, dataset={"dataset_manifest_sha256": foreign_dataset})),
+                    dx.EXIT_VOID),
                 "a warm start other than S1": (
                     dict(build=env.train_output(dataset_sha, init_student={"checkpoint_sha256": "a" * 64})),
                     dx.EXIT_VOID),

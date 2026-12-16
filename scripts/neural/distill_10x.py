@@ -1459,7 +1459,7 @@ def labels_contract(facts, lane: str) -> list[dict]:
         if recorded is None or current != recorded:
             raise _void(f"lane {lane}: job {jid}'s {labeller.CHUNK_MANIFEST} is not the one the supervisor digested")
         out.append({"job": jid, "shard": index, "chunk": str(chunk), "chunk_manifest_sha256": recorded,
-                    "counts": manifest["counts"]})
+                    "run_cases_sha256": manifest["provenance"]["run_cases_sha256"], "counts": manifest["counts"]})
     return out
 
 
@@ -1551,6 +1551,10 @@ def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
     pin = {"manifest": collection_manifest(plan, smoke=smoke), "sha256": collection["sha256"],
            "shards": [(shard["index"], shard["split"], shard["entries"]) for shard in collection["shards"]]}
     wanted = smoke_label_shards(pin) if smoke else [shard["index"] for shard in collection["shards"]]
+    for job in jobs:  # each verified chunk was labelled from the collection checked here, not one read elsewhere
+        if job["run_cases_sha256"] != collection["sha256"]:
+            raise _void(f"job {job['job']}'s chunk was labelled from collection {job['run_cases_sha256']}, not the "
+                        f"collection {collection['sha256']} checked now")
     found = [job["shard"] for job in jobs]
     if sorted(found) != sorted(wanted) or len(set(found)) != len(found):
         raise _void(f"the label lanes {', '.join(LABEL_LANES[smoke])} label shards {sorted(found)}, not the "
@@ -1596,20 +1600,30 @@ def _write_bytes_exclusive(path: Path, data: bytes, what: str) -> None:
 def cmd_dataset(facts, *, smoke: bool) -> dict:
     """Write the dataset manifest and its document, each by exclusive create: the smoke's ``$DX/smoke/dataset.json``
     and ``gates/smoke-dataset.json`` only, production's ``$DX/dataset/dataset.json`` and ``gates/dataset.json``
-    only."""
+    only. A manifest left by an interrupted run is kept only if it is exactly the derived bytes (and its document is
+    absent); any other existing file is refused."""
     plan = facts.plan
     path, doc = dataset_path(plan, smoke=smoke), gate_document(plan, "smoke-dataset.json" if smoke else "dataset.json")
-    for target in (path, doc):
-        if os.path.lexists(target):
-            raise _void(f"{target} exists: the dataset is never written twice")
+    if os.path.lexists(doc):
+        raise _void(f"{doc} exists: the dataset is never written twice")
     document, data = derive_dataset(facts, smoke=smoke)
-    _write_bytes_exclusive(path, data, "the dataset manifest")
+    if os.path.lexists(path):  # an interrupted publication resumes only on exactly the derived bytes
+        if _read_trusted(path, "the dataset manifest") != data:
+            raise _void(f"{path} exists and is not the dataset derived now: the dataset is never written twice")
+    else:
+        _write_bytes_exclusive(path, data, "the dataset manifest")
     write_exclusive(doc, document, "the dataset document")
     return document
 
 
 def dataset_handoff(facts, *, smoke: bool = False) -> dict:
     """The dataset document re-derived now (``derive_dataset``), its manifest's current bytes the derived ones."""
+    return _dataset_evidence(facts, smoke=smoke)[0]
+
+
+def _dataset_evidence(facts, *, smoke: bool = False) -> tuple[dict, dict]:
+    """``dataset_handoff``'s document and the job-attested chunk map ``{chunk path: chunk-manifest SHA-256}`` as the
+    trainer resolves it from the verified manifest bytes (paths relative to the manifest's directory)."""
     plan = facts.plan
     document, data = derive_dataset(facts, smoke=smoke)
     _handoff(gate_document(plan, "smoke-dataset.json" if smoke else "dataset.json"), document,
@@ -1617,7 +1631,10 @@ def dataset_handoff(facts, *, smoke: bool = False) -> dict:
     current = _read_trusted(dataset_path(plan, smoke=smoke), "the dataset manifest")
     if current != data or hashlib.sha256(current).hexdigest() != document["dataset_sha256"]:
         raise _void(f"{dataset_path(plan, smoke=smoke)}'s bytes are not the dataset document's")
-    return document
+    base = dataset_path(plan, smoke=smoke).parent
+    chunks = {str((base / item["path"]).resolve()): item["chunk_manifest_sha256"]
+              for item in json.loads(data)["chunks"]}
+    return document, chunks
 
 
 def smoke_handoff(facts) -> dict:
@@ -1660,14 +1677,16 @@ def admission_evidence(facts) -> dict:
     """``admit``'s checks, before any registry write: ``dx2-train`` settled (exactly ``TRAIN_JOB``, the rendering of
     its regenerated spec, successful at the clean ``--g-run``, from the ledger's header), ``dx2-gated`` settled at
     that revision, the dataset document re-derived with its file's current bytes, the train argv naming that file,
-    the pinned config and ``$S1``, the summary attesting the consumed bytes (dataset, config file and canonical
-    config, S1 as the warm start), and ``native_registry.student_evidence``. Returns the entry fields."""
+    the pinned config and ``$S1``, the summary attesting the consumed bytes (the dataset manifest, and in its
+    ``dataset`` receipt that manifest and exactly the re-derived, job-attested chunk manifests by path; the config
+    file and canonical config; S1 as the warm start), and ``native_registry.student_evidence``. Returns the entry
+    fields."""
     plan = facts.plan
     spec, records = _settled(facts, "dx2-train")
     if set(records) != {TRAIN_JOB}:
         raise Stop(f"lane dx2-train holds {sorted(records)}, not exactly {TRAIN_JOB}")
     _settled(facts, "dx2-gated")
-    dataset = dataset_handoff(facts)
+    dataset, chunks = _dataset_evidence(facts)
     rec = records[TRAIN_JOB]
     config = plan.root / S1B_CONFIG
     wanted = {"--dataset": str(dataset_path(plan, smoke=False)), "--config": str(config),
@@ -1690,12 +1709,15 @@ def admission_evidence(facts) -> dict:
         _, summary = nr.read_output_summary(designated, nr._output_digests(rec), TRAIN_JOB)
     except nr.AdmissionRefused as error:
         raise _void(str(error)) from None
-    run_metadata, provenance, init = (summary.get(key) if isinstance(summary.get(key), dict) else {}
-                                      for key in ("run_metadata", "provenance", "init_student"))
+    run_metadata, provenance, init, opened = (summary.get(key) if isinstance(summary.get(key), dict) else {}
+                                              for key in ("run_metadata", "provenance", "init_student", "dataset"))
     found = {"dataset": provenance.get("dataset_manifest_sha256"),
+             "opened dataset": opened.get("dataset_manifest_sha256"),
+             "opened chunks": opened.get("chunk_manifest_sha256"),
              "config file": run_metadata.get("config_file_sha256"), "config": run_metadata.get("config_sha256"),
              "warm start": init.get("checkpoint_sha256")}
-    attested = {"dataset": dataset["dataset_sha256"], "config file": S1B_CONFIG_SHA256, "config": canonical,
+    attested = {"dataset": dataset["dataset_sha256"], "opened dataset": dataset["dataset_sha256"],
+                "opened chunks": chunks, "config file": S1B_CONFIG_SHA256, "config": canonical,
                 "warm start": S1CK}
     for name, value in attested.items():
         if not _exact(found[name], value):
@@ -1836,6 +1858,9 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         raise _void(f"{path} exists: a spec is never written twice")
     checked = m2_prerequisite(plan, facts, lane)
     spec, reservation, built = build_lane(plan, facts, lane, lanes)
+    if lane in ("dx2-smoke-lab", "dx2-lab1") and built["collection_sha256"] != checked["sha256"]:
+        raise _void(f"lane {lane}'s label jobs would pin collection {built['collection_sha256']}, not the collection "
+                    f"{checked['sha256']} its prerequisite checked: the manifest changed in between")
     fc = forecast(facts, lane, reservation=reservation)
     if not fc["project_fits"]:
         raise Stop(f"the project cap: booking {lane} needs {fc['need_core_h']:.6f} core-h (peak at "

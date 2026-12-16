@@ -1957,6 +1957,8 @@ class ConstantsTests(unittest.TestCase):
 # == DISTILL-10X M2 Task 6: the M2 lanes, the booking forecast, the collection, labels, dataset and admission ==========
 
 G_2 = "b2" * 20
+# M2's lanes after a dx2-lab that settled normally: the resume lanes (fix 2) are skipped.
+M2_NORMAL = tuple(lane for lane in dx.M2_ORDER if lane not in dx.RESUME_LANES)
 # M1's seven stored lane specs as the fixture walk writes them, with the temporary base path replaced by ``$BASE``:
 # SHA-256 computed at cada1af (``git archive cada1af`` into ~/scratch, the same walk) before Task 6's first edit.
 M1_GOLDENS = {
@@ -1967,6 +1969,24 @@ M1_GOLDENS = {
     "dx-rs-s1": "f1bdd74a2ad17887868221d36278ce86e05c9b785845e611a36e3b6c843ed29c",
     "dx-rs-10x": "026ceca9cc72a096ac97f4ce3f8de8fbfadf911517d2a7b7039b75879b0e82bf",
     "dx-col": "358868bf55d9e31060db9b0792a3f50f80aaf0246f87d1b136c20733e60d32b1",
+}
+# M2's fourteen stored lane specs as the fixture walk (``walk2`` inside ``m2_fakes``) writes them, with the temporary
+# base path replaced by ``$BASE``: SHA-256 computed at 2e6384f (fix 2's base) before fix 2's first edit.
+M2_GOLDENS = {
+    "dx2-gated": "62ac94780e2ced8d0c1e5edfee76b17ec238bf6cfcbf48859cadb26597f81932",
+    "dx2-smoke-rec": "759a16ba62682c5535aeec88119c25d27d4d76e3f50fadf35ca7add6450895f1",
+    "dx2-smoke-lab": "be1f302772cafde41e43566a48fc53092fe44024d8cd3347ac9ed0f4ea201229",
+    "dx2-smoke-train": "615162149e53ef8600cb6456f0a8ea3630472f6566dafe644d833a5c2dbe161f",
+    "dx2-smoke-rep": "d6d411b4e011ec6f8a6a1c4175aaede6e8add5d2950e87c19ac2c3c88b1f296e",
+    "dx2-rs-s1": "93da8a221f08a1738a23b4895587f417c6fa7681ee2e39abb97b7c26f3876fa9",
+    "dx2-rs-10x": "de824f18cb401f1e424a5ce4449a3681f042e0e97f4ead21e77182b69bf2f0fb",
+    "dx2-lab1": "cfca3bba93c74a31a006f033b7fb9a9f152c7e40e7f24510c2dbd80ba048992a",
+    "dx2-lab": "4df96243b60fe502c657dd78234054788044e513b1f301bbb027fa31174a01c2",
+    "dx2-train": "875bab3cb2ab0dad62f3cdc9fdec66473c0185b91c8f3f9efb524f72a4b31ca0",
+    "dx2-rs-s1b": "7c6961c6b1a6d5240e844202625f3cdfa9792d41db1df4706bc624a64a8d0811",
+    "dx2-rep-s1": "cac4457fa9d7b42fbd1b44c3934f44103d036fe53c102675265e2be49a7283fc",
+    "dx2-rep-s1b": "f56ea4f2f28b4ff8fc3895c01d29a50f1d6bde39023c2d13cd45e4e1fc2538b2",
+    "dx2-rep-10x": "053a995f2adfe042e77d9b5e648334cc6a3ae2016ae8ef0857e1f8f64dbf2dce",
 }
 # The lanes whose own prerequisite is Task 7's (the smoke and the gate documents): they stand met here.
 TASK7_LANES = ("dx2-rs-s1", "dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x")
@@ -2212,7 +2232,7 @@ def walk2(case: unittest.TestCase, env: M2Env, until: str | None = None, *, befo
     walk(case, env)
     env.git.head = G_2
     outs = {}
-    for lane in dx.M2_ORDER:
+    for lane in M2_NORMAL:
         if lane == until:
             break
         if before is not None:
@@ -2251,6 +2271,20 @@ class M1EvidenceTests(_M2Case):
                     spec, _ = dx._settled(m1, lane)
                     self.assertEqual(sha(dx.spec_text(spec).replace(str(env.base), "$BASE").encode()),
                                      M1_GOLDENS[lane])
+
+    def test_m2_specs_regenerate_byte_identically(self):
+        """Fix 2 changes no existing M2 lane's spec: every stored spec of the walk is its 2e6384f golden and
+        regenerates byte for byte, and the walk never specs a resume lane."""
+        with self.env() as env, m2_fakes(env):
+            outs = walk2(self, env)
+            self.assertEqual(sorted(outs), sorted(M2_GOLDENS))
+            for lane in M2_NORMAL:
+                with self.subTest(lane=lane):
+                    stored = dx.spec_path(env.plan2, lane).read_text()
+                    self.assertEqual(sha(stored.replace(str(env.base), "$BASE").encode()), M2_GOLDENS[lane])
+                    self.assertEqual(dx.spec_text(env.build2(lane)[0]), stored)
+            for lane in dx.RESUME_LANES:
+                self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, lane)))
 
     def test_m1_evidence_read_at_g1(self):
         with self.env() as env, m2_fakes(env):
@@ -2302,7 +2336,7 @@ class M2LaneTests(_M2Case):
     def test_generated_commands_parse(self):
         with self.env() as env, m2_fakes(env):
             outs = walk2(self, env)
-            self.assertEqual(list(outs), list(dx.M2_ORDER))
+            self.assertEqual(list(outs), list(M2_NORMAL))
             selectors, kinds = [], set()
             for lane, out in outs.items():
                 spec = out["lane_spec"]
@@ -2391,7 +2425,7 @@ class M2LaneTests(_M2Case):
     def test_m2_order(self):
         with self.env() as env, m2_fakes(env):
             def next_refuses(lane):  # before ``lane`` is even specced, the lane after it refuses
-                later = dx.M2_ORDER[dx.M2_ORDER.index(lane) + 1:]
+                later = M2_NORMAL[M2_NORMAL.index(lane) + 1:]
                 if later:
                     code, _, err = env.call2("spec", later[0])
                     self.assertEqual(code, dx.EXIT_STOP, f"{later[0]} before {lane}: {err}")
@@ -2403,14 +2437,14 @@ class M2LaneTests(_M2Case):
             env.run_printed(out, close=False)
             self.assertEqual(env.call2("spec", "dx2-rs-s1b")[0], dx.EXIT_STOP)
             env.budget(out["commands"][2])
-            for lane in dx.M2_ORDER[dx.M2_ORDER.index("dx2-rs-s1b"):]:
+            for lane in M2_NORMAL[M2_NORMAL.index("dx2-rs-s1b"):]:
                 next_refuses(lane)
                 code, out, err = env.call2("spec", lane)
                 self.assertEqual(code, dx.EXIT_OK, err)
                 env.run_printed(out)
             with env.ledger() as ledger:
                 self.assertEqual({name for name in ledger.snapshot()["lanes"] if name.startswith("dx2-")},
-                                 set(dx.M2_ORDER))
+                                 set(M2_NORMAL))
             self.assertEqual(env.call2("spec", "dx2-gated")[0], dx.EXIT_STOP)  # lane names are never reused
             self.assertEqual(env.call2("spec", "dx2-nope")[0], dx.EXIT_VOID)  # no such lane
 
@@ -2589,13 +2623,13 @@ class LaneReplayTests(_M2Case):
                     dx.settled(facts, "dx2-gated")
                 dx.settled(facts, "dx2-gated-2")
             outs = {}
-            for lane in dx.M2_ORDER[1:]:  # every later lane specs, settles and is read through dx2-gated-2
+            for lane in M2_NORMAL[1:]:  # every later lane specs, settles and is read through dx2-gated-2
                 code, outs[lane], err = env.call2("spec", lane)
                 self.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
                 env.run_printed(outs[lane])
             with env.ledger() as ledger:
                 self.assertEqual({name for name in ledger.snapshot()["lanes"] if name.startswith("dx2-")},
-                                 {*dx.M2_ORDER, "dx2-gated-2"})
+                                 {*M2_NORMAL, "dx2-gated-2"})
             # M1's lanes still regenerate their byte-identical specs and settle at G_1.
             with env.facts2() as facts:
                 m1 = dx.m1_facts(facts.plan)
@@ -2846,9 +2880,37 @@ class ChainEnv(M2Env):
         c1 = 2.2 * 2 * rss.bound_core_h(8, 3600) * 3600 / (0.5 * figures["rest"] + figures["last2"])
         return c1 * figures["first"]
 
-    def through(self, case, stage: str, *, replays=()) -> dict:
+    def partial_lab(self, case, *, fail_at: int = 2, after: int = 2) -> dict:
+        """``spec dx2-lab`` and its admission, then the lane stops as M2's did (fix 2): its first ``fail_at`` jobs
+        succeed, the next times out (exit 124; the supervisor HALTs the ledger naming it), the ``after`` jobs running
+        beside it succeed, and the rest never start (no booking). The lane stays open and the HALT stands."""
+        code, out, err = self.call2("spec", "dx2-lab")
+        case.assertEqual(code, dx.EXIT_OK, f"spec dx2-lab: {err}")
+        self.budget(out["commands"][0])
+        jobs = out["lane_spec"]["jobs"]
+        for job in jobs[:fail_at] + jobs[fail_at + 1:fail_at + 1 + after]:
+            self.record("dx2-lab", job, build=self.label_output(int(flag(job["args"], "--shards").split(":")[0]),
+                                                                smoke=False))
+        failed = jobs[fail_at]
+        self.record("dx2-lab", failed, build=self.trivial_output(failed), status="failed", timed_out=True)
+        with self.ledger() as ledger:
+            ledger.halt(f"lane dx2-lab: job {cb.job_id('dx2-lab', failed['label'])} failed (failed)")
+        return out
+
+    def resume(self, case, *, fail_at: int = 2, after: int = 2) -> dict:
+        """The runbook's resume after ``partial_lab``: close-lane dx2-lab and clear-halt with the user's ruling, then
+        lane ``dx2-lab-s`` and lane ``dx2-lab-r``, each with real label chunks."""
+        got = {"lab": self.partial_lab(case, fail_at=fail_at, after=after)}
+        self.rule(got["lab"], "test: fix PR, then resume (user ruling 2026-12-16)")
+        got["straggler"] = self.label_lane(case, "dx2-lab-s")
+        got["rest"] = self.label_lane(case, "dx2-lab-r")
+        return got
+
+    def through(self, case, stage: str, *, replays=(), resume: dict | None = None) -> dict:
         """The chain up to ``stage``: ``m1``, ``collection``, ``lab1``, ``lab``, ``dataset``, ``train``, ``admit``.
-        Each lane in ``replays`` fails first (``M2Env.fail``), the user rules (``rule``) and its replay runs."""
+        Each lane in ``replays`` fails first (``M2Env.fail``), the user rules (``rule``) and its replay runs. With
+        ``resume`` (``resume``'s options), ``dx2-lab`` stops on one failed chunk and the resume lanes label the
+        rest."""
         stages = ("m1", "collection", "lab1", "lab", "dataset", "train", "admit")
         got = {}
 
@@ -2877,7 +2939,10 @@ class ChainEnv(M2Env):
         case.assertEqual(code, dx.EXIT_OK, err)
         if stage == "lab1":
             return got
-        got["lab"] = run("dx2-lab", self.label_lane)
+        if resume is not None:
+            got.update(self.resume(case, **resume))
+        else:
+            got["lab"] = run("dx2-lab", self.label_lane)
         if stage == "lab":
             return got
         code, got["dataset"], err = self.call2("dataset")
@@ -3469,6 +3534,379 @@ class AdmissionTests(_ChainCase):
                 lanes = ledger.snapshot()["lanes"]
             for lane in replays:  # each failed lane stays closed with its charge, and its replay settled
                 self.assertEqual((lanes[lane]["status"], lanes[f"{lane}-2"]["status"]), ("closed", "closed"))
+
+
+# -- fix 2: resuming dx2-lab after one failed chunk ------------------------------------------------------------------
+
+def shard_of(job: dict) -> int:
+    return int(flag(job["args"], "--shards").split(":")[0])
+
+
+def resume_evidence(c1: float, timeout: int, failed: int, started: int) -> dict:
+    """``lab_partial``'s shape at M2's real schedule (shards 20001-20038 at dx2-lab's ``timeout``): the job of shard
+    ``failed`` failed, every shard up to ``started`` was booked, the rest never started."""
+    jobs = [rss.job(f"s-{index}", "label-chunk", 8, timeout, "distill_label_entry.py",
+                    ["--shards", f"{index}:1", "--output", f"{cb.JOB_DIR_TOKEN}/label"])
+            for index in range(20001, 20039)]
+    by_id = {cb.job_id("dx2-lab", job["label"]): job for job in jobs}
+    return {"spec": rss.lane_spec("dx2-lab", jobs, parallel=2),
+            "built": {"lab1": {"c1": c1}, "label_rule": {"timeout_s": timeout}},
+            "failed": {"job": f"dx2-lab.s-{failed}.a1", "scheduled": by_id[f"dx2-lab.s-{failed}.a1"]},
+            "unstarted": [f"dx2-lab.s-{index}.a1" for index in range(started + 1, 20039)]}
+
+
+class ResumeFigureTests(unittest.TestCase):
+    C1 = 40.79917  # the GO projection's c1 (dx2-lab1's 10,444.59 CPU-s over 256 fights)
+
+    def test_resume_figures_at_the_real_state(self):
+        """M2's stop: 20012 timed out, 20001-20015 were booked, 20016-20038 never started (F_U 5,618 fights)."""
+        figures = dx.resume_figures(resume_evidence(self.C1, 4380, 20012, 20015))
+        (straggler,) = figures["jobs"]["dx2-lab-s"]
+        self.assertEqual((straggler["label"], straggler["timeout"], straggler["cpus"]), ("s-20012", 14400, 8))
+        self.assertEqual([shard_of(job) for job in figures["jobs"]["dx2-lab-r"]], list(range(20016, 20039)))
+        self.assertTrue(all(job["timeout"] == 4380 for job in figures["jobs"]["dx2-lab-r"]))
+        self.assertEqual(figures["fights"], {"dx2-lab-s": 256, "dx2-lab-r": 19 * 256 + 217 + 256 + 256 + 25})
+        self.assertEqual(figures["fights"]["dx2-lab-r"], 5618)
+        (e_s, r_s), (e_r, r_r) = figures["estimates"]["dx2-lab-s"], figures["estimates"]["dx2-lab-r"]
+        self.assertEqual(r_s, 32.666667)
+        self.assertEqual(r_s, rss.ceil_core_h(8 * (14400 + 300) / 3600))
+        self.assertEqual(r_r, rss.ceil_core_h(1.5 * self.C1 * 5618 / 3600))
+        self.assertEqual(r_r, 95.504058)
+        self.assertAlmostEqual(e_s, self.C1 * 256 / 3600, places=12)
+        self.assertAlmostEqual(e_r, self.C1 * 5618 / 3600, places=12)
+        rule = figures["rest_rule"]
+        self.assertEqual((rule["f_u"], rule["f_last"], rule["last_jobs"], rule["timeout_s"]), (5618, 281, 2, 4380))
+        self.assertEqual(rule["bound_core_h"], 8 * 4680 / 3600)
+        self.assertAlmostEqual(rule["last_launch_floor_core_h"], (5618 - 281) * self.C1 / 3600 + 2 * 10.4, places=9)
+        self.assertAlmostEqual(rule["last_launch_floor_core_h"], 81.284770, places=6)
+        self.assertTrue(rule["floor_fits"])
+        # A floor above the approved term does not fit (it is a check, never a booking).
+        low = dx.resume_figures(resume_evidence(5.0, 4380, 20012, 20015))["rest_rule"]
+        self.assertGreater(low["last_launch_floor_core_h"], low["reservation_core_h"])
+        self.assertFalse(low["floor_fits"])
+
+    def test_forecast_with_the_resume_lanes(self):
+        resume = dx.resume_figures(resume_evidence(self.C1, 4380, 20012, 20015))["estimates"]
+        estimates = dx.lane_estimates(self.C1)
+        common = {"commitment": 91.2, "ledger_committed": 700.0, "ledger_cap": 800.0, "c": self.C1}
+        at_s = dx.forecast_values("dx2-lab-s", reservation=resume["dx2-lab-s"][1], resume=resume, **common)
+        self.assertEqual([item["lane"] for item in at_s["later"]],
+                         ["dx2-lab-r", "dx2-train", "dx2-rs-s1b", "dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"])
+        self.assertEqual((at_s["later"][0]["expected_core_h"], at_s["later"][0]["reservation_core_h"]),
+                         resume["dx2-lab-r"])
+        self.assertEqual(at_s["expected_core_h"], resume["dx2-lab-s"][0])
+        # need = C + E_s + max(R_r, E_r + R_train, ...): the training booking after the rest peaks.
+        e_s, e_r = resume["dx2-lab-s"][0], resume["dx2-lab-r"][0]
+        self.assertEqual(at_s["peak_lane"], "dx2-train")
+        self.assertAlmostEqual(at_s["need_core_h"], 91.2 + e_s + e_r + 32.666667, places=9)
+        self.assertAlmostEqual(at_s["need_core_h"], 190.437312, places=5)
+        self.assertTrue(at_s["project_fits"] and at_s["ledger_fits"])
+        self.assertAlmostEqual(at_s["ledger_need_core_h"], 700.0 + at_s["need_core_h"] - 91.2, places=9)
+        at_r = dx.forecast_values("dx2-lab-r", reservation=resume["dx2-lab-r"][1], resume=resume,
+                                  **{**common, "commitment": 91.2 + e_s})
+        self.assertEqual(at_r["later"][0]["lane"], "dx2-train")
+        self.assertAlmostEqual(at_r["need_core_h"], at_s["need_core_h"], places=9)
+        # Separate checks: the project cap and the ledger cap.
+        over = dx.forecast_values("dx2-lab-s", reservation=resume["dx2-lab-s"][1], resume=resume,
+                                  **{**common, "commitment": 240.0 - (at_s["need_core_h"] - 91.2) + 1e-6})
+        self.assertEqual((over["project_fits"], over["ledger_fits"]), (False, True))
+        ledger_over = dx.forecast_values("dx2-lab-s", reservation=resume["dx2-lab-s"][1], resume=resume,
+                                         **{**common, "ledger_committed": 800.0 - (at_s["need_core_h"] - 91.2) + 1e-6})
+        self.assertEqual((ledger_over["project_fits"], ledger_over["ledger_fits"]), (True, False))
+        # Without a resumed dx2-lab the resume lanes are never later lanes: dx2-lab's (the projection's) and every
+        # earlier lane's forecast is unchanged.
+        normal = dx.forecast_values("dx2-lab", reservation=dx.label_reservation(self.C1), **common)
+        self.assertEqual(normal["later"][0]["lane"], "dx2-train")
+        self.assertNotIn("dx2-lab-s", [item["lane"] for item in dx.forecast_values(
+            "dx2-gated", reservation=8.0, **common)["later"]])
+        self.assertEqual(set(estimates) & set(dx.RESUME_LANES), set())
+
+    def test_names(self):
+        self.assertEqual(dx.M2_ORDER[dx.M2_ORDER.index("dx2-lab"):dx.M2_ORDER.index("dx2-train")],
+                         ("dx2-lab", "dx2-lab-s", "dx2-lab-r"))
+        self.assertEqual((dx.RESUME_LANES, dx.STRAGGLER_TIMEOUT_S), (("dx2-lab-s", "dx2-lab-r"), 14400))
+        for lane in dx.RESUME_LANES:
+            self.assertNotIn(f"{lane}-2", dx.M2_REPLAYS)
+            self.assertNotIn(f"{lane}-3", dx.M2_SECOND_REPLAYS)
+            self.assertEqual((dx.M2_NO_REPLAYS[f"{lane}-2"], dx.M2_NO_REPLAYS[f"{lane}-3"]), (lane, lane))
+        self.assertEqual(set(dx.M2_REPLAYS), {f"{lane}-2" for lane in M2_NORMAL})
+        self.assertEqual(dx.planned_entries()[20012], 256)
+        self.assertEqual((dx.planned_entries()[20035], dx.planned_entries()[20038], len(dx.planned_entries())),
+                         (217, 25, 39))
+
+
+class ResumeSkippedTests(_M2Case):
+    def test_resume_lanes_only_after_a_failed_lab(self):
+        """Before dx2-lab, or after it settled normally, the resume lanes STOP and are no predecessors."""
+        with self.env() as env, m2_fakes(env):
+            walk2(self, env, until="dx2-lab")
+            for lane in dx.RESUME_LANES:
+                code, out, err = env.call2("spec", lane)
+                self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            code, out, err = env.call2("spec", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            env.run_printed(out)
+            for lane in (*dx.RESUME_LANES, *dx.M2_NO_REPLAYS):
+                code, out, err = env.call2("spec", lane)
+                self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+                self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, lane)))
+            self.assertIn("exists only after a failed dx2-lab chunk", env.call2("spec", "dx2-lab-s")[2])
+            self.assertIn("never replayed", env.call2("spec", "dx2-lab-r-2")[2])
+            with env.facts2() as facts:
+                self.assertFalse(dx.lab_resumed(facts))
+            code, out, err = env.call2("spec", "dx2-train")  # dx2-lab settled: the resume lanes are skipped
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual([item["lane"] for item in out["forecast"]["later"]][:1], ["dx2-rs-s1b"])
+            with env.ledger() as ledger:
+                self.assertFalse(set(ledger.snapshot()["lanes"]) & set(dx.RESUME_LANES))
+
+
+class ResumeRunbookTests(unittest.TestCase):
+    def test_runbook_resume_section(self):
+        """The resume runs close-lane, clear-halt, the controller-only pin move (G_C recorded with set -C, $G and
+        G_RUN left at G_3), lane dx2-lab-s, lane dx2-lab-r and dx dataset, in that order; M1's text is untouched."""
+        text = (REPO / "docs/neural-distill-10x.md").read_text()
+        m2 = text.split("# DISTILL-10X M2 runbook (S1b)", 1)[1]
+        section = m2.split("## Resuming bulk labelling after a failed chunk", 1)[1].split("\n## ", 1)[0]
+        steps = ["close-lane", "clear-halt", "switch --detach", "distill-10x/G_C", "`dx spec dx2-lab-s`",
+                 "`dx spec dx2-lab-r`", "`dx dataset`"]
+        positions = [section.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("(set -C; printf '%s\\n' \"$G_C\" > ~/scratch/spire-learn/distill-10x/G_C)", section)
+        self.assertNotIn('git -C "$G" switch', section)
+        self.assertNotIn('G_RUN="$G_C"', section)
+        self.assertNotIn("Resuming bulk labelling", text.split("# DISTILL-10X M2 runbook (S1b)", 1)[0])
+
+
+@contextlib.contextmanager
+def ledger_seen(**edits):
+    """``ledger_view`` with ``edits[key](value)`` applied to its view: a test's other ledger history."""
+    real = dx.ledger_view
+
+    def view(plan):
+        seen = copy.deepcopy(real(plan))
+        for key, edit in edits.items():
+            seen[key] = edit(seen[key])
+        return seen
+
+    with patch.object(dx, "ledger_view", view):
+        yield
+
+
+class ResumeTests(_ChainCase):
+    def refused(self, env, lane: str, text: str) -> None:
+        """``spec <lane>`` STOPs naming ``text``, writing no spec and booking nothing."""
+        path = dx.spec_path(env.plan2, lane)
+        with env.ledger() as ledger:
+            before = (path.read_bytes() if path.exists() else None, copy.deepcopy(ledger.snapshot()["lanes"]))
+        got, out, err = env.call2("spec", lane)
+        self.assertEqual((got, out), (dx.EXIT_STOP, None), err)
+        self.assertIn(text, err)
+        with env.ledger() as ledger:
+            self.assertEqual((path.read_bytes() if path.exists() else None, ledger.snapshot()["lanes"]), before)
+
+    def test_resume_lanes_and_admission_through_the_union(self):
+        with self.chain() as env:
+            got = env.through(self, "admit", resume={})
+            lab = got["lab"]["lane_spec"]
+            by_label = {job["label"]: job for job in lab["jobs"]}
+            self.assertEqual([job["label"] for job in lab["jobs"]], [f"s-{20001 + i}" for i in range(7)])
+            # dx2-lab-s: the failed job's shard alone, parallel 1, at 14,400 s, booked at its bound.
+            straggler = got["straggler"]
+            (job,) = straggler["lane_spec"]["jobs"]
+            self.assertEqual(cb.job_id("dx2-lab-s", job["label"]), "dx2-lab-s.s-20003.a1")
+            self.assertEqual({**job, "timeout": by_label["s-20003"]["timeout"]}, by_label["s-20003"])
+            self.assertEqual((job["timeout"], job["cpus"], straggler["lane_spec"]["parallel"]), (14400, 8, 1))
+            self.assertEqual(straggler["reservation_core_h"], 32.666667)
+            self.assertEqual(straggler["built_from"]["failed_job"], "dx2-lab.s-20003.a1")
+            self.assertTrue(straggler["built_from"]["failed_timed_out"])
+            # dx2-lab-r: the jobs never started, in shard order, exactly dx2-lab's (its timeout too), parallel 2.
+            rest = got["rest"]
+            self.assertEqual([cb.job_id("dx2-lab-r", job["label"]) for job in rest["lane_spec"]["jobs"]],
+                             ["dx2-lab-r.s-20006.a1", "dx2-lab-r.s-20007.a1"])
+            self.assertEqual(rest["lane_spec"]["jobs"], [by_label["s-20006"], by_label["s-20007"]])
+            self.assertEqual(rest["lane_spec"]["parallel"], 2)
+            c1 = got["projection"]["lab1"]["c1"]
+            f_u = sum(dx.planned_entries()[shard] for shard in (20006, 20007))
+            self.assertEqual(rest["reservation_core_h"], rss.ceil_core_h(1.5 * c1 * f_u / 3600))
+            self.assertTrue(rest["built_from"]["rest_rule"]["floor_fits"])
+            for out in (straggler, rest):  # the GO projection's lab1, and the collection the jobs pin
+                self.assertEqual(out["prerequisite"]["verdict"], "GO")
+                self.assertEqual(out["prerequisite"]["c1_cpu_s_per_fight"], c1)
+                self.assertEqual(out["prerequisite"]["checked_collection_sha256"], sha(got["manifest"].read_bytes()))
+                for job in out["lane_spec"]["jobs"]:
+                    self.assertEqual(flag(job["args"], "--run-cases-sha256"), sha(got["manifest"].read_bytes()))
+            # The forecast at dx2-lab-s: C holds dx2-lab's reconciled charge; dx2-lab-r is a later lane.
+            fc = straggler["forecast"]
+            self.assertEqual(fc["later"][0], {"lane": "dx2-lab-r", "expected_core_h": c1 * f_u / 3600,
+                                              "reservation_core_h": rest["reservation_core_h"]})
+            self.assertEqual(fc["expected_core_h"], c1 * dx.planned_entries()[20003] / 3600)
+            self.assertEqual(rest["forecast"]["later"][0]["lane"], "dx2-train")
+            # The dataset: dx2-lab1, dx2-lab's successful jobs, dx2-lab-s and dx2-lab-r, each shard once; never the
+            # failed job.
+            jobs = got["dataset"]["jobs"]
+            self.assertEqual(sorted(jobs), sorted(["dx2-lab1.s-20000.a1", "dx2-lab.s-20001.a1", "dx2-lab.s-20002.a1",
+                                                   "dx2-lab.s-20004.a1", "dx2-lab.s-20005.a1", "dx2-lab-s.s-20003.a1",
+                                                   "dx2-lab-r.s-20006.a1", "dx2-lab-r.s-20007.a1"]))
+            self.assertEqual(sorted(item["shard"] for item in jobs.values()), list(range(20000, 20008)))
+            self.assertEqual(got["dataset"]["fights"], dx.planned_fights()["total"])
+            code, labels, err = env.call2("labels", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual([item["job"] for item in labels["jobs"]],
+                             ["dx2-lab.s-20001.a1", "dx2-lab.s-20002.a1", "dx2-lab.s-20004.a1", "dx2-lab.s-20005.a1"])
+            for lane in dx.RESUME_LANES:
+                self.assertEqual(env.call2("labels", lane)[0], dx.EXIT_OK)
+            # Admitted from the union's dataset; the student and the later lanes read through it.
+            self.assertEqual(got["admit"]["dataset_sha256"], got["dataset"]["dataset_sha256"])
+            self.assertEqual(env.call2("student")[0], dx.EXIT_OK)
+            env.lane(self, "dx2-rs-s1b")
+            # The resume lanes are never replayed, and dx2-lab is not also replayed.
+            for lane in dx.M2_NO_REPLAYS:
+                self.refused(env, lane, "never replayed")
+            self.refused(env, "dx2-lab-2", "resumed through dx2-lab-s, dx2-lab-r")
+            self.refused(env, "dx2-lab-s", "already admitted")
+            with env.facts2() as facts:
+                self.assertTrue(dx.lab_resumed(facts))
+                with self.assertRaisesRegex(dx.Stop, "lane dx2-lab: "):
+                    dx.settled(facts, "dx2-lab")  # dx2-lab itself is never settled
+                for lane in dx.RESUME_LANES:
+                    dx.settled(facts, lane)
+            with env.ledger() as ledger:  # the failed job's charge stays in the commitment
+                lanes = ledger.snapshot()["lanes"]
+            self.assertEqual({lanes[lane]["status"] for lane in ("dx2-lab", *dx.RESUME_LANES)}, {"closed"})
+
+    def test_resume_order_and_mode_refusals(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            out = env.partial_lab(self)
+            self.refused(env, "dx2-lab-s", "the ledger is HALTed")  # the lane open, the HALT standing
+            self.refused(env, "dx2-train", "lane dx2-lab is open, not closed")
+            env.budget(out["commands"][2])
+            self.refused(env, "dx2-lab-s", "the ledger is HALTed")  # closed, the ruling not yet recorded
+            env.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(env.state), "--reason",
+                        "test: fix PR, then resume"])
+            self.refused(env, "dx2-lab-r", "lane dx2-lab-s is not admitted")  # the rest needs the straggler
+            self.refused(env, "dx2-train", "lane dx2-lab-s is not admitted")
+            failed = "dx2-lab.s-20003.a1"
+            reason = f"lane dx2-lab: job {failed} failed (failed)"
+            halts = {
+                "two HALTs naming dx2-lab": (lambda halts: halts + [reason], "2 HALTs naming it"),
+                "a HALT naming no failed job": (
+                    lambda halts: [h.replace(reason, "lane dx2-lab is at its reservation: job x") for h in halts],
+                    "names no failed job"),
+                "a job outside the schedule": (
+                    lambda halts: [h.replace("s-20003", "s-29999") for h in halts], "not one of its scheduled jobs"),
+                "a job never booked": (
+                    lambda halts: [h.replace("s-20003", "s-20007") for h in halts], "holding dx2-lab.s-20007.a1"),
+            }
+            for case, (edit, text) in halts.items():
+                with self.subTest(case=case), ledger_seen(halts=edit):
+                    self.refused(env, "dx2-lab-s", text)
+
+            def booking(jid, status):
+                def edit(jobs):
+                    jobs[jid]["end_status"] = status
+                    return jobs
+                return edit
+
+            bookings = {"another job failed": (booking("dx2-lab.s-20002.a1", "failed"), "reconciled 'failed'"),
+                        "the failed job's booking succeeded": (booking(failed, "success"), "do not show the failure")}
+            for case, (edit, text) in bookings.items():
+                with self.subTest(case=case), ledger_seen(jobs=edit):
+                    self.refused(env, "dx2-lab-s", text)
+            # Host records: a successful job's not at --g-run, the failed job's showing success, one missing.
+            jobs_dir = env.state / cb.JOBS_SUBDIR
+
+            @contextlib.contextmanager
+            def edited(jid, edit):
+                path = jobs_dir / f"{jid}.json"
+                original = path.read_text()
+                record = json.loads(original)
+                edit(record)
+                path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+                try:
+                    yield
+                finally:
+                    path.write_text(original)
+
+            def at_g1(record):
+                for state in (record["revision"], record["end"]["revision"], record["end"]["learner_start"],
+                              record["end"]["learner_end"], record["manifest"]["learner"]):
+                    state["head"] = G_1
+
+            with edited("dx2-lab.s-20001.a1", at_g1):
+                self.refused(env, "dx2-lab-s", f"not clean at --g-run {G_2}")
+            with edited(failed, lambda record: record["end"].update(status="success", runner_success=True,
+                                                                    output_ok=True)):
+                self.refused(env, "dx2-lab-s", "do not show the failure")
+            missing = jobs_dir / "dx2-lab.s-20004.a1.json"
+            saved = missing.read_bytes()
+            missing.unlink()
+            self.refused(env, "dx2-lab-s", "are not exactly its booked jobs")
+            missing.write_bytes(saved)
+            # A replay of dx2-lab, once specced, stands for it: dx2-lab is no longer resumed.
+            replay = dx.spec_path(env.plan2, "dx2-lab-2")
+            dx.write_spec(replay, {"lane": "dx2-lab-2"})
+            self.refused(env, "dx2-lab-s", "exists only after a failed dx2-lab chunk")
+            replay.unlink()
+            # Every refusal left nothing behind: the straggler specs now, then the rest.
+            out = env.label_lane(self, "dx2-lab-s")
+            self.assertEqual(out["reservation_core_h"], 32.666667)
+            self.refused(env, "dx2-lab-s-2", "never replayed")
+            env.label_lane(self, "dx2-lab-r")
+
+    def test_rest_floor_above_its_reservation_stops(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            env.rule(env.partial_lab(self))
+            env.label_lane(self, "dx2-lab-s")
+            with patch.object(dx, "LABEL_FACTOR", 0.5):  # the rest's approved term below its two-job floor
+                self.refused(env, "dx2-lab-r", "last-launch floor above the approved reservation")
+            env.label_lane(self, "dx2-lab-r")
+
+    def test_partial_settlement_voids(self):
+        with self.chain() as env:
+            env.through(self, "lab", resume={})
+            real = dx.labels_contract
+
+            def rest_edited(edit):
+                def labels(facts, lane):
+                    jobs = real(facts, lane)
+                    return edit(jobs) if lane == "dx2-lab-r" else jobs
+                return labels
+
+            def failed_job(facts, lane):  # the straggler's chunk passed off as the failed dx2-lab job's
+                jobs = real(facts, lane)
+                if lane == "dx2-lab-s":
+                    return [{**jobs[0], "job": "dx2-lab.s-20003.a1"}]
+                return jobs
+
+            union = "dx2-lab's successful jobs, dx2-lab-s and dx2-lab-r label shards"
+            for case, labels, text in (("a shard twice", rest_edited(lambda jobs: jobs + jobs[:1]), union),
+                                       ("a shard missing", rest_edited(lambda jobs: jobs[1:]), union),
+                                       ("the failed job", failed_job, "hold its failed job")):
+                with self.subTest(case=case), patch.object(dx, "labels_contract", labels):
+                    code, out, err = env.call2("dataset")
+                    self.assertEqual((code, out), (dx.EXIT_VOID, None), err)
+                    self.assertIn(text, err)
+                    self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+                    self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "dataset.json")))
+            # A successful dx2-lab job's output changed after it ended.
+            chunk = Path(env.jobs_of("dx2-lab")[0]["entry_output"])
+            path = chunk / label.REPORT
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_VOID)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)
+            self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+            path.write_bytes(original)
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertNotIn("dx2-lab.s-20003.a1", document["jobs"])
+            with env.facts2() as facts:
+                lanes, jobs = dx.label_union(facts)
+                self.assertEqual(lanes, ("dx2-lab1", "dx2-lab", "dx2-lab-s", "dx2-lab-r"))
+                self.assertEqual(dx.derive_dataset(facts)[0], document)
 
 
 # == DISTILL-10X M2 Task 7: report chunks, the smoke, gate DISTILL-10X and the report =================================
@@ -4377,7 +4815,7 @@ class ReportWorld(GateEnv):
         return self.trivial_output
 
     def walk_m2(self, case, *, until: str, outcome_of=gate_fail, stories: bool = True) -> None:
-        for lane in dx.M2_ORDER:
+        for lane in M2_NORMAL:
             if lane == until:
                 return
             code, out, err = self.call2("spec", lane)

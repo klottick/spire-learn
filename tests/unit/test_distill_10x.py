@@ -3730,6 +3730,19 @@ class ResumeTests(_ChainCase):
             f_u = sum(dx.planned_entries()[shard] for shard in (20006, 20007))
             self.assertEqual(rest["reservation_core_h"], rss.ceil_core_h(1.5 * c1 * f_u / 3600))
             self.assertTrue(rest["built_from"]["rest_rule"]["floor_fits"])
+            for lane, out in (("dx2-lab-s", straggler), ("dx2-lab-r", rest)):  # what $G's supervisor runs
+                loaded, specs, spare, options = cb.load_lane_spec(Path(out["spec_file"]))
+                self.assertEqual((loaded, spare, options["parallel"]), (lane, None, out["lane_spec"]["parallel"]))
+                for spec in specs:
+                    prepared = cb.Prepared(spec, env.header)
+                    self.assertEqual(prepared.job_dir, env.root / cb.NEURAL_COMBAT / cb.KINDS["label-chunk"].root
+                                     / lane / prepared.job_id)
+                    runner = rc.build_parser().parse_args(prepared.runner_argv[2:])
+                    entry_args = runner.entry_args[1:] if runner.entry_args[:1] == ["--"] else runner.entry_args
+                    args = parse_main(label.main, entry_args)
+                    original = parse_main(label.main, by_label[spec.label]["args"])
+                    self.assertEqual({**vars(args), "output": None}, {**vars(original), "output": None})
+                    self.assertEqual(args.output, prepared.job_dir / "label")
             for out in (straggler, rest):  # the GO projection's lab1, and the collection the jobs pin
                 self.assertEqual(out["prerequisite"]["verdict"], "GO")
                 self.assertEqual(out["prerequisite"]["c1_cpu_s_per_fight"], c1)

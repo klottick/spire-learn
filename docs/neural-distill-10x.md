@@ -403,7 +403,8 @@ or exit 2 when the evidence it reads is breached) unless:
     - **ABANDON** (exit 6, verdict ABANDON): write the results doc; the project ends.
     - **STOP** (exit 6): ask the user about a smaller booking (or, for the last-launch floor, the higher booking).
 - **M2-R4. Labels.**
-  - Lane `dx2-lab`.
+  - Lane `dx2-lab`. After one failed chunk, resume only on the user's ruling (Resuming bulk labelling after a failed
+    chunk).
   - Then `dx dataset`. Record the dataset SHA, `fault_dropped`, `zero_row` and `escaped`.
 - **M2-R5. S1b.**
   - Lane `dx2-train`.
@@ -416,7 +417,8 @@ or exit 2 when the evidence it reads is breached) unless:
 - **M2-R7. Report.** Lanes `dx2-rep-s1`, `dx2-rep-s1b` and `dx2-rep-10x`, then `dx report`. It writes
   `$DX/gates/report.json` once.
 - **M2-R8. Results.** Write the M2 results doc in its own PR. It records:
-  - `G_2` (and `G_3`, after a replay's pin move), its clean state and the Gym pin;
+  - `G_2` (and `G_3`, after a replay's pin move), its clean state and the Gym pin, and `G_C` (fix 2's controller
+    pin, `spire-learn-steps` only) after a resume;
   - every document's SHA;
   - the label counts;
   - the realised passes over the train rows: `counters.rows_seen / dataset.train_prefix_rows`, from the train
@@ -442,7 +444,7 @@ These are STOPs:
 - the project cap or the ledger cap;
 - any fault outside Ruling 2.
 
-No replay without a user ruling.
+No replay, and no resume, without a user ruling.
 
 ## Replaying a failed M2 lane
 
@@ -481,6 +483,84 @@ needs its own user ruling. A failure reconciled at zero CPU-s can leave the stor
 replay checks apply.
 
 M2-R3's `dx-col` paths need no such change: `dx-col` is an M1 lane, and M1's lanes are never replayed.
+
+## Resuming bulk labelling after a failed chunk
+
+This is the user's ruling of 2026-12-16 ("Fix PR, then resume"), not a replay. `dx2-lab` stopped when one job
+(`dx2-lab.s-20012.a1`) timed out: its other booked jobs succeeded and the rest never started. The pre-registered 9,714
+fights stay. Only the unfinished shards are labelled: the failed job's shard first and alone, under a four-hour
+bound, then the shards whose job never started. Fix 2 changes only the controller (`distill_10x.py`), never code
+that runs in a container. Run each command on its own and stop at the first nonzero exit:
+
+1. Close `dx2-lab`, then record the ruling by clearing its HALT:
+
+   ```bash
+   python3.12 "$G/scripts/neural/cpu_budget.py" close-lane --state-dir "$HOME/scratch/spire-learn/run-search" \
+     --cap 700 --name dx2-lab
+   python3.12 "$G/scripts/neural/cpu_budget.py" clear-halt --state-dir "$HOME/scratch/spire-learn/run-search" \
+     --cap 700 --reason "<the user's ruling>"
+   ```
+
+2. Move only `spire-learn-steps` to fix 2's merge SHA `G_C`, with M2-R0's checks for that checkout:
+   - take the merge SHA from the fix PR and check that it is a 40-hex commit, as in M2-R0;
+   - `git -C /home/klottick/repos/spire-learn-steps status --porcelain` must print nothing;
+   - `git -C /home/klottick/repos/spire-learn-steps switch --detach "$sha"`;
+   - its HEAD must be the SHA, detached (`symbolic-ref -q HEAD` exits nonzero) and clean.
+
+   Then record `G_C`, never overwriting a record:
+
+   ```bash
+   G_C="$(git -C /home/klottick/repos/spire-learn-steps rev-parse HEAD)"
+   [ "$G_C" = "$sha" ] && (set -C; printf '%s\n' "$G_C" > ~/scratch/spire-learn/distill-10x/G_C)
+   ```
+
+   `$G` and `G_RUN` stay at `G_3`: never switch `$G`, and never set `G_RUN` to `G_C`. Every settled M2 lane settles
+   only at `G_3`, and every container runs from `$G`. `dx` keeps `--g-run "$G_RUN"` (`G_3`) and refuses (exit 2)
+   unless `$G` is clean there. The controller never needs its own checkout at `G_RUN`.
+3. Lane `dx2-lab-s` (the straggler), as an M2 lane step: `dx spec dx2-lab-s` and its three printed commands. It
+   labels shard 20012 alone (job `dx2-lab-s.s-20012.a1`), parallel 1, with a 14,400 s timeout, booked at its bound
+   (32.666667 core-h).
+4. Lane `dx2-lab-r` (the rest): `dx spec dx2-lab-r` and its three printed commands. It labels shards 20016-20038 in
+   shard order (jobs `dx2-lab-r.s-20016.a1` onwards), parallel 2, with `dx2-lab`'s 4,380 s timeout, booked
+   `ceil_core_h(1.5 x c1 x F_U / 3600)`.
+5. `dx dataset`, recorded as in M2-R4, then on to M2-R5. `labels dx2-lab`, `dataset`, `admit` and every later read
+   take `dx2-lab`'s successful jobs, `dx2-lab-s` and `dx2-lab-r` together, each shard of 20001-20038 exactly once:
+   `dx labels dx2-lab` refuses (exit 6) until both resume lanes have settled, then reports all 38 shards. The failed
+   job is never read, and its charge stays in the project commitment.
+
+Each resume lane's job is exactly `dx2-lab`'s for its shard (seed, teacher, collection pin,
+`--drop-fault-censored`). Only the job ID and directory, and the straggler's timeout, differ. `spec dx2-lab-s` and
+`spec dx2-lab-r` refuse (exit 6) unless:
+- `dx2-lab` is closed and was never replayed, the ledger's history holds exactly one HALT naming it, and that HALT
+  names one failed job of its schedule;
+- the ledger is not HALTed now;
+- every other booked `dx2-lab` job succeeded at `G_RUN`, every job never booked never started, the failed job's
+  record and booking both show status `failed`, and every booked record agrees with its booking;
+- the stored GO projection's `lab1` is `c1` re-derived now, and the collection checks again (the whole projection is
+  not re-derived: it recorded the commitments before `dx2-lab` ran);
+- the forecast fits the 240 core-h project cap and, separately, the ledger's 800.
+
+`dx2-lab-r` also needs `dx2-lab-s` settled, and refuses (exit 6) when its last-launch floor is above its reservation.
+After a `dx2-lab` that settled normally, both lanes refuse and are skipped. Neither lane is replayed: `spec
+dx2-lab-s-2` and `spec dx2-lab-r-2` refuse (exit 6), and so does `spec dx2-lab-2` once a resume lane exists.
+
+A timeout or failure in either lane is a STOP. After a `dx2-lab-s` timeout, the user decides between dropping the
+shard and stopping.
+
+The worksheet at the state `dx2-lab` stopped in (c1 = 40.799175 CPU-s per fight):
+
+| Figure | Value |
+|---|---:|
+| `dx2-lab`'s reconciled charge (core-h) | 44.27 |
+| C after `close-lane dx2-lab` (core-h) | 91.20 |
+| `dx2-lab-s`: R_s = 8 x (14,400 + 300) / 3,600 (core-h) | 32.666667 |
+| `dx2-lab-s`: E_s = c1 x 256 / 3,600 (core-h) | 2.90 |
+| `dx2-lab-r`: F_U (fights) | 5,618 |
+| `dx2-lab-r`: R_r = ceil_core_h(1.5 x c1 x F_U / 3,600) (core-h) | 95.504069 |
+| `dx2-lab-r`: E_r = c1 x F_U / 3,600 (core-h) | 63.67 |
+| `dx2-lab-r`: last-launch floor (core-h, a check) | 81.28 |
+| Forecast need at `dx2-lab-s` (peak at `dx2-train`; cap 240) | 190.44 |
+| Ledger need at `dx2-lab-s` (cap 800) | 757.13 |
 
 ## M2 cost table (core-h, expected)
 

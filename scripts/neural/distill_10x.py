@@ -52,7 +52,7 @@ through ``m1_facts``):
 distill_10x.py ... spec dx2-<lane>                        # an M2 lane, in M2_ORDER, after the serial forecast
 distill_10x.py ... sources dx-col|dx2-smoke-rec|dx2-*rep*  # dx-col at G_1; the smoke recording; a report lane's chunks
 distill_10x.py ... collection --manifest PATH [--smoke]   # the collection against its recording lane (I5)
-distill_10x.py ... labels dx2-smoke-lab|dx2-lab1|dx2-lab  # a closed label lane's chunks
+distill_10x.py ... labels dx2-smoke-lab|dx2-lab1|dx2-lab|dx2-lab-s|dx2-lab-r  # a closed label lane's chunks
 distill_10x.py ... projection                             # P from dx2-lab1: GO, STOP or ABANDON (projection.json)
 distill_10x.py ... dataset [--smoke]                      # the dataset manifest and its document
 distill_10x.py ... admit                                  # the only writer of a production student entry
@@ -71,6 +71,15 @@ distill_10x.py ... report                                 # the three-arm report
   user's ruling cleared, is replayed once as ``<L>-2``, exactly L's spec under that name (job IDs ``<L>-2.<label>.a1``)
   at ``--g-run``, after L's predecessors, prerequisite and forecast. Every later M2 read of L reads ``<L>-2``
   (``effective_lane``); L itself is never settled. ``<L>-3`` is a STOP.
+- **Resuming ``dx2-lab``** (fix 2, user ruling 2026-12-16): after one failed ``dx2-lab`` chunk (closed, the ledger's
+  history naming exactly that failed job, the ruling cleared the HALT, never replayed: ``lab_partial``), two lanes
+  follow it in ``M2_ORDER``: ``dx2-lab-s`` (the failed job's shard alone, parallel 1, 14,400 s, booked at its bound)
+  and ``dx2-lab-r`` (the shards whose job never started, parallel 2, ``dx2-lab``'s timeout, booked ``ceil_core_h(1.5 x
+  c1 x F_U / 3600)`` with its last-launch floor a check). Their jobs are ``dx2-lab``'s for those shards; only the job
+  IDs and the straggler's timeout differ. Their prerequisite is the stored GO projection's ``lab1`` equal to ``c1_of``
+  now and the collection checked again. ``dx2-lab`` is then read only through its partial evidence (its successful
+  jobs), and the labels are the union with ``dx2-lab-s`` and ``dx2-lab-r``, each shard exactly once. Otherwise both
+  lanes STOP and are no one's predecessors. Neither is replayed. Nothing of this runs in a container.
 - **The collection** (I5): the manifest read once (its SHA-256 is the collection SHA), ``elite-boss-v1`` of cycle 2
   round 34 (the smoke: 3, 35) with the identity pins, its sources exactly the recording lane's jobs by recorded
   digest, and every shard exactly ``run_cases.plan_train_shards`` recomputed from the jobs' recorded fight starts and
@@ -272,6 +281,7 @@ def ledger_view(plan: rss.Plan) -> dict:
         snap = ledger.snapshot()
         return {"header": ledger.header, "cap_core_h": ledger.cap_core_h, "committed_cpu_s": ledger.committed_cpu_s(),
                 "halted": ledger.halted, "cap_reached": ledger.cap_reached, "lanes": snap["lanes"],
+                "jobs": snap["jobs"],
                 "halts": [entry.get("reason") for entry in snap["log"] if entry.get("event") == "halt"],
                 "late_limits": [entry.get("lane") for entry in snap["log"] if entry.get("event") == "set_lane_limits"]}
 
@@ -291,13 +301,7 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
     if status != "closed":
         raise Stop(f"lane {lane} is {'not admitted' if status is None else status}, not closed: it is not settled")
     spec, _, _ = build_lane(plan, facts, lane, lanes)
-    path = spec_path(plan, lane)
-    try:
-        stored = path.read_text()
-    except FileNotFoundError:
-        raise Stop(f"lane {lane} has no stored spec {path}") from None
-    if stored != spec_text(spec):
-        raise Stop(f"lane {lane}'s stored spec {path} is not the spec regenerated now")
+    _stored_spec(plan, lane, spec)
     scheduled = {cb.job_id(lane, job["label"]): job for job in spec["jobs"]}
     booked = facts.booked(lane)
     if sorted(booked) != sorted(scheduled):
@@ -311,6 +315,29 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
         raise Stop(f"lane {lane}: its host records {sorted(found)} are not exactly its scheduled jobs "
                    f"{sorted(scheduled)}")
     ledger = ledger_view(plan)
+    header = _admitted_as_specced(ledger, lane, spec)
+    halt = _halted_lane(ledger["halts"], lane)
+    if halt is not None:
+        raise Stop(f"lane {lane} HALTed the ledger ({halt}): it is not settled")
+    for jid, job in scheduled.items():
+        _check_job(plan, lane, jid, job, found[jid], header, success=True)
+    return spec, found
+
+
+def _stored_spec(plan: rss.Plan, lane: str, spec: dict) -> None:
+    """The lane's stored spec must be, byte for byte, ``spec`` (the one regenerated now)."""
+    path = spec_path(plan, lane)
+    try:
+        stored = path.read_text()
+    except FileNotFoundError:
+        raise Stop(f"lane {lane} has no stored spec {path}") from None
+    if stored != spec_text(spec):
+        raise Stop(f"lane {lane}'s stored spec {path} is not the spec regenerated now")
+
+
+def _admitted_as_specced(ledger: dict, lane: str, spec: dict) -> dict:
+    """The lane was admitted with its spec's C11 limits (never set later); returns the ledger header its jobs must
+    have run from."""
     header = {key: ledger["header"][key] for key in ("profile", "root", "authority")}
     admitted = ledger["lanes"][lane]
     if lane in ledger["late_limits"]:  # set after admission: the jobs before it ran without them
@@ -318,28 +345,29 @@ def _settled(facts, lane: str, lanes: dict | None = None) -> tuple[dict, dict]:
     for key in ("stop_censored_at", "abandon_cpu_s_per_run"):  # the C11 limits the supervisor enforced
         if admitted.get(key) != spec.get(key) or type(admitted.get(key)) is bool:
             raise Stop(f"lane {lane} was admitted with {key} {admitted.get(key)!r}, not its spec's {spec.get(key)!r}")
-    halt = _halted_lane(ledger["halts"], lane)
-    if halt is not None:
-        raise Stop(f"lane {lane} HALTed the ledger ({halt}): it is not settled")
-    for jid, job in scheduled.items():
-        rec = found[jid]
-        try:
-            nr.require_rendering(rec)
+    return header
+
+
+def _check_job(plan: rss.Plan, lane: str, jid: str, job: dict, rec: dict, header: dict, *, success: bool) -> None:
+    """A job's host record is the rendering of the job its spec schedules under ``jid``, run from the ledger's
+    ``header``, with no C11 trip; with ``success``, also ``require_success`` at ``--g-run``."""
+    try:
+        nr.require_rendering(rec)
+        if success:
             nr.require_success(rec, g_run=plan.g_run)
-            rendered = cb.render_argv(rec["header"], job["kind"], lane, jid, job["cpus"], job["timeout"],
-                                      job["entry"], job.get("env", {}), job["args"])
-            expect = cb.normalize_expect(job["expect"], job["scope"])
-        except (nr.AdmissionRefused, ValueError, TypeError, KeyError) as error:
-            raise Stop(f"lane {lane}: {error}") from None
-        if {key: rec["header"].get(key) for key in header} != header:
-            raise Stop(f"lane {lane}: job {jid} ran from another ledger header")
-        if (rec["kind"], rec["scope"], rec["expect"], rec["runner_argv"]) != (job["kind"], job["scope"], expect,
-                                                                              rendered):
-            raise Stop(f"lane {lane}: job {jid} is not the rendering of the job its spec schedules under that ID")
-        trip = (rec["end"].get("c11") or {}).get("trip")
-        if trip is not None:
-            raise Stop(f"lane {lane}: job {jid}'s end records a C11 trip ({trip}): the lane stopped")
-    return spec, found
+        rendered = cb.render_argv(rec["header"], job["kind"], lane, jid, job["cpus"], job["timeout"],
+                                  job["entry"], job.get("env", {}), job["args"])
+        expect = cb.normalize_expect(job["expect"], job["scope"])
+    except (nr.AdmissionRefused, ValueError, TypeError, KeyError) as error:
+        raise Stop(f"lane {lane}: {error}") from None
+    if {key: rec["header"].get(key) for key in header} != header:
+        raise Stop(f"lane {lane}: job {jid} ran from another ledger header")
+    if (rec["kind"], rec["scope"], rec["expect"], rec["runner_argv"]) != (job["kind"], job["scope"], expect,
+                                                                          rendered):
+        raise Stop(f"lane {lane}: job {jid} is not the rendering of the job its spec schedules under that ID")
+    trip = ((rec.get("end") or {}).get("c11") or {}).get("trip")
+    if trip is not None:
+        raise Stop(f"lane {lane}: job {jid}'s end records a C11 trip ({trip}): the lane stopped")
 
 
 def settled(facts, lane: str) -> None:
@@ -874,7 +902,7 @@ def write_exclusive(path: Path, document: dict, what: str) -> None:
 
 def cmd_spec(facts, lane: str) -> dict:
     plan = facts.plan
-    if lane in (*M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS):
+    if lane in (*M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS, *M2_NO_REPLAYS):
         return cmd_spec_m2(facts, lane)
     if lane not in LANE_ORDER:
         raise _void(f"{lane!r} is not a DISTILL-10X lane ({', '.join(LANE_ORDER)})")
@@ -950,12 +978,20 @@ S1B_SMOKE_CONFIG_SHA256 = "bcb9736c74ffec15d7052952808facf5186d15e5be76953b3494d
 TRAIN_LABEL = "fit"
 TRAIN_JOB = "dx2-train.fit.a1"
 M2_ORDER = ("dx2-gated", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-smoke-train", "dx2-smoke-rep", "dx2-rs-s1",
-            "dx2-rs-10x", "dx2-lab1", "dx2-lab", "dx2-train", "dx2-rs-s1b", "dx2-rep-s1", "dx2-rep-s1b",
-            "dx2-rep-10x")
+            "dx2-rs-10x", "dx2-lab1", "dx2-lab", "dx2-lab-s", "dx2-lab-r", "dx2-train", "dx2-rs-s1b", "dx2-rep-s1",
+            "dx2-rep-s1b", "dx2-rep-10x")
+# Fix 2 (user ruling 2026-12-16): the resume lanes, which exist only after a failed dx2-lab chunk (``lab_resumed``):
+# the straggler ``dx2-lab-s`` (the failed job's shard, alone, under a four-hour bound) and the rest ``dx2-lab-r`` (the
+# shards whose dx2-lab job never started). After a dx2-lab that settled normally they are skipped, never predecessors.
+LAB, STRAGGLER, REST = "dx2-lab", "dx2-lab-s", "dx2-lab-r"
+RESUME_LANES = (STRAGGLER, REST)
+STRAGGLER_TIMEOUT_S = 14400
 # A failed M2 lane L may be replayed once, on a user ruling, as L-2: exactly L's spec under that name, at the current
 # --g-run (``replay_refusal``); every later read of L reads L-2 (``effective_lane``). L-3 parses only to be refused.
-M2_REPLAYS = {f"{lane}-2": lane for lane in M2_ORDER}
-M2_SECOND_REPLAYS = {f"{lane}-3": lane for lane in M2_ORDER}
+# The resume lanes are never replayed: their L-2 and L-3 parse only to be refused.
+M2_REPLAYS = {f"{lane}-2": lane for lane in M2_ORDER if lane not in RESUME_LANES}
+M2_SECOND_REPLAYS = {f"{lane}-3": lane for lane in M2_ORDER if lane not in RESUME_LANES}
+M2_NO_REPLAYS = {f"{lane}-{n}": lane for lane in RESUME_LANES for n in (2, 3)}
 # dx2-gated's selectors, serial. The historical label selectors (--distill-native, --distill-runcases) read gym-1.2.4
 # inputs and cannot pass on gym-1.2.9 (docs/gym-repin.md); the live dx2-smoke-lab lane exercises the native labeller.
 M2_SELECTORS = ("--distill-10x", "--distill-train", "--repin-129-gym", "--repin-129-censor")
@@ -1022,7 +1058,7 @@ def effective_lane(facts, lane: str, lanes: dict | None = None) -> str:
     specced, else ``lane`` itself (an M1 lane is always itself). A failed lane is never settled (its HALT stays in the
     ledger's history), so before its replay every read of it STOPs."""
     replay = f"{lane}-2"
-    if lane not in M2_ORDER:
+    if lane not in M2_ORDER or lane in RESUME_LANES:  # M1's lanes and the resume lanes are never replayed
         return lane
     lanes = facts.lanes() if lanes is None else lanes
     return replay if replay in lanes or os.path.lexists(spec_path(facts.plan, replay)) else lane
@@ -1031,7 +1067,11 @@ def effective_lane(facts, lane: str, lanes: dict | None = None) -> str:
 def replay_refusal(facts, lane: str, lanes: dict) -> None:
     """Raise a STOP unless ``lane`` (``<L>-2``) may replay M2 lane L now: L closed in the ledger, the ledger's HALT
     history naming L (``_halted_lane``), the ledger not HALTed now (the user's ruling cleared it) and ``<L>-2`` never
-    admitted or specced. ``<L>-3`` is always refused: each lane is replayed once."""
+    admitted or specced. ``<L>-3`` is always refused: each lane is replayed once. A resume lane is never replayed,
+    and ``dx2-lab-2`` is refused once a resume lane was admitted or specced (the two routes never mix)."""
+    if lane in M2_NO_REPLAYS:
+        base = M2_NO_REPLAYS[lane]
+        raise Stop(f"lane {base} is never replayed (fix 2): {lane} is for the user")
     if lane in M2_SECOND_REPLAYS:
         base = M2_SECOND_REPLAYS[lane]
         raise Stop(f"lane {base} is replayed at most once, as {base}-2: {lane} is for the user")
@@ -1046,6 +1086,200 @@ def replay_refusal(facts, lane: str, lanes: dict) -> None:
         raise Stop(f"the ledger is HALTed: {base}'s replay needs the user's ruling recorded by clear-halt first")
     if lane in lanes or os.path.lexists(spec_path(facts.plan, lane)):
         raise Stop(f"lane {base} was replayed as {lane} already: each M2 lane is replayed once")
+    if base == LAB and any(name in lanes or os.path.lexists(spec_path(facts.plan, name)) for name in RESUME_LANES):
+        raise Stop(f"lane {LAB} is resumed through {', '.join(RESUME_LANES)}: it is not also replayed as {lane}")
+
+
+# -- fix 2: resuming dx2-lab after one failed chunk ------------------------------------------------------------------
+
+_LAB_JOB_FAILED = re.compile(rf"lane {re.escape(LAB)}: job ({re.escape(LAB)}\.[^ ]+) failed \(([^()]*)\)\Z")
+
+
+def lab_resumed(facts, lanes: dict | None = None) -> bool:
+    """Whether ``dx2-lab`` stands for its partial evidence (``lab_partial``): a HALT in the ledger's history names
+    it and it was never replayed (no ``dx2-lab-2`` admitted or specced). Otherwise it is read as any lane (settled,
+    or through its replay) and the resume lanes are skipped."""
+    lanes = facts.lanes() if lanes is None else lanes
+    if effective_lane(facts, LAB, lanes) != LAB:
+        return False
+    return _halted_lane(ledger_view(facts.plan)["halts"], LAB) is not None
+
+
+def lab_partial(facts, lanes: dict | None = None) -> dict:
+    """``dx2-lab``'s partial evidence after one failed chunk (fix 2), the only reading of a resumed ``dx2-lab``
+    (never "settled"): the lane closed and never replayed; exactly one HALT in the ledger's history naming it, and
+    that one ``lane dx2-lab: job <jid> failed (<outcome>)`` of a scheduled job; its stored spec the one regenerated
+    now, admitted with its limits; its booked jobs a subset of its schedule holding that job, with host records for
+    exactly them, each the rendering of its scheduled job from the ledger's header with no C11 trip. The failed job's
+    record and booking both show status ``failed`` (a timeout included); every other booked job succeeded
+    (``require_success`` at ``--g-run`` and a ``success`` booking); every booked record also passes
+    ``cpu_budget.validate_job_record`` against its booking; the scheduled jobs never booked never started. Any breach
+    is a STOP.
+
+    Returns the regenerated spec and what it was built from, the successful jobs' records by job ID, the failed job
+    (its ID, scheduled job, record and whether the runner timed it out) and the jobs never started, in schedule
+    order."""
+    plan = facts.plan
+    lanes = facts.lanes() if lanes is None else lanes
+    status = (lanes.get(LAB) or {}).get("status")
+    if status != "closed":
+        raise Stop(f"lane {LAB} is {'not admitted' if status is None else status}, not closed: it is not resumed")
+    if effective_lane(facts, LAB, lanes) != LAB:
+        raise Stop(f"lane {LAB} was replayed as {LAB}-2: it is not resumed")
+    ledger = ledger_view(plan)
+    named = [reason for reason in ledger["halts"] if _halted_lane([reason], LAB) is not None]
+    if len(named) != 1:
+        raise Stop(f"lane {LAB}: the ledger's history holds {len(named)} HALTs naming it, not exactly one failed job")
+    match = _LAB_JOB_FAILED.match(named[0])
+    if match is None:
+        raise Stop(f"lane {LAB}'s HALT ({named[0]}) names no failed job")
+    failed = match.group(1)
+    spec, _, built = build_lane(plan, facts, LAB, lanes)
+    _stored_spec(plan, LAB, spec)
+    scheduled = {cb.job_id(LAB, job["label"]): job for job in spec["jobs"]}
+    if failed not in scheduled:
+        raise Stop(f"lane {LAB}'s HALT names job {failed}, not one of its scheduled jobs")
+    booked = facts.booked(LAB)
+    if failed not in booked or not set(booked) <= set(scheduled):
+        raise Stop(f"lane {LAB}: the ledger booked {booked}, not a subset of its scheduled jobs holding {failed}")
+    try:
+        records = facts.records(LAB)
+    except rss.StepsError as error:
+        raise Stop(f"lane {LAB}: {error}") from None
+    found = {rec["job_id"]: rec for rec in records}
+    if len(found) != len(records) or set(found) != set(booked):
+        raise Stop(f"lane {LAB}: its host records {sorted(found)} are not exactly its booked jobs {booked}")
+    header = _admitted_as_specced(ledger, LAB, spec)
+    logs = nr.state_directory() / cb.LOGS_SUBDIR
+    for jid in booked:
+        booking = ledger["jobs"].get(jid)
+        outcome = (booking or {}).get("end_status")
+        # The host reader validated the record without its booking; validate it against its booking too, so a
+        # record that contradicts its booking (a never_booked end block on a booked job, another lane, CPUs, timeout
+        # or bound) is refused here.
+        checked = cb.validate_job_record(found[jid], jid, booking, logs_dir=logs)
+        if not isinstance(checked, cb.ValidRecord):
+            raise Stop(f"lane {LAB}: job {jid}'s host record contradicts its booking ({checked})")
+        rec = checked.rec
+        _check_job(plan, LAB, jid, scheduled[jid], rec, header, success=jid != failed)
+        if jid == failed:  # an affirmative failure in both: the record's end status and the booking's
+            end = rec.get("end") if isinstance(rec.get("end"), dict) else {}
+            if (rec.get("phase") != "ended" or rec.get("expected_failure") is not None
+                    or end.get("status") != "failed" or outcome != "failed"):
+                raise Stop(f"lane {LAB}: job {failed}'s record (end status {end.get('status')!r}) and booking (end "
+                           f"status {outcome!r}) do not both show the failure its HALT names")
+        elif outcome != "success":
+            raise Stop(f"lane {LAB}: job {jid} was reconciled {outcome!r}, not success: only {failed} failed")
+    unstarted = [jid for jid in scheduled if jid not in booked]
+    return {"spec": spec, "built": built, "succeeded": {jid: found[jid] for jid in booked if jid != failed},
+            "failed": {"job": failed, "scheduled": scheduled[failed], "record": found[failed],
+                       "outcome": match.group(2), "timed_out": pl.timed_out(found[failed])},
+            "unstarted": unstarted}
+
+
+def resume_refusal(facts, lane: str, lanes: dict) -> dict:
+    """Raise a STOP unless resume lane ``lane`` may be specced now: ``dx2-lab`` resumed (``lab_resumed``) with its
+    partial evidence standing (``lab_partial``), and the ledger not HALTed now (the user's ruling cleared it).
+    Returns the partial evidence."""
+    if not lab_resumed(facts, lanes):
+        raise Stop(f"lane {lane} exists only after a failed {LAB} chunk (a HALT naming {LAB}, never replayed): "
+                   f"{LAB} is not resumed")
+    if ledger_view(facts.plan)["halted"]:
+        raise Stop(f"the ledger is HALTed: {lane} needs the user's ruling recorded by clear-halt first")
+    return lab_partial(facts, lanes)
+
+
+def _shard_of(job: dict) -> int:
+    return int(_flag(job["args"], "--shards").partition(":")[0])
+
+
+def planned_entries() -> dict[int, int]:
+    """``PLANNED``'s planned fights by shard index (20000 onwards, train shards first)."""
+    shards = [*PLANNED["train"], *PLANNED["validation"]]
+    return {run_cases.shard_index(COLLECTION[False][0], j): n for j, n in enumerate(shards)}
+
+
+def resume_figures(evidence: dict) -> dict:
+    """Both resume lanes from ``dx2-lab``'s partial evidence (pure): their jobs, exactly ``dx2-lab``'s jobs for the
+    same shards (its builder's, the same args) with only the straggler's timeout changed; their planned fights; and
+    their (E, R) at dx2-lab's c1. The straggler: the failed job's shard at ``STRAGGLER_TIMEOUT_S``, booked at its
+    bound. The rest: the jobs never started, in shard order, at dx2-lab's timeout, booked ``ceil_core_h(1.5 x c1 x
+    F_U / 3600)``, with the last-launch floor ``(F_U - F_last) x c1 / 3600 + k x bound`` over its last ``k = min(2,
+    n)`` jobs only a check."""
+    spec, built = evidence["spec"], evidence["built"]
+    c1, planned = built["lab1"]["c1"], planned_entries()
+    by_id = {cb.job_id(LAB, job["label"]): job for job in spec["jobs"]}
+    straggler = [{**evidence["failed"]["scheduled"], "timeout": STRAGGLER_TIMEOUT_S}]
+    rest = sorted((dict(by_id[jid]) for jid in evidence["unstarted"]), key=_shard_of)
+    fights = {name: sum(planned[_shard_of(job)] for job in jobs) for name, jobs in ((STRAGGLER, straggler),
+                                                                                   (REST, rest))}
+    bound = rss.bound_core_h(GAMEPLAY_CPUS, built["label_rule"]["timeout_s"])
+    last = rest[-2:]
+    rest_rule = {"c1_cpu_s_per_fight": c1, "timeout_s": built["label_rule"]["timeout_s"], "bound_core_h": bound,
+                 "f_u": fights[REST], "f_last": sum(planned[_shard_of(job)] for job in last), "last_jobs": len(last),
+                 "reservation_core_h": rss.ceil_core_h(LABEL_FACTOR * c1 * fights[REST] / cb.CORE_H_CPU_S)}
+    rest_rule["last_launch_floor_core_h"] = ((rest_rule["f_u"] - rest_rule["f_last"]) * c1 / cb.CORE_H_CPU_S
+                                             + len(last) * bound)
+    rest_rule["floor_fits"] = floor_fits(rest_rule["last_launch_floor_core_h"], rest_rule["reservation_core_h"])
+    reservations = {STRAGGLER: rss.ceil_core_h(sum(rss.bound_core_h(job["cpus"], job["timeout"])
+                                                   for job in straggler)),
+                    REST: rest_rule["reservation_core_h"]}
+    return {"jobs": {STRAGGLER: straggler, REST: rest}, "fights": fights, "rest_rule": rest_rule,
+            "estimates": {name: (c1 * fights[name] / cb.CORE_H_CPU_S, reservations[name]) for name in RESUME_LANES}}
+
+
+def build_resume_lane(plan: rss.Plan, facts, lane: str, lanes: dict) -> tuple[dict, float, dict]:
+    """A resume lane's spec (the straggler parallel 1, the rest parallel 2), its reservation and what it was built
+    from (``dx2-lab``'s collection pin and lab1, the failed job, the shards, both lanes' estimates and the rest's
+    rule). No job, or a rest lane with none, is a STOP."""
+    evidence = lab_partial(facts, lanes)
+    figures = resume_figures(evidence)
+    jobs = figures["jobs"][lane]
+    if not jobs:
+        raise Stop(f"lane {lane} has no shard to label: {LAB}'s every other job was booked")
+    spec = rss.lane_spec(lane, jobs, parallel=1 if lane == STRAGGLER else 2)
+    used = {key: evidence["built"][key] for key in ("collection", "collection_sha256", "lab1")}
+    built = {**used, "failed_job": evidence["failed"]["job"], "failed_outcome": evidence["failed"]["outcome"],
+             "failed_timed_out": evidence["failed"]["timed_out"], "shards": [_shard_of(job) for job in jobs],
+             "fights": figures["fights"][lane], "estimates": figures["estimates"]}
+    if lane == REST:
+        built["rest_rule"] = figures["rest_rule"]
+    return spec, figures["estimates"][lane][1], built
+
+
+def resume_handoff(plan: rss.Plan, facts) -> dict:
+    """The resume lanes' prerequisite: the stored GO projection's ``lab1`` (its job, c1, charge, fights, wall and
+    collection SHA) exactly ``c1_of`` re-derived now and its verdict GO, then the collection checked again now. The
+    whole projection is not re-derived: its forecast recorded the commitments before ``dx2-lab`` ran."""
+    path = gate_document(plan, "projection.json")
+    if not os.path.lexists(path):
+        raise Stop(f"the projection {path} has not been written")
+    stored = _read_trusted(path, "the projection")
+    document = _strict(stored.decode("utf-8"), f"the projection {path}")
+    if not isinstance(document, dict) or document.get("schema") != PROJECTION_SCHEMA:
+        raise _void(f"{path} is not a {PROJECTION_SCHEMA} document")
+    if document.get("verdict") != "GO":
+        raise Stop(f"the projection is {document.get('verdict')!r}, not GO: {document.get('reason')}")
+    measured = c1_of(facts)
+    if not _exact(document.get("lab1"), measured):
+        raise Stop(f"the projection's lab1 {document.get('lab1')!r} is not c1 re-derived now {measured!r}")
+    checked = collection_contract(facts, collection_manifest(plan, smoke=False))
+    return {"verdict": "GO", "projection_sha256": hashlib.sha256(stored).hexdigest(),
+            "c1_cpu_s_per_fight": measured["c1"], "collection_sha256": measured["collection_sha256"],
+            "checked_collection_sha256": checked["sha256"]}
+
+
+def settle_predecessors(facts, lane: str, lanes: dict) -> None:
+    """Every M2 lane before ``lane`` (a base lane) settled, each as its effective lane; a resumed ``dx2-lab``
+    (``lab_resumed``) through its partial evidence, and the resume lanes only then (otherwise they are skipped)."""
+    resumed = lab_resumed(facts, lanes)
+    for earlier in M2_ORDER[:M2_ORDER.index(lane)]:
+        if earlier == LAB and resumed:
+            lab_partial(facts, lanes)
+        elif earlier in RESUME_LANES and not resumed:
+            continue
+        else:
+            _settled(facts, effective_lane(facts, earlier, lanes), lanes)
 
 
 # -- the label rule and the serial booking forecast ------------------------------------------------------------------
@@ -1113,11 +1347,13 @@ def booking_need(commitment: float, current: tuple, later: list) -> float:
 
 
 def forecast_values(lane: str, *, commitment: float, ledger_committed: float, ledger_cap: float, c: float,
-                    reservation: float) -> dict:
+                    reservation: float, resume: dict | None = None) -> dict:
     """The forecast for booking ``lane`` at ``reservation`` (pure): the need, the lane that peaks it, the ledger's
-    need (``ledger_committed + need - C``) and both caps' separate checks."""
-    estimates = lane_estimates(c)
-    later = M2_ORDER[M2_ORDER.index(lane) + 1:]
+    need (``ledger_committed + need - C``) and both caps' separate checks. The resume lanes are later lanes only with
+    ``resume`` (``{lane: (E, R)}``, fix 2's resumed ``dx2-lab``); otherwise they are skipped."""
+    resume = resume or {}
+    estimates = {**lane_estimates(c), **resume}
+    later = tuple(name for name in M2_ORDER[M2_ORDER.index(lane) + 1:] if name not in RESUME_LANES or name in resume)
     expected = estimates[lane][0]
     need, peak = _booking(commitment, (expected, reservation), [estimates[name] for name in later])
     ledger_need = ledger_committed + (need - commitment)
@@ -1131,18 +1367,19 @@ def forecast_values(lane: str, *, commitment: float, ledger_committed: float, le
                       for name in later]}
 
 
-def forecast(facts, lane: str, *, reservation: float | None = None, c1: float | None = None) -> dict:
+def forecast(facts, lane: str, *, reservation: float | None = None, c1: float | None = None,
+             resume: dict | None = None) -> dict:
     """``forecast_values`` now: C is the project commitment (every ``dx-*`` and ``dx2-*`` lane; a settled lane counts
     its reconciled charge there and is never a later lane), the ledger as it stands, and c the measured c1 once
-    ``dx2-lab1`` is behind the lane (else ``LABEL_CPU_S_ESTIMATE``)."""
+    ``dx2-lab1`` is behind the lane (else ``LABEL_CPU_S_ESTIMATE``); ``resume`` as ``forecast_values``."""
     if c1 is None:
         c1 = c1_of(facts)["c1"] if M2_ORDER.index(lane) > M2_ORDER.index("dx2-lab1") else LABEL_CPU_S_ESTIMATE
     if reservation is None:
-        reservation = lane_estimates(c1)[lane][1]
+        reservation = {**lane_estimates(c1), **(resume or {})}[lane][1]
     ledger = ledger_view(facts.plan)
     return forecast_values(lane, commitment=project_commitment(facts.lanes()),
                            ledger_committed=ledger["committed_cpu_s"] / cb.CORE_H_CPU_S,
-                           ledger_cap=ledger["cap_core_h"], c=c1, reservation=reservation)
+                           ledger_cap=ledger["cap_core_h"], c=c1, reservation=reservation, resume=resume)
 
 
 def projection_verdict(c1: float, *, wall_s: float, commitment: float, ledger_committed: float,
@@ -1313,6 +1550,8 @@ def build_m2_lane(plan: rss.Plan, facts, lane: str, lanes: dict) -> tuple[dict, 
                 for index, _, _ in pin["shards"][1:]]
         return rss.lane_spec(lane, jobs, parallel=2), rule["reservation_core_h"], {**used, "lab1": measured,
                                                                                     "label_rule": rule}
+    if lane in RESUME_LANES:  # fix 2: dx2-lab's own jobs, from its partial evidence
+        return build_resume_lane(plan, facts, lane, lanes)
     if lane == "dx2-smoke-train":
         return rss.lane_spec(lane, [train_job(plan, smoke=True)]), M2_RESERVATIONS[lane], None
     if lane == "dx2-train":
@@ -1514,15 +1753,34 @@ def labels_contract(facts, lane: str) -> list[dict]:
     """A settled label lane's chunks, job by job: each output unchanged since its job ended, and its chunk verified
     (``distill_label_entry.verify_chunk``) against ``label_expectation`` for its shard, so its fight counts add up
     (fights = emitting + zero-row + fault-dropped, per shard and in total) and match the report's per-fight
-    evidence. Returns each job's shard, chunk directory, recorded chunk-manifest digest and counts."""
-    if lane not in (*LABEL_LANES[False], *LABEL_LANES[True]):
-        raise _void(f"{lane} is not a label lane ({', '.join((*LABEL_LANES[True], *LABEL_LANES[False]))})")
+    evidence. Returns each job's shard, chunk directory, recorded chunk-manifest digest and counts.
+
+    A resumed ``dx2-lab`` (fix 2, ``lab_resumed``) is never settled: here, the internal read, its chunks are its
+    successful jobs' alone (``lab_partial_chunks``); the ``labels dx2-lab`` verb and every dataset read take the bulk
+    union (``resumed_bulk_labels``). The resume lanes are label lanes like any other."""
+    if lane not in (*LABEL_LANES[False], *LABEL_LANES[True], *RESUME_LANES):
+        raise _void(f"{lane} is not a label lane "
+                    f"({', '.join((*LABEL_LANES[True], *LABEL_LANES[False], *RESUME_LANES))})")
+    if lane == LAB and lab_resumed(facts):
+        return lab_partial_chunks(facts)
     smoke = lane in LABEL_LANES[True]
     lane = effective_lane(facts, lane)
     spec, records = _settled(facts, lane)
+    return _label_chunks(facts, lane, spec["jobs"], records, smoke=smoke)
+
+
+def lab_partial_chunks(facts) -> list[dict]:
+    """A resumed ``dx2-lab``'s label evidence (fix 2): ``lab_partial``, then each successful job's chunk checked as
+    ``labels_contract`` checks a settled lane's, in schedule order. The failed job is never read."""
+    evidence = lab_partial(facts)
+    jobs = [job for job in evidence["spec"]["jobs"] if cb.job_id(LAB, job["label"]) in evidence["succeeded"]]
+    return _label_chunks(facts, LAB, jobs, evidence["succeeded"], smoke=False)
+
+
+def _label_chunks(facts, lane: str, jobs: list[dict], records: dict, *, smoke: bool) -> list[dict]:
     pin = collection_pin(facts.plan, smoke=smoke)
     out = []
-    for job in spec["jobs"]:
+    for job in jobs:
         jid = cb.job_id(lane, job["label"])
         rec = records[jid]
         index = int(_flag(job["args"], "--shards").partition(":")[0])
@@ -1634,6 +1892,35 @@ def _prerequisite_bulk_labels(plan, facts):
     return {**projection, "checked_collection_sha256": checked["sha256"]}
 
 
+def label_union(facts, *, smoke: bool = False) -> tuple[tuple[str, ...], list[dict]]:
+    """The label lanes' chunks every dataset read takes (``labels_contract``), and the lanes read: the smoke's, or
+    ``dx2-lab1`` and ``dx2-lab``. A resumed ``dx2-lab`` (fix 2) gives its successful jobs' chunks, then
+    ``dx2-lab-s``'s and ``dx2-lab-r``'s, which together must cover ``dx2-lab``'s scheduled shards exactly once and
+    never hold its failed job; otherwise VOID."""
+    if smoke or not lab_resumed(facts):
+        lanes = LABEL_LANES[smoke]
+        return lanes, [job for lane in lanes for job in labels_contract(facts, lane)]
+    first = labels_contract(facts, "dx2-lab1")
+    return ("dx2-lab1", LAB, *RESUME_LANES), first + resumed_bulk_labels(facts)
+
+
+def resumed_bulk_labels(facts) -> list[dict]:
+    """A resumed ``dx2-lab``'s bulk labels (fix 2), as ``label_union`` and ``labels dx2-lab`` read them: its
+    successful jobs' chunks (``lab_partial_chunks``), then the settled ``dx2-lab-s``'s and ``dx2-lab-r``'s (an
+    unsettled resume lane is a STOP), covering ``dx2-lab``'s scheduled shards exactly once and never its failed job
+    (otherwise VOID)."""
+    evidence = lab_partial(facts)
+    bulk = [job for lane in (LAB, *RESUME_LANES) for job in labels_contract(facts, lane)]
+    wanted = sorted(_shard_of(job) for job in evidence["spec"]["jobs"])
+    found = [job["shard"] for job in bulk]
+    if sorted(found) != wanted or len(set(found)) != len(found):
+        raise _void(f"the resumed {LAB}'s successful jobs, {STRAGGLER} and {REST} label shards {sorted(found)}, not "
+                    f"{LAB}'s scheduled {wanted} exactly once")
+    if any(job["job"] == evidence["failed"]["job"] for job in bulk):
+        raise _void(f"the resumed {LAB}'s labels hold its failed job {evidence['failed']['job']}")
+    return bulk
+
+
 def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
     """The dataset document and manifest bytes, derived read-only: the collection re-run, the label lanes settled and
     passing ``labels``, their shards covering the manifest exactly once (the smoke: its two named shards), and
@@ -1641,7 +1928,7 @@ def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
     SHA-256 the job record's digest of ``label/chunk-manifest.json``."""
     plan = facts.plan
     collection = collection_contract(facts, collection_manifest(plan, smoke=smoke), smoke=smoke)
-    jobs = [job for lane in LABEL_LANES[smoke] for job in labels_contract(facts, lane)]
+    label_lanes, jobs = label_union(facts, smoke=smoke)
     pin = {"manifest": collection_manifest(plan, smoke=smoke), "sha256": collection["sha256"],
            "shards": [(shard["index"], shard["split"], shard["entries"]) for shard in collection["shards"]]}
     wanted = smoke_label_shards(pin) if smoke else [shard["index"] for shard in collection["shards"]]
@@ -1651,7 +1938,7 @@ def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
                         f"collection {collection['sha256']} checked now")
     found = [job["shard"] for job in jobs]
     if sorted(found) != sorted(wanted) or len(set(found)) != len(found):
-        raise _void(f"the label lanes {', '.join(LABEL_LANES[smoke])} label shards {sorted(found)}, not the "
+        raise _void(f"the label lanes {', '.join(label_lanes)} label shards {sorted(found)}, not the "
                     f"collection's {sorted(wanted)} exactly once")
     jobs.sort(key=lambda job: job["shard"])
     path = dataset_path(plan, smoke=smoke)
@@ -2604,6 +2891,8 @@ M2_PREREQUISITES = {
     "dx2-rs-10x": _prerequisite_teachers,
     "dx2-lab1": _prerequisite_collection(False),
     "dx2-lab": _prerequisite_bulk_labels,
+    "dx2-lab-s": resume_handoff,
+    "dx2-lab-r": resume_handoff,
     "dx2-train": lambda plan, facts: dataset_handoff(facts),
     "dx2-rs-s1b": lambda plan, facts: student_contract(facts),
     "dx2-rep-s1": _prerequisite_gate,
@@ -2627,14 +2916,19 @@ def cmd_spec_m2(facts, lane: str) -> dict:
 
     A replay ``<L>-2`` first passes ``replay_refusal`` (``<L>-3`` never does), then runs exactly L's checks: L's
     predecessors, L's prerequisite and L's forecast, for L's spec under the replay's name. Every earlier lane is read
-    as its effective lane (``effective_lane``)."""
+    as its effective lane (``effective_lane``).
+
+    A resume lane (fix 2) first passes ``resume_refusal``; its predecessors read a resumed ``dx2-lab`` through
+    ``lab_partial`` (``settle_predecessors``, which skips the resume lanes otherwise), its forecast counts the resume
+    lanes still ahead, and ``dx2-lab-r`` refuses (STOP) a last-launch floor above its reservation."""
     plan = facts.plan
     lanes = facts.lanes()
-    if lane in M2_REPLAYS or lane in M2_SECOND_REPLAYS:
+    if lane in M2_REPLAYS or lane in M2_SECOND_REPLAYS or lane in M2_NO_REPLAYS:
         replay_refusal(facts, lane, lanes)
     base = M2_REPLAYS.get(lane, lane)
-    for earlier in M2_ORDER[:M2_ORDER.index(base)]:
-        _settled(facts, effective_lane(facts, earlier, lanes), lanes)
+    if base in RESUME_LANES:
+        resume_refusal(facts, lane, lanes)
+    settle_predecessors(facts, base, lanes)
     m1 = m1_evidence(plan)
     if lane in lanes:
         raise Stop(f"lane {lane} was already admitted ({lanes[lane]['status']}); lane names are never reused")
@@ -2643,8 +2937,8 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         raise _void(f"{path} exists: a spec is never written twice")
     checked = m2_prerequisite(plan, facts, base)
     spec, reservation, built = build_lane(plan, facts, lane, lanes)
-    if base in ("dx2-smoke-lab", "dx2-lab1", "dx2-lab"):  # the jobs pin the one collection every read saw
-        seen = {"its prerequisite checked": checked["sha256"]} if base != "dx2-lab" else {
+    if base in ("dx2-smoke-lab", "dx2-lab1", LAB, *RESUME_LANES):  # the jobs pin the one collection every read saw
+        seen = {"its prerequisite checked": checked["sha256"]} if base not in (LAB, *RESUME_LANES) else {
             "its prerequisite checked": checked["checked_collection_sha256"],
             "dx2-lab1's chunk was labelled from (the GO projection's)": checked["collection_sha256"],
             "dx2-lab1's chunk was labelled from (read by the lane builder)": built["lab1"]["collection_sha256"]}
@@ -2652,7 +2946,8 @@ def cmd_spec_m2(facts, lane: str) -> dict:
             if built["collection_sha256"] != value:
                 raise _void(f"lane {lane}'s label jobs would pin collection {built['collection_sha256']}, not the "
                             f"collection {value} {what}: the manifest changed in between")
-    fc = forecast(facts, base, reservation=reservation)
+    fc = forecast(facts, base, reservation=reservation,
+                  resume=built["estimates"] if base in RESUME_LANES else None)
     if not fc["project_fits"]:
         raise Stop(f"the project cap: booking {lane} needs {fc['need_core_h']:.6f} core-h (peak at "
                    f"{fc['peak_lane']}), past {PROJECT_CAP_M2:g}")
@@ -2670,6 +2965,12 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         raise Stop(f"last-launch floor above the approved reservation: {rule['last_launch_floor_core_h']:.6f} core-h "
                    f"against {rule['reservation_core_h']:.6f} at c1 {rule['c1_cpu_s_per_fight']:g} and timeout "
                    f"{rule['timeout_s']} s, for a user ruling (the controller never books above the approved term)")
+    if base == REST and not built["rest_rule"]["floor_fits"]:
+        rule = built["rest_rule"]
+        raise Stop(f"last-launch floor above the approved reservation: {rule['last_launch_floor_core_h']:.6f} core-h "
+                   f"against {rule['reservation_core_h']:.6f} for {REST}'s {rule['f_u']} fights at c1 "
+                   f"{rule['c1_cpu_s_per_fight']:g} and timeout {rule['timeout_s']} s, for a user ruling (the "
+                   "controller never books above the approved term)")
     write_spec(path, spec)
     commands = [[str(part) for part in command]
                 for command in pl.lane_commands(plan, spec, reservation, spec_path=path)]
@@ -2696,7 +2997,8 @@ def build_parser() -> argparse.ArgumentParser:
                                                         "M1, G_2 for M2)")
     sub = parser.add_subparsers(dest="command", required=True)
     spec = sub.add_parser("spec", help="write a lane's spec and print its three commands")
-    spec.add_argument("lane", metavar="LANE", choices=(*LANE_ORDER, *M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS),
+    spec.add_argument("lane", metavar="LANE", choices=(*LANE_ORDER, *M2_ORDER, *M2_REPLAYS, *M2_SECOND_REPLAYS,
+                                                         *M2_NO_REPLAYS),
                       help=f"a lane of {', '.join((*LANE_ORDER, *M2_ORDER))}, or a failed M2 lane's replay <lane>-2")
     sources = sub.add_parser("sources", help="check a closed recording lane's (or a report lane's) evidence")
     sources.add_argument("lane", choices=(*RECORDING, *REPORT_LANES))
@@ -2711,7 +3013,7 @@ def build_parser() -> argparse.ArgumentParser:
     collection.add_argument("--manifest", type=Path, required=True)
     collection.add_argument("--smoke", action="store_true", help="the smoke collection, from dx2-smoke-rec")
     labels = sub.add_parser("labels", help="check a closed label lane's chunks")
-    labels.add_argument("lane", choices=(*LABEL_LANES[True], *LABEL_LANES[False]))
+    labels.add_argument("lane", choices=(*LABEL_LANES[True], *LABEL_LANES[False], *RESUME_LANES))
     sub.add_parser("projection", help="project the labels from dx2-lab1 and write projection.json (exit 0 GO, "
                                       "6 STOP or ABANDON)")
     dataset = sub.add_parser("dataset", help="write the dataset manifest and its document")
@@ -2759,8 +3061,13 @@ def main(argv=None) -> int:
             elif args.command == "collection":
                 out = collection_contract(facts, args.manifest, smoke=args.smoke)
             elif args.command == "labels":
-                jobs = labels_contract(facts, args.lane)
-                out = {"lane": args.lane, "jobs": jobs, "totals": label_totals(jobs)}
+                if args.lane == LAB and lab_resumed(facts):  # fix 2: the logical dx2-lab is the bulk union
+                    jobs = resumed_bulk_labels(facts)
+                    out = {"lane": args.lane, "resumed": True, "lanes": [LAB, *RESUME_LANES], "jobs": jobs,
+                           "totals": label_totals(jobs)}
+                else:
+                    jobs = labels_contract(facts, args.lane)
+                    out = {"lane": args.lane, "jobs": jobs, "totals": label_totals(jobs)}
             elif args.command == "projection":
                 out, code = cmd_projection(facts)
             elif args.command == "dataset":

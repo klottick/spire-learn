@@ -72,6 +72,49 @@ def write_chunk(root: Path, first: int, count: int, observed: dict, *, rows: int
     return chunk
 
 
+class ChunkReceiptTests(unittest.TestCase):
+    """DISTILL-10X M2 Task 6 fix round 1: the trainer's receipt names exactly the chunk manifests it parsed, and those
+    are the bytes the dataset manifest names."""
+
+    def setUp(self):
+        scratch = Path.home() / "scratch" / "spire-learn" / "tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=scratch, prefix="distill-receipt-")
+        self.folder = Path(self.temp.name).resolve()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_discovery_parses_the_bytes_the_dataset_manifest_names(self):
+        from spire_learn.neural import distill_train
+
+        chunks = [write_chunk(self.folder, 1000, 1, observation(V128)),
+                  write_chunk(self.folder, 1001, 1, observation(V128))]
+        path = self.folder / "dataset.json"
+        manifest = build_dataset_manifest(chunks, relative_to=self.folder)
+        path.write_text(json.dumps(manifest))
+        named = {str(chunk): item["chunk_manifest_sha256"] for chunk, item in zip(chunks, manifest["chunks"])}
+        self.assertEqual(open_dataset(path).identity()["chunk_manifest_sha256"], named)
+        # A valid replacement chunk manifest appearing after the dataset manifest's check is refused at discovery.
+        target = chunks[0] / "chunk-manifest.json"
+        original = target.read_bytes()
+        replacement = json.dumps({**json.loads(original), "note": "a replacement"}).encode()
+        real = distill_train._read_dataset_manifest
+
+        def swapped(*args, **kwargs):
+            result = real(*args, **kwargs)
+            target.write_bytes(replacement)
+            return result
+
+        with patch.object(distill_train, "_read_dataset_manifest", swapped), \
+                self.assertRaisesRegex(DistillError, "differs from the dataset manifest"):
+            open_dataset(path)
+        target.write_bytes(original)
+        with self.assertRaisesRegex(DistillError, "differs from the dataset manifest"):
+            discover_dataset(chunks, expected_chunk_sha256={**named, str(chunks[1]): "0" * 64})
+        self.assertEqual(discover_dataset(chunks).chunk_manifest_sha256, named)  # no expectation: as before
+
+
 class RevisionPolicyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextlib
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -34,6 +35,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from scripts.neural import distill_label_entry as label
 from scripts.neural import full_run_entry as full
 from scripts.neural import recipe_eval_entry as recipe_eval
 from scripts.neural import run_gates
@@ -50,6 +52,8 @@ from spire_learn.neural.noncombat_heuristic import CardPriority, NoncombatHeuris
 from spire_learn.neural.run_policy import RunPolicyError
 from spire_learn.neural.scenario_support import content_sha256, json_value
 from spire_learn.neural.schema import parse_combat_descriptor
+from spire_learn.neural.worker_faults import WorkerFault
+from tests.unit import test_distill_label_runcases as label_tests
 from tests.unit import test_neural_envs_standard as standard_env_tests
 from tests.unit.test_full_run_entry import FakeBridge, FakePlayer, FakeView, _combat_frame, _lifecycle
 from tests.unit.test_full_run_recording import RecordingRun, _exit, _proceed, scenario as _capped_scenario
@@ -1507,3 +1511,256 @@ class ProbeAndSelectorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- the labeller's Ruling-2 drop (DISTILL-10X M2 Task 5) -----------------------------------------------------------
+#
+# The positive drop route is covered here and only here: the live post-merge smoke omits --drop-fault-censored, so a
+# committed Capacity fault there stops the smoke label job, as the unflagged labeller does today.
+
+ISSUED_CAUSE = {"kind": "core", "message": "native Run fault", "bound": ISSUED_BOUND}
+# _SearchFight.step's numpy, over the scripted observations (one shared object per step for both envs).
+LABEL_NUMPY = SimpleNamespace(asarray=lambda values, dtype=None: list(values), array_equal=lambda a, b: a is b)
+
+
+class _LabelVector:
+    """The labeller fight's one-slot freeze vector: it delivers step n's observation, and step ``at`` faults with
+    ``slot`` (``fault_cause(0)`` then reads ``cause``)."""
+
+    def __init__(self, observation, at, slot, cause):
+        self.observation, self.at, self.slot, self.cause = observation, at, slot, cause
+        self.steps, self.faulted = 0, False
+
+    def step(self, actions):
+        self.steps += 1
+        if self.steps == self.at:
+            self.faulted = True
+            raise BatchFaultError([self.slot])
+        return {key: [value] for key, value in self.observation(self.steps).items()}, [0.0], [False], [False], {}
+
+    def fault_cause(self, slot):
+        return self.cause if self.faulted and slot == 0 else None
+
+
+class _LabelStandalone:
+    def __init__(self, observation, error=None):
+        self.observation, self.error, self.steps = observation, error, 0
+
+    def step(self, action):
+        self.steps += 1
+        if self.error is not None:
+            raise self.error
+        return self.observation(self.steps), 0.0, False, False, {}
+
+
+class LabelSearchFight(teacher_entry._SearchFight):
+    """The labeller's fight with its real ``step`` and ``step_fault_censor`` over the fakes: decision ``at`` is the
+    vector step that freezes. ``standalone_error``: the standalone faults after the vector delivered instead."""
+
+    def __init__(self, at, *, slot=PROBE_SLOT, cause=PROBE_CAUSE, standalone_error=None):
+        cache = {}
+
+        def observation(step):
+            return cache.setdefault(step, label_tests.public(step, verbs=("play_card", "end_turn")))
+
+        vector = _LabelVector(observation, None if standalone_error else at, slot, cause)
+        super().__init__(vector, _LabelStandalone(observation, standalone_error))
+        self.observation = observation
+
+    def reset(self, case):
+        return self.observation(0), {"phase": "combat"}
+
+
+class _Malformed(LabelSearchFight):
+    """A fight whose live-step hook reports ``censor``, a stand-in with a malformed detail."""
+
+    def __init__(self, censor):
+        super().__init__(2)
+        self.fake = censor
+
+    def step_fault_censor(self, error):
+        return self.fake
+
+
+class _ScalarFault(label_tests.Fight):
+    """A scalar labeller fight whose first step raises ``error``; ``fault_cause()`` then reads ``cause``."""
+
+    def __init__(self, error, cause):
+        super().__init__(None, "victory")
+        self.error, self.cause, self.faulted = error, cause, False
+
+    def step(self, action):
+        self.actions.append(action)
+        self.faulted = True
+        raise self.error
+
+    def fault_cause(self):
+        return self.cause if self.faulted else None
+
+
+def _label_job(mixed=False, local=0):
+    return label.FightJob(case={"case_id": "s3-c2/run-000/fight-001", "entry": {"id": "x"}, "environment_seed": 1},
+                          run_id="s3-c2/run-000", shard=20000, local=local, series="train", mixed=mixed,
+                          research_seed=11, mixed_seed=12)
+
+
+def _label(fight, job, teacher, *, drop):
+    with patch.dict("sys.modules", {"numpy": LABEL_NUMPY}):
+        return label.label_fight(fight, job, label_tests.VIEW, label_tests.SCHEMA, label_tests.TURN, teacher,
+                                 player=label_tests.FakePlayer() if job.mixed else None, drop_fault_censored=drop)
+
+
+class LabelFaultDropTests(unittest.TestCase):
+    COMMITTED = {"capacity": (PROBE_CAUSE, "capacity:combat_cards", CAPACITY_DETAIL),
+                 "issued_combat_cards": (ISSUED_CAUSE, "issued_combat_cards", ISSUED_DETAIL)}
+
+    def setUp(self):
+        directory = label_tests.scratch()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.student = label_tests.write_student(self.root, self)
+
+    def label_one(self, fight, *, mixed=False, drop=True):
+        with label_tests.labelling():
+            return _label(fight, _label_job(mixed, local=1 if mixed else 0), label_tests.TEACHER, drop=drop)
+
+    def run_chunk(self, manifest, fight_for, *, drop=True):
+        """``run_chunk`` over ``manifest`` with the real ``label_fight`` on ``fight_for(job)``."""
+        def job(item):
+            job, context = item
+            return _label(fight_for(job), job, context.teacher, drop=context.drop_fault_censored)
+
+        args = label_tests.chunk_args(manifest, str(self.student), (label_tests.first_shard(manifest), 1),
+                                      drop_fault_censored=drop,
+                                      run_cases_sha256=label._file_sha256(manifest) if drop else None)
+        output = self.root / f"chunk-{len(list(self.root.glob('chunk-*')))}"
+        with label_tests.labelling(), patch.object(label, "_label_job", side_effect=job):
+            return label.run_chunk(args, output), output
+
+    def test_fault_censored_fight_dropped(self):
+        for reason, (cause, key, detail) in self.COMMITTED.items():
+            for mixed in (False, True):
+                with self.subTest(reason=reason, mixed=mixed):
+                    fight = LabelSearchFight(3, cause=cause)
+                    result = self.label_one(fight, mixed=mixed)
+                    self.assertEqual(fight.standalone.steps, 2)  # the faulting step never reached it
+                    self.assertEqual((result["rows"], result["fault_dropped"], result["censor_reason"],
+                                      result["outcome"], result["decisions"], result["dropped"]),
+                                     ([], key, reason, "censored", 3, 3))
+                    self.assertEqual(result["fight_type"], "mixed" if mixed else "teacher")
+                    counts = label._empty_counts([20000])
+                    label._count(counts, result)
+                    block = {"fights": 1, "emitting": 0, "zero_row": {"step_cap": 0, "turn_cap": 0, "no_rows": 0},
+                             "fault_dropped": {key: 1}, "escaped": 0}
+                    self.assertEqual({name: counts[name] for name in block}, block)
+                    self.assertEqual(counts["shards"]["shard-020000"], {**block, "rows": 0})
+                    self.assertEqual((counts["rows"], counts["value_rows"]), ({"train": 0, "validation": 0}, 0))
+                    self.assertEqual(counts["censored"], label._empty_counts()["censored"])  # caps only
+        # Through run_chunk on the verified collection: teacher and mixed fights of both kinds dropped and counted.
+        manifest = label_tests.build_dx_manifest(self.root)
+
+        def fight_for(job):
+            if job.local % 3 == 2:
+                return label_tests.Fight(2, "victory")
+            return LabelSearchFight(2, cause=(PROBE_CAUSE, ISSUED_CAUSE)[job.local % 3])
+
+        chunk, output = self.run_chunk(manifest, fight_for)
+        counts = chunk["counts"]
+        entries = json.loads(manifest.read_text())["shards"][0]["entries"]
+        kinds = Counter(local % 3 for local in range(entries))
+        self.assertEqual(counts["fault_dropped"], {"capacity:combat_cards": kinds[0], "issued_combat_cards": kinds[1]})
+        self.assertEqual((counts["fights"], counts["emitting"], sum(counts["rows"].values())),
+                         (entries, kinds[2], 2 * kinds[2]))
+        self.assertEqual(label.verify_chunk(output, self.expectation(manifest, counts)), chunk)
+
+    def expectation(self, manifest, counts):
+        first = label_tests.first_shard(manifest)
+        return label.chunk_expectation(
+            first_shard=first, shard_count=1, seed=label_tests.SEED, teacher="current-v2", config_sha256="c" * 64,
+            recipe_sha256=None, states_table_sha256=None,
+            mixed_checkpoint_sha256=label.checkpoint_sha256(self.student / "checkpoint-best")["sha256"],
+            mixed_every=2, roundtrip_every=1, gym_revision=label_tests.GYM, rules_epoch=label_tests.EPOCH,
+            drop_fault_censored=True,
+            **label.run_cases_expectation(manifest, first, 1, expected_epoch=label_tests.EPOCH))
+
+    def test_malformed_detail_raises(self):
+        detail = dict(CAPACITY_DETAIL)
+        malformed = {
+            "capacity at its capacity": ("capacity", {**detail, "required": 1024}),
+            "a capacity group with a space": ("capacity", {**detail, "group": "combat cards"}),
+            "an extra field": ("capacity", {**detail, "message": "SECRET"}),
+            "no detail": ("capacity", None),
+            "issued under its limit": ("issued_combat_cards", {**ISSUED_DETAIL, "attempted": 32_767}),
+            "another counter": ("issued_combat_cards", {**ISSUED_DETAIL, "counter": "combat_cards"}),
+        }
+        for what, (reason, value) in malformed.items():
+            with self.subTest(what), self.assertRaises(ValueError) as caught:
+                self.label_one(_Malformed(SimpleNamespace(reason=reason, detail_dict=lambda value=value: value)))
+            self.assertNotIn("SECRET", str(caught.exception))
+        # A valid detail without the committed live step's evidence (the step hook never reported it) raises too.
+        fight = {"case_id": "c", "outcome": "censored", "censor_reason": "capacity", "censor_detail": CAPACITY_DETAIL,
+                 "steps": 0, "max_hp_start": 80, "cpu_seconds": 0.0, "wall_seconds": 0.0}
+        with patch.object(teacher_entry, "play_fight", return_value=(fight, [])), \
+                self.assertRaisesRegex(RuntimeError, "committed live step"):
+            self.label_one(LabelSearchFight(2))
+        # Through run_chunk: the job fails and no chunk manifest is written.
+        manifest = label_tests.build_dx_manifest(self.root)
+        bad = SimpleNamespace(reason="capacity", detail_dict=lambda: {**detail, "required": 1})
+        with self.assertRaises(WorkerFault):
+            self.run_chunk(manifest, lambda job: _Malformed(bad))
+        self.assertEqual(list(self.root.glob(f"chunk-*/{label.CHUNK_MANIFEST}")), [])
+
+    def test_without_flag_refusal_unchanged(self):
+        for reason, (cause, _, _) in self.COMMITTED.items():
+            for mixed in (False, True):
+                with self.subTest(reason=reason, mixed=mixed), self.assertRaisesRegex(RuntimeError, "truncation rule"):
+                    self.label_one(LabelSearchFight(2, cause=cause), mixed=mixed, drop=False)
+        # An s3 manifest, and the production collection without the flag: the job fails, no chunk manifest.
+        for name, manifest in (("s3", label_tests.build_manifest(self.root / "s3")),
+                               ("production", label_tests.build_dx_manifest(self.root))):
+            with self.subTest(name), self.assertRaises(WorkerFault) as caught:
+                self.run_chunk(manifest, lambda job: LabelSearchFight(2), drop=False)
+            self.assertIn("truncation rule", str(caught.exception))
+        self.assertEqual(list(self.root.glob(f"chunk-*/{label.CHUNK_MANIFEST}")), [])
+        # --recipe: the flag is refused outright, and every fight's context leaves the refusal in place.
+        context = label.LabelContext(teacher=label_tests.TEACHER, gym_revision=label_tests.GYM,
+                                     schema_fingerprint=None, mixed_checkpoint=None, mixed_mapping=None)
+        self.assertIs(context.drop_fault_censored, False)
+        seen = []
+
+        @contextlib.contextmanager
+        def fight_env(case, split, **kwargs):
+            yield SimpleNamespace(reset_timing=None), label_tests._descriptor()
+
+        def labelled(*args, drop_fault_censored, **kwargs):
+            seen.append(drop_fault_censored)
+            return {"rows": []}
+
+        with patch.object(teacher_entry, "_fight_env", fight_env), \
+                patch.object(label, "_schema_for", return_value=label_tests.SCHEMA), \
+                patch.object(label, "label_fight", side_effect=labelled):
+            label._label_job((_label_job(), context))
+            label._label_job((_label_job(), dataclasses.replace(context, drop_fault_censored=True)))
+        self.assertEqual(seen, [False, True])
+        with patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            label.main(["--recipe", "configs/neural/baalorlord-standard-gym-1.2.4/recipe.json", "--teacher",
+                        "current-v2", "--teachers", str(label_tests.TEACHERS), "--seed", "1", "--shards", "1000:1",
+                        "--mixed-checkpoint", "/r1", "--output", "artifacts/development/neural-combat/distill/never",
+                        "--drop-fault-censored"])
+        self.assertIn("--drop-fault-censored needs --run-cases", err.getvalue())
+
+    def test_other_faults_still_fail(self):
+        others = {
+            "an uncommitted slot": (LabelSearchFight(2, slot={**PROBE_SLOT, "committed": False}), BatchFaultError),
+            "a reset-stage slot": (LabelSearchFight(2, slot={**PROBE_SLOT, "stage": "reset"}), BatchFaultError),
+            "a committed core fault": (LabelSearchFight(2, cause=CORE_CAUSE), BatchFaultError),
+            "a standalone fault after the vector delivered": (
+                LabelSearchFight(2, standalone_error=RunFaultError(COMPACT_TEXT)), RunFaultError),
+            "a non-native error": (LabelSearchFight(2, standalone_error=RuntimeError("boom")), RuntimeError),
+            # A scalar engine bound has no public commit evidence (Gym spire-mda): an error, flag or not.
+            "a scalar issued_combat_cards bound": (_ScalarFault(_bound_error(), CORE_CAUSE), RunFaultError),
+            "a scalar core fault": (_ScalarFault(RunFaultError("native"), CORE_CAUSE), RunFaultError),
+        }
+        for what, (fight, error) in others.items():
+            with self.subTest(what), self.assertRaises(error):
+                self.label_one(fight)

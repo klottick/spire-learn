@@ -34,7 +34,11 @@ Only that checkpoint and the final one are kept.
 chunk directory with the sha256 of its ``chunk-manifest.json``. At start-up every chunk-manifest
 hash is checked and ``verify_dataset`` runs ``ShardReader.verify`` on every shard (structure and
 file hashes: one read of the data); any mismatch refuses the run. The manifest's own sha256 is
-run metadata.
+run metadata. Verification records a ``ShardPin`` per shard (its manifest sha256 and each hashed file's
+identity, ``file_identity``) and the trainer's later reads are bound to them: each label column is
+hashed as it is copied into RAM, each open or LRU reopen maps a file only from a descriptor whose
+identity is the verified one, and after the fit ``reverify_pins`` rehashes every shard before any
+summary is returned. Any difference fails the job; the dataset is never copied.
 
 **Revision policy.** By default every chunk and shard must record exactly the live observation
 schema: schema ID, fingerprint, descriptor digest and Gym revision. A config's
@@ -49,6 +53,17 @@ batch-order generator, and ``curriculum``/``controller`` are unused seeded ``ran
 states, recorded only so the training-state contract stays explicit. All four derive from the
 one student ``seed`` (``domain_seed``). There is no resume path yet: checkpoints validate for
 ``purpose="resume"``, but nothing restores the batch order or optimizer from them.
+
+**Warm start.** ``train_student(..., init=WarmStart(...))`` copies a verified student's named tensors into the
+freshly built student (``load_state_dict(strict=True)``: the same tensor names and shapes, or a ``RuntimeError``
+before step 1). The optimizer is fresh and the batch order is the config seed's. Every checkpoint of a warm-started
+run names its parent, ``{"sha256": <checkpoint digest>, "purpose": "warm_start"}``, and the summary records the
+initial student (``init_student``). The caller verifies the source; ``WarmStart`` only carries what it read.
+
+**Publication.** ``checkpoint.save_checkpoint`` verifies the format, identity, payloads and experimental trim of what
+it writes, not its loadability, so a run publishes native checkpoints in a receipt-only epoch (gym-1.2.9); every
+public load of them is still refused until they are admitted. The summary's ``run_metadata.config_file_sha256`` is
+the SHA-256 of the config file's parsed bytes (``DistillConfig.source_sha256``; None for a config built in code).
 
 Importing this module imports neither numpy nor torch; the dataset manifest, discovery and the
 checkpoint choice are pure Python.
@@ -97,6 +112,19 @@ OUTCOME_TARGETS = {"win": 1.0, "death": -1.0, "escaped": 0.0}
 
 class DistillError(ContractError):
     """The dataset, its labels or a training invariant is malformed."""
+
+
+@dataclass(frozen=True)
+class WarmStart:
+    """A verified initial student for ``train_student``: its named tensors and the digests they were read under.
+
+    ``checkpoint_sha256`` and ``training_summary_sha256`` are the source checkpoint's and training summary's
+    digests; ``path`` is the source as given. The trainer copies the tensors and records the rest."""
+
+    tensors: Mapping[str, Any]
+    checkpoint_sha256: str
+    training_summary_sha256: str
+    path: str
 
 
 def domain_seed(seed: int, domain: str) -> int:
@@ -215,6 +243,76 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+# --- verified-file pins (stdlib) -------------------------------------------------------------
+
+IDENTITY_FIELDS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+class FileChangedError(OSError):
+    """A file's identity changed while it was read, or differs from the identity it was verified under."""
+
+
+def file_identity(status: os.stat_result) -> tuple[int, ...]:
+    """``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``: a replaced file (new inode) or a write in place
+    (new mtime and ctime; a user cannot set ctime back) changes it."""
+    return tuple(int(getattr(status, name)) for name in IDENTITY_FIELDS)
+
+
+def sha256_unchanged(handle) -> tuple[str, tuple[int, ...]]:
+    """The sha256 of an open binary file's bytes and its identity, unchanged from before the first read to after
+    the last (``FileChangedError`` otherwise)."""
+    before = file_identity(os.fstat(handle.fileno()))
+    handle.seek(0)
+    digest = hashlib.sha256()
+    for block in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(block)
+    if file_identity(os.fstat(handle.fileno())) != before:
+        raise FileChangedError(f"{getattr(handle, 'name', 'a file')} changed while it was hashed")
+    return digest.hexdigest(), before
+
+
+@dataclass(frozen=True)
+class ShardPin:
+    """What ``verify_dataset`` verified of one shard: its manifest's sha256 and the identity of every file it hashed.
+
+    A pinned reader parses only manifest bytes with that sha256 and maps only files with those identities, and
+    ``reverify_pins`` rehashes them after the fit."""
+
+    manifest_sha256: str
+    files: Mapping[str, tuple[int, ...]]
+
+
+def reverify_pins(pins: Mapping[ShardRef, ShardPin]) -> int:
+    """Every pinned shard rehashed after a fit (stdlib only); returns its rows.
+
+    The manifest bytes must still have the pinned sha256 and list exactly the pinned files, and every file must
+    still have its pinned identity and its manifest sha256. Any difference, a file swapped and restored included,
+    raises ``DistillError``.
+    """
+    rows = 0
+    for ref, pin in pins.items():
+        try:
+            data = (ref.path / "manifest.json").read_bytes()
+            if hashlib.sha256(data).hexdigest() != pin.manifest_sha256:
+                raise DistillError("its manifest differs from the verified one")
+            files = json.loads(data)["files"]
+            if not isinstance(files, dict) or set(files) != set(pin.files):
+                raise DistillError("its manifest lists other files than were verified")
+            for name in sorted(files):
+                with (ref.path / f"{name}.npy").open("rb") as handle:
+                    digest, identity = sha256_unchanged(handle)
+                if identity != tuple(pin.files[name]):
+                    raise DistillError(f"file {name} is not the verified file (its identity changed)")
+                if digest != files[name]["sha256"]:
+                    raise DistillError(f"file {name} fails its sha256")
+        except DistillError as error:
+            raise DistillError(f"{ref.path} changed after verification: {error}") from None
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise DistillError(f"{ref.path} changed after verification: {type(error).__name__}: {error}") from None
+        rows += ref.rows
+    return rows
+
+
 def build_dataset_manifest(chunk_dirs: Sequence[Path | str], *, relative_to: Path | str | None = None) -> dict:
     """The dataset manifest of finished chunks: each path and its chunk-manifest sha256 (stdlib only).
 
@@ -247,6 +345,12 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
 
     Every chunk's ``chunk-manifest.json`` must still have its recorded sha256.
     """
+    chunks, _, digest = _read_dataset_manifest(path)
+    return chunks, digest
+
+
+def _read_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], dict[str, str], str]:
+    """``load_dataset_manifest``, also returning each chunk's recorded chunk-manifest sha256 by chunk path."""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -261,7 +365,7 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
                        and isinstance(item["chunk_manifest_sha256"], str) for item in entries)):
         raise DistillError(f"a dataset manifest is {{schema: {DISTILL_DATASET_SCHEMA}, "
                            "chunks: [{path, chunk_manifest_sha256}]}")
-    chunks = []
+    chunks, recorded = [], {}
     for item in entries:
         chunk = Path(item["path"])
         chunk = (chunk if chunk.is_absolute() else path.parent / chunk).resolve()
@@ -272,9 +376,10 @@ def load_dataset_manifest(path: Path | str) -> tuple[tuple[Path, ...], str]:
         if actual != item["chunk_manifest_sha256"]:
             raise DistillError(f"{chunk} chunk manifest differs from the dataset manifest")
         chunks.append(chunk)
+        recorded[str(chunk)] = item["chunk_manifest_sha256"]
     if len(set(chunks)) != len(chunks):
         raise DistillError("the dataset manifest lists a chunk twice")
-    return tuple(chunks), hashlib.sha256(raw).hexdigest()
+    return tuple(chunks), recorded, hashlib.sha256(raw).hexdigest()
 
 
 def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | None = None,
@@ -282,8 +387,10 @@ def open_dataset(path: Path | str, *, accepted_gym_revisions: tuple[str, ...] | 
     """Load a dataset manifest, check its chunk hashes and discover the shards (stdlib only).
 
     ``expected_epoch``: see ``discover_dataset``."""
-    chunks, digest = load_dataset_manifest(path)
-    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions, expected_epoch=expected_epoch)
+    chunks, recorded, digest = _read_dataset_manifest(path)
+    # The chunk manifests discovery parses must be the bytes the dataset manifest names (one read each, hashed there).
+    dataset = discover_dataset(chunks, accepted_gym_revisions=accepted_gym_revisions, expected_epoch=expected_epoch,
+                               expected_chunk_sha256=recorded)
     return Dataset(dataset.chunks, dataset.chunk_manifest_sha256, dataset.train, dataset.validation,
                    manifest_sha256=digest)
 
@@ -306,7 +413,8 @@ def _require_chunk_epoch(chunk: Path, manifest: Mapping, expected_epoch: str) ->
 
 
 def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[str, ...] | None = None,
-                     expected_epoch: str | None = None) -> Dataset:
+                     expected_epoch: str | None = None,
+                     expected_chunk_sha256: Mapping[str, str] | None = None) -> Dataset:
     """Finished chunks' train and validation shards, sorted by shard index (stdlib only).
 
     Each chunk must hold its ``chunk-manifest.json`` (written last by the labeller); every shard
@@ -320,6 +428,10 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
     With ``expected_epoch`` (the trainer's: its config's rules epoch) each chunk is admitted only from that epoch,
     checked first, before the observation and revision-policy checks. Without it no epoch is checked: only the
     read-only ``distill_tau_entry`` omits it (``distill_export``'s critic scale checks the epoch itself).
+
+    Each ``chunk-manifest.json`` is read once: its sha256 (``chunk_manifest_sha256``) is of the bytes parsed. With
+    ``expected_chunk_sha256`` (``open_dataset``: the dataset manifest's digests by chunk path) those bytes must hash to
+    the chunk's expected digest, so the receipt names exactly the chunk manifests the run opened.
     """
     accepted = _policy(accepted_gym_revisions)
     shards: dict[str, dict[int, ShardRef]] = {series: {} for series in SERIES}
@@ -329,9 +441,13 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
         chunk = Path(chunk)
         path = chunk / CHUNK_MANIFEST
         try:
-            manifest = json.loads(path.read_text())
+            raw = path.read_bytes()
+            manifest = json.loads(raw)
         except (OSError, ValueError) as error:
             raise DistillError(f"{chunk} is not a finished label chunk: {error}") from None
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_chunk_sha256 is not None and expected_chunk_sha256.get(str(chunk)) != digest:
+            raise DistillError(f"{chunk} chunk manifest differs from the dataset manifest")
         if not isinstance(manifest, dict) or manifest.get("schema") != CHUNK_SCHEMA:
             raise DistillError(f"{chunk} is not a distillation label chunk")
         if expected_epoch is not None:
@@ -354,7 +470,7 @@ def discover_dataset(chunks: Sequence[Path], *, accepted_gym_revisions: tuple[st
                 raise DistillError(f"{chunk} gym_revision {recorded['gym_revision']} is not an accepted Gym revision")
         revision = recorded.get("gym_revision") if isinstance(recorded, dict) else None
         revision = revision if isinstance(revision, str) else None
-        manifests[str(chunk)] = _file_sha256(path)
+        manifests[str(chunk)] = digest
         for series in SERIES:
             listed = manifest["shards"][series]
             on_disk = {item.name for item in (chunk / series).iterdir()} if (chunk / series).is_dir() else set()
@@ -461,18 +577,23 @@ def label_codes() -> tuple[int, dict[int, float]]:
     return ROOT_KINDS.index("searched"), {OUTCOMES.index(name): value for name, value in OUTCOME_TARGETS.items()}
 
 
-def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | None = None):
+def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | None = None, *,
+               manifest_sha256: str | None = None, pin: ShardPin | None = None):
     """A ``ShardReader`` for ``ref`` whose observation identity is accepted for ``schema``.
 
     Without a policy this is ``ShardReader(path, schema)`` (exact identity). With one, the shard's
     identity passes ``observation_matches`` and its revision is the one its chunk recorded;
-    ``ShardError`` otherwise.
+    ``ShardError`` otherwise. ``manifest_sha256`` makes the reader parse only manifest bytes with that
+    sha256; a ``pin`` binds the manifest and every mapped file to what ``verify_dataset`` verified.
     """
     from spire_learn.neural.distill_data import ShardError, ShardReader
 
+    if pin is not None:
+        manifest_sha256 = pin.manifest_sha256
+    bound = {"manifest_sha256": manifest_sha256, "pins": None if pin is None else pin.files}
     if accepted_gym_revisions is None:
-        return ShardReader(ref.path, schema)
-    reader = ShardReader(ref.path)
+        return ShardReader(ref.path, schema, **bound)
+    reader = ShardReader(ref.path, **bound)
     recorded = reader.manifest.get("observation")
     if (not observation_matches(recorded, schema, accepted_gym_revisions)
             or recorded["gym_revision"] != ref.gym_revision):
@@ -483,11 +604,14 @@ def open_shard(ref: ShardRef, schema, accepted_gym_revisions: tuple[str, ...] | 
 
 
 def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES,
-                   accepted_gym_revisions: tuple[str, ...] | None = None) -> int:
+                   accepted_gym_revisions: tuple[str, ...] | None = None,
+                   pins: dict[ShardRef, ShardPin] | None = None) -> int:
     """``ShardReader.verify`` on every shard (structure and every file hash); returns the rows checked.
 
     Refuses (``DistillError``) on any mismatch, including a shard manifest that differs from the one
-    its chunk recorded, or a shard observation schema the revision policy does not accept.
+    its chunk recorded, or a shard observation schema the revision policy does not accept. The manifest
+    parsed is the one hashed. Given ``pins``, each verified shard's ``ShardPin`` is stored in it under its
+    ref, for ``train_student`` to bind its reads to.
     """
     from spire_learn.neural.distill_data import ShardError
 
@@ -496,10 +620,12 @@ def verify_dataset(dataset: "Dataset", schema, *, series: Sequence[str] = SERIES
         if _file_sha256(ref.path / "manifest.json") != ref.manifest_sha256:
             raise DistillError(f"{ref.path} manifest differs from its chunk manifest")
         try:
-            with open_shard(ref, schema, accepted_gym_revisions) as reader:
+            with open_shard(ref, schema, accepted_gym_revisions, manifest_sha256=ref.manifest_sha256) as reader:
                 reader.verify(schema)
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
+                if pins is not None:
+                    pins[ref] = ShardPin(ref.manifest_sha256, dict(reader.verified_identities))
         except ShardError as error:
             raise DistillError(f"{ref.path} fails verification: {error}") from None
         rows += ref.rows
@@ -524,8 +650,9 @@ class ShardLabels:
 
     @classmethod
     def read(cls, reader) -> "ShardLabels":
+        """Copies every label column from the exact bytes read, each checked against its manifest sha256."""
         np = _np()
-        a = lambda name: np.array(reader.array(f"labels.{name}"))  # noqa: E731 - copies out of the map
+        a = lambda name: reader.read_verified(f"labels.{name}")  # noqa: E731 - a hashed in-memory copy
         labels = cls(rows=reader.rows, legal_offsets=a("legal_offsets").astype(np.int64), values=a("values"),
                      choice=a("choice"), root=a("root"), outcome=a("outcome"), hp_kept=a("hp_kept"),
                      realised_v2=a("realised_v2"), value_ok=a("value_ok").astype(bool),
@@ -564,31 +691,41 @@ class ShardSet:
     """Labels of every shard in RAM; observation files mapped lazily, at most ``open_limit`` shards.
 
     Every shard's observation identity is checked against ``schema`` under ``accepted_gym_revisions``
-    (``open_shard``; exact when None).
+    (``open_shard``; exact when None). With ``pins`` (``verify_dataset``'s, one per ref) every open,
+    the first and each LRU reopen, parses only the verified manifest bytes and maps only files with
+    their verified identities (``ShardError`` otherwise); labels are always hashed as they are copied.
     """
 
     def __init__(self, refs: Sequence[ShardRef], schema, *, open_limit: int = OPEN_SHARD_LIMIT,
-                 accepted_gym_revisions: tuple[str, ...] | None = None):
+                 accepted_gym_revisions: tuple[str, ...] | None = None,
+                 pins: Mapping[ShardRef, ShardPin] | None = None):
         if open_limit < 1:
             raise ValueError("open_limit must be positive")
         self.refs = tuple(refs)
         self.schema = schema
         self.accepted_gym_revisions = accepted_gym_revisions
+        if pins is not None and (missing := [str(ref.path) for ref in self.refs if ref not in pins]):
+            raise DistillError(f"shards without a verification pin: {missing}")
+        self.pins = None if pins is None else tuple(pins[ref] for ref in self.refs)
         self._open_limit = open_limit
         self._readers: OrderedDict[int, Any] = OrderedDict()
         self.labels: list[ShardLabels] = []
-        for ref in self.refs:
-            with open_shard(ref, schema, accepted_gym_revisions) as reader:
+        for position, ref in enumerate(self.refs):
+            with self._open(position) as reader:
                 if reader.rows != ref.rows:
                     raise DistillError(f"{ref.path} has {reader.rows} rows, its chunk records {ref.rows}")
                 self.labels.append(ShardLabels.read(reader) if reader.rows else None)
         self.row_counts = tuple(ref.rows for ref in self.refs)
         self.peak_open = 0
 
+    def _open(self, position: int):
+        return open_shard(self.refs[position], self.schema, self.accepted_gym_revisions,
+                          pin=None if self.pins is None else self.pins[position])
+
     def reader(self, position: int):
         reader = self._readers.pop(position, None)
         if reader is None:
-            reader = open_shard(self.refs[position], self.schema, self.accepted_gym_revisions)
+            reader = self._open(position)
             while len(self._readers) >= self._open_limit:
                 _, oldest = self._readers.popitem(last=False)
                 oldest.close()
@@ -1114,7 +1251,8 @@ def build_student(config: DistillConfig, schema, *, device: str):
 
 
 def _save(path: Path, *, policy, optimizer, policy_generator, batch_order, config: DistillConfig,
-          step: int, counters: Mapping[str, int], run_metadata: Mapping[str, object]) -> None:
+          step: int, counters: Mapping[str, int], run_metadata: Mapping[str, object],
+          parent_checkpoint: Mapping[str, object] | None = None) -> None:
     from spire_learn.neural.checkpoint import identity_payload, save_checkpoint
 
     if config.identity.objective_id != DISTILL_OBJECTIVE_ID:
@@ -1136,7 +1274,7 @@ def _save(path: Path, *, policy, optimizer, policy_generator, batch_order, confi
                 "next_decision_sequence": 0,
                 "saved_inflight_record_count": 0,
             },
-            "parent_checkpoint": None,
+            "parent_checkpoint": None if parent_checkpoint is None else dict(parent_checkpoint),
         })
 
 
@@ -1147,11 +1285,16 @@ def _json_line(handle, event: Mapping[str, object]) -> None:
 
 def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path, *, device: str = "cpu",
                   gate=None, log_every: int = 50, clock: Callable[[], float] = time.perf_counter,
-                  provenance: Mapping[str, object] | None = None) -> dict[str, object]:
+                  provenance: Mapping[str, object] | None = None,
+                  init: WarmStart | None = None,
+                  pins: Mapping[ShardRef, ShardPin] | None = None) -> dict[str, object]:
     """Train one student; writes ``train_log.jsonl``, the kept checkpoints and returns the summary.
 
     ``output`` must be a fresh or empty directory. ``gate`` (``wait(stage)``/``release()``) is consulted before
-    training and at every validation interval. Faults raise; nothing is retried.
+    training and at every validation interval. ``init`` warm-starts the student from a verified one (see the
+    module's "Warm start"). ``pins`` (``verify_dataset``'s) bind every shard read to the verified files and, after
+    the fit, ``reverify_pins`` rehashes them before any summary is returned (see the module's "Dataset"). Faults
+    raise; nothing is retried.
     """
     import torch
 
@@ -1170,8 +1313,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
     if not dataset.validation or not any(ref.rows for ref in dataset.validation):
         raise DistillError("the dataset has no validation rows")
     accepted = config.accepted_gym_revisions
-    train_set = ShardSet(train_refs, schema, accepted_gym_revisions=accepted)
-    validation_set = ShardSet(dataset.validation, schema, accepted_gym_revisions=accepted)
+    train_set = ShardSet(train_refs, schema, accepted_gym_revisions=accepted, pins=pins)
+    validation_set = ShardSet(dataset.validation, schema, accepted_gym_revisions=accepted, pins=pins)
     run_metadata = {
         "operation": "distill-train",
         "config_sha256": config.config_sha256,
@@ -1186,6 +1329,7 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
         "train_shards": [ref.index for ref in train_refs],
         "dataset_sha256": dataset.identity()["dataset_sha256"],
         "dataset_manifest_sha256": dataset.manifest_sha256,
+        "config_file_sha256": config.source_sha256,
     }
     if accepted is not None:  # absent without a policy, so default runs record exactly what they did
         run_metadata["accepted_gym_revisions"] = list(accepted)
@@ -1203,7 +1347,11 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
                     "train_prefix_rows_by_gym_revision": rows_by_gym_revision(train_refs)},
         "seeds": {domain: domain_seed(config.seed, domain) for domain in RNG_DOMAINS},
         "provenance": dict(provenance or {}),
+        "init_student": None if init is None else {
+            "path": init.path, "checkpoint_sha256": init.checkpoint_sha256,
+            "training_summary_sha256": init.training_summary_sha256},
     }
+    parent_checkpoint = None if init is None else {"sha256": init.checkpoint_sha256, "purpose": "warm_start"}
     log = (output / "train_log.jsonl").open("x", encoding="utf-8")
     # GPU wait events go to the log as they happen (earlier ones, e.g. before qualification, first).
     attach = getattr(gate, "set_journal", None)
@@ -1217,6 +1365,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
     try:
         gate.wait("train-start")
         policy = build_student(config, schema, device=device)
+        if init is not None:  # strict: the same tensor names and shapes, before the optimizer and step 1
+            policy.load_state_dict(dict(init.tensors), strict=True)
         summary["parameter_count"] = int(sum(parameter.numel() for parameter in policy.parameters()))
         optimizer = torch.optim.Adam(policy.parameters(), lr=hyper.learning_rate, eps=ADAM_EPS)
         policy_generator = torch.Generator(device="cpu")
@@ -1258,13 +1408,16 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
                 eval_model += result.model_seconds
                 path = candidates / f"step-{step:08d}"
                 _save(path, policy=policy, optimizer=optimizer, policy_generator=policy_generator,
-                      batch_order=order, config=config, step=step, counters=counters, run_metadata=run_metadata)
+                      batch_order=order, config=config, step=step, counters=counters, run_metadata=run_metadata,
+                      parent_checkpoint=parent_checkpoint)
                 records.append(EvalRecord(step, result.metrics["regret"], result.metrics["value_loss"],
                                           result.regret_rows, result.run_hashes))
                 evaluation = {"step": step, **result.metrics}
                 evaluations.append(evaluation)
                 _json_line(log, {"event": "validation", **evaluation, "peak_rss_bytes": _peak_rss_bytes()})
                 gate.release()
+        if pins is not None:  # after the fit: the shards read are still the verified bytes, or no summary
+            _json_line(log, {"event": "reverified", "shards": len(pins), "rows": reverify_pins(pins)})
         chosen, tied = choose_checkpoint(records)
         final_step = hyper.gradient_steps
         final = output / "checkpoint-final"
@@ -1310,7 +1463,8 @@ def train_student(config: DistillConfig, schema, dataset: Dataset, output: Path,
 __all__ = [
     "ADAM_EPS", "BATCH_ROWS", "EVAL_EVERY", "MAX_GRAD_NORM", "OPEN_SHARD_LIMIT", "RNG_DOMAINS",
     "SHUFFLE_WINDOW_SHARDS", "VALUE_HEADS", "VALUE_HEAD_WEIGHT", "BatchOrder", "BatchTargets", "Dataset",
-    "DistillError", "EvalRecord", "LossTerms", "ShardLabels", "ShardRef", "ShardSet", "ValidationResult",
+    "DistillError", "EvalRecord", "FileChangedError", "LossTerms", "ShardLabels", "ShardPin", "ShardRef", "ShardSet",
+    "ValidationResult", "WarmStart", "file_identity", "reverify_pins", "sha256_unchanged",
     "batch_targets", "build_student", "choose_checkpoint", "collate_observations",
     "build_dataset_manifest", "timing_summary", "label_codes", "load_dataset_manifest", "open_dataset", "verify_dataset", "OUTCOME_TARGETS",
     "discover_dataset", "domain_seed", "evaluate", "loss_terms", "observation_matches", "open_shard",

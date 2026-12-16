@@ -30,6 +30,8 @@ from spire_learn.neural.runner import _config_projection
 
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS = ROOT / "artifacts/development/neural-combat"
+S1B = ROOT / "configs/neural/distill-gym-1.2.9/s1b.toml"
+S1B_SMOKE = ROOT / "configs/neural/distill-gym-1.2.9/s1b-smoke.toml"
 GYM = "731fca0e0341d80e7cf08a8be7a03be1fa32c3f1"
 COMPACT = "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"
 MAPPING = f"spire-learn-standard-combat-compact-v1@{COMPACT}+gym-1.2.4"
@@ -245,6 +247,45 @@ class DistillConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only to evaluate"):
             load_neural_config(_write(self.folder, "train.toml", eval_toml(self.folder, operation="train",
                                                                              split="train")))
+
+    def test_s1b_configs(self):
+        cfg, smoke = load_distill_config(S1B), load_distill_config(S1B_SMOKE)
+        self.assertEqual((cfg.device, cfg.seed, cfg.eval_every, cfg.distill.gradient_steps), ("cpu", 1, 250, 2625))
+        self.assertEqual((smoke.distill.gradient_steps, smoke.eval_every), (100, 50))
+        self.assertEqual(cfg.distill.tau, 0.021474358974358898)
+        self.assertEqual(cfg.distill.learning_rate, 3e-4)
+        self.assertEqual(cfg.environment_revision, "7130cd19d52d5af6d19c87ed84bf268258029173")
+        self.assertIsNone(cfg.accepted_gym_revisions)
+        self.assertTrue(cfg.identity.accepted_raw_mode_mappings["standard-standalone"].endswith("+gym-1.2.9"))
+        self.assertEqual(cfg.source_sha256, hashlib.sha256(S1B.read_bytes()).hexdigest())
+        # S3-C1's model and the rest of its distill settings; only the step count separates the smoke.
+        s3_c1 = load_distill_config(ROOT / "configs/neural/distill-gym-1.2.8/s3-c1.toml")
+        self.assertEqual(cfg.model, s3_c1.model)
+        self.assertEqual(cfg.identity.config_hashes["model"], s3_c1.identity.config_hashes["model"])
+        self.assertEqual(cfg.distill, replace(s3_c1.distill, gradient_steps=2625))
+        self.assertEqual(smoke.distill, replace(cfg.distill, gradient_steps=100))
+        self.assertEqual((smoke.device, smoke.seed, smoke.identity.accepted_raw_mode_mappings),
+                         (cfg.device, cfg.seed, cfg.identity.accepted_raw_mode_mappings))
+        self.assertIsNone(cfg.runtime_gpu_uuid)
+        self.assertEqual(cfg.output_root, ARTIFACTS / "distill/gym-1.2.9/distill-10x/train")
+        self.assertEqual(smoke.output_root, cfg.output_root)
+
+    def test_source_sha256_is_the_parsed_bytes(self):
+        path = _write(self.folder, "distill.toml", distill_toml())
+        original = hashlib.sha256(path.read_bytes()).hexdigest()
+        real_load = config_module.tomllib.load
+        real_loads = config_module.tomllib.loads
+
+        def rewrite_then(parse, *args, **kwargs):
+            result = parse(*args, **kwargs)
+            path.write_text(distill_toml(seed=7))  # the file changes after its bytes were read
+            return result
+
+        with patch.object(config_module.tomllib, "load", lambda *a, **k: rewrite_then(real_load, *a, **k)), \
+                patch.object(config_module.tomllib, "loads", lambda *a, **k: rewrite_then(real_loads, *a, **k)):
+            config = load_distill_config(path)
+        self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), original)
+        self.assertEqual((config.seed, config.source_sha256), (1, original))
 
     def test_dataset_manifest_and_data_fraction_prefix(self):
         chunks = [write_chunk(self.folder, 1008, 2), write_chunk(self.folder, 1000, 3, rows=lambda index: index - 999)]

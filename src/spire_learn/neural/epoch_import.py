@@ -14,9 +14,9 @@ digest. Its SHA-256 and the target digests are pinned in ``PINNED_IMPORTS`` by t
 **The loading boundary.** ``require_loadable`` is the one check every checkpoint load (``checkpoint.
 preflight_checkpoint``, for every purpose) and every run-policy load (``run_policy._load_run_policy``,
 ``stage2_player.stage2_summary``) runs before it reaches the weights. In a ``RECEIPT_ONLY_EPOCHS`` epoch the only
-loadable artifacts are the pinned imports: the artifact must match a pinned digest, its import tree must match the
-pinned receipt file and the receipt must target the expected epoch. Warm start from a pinned import is allowed;
-resume is not. In a historical epoch loading behaves as before, but only when the artifact's recorded epoch is the
+loadable artifacts are the pinned imports and, in a registry epoch, the admitted entries below: a pinned artifact must
+match a pinned digest, its import tree must match the pinned receipt file and the receipt must target the expected
+epoch. Warm start from a pinned import is allowed; resume is not. In a historical epoch loading behaves as before, but only when the artifact's recorded epoch is the
 expected one.
 
 **Native run policies (RUN-SEARCH M1, spec §1 "Native trust and admission").** In a ``REGISTRY_EPOCHS`` epoch a run
@@ -24,8 +24,16 @@ policy loads only if it is a pinned import or an entry admitted to the epoch's h
 (``registry_entries``), which only ``scripts/neural/native_registry.py`` writes, on the host, from the host job record of
 a supervised container job that succeeded. ``read_verified_run_policy`` is the one run-policy reader: it reads the
 summary, config, vocab and checkpoint once into ``VerifiedPolicyFiles`` and every check, the caller's pin and the
-weights use those bytes. Combat checkpoints and students stay receipt-only (``_require_pinned``). The registry's path
-is derived from the repository root only (``registry_path``); ``_TEST_ROOT`` is a test-only override of that root.
+weights use those bytes. The registry's path is derived from the repository root only (``registry_path``);
+``_TEST_ROOT`` is a test-only override of that root.
+
+**Native students (DISTILL-10X M2).** In a registry epoch a combat student (or its chosen checkpoint) loads only if it
+is the pinned S1 import (evaluation and warm start) or the path of exactly one admitted production ``student`` entry
+(evaluation only), whose digests are its summary's and its chosen checkpoint's files and whose fine-tune config is
+pinned (``NATIVE_STUDENT_CONFIGS``). ``native_registry.py`` appends such an entry only from the host record of a
+successful ``distill-train`` job. ``read_verified_student`` and ``read_verified_checkpoint`` are the readers: they read
+the summary and every file of the chosen checkpoint once, by descriptor and within ``MAX_STUDENT_BYTES``, into
+``VerifiedStudentFiles``, and the loader (``checkpoint.load_checkpoint``) uses exactly those bytes. Resume is refused.
 
 Every refusal is an ``EpochMismatchError`` naming both epochs, its subclass ``EpochImportError`` for an import that
 cannot be made or a receipt that does not verify, or its subclass ``NativeTrustError`` for a registry, path or
@@ -49,7 +57,9 @@ import tomllib
 from types import MappingProxyType
 
 from spire_learn.neural import checkpoint as _checkpoint
-from spire_learn.neural.checkpoint_digest import checkpoint_sha256, file_sha256
+from spire_learn.neural.checkpoint_digest import (
+    checkpoint_sha256, checkpoint_sha256_from_digests, checkpoint_sha256_of, file_sha256,
+)
 from spire_learn.neural.contracts import NeuralIdentity
 from spire_learn.neural.gym_contracts import (
     LEGACY_RUN_POLICY_EPOCH, PINNED_CONTRACT, PINNED_STUDENT_TEMPLATE, STANDARD_COMPACT_PRESET, EpochMismatchError,
@@ -89,6 +99,10 @@ class EpochImportError(EpochMismatchError):
 class NativeTrustError(EpochMismatchError):
     """A run policy refused by the native trust boundary: neither a pinned import nor an admitted registry entry of the
     requested scope, a refused path, or a native registry that does not verify."""
+
+
+class _ByteAllowanceError(NativeTrustError):
+    """A file refused inside its read because it exceeds the reader's byte allowance (``_read_leaf``'s ``limit``)."""
 
 
 @dataclass(frozen=True)
@@ -594,26 +608,42 @@ def _check_receipt_fields(receipt: Mapping, path: Path, name: str, pin: Mapping[
         raise EpochImportError(f"receipt {path} disagrees with the ruling or its pin: {wrong}{pair}")
 
 
-def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str) -> dict:
+def _verify_receipt(root: Path, name: str, pin: Mapping[str, str], expected_epoch: str, *,
+                    snapshot: tuple[bytes, Mapping[str, str]] | None = None) -> dict:
+    """The import at ``root`` against its pinned receipt: the receipt file is the pinned one and agrees with the
+    ruling, the tree is exactly the receipted files and the target digests are its files'.
+
+    ``snapshot`` is ``(receipt bytes, {relative path: SHA-256})`` already read through directory descriptors (the
+    registry-epoch student reader); every check then runs over those bytes. Without it the receipt and the tree are
+    read from ``root`` by path, as before."""
     ruled = RULED_IMPORTS[name]
     pair = _pair(name, ruled, expected_epoch)
     path = root / RECEIPT_NAME
-    if path.is_symlink() or not path.is_file():
-        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
-    data = path.read_bytes()
+    if snapshot is None:
+        if path.is_symlink() or not path.is_file():
+            raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME}{pair}")
+        data = path.read_bytes()
+    else:
+        data = snapshot[0]
     if _sha256(data) != pin.get("receipt_sha256"):
         raise EpochImportError(f"receipt {path} does not match its pinned SHA-256{pair}")
     receipt = _loads(data, f"receipt {path}")
     _check_receipt_fields(receipt, path, name, pin, expected_epoch)
-    files, recorded = _tree_files(root), receipt.get("target_files")
+    files, recorded = (_tree_files(root) if snapshot is None else dict(snapshot[1])), receipt.get("target_files")
     if not isinstance(recorded, dict) or files != recorded:
         recorded = recorded if isinstance(recorded, dict) else {}
         differ = sorted(path for path in set(files) | set(recorded) if files.get(path) != recorded.get(path))
         raise EpochImportError(f"{root} does not match its receipt: {', '.join(differ)} added, removed or "
                                f"changed{pair}")
+    if ruled.kind == "student":
+        if snapshot is None:
+            checkpoint = checkpoint_sha256(root / STUDENT_CHECKPOINT)["sha256"]
+        else:
+            prefix = f"{STUDENT_CHECKPOINT}/"
+            checkpoint = checkpoint_sha256_from_digests({file[len(prefix):]: digest for file, digest in files.items()
+                                                         if file.startswith(prefix)})
     if receipt.get("target_summary_sha256") != files.get(SUMMARY) or (
-            ruled.kind == "student"
-            and receipt.get("target_checkpoint_sha256") != checkpoint_sha256(root / STUDENT_CHECKPOINT)["sha256"]):
+            ruled.kind == "student" and receipt.get("target_checkpoint_sha256") != checkpoint):
         raise EpochImportError(f"receipt {path} target digests disagree with its files{pair}")
     return receipt
 
@@ -734,7 +764,7 @@ SCOPES = ("production", "smoke", "qualification")
 ZERO_SHA256 = "0" * 64
 MAX_LINEAGE_DEPTH = 32
 RUNNER_OUTPUT_ENV = "SPIRE_LEARN_RUNNER_OUTPUT"
-REGISTRY_KINDS = ("batch", "run-policy", "boss-init", "arm")
+REGISTRY_KINDS = ("batch", "run-policy", "boss-init", "arm", "student")
 POLICY_ENTRY_KINDS = ("run-policy", "boss-init")
 _COMMON_ENTRY_FIELDS = frozenset({"seq", "prev_sha256", "kind", "scope"})
 # The exact fields of the entry kinds fixed so far (preflight ruling C3, option 1); ``native_registry.py`` documents
@@ -753,8 +783,21 @@ BATCH_ENTRY_FIELDS = LEGACY_BATCH_ENTRY_FIELDS | {"win_counters"}
 # batch, its jobs with each job's record digests and host record SHA-256 (preflight ruling C4).
 ARM_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {
     "panel", "policy_sha256", "policy_round", "search_identity", "jobs", "digests", "job_record_sha256s"}
+# An admitted native combat student (DISTILL-10X M2, ``native_registry.append_student``): its training job, its
+# directory, the digests of its summary and of every file of its chosen checkpoint (``<chosen>/<name>``), the job's
+# host record SHA-256, its parent (S1's pinned checkpoint digest, the warm start) and the inputs admission bound.
+STUDENT_ENTRY_FIELDS = _COMMON_ENTRY_FIELDS | {"job", "path", "digests", "job_record_sha256", "parent_sha256", "inputs"}
+STUDENT_INPUTS = frozenset({"config_sha256", "dataset_sha256", "g_run"})
+# The file SHA-256 of the one fine-tune config a native student may be admitted from (``configs/neural/
+# distill-gym-1.2.9/s1b.toml``, DISTILL-10X M2's S1b; the smoke config is never pinned here).
+S1B_CONFIG_SHA256 = "ed54017b45d9d046c9324e99c050a349879975bb5225d46e3b9a40dde8367a6c"
+NATIVE_STUDENT_CONFIGS = frozenset({S1B_CONFIG_SHA256})
+# The bytes one student read may consume: a whole checkpoint and its metadata (257 MiB). The summary is also capped
+# at the metadata limit.
+MAX_STUDENT_BYTES = _checkpoint.MAX_CHECKPOINT_BYTES + _checkpoint.MAX_METADATA_BYTES
 _POLICY_ENTRY_CORE = frozenset({"job", "path", "digests", "job_record_sha256", "parent_sha256", "depth"})
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 # Test-only: the repository root the registry path and the policy path rule are derived from. Production code never
 # sets it, and no production CLI or function takes a registry path.
 _TEST_ROOT: Path | None = None
@@ -811,6 +854,17 @@ def canonical_entry_line(entry: Mapping) -> bytes:
     return json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
 
 
+def _plain_relative(path: object) -> bool:
+    return (isinstance(path, str) and bool(path) and not path.startswith("/")
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
+def _student_file(name: object) -> bool:
+    """``<chosen>/<file>``: one plain checkpoint directory name and one plain file name."""
+    parts = name.split("/") if isinstance(name, str) else []
+    return len(parts) == 2 and all(part not in ("", ".", "..") for part in parts)
+
+
 def _check_entry_shape(entry: dict, number: int, what: str) -> None:
     def need(ok: bool, why: str) -> None:
         if not ok:
@@ -824,10 +878,7 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
         need(set(entry) == RUN_POLICY_ENTRY_FIELDS, f"a run-policy entry has exactly {sorted(RUN_POLICY_ENTRY_FIELDS)}")
     if kind in POLICY_ENTRY_KINDS:
         need(_POLICY_ENTRY_CORE <= set(entry), f"a {kind} entry needs {sorted(_POLICY_ENTRY_CORE)}")
-        path = entry["path"]
-        need(isinstance(path, str) and bool(path) and not path.startswith("/")
-             and all(part not in ("", ".", "..") for part in path.split("/")),
-             "path is not a plain repository-relative path")
+        need(_plain_relative(entry["path"]), "path is not a plain repository-relative path")
         digests = entry["digests"]
         need(isinstance(digests, dict) and SUMMARY in digests and all(
             isinstance(name, str) and _is_sha256(digest) for name, digest in digests.items()),
@@ -837,6 +888,27 @@ def _check_entry_shape(entry: dict, number: int, what: str) -> None:
         need(type(entry["depth"]) is int and 1 <= entry["depth"] <= MAX_LINEAGE_DEPTH,
              f"depth must be an integer in 1..{MAX_LINEAGE_DEPTH}")
         need(isinstance(entry["job"], str) and bool(entry["job"]), "job is not a job ID")
+    if kind == "student":
+        need(set(entry) == STUDENT_ENTRY_FIELDS, f"a student entry has exactly {sorted(STUDENT_ENTRY_FIELDS)}")
+        need(_plain_relative(entry["path"]), "path is not a plain repository-relative path")
+        need(isinstance(entry["job"], str) and bool(entry["job"]), "job is not a job ID")
+        need(_is_sha256(entry["job_record_sha256"]), "job_record_sha256 must be a SHA-256 value")
+        need(entry["parent_sha256"] == PINNED_IMPORTS["s1"]["target_checkpoint_sha256"],
+             "parent_sha256 is not the S1 import's pinned checkpoint digest (a native student warm-starts from S1)")
+        digests = entry["digests"]
+        files = [name for name in digests if name != SUMMARY] if isinstance(digests, dict) else []
+        need(isinstance(digests, dict) and SUMMARY in digests and bool(files)
+             and all(_student_file(name) for name in files) and len({name.split("/")[0] for name in files}) == 1
+             and all(_is_sha256(digest) for digest in digests.values()),
+             "digests is not {summary.json, <chosen>/<file>: SHA-256} over one chosen checkpoint")
+        inputs = entry["inputs"]
+        need(isinstance(inputs, dict) and set(inputs) == STUDENT_INPUTS,
+             f"inputs is exactly {sorted(STUDENT_INPUTS)}")
+        need(_is_sha256(inputs["config_sha256"]) and inputs["config_sha256"] in NATIVE_STUDENT_CONFIGS,
+             f"inputs.config_sha256 {inputs['config_sha256']!r} is not a pinned native student config")
+        need(_is_sha256(inputs["dataset_sha256"]), "inputs.dataset_sha256 must be a SHA-256 value")
+        need(isinstance(inputs["g_run"], str) and _HEX40.match(inputs["g_run"]) is not None,
+             "inputs.g_run must be a 40-hex revision")
     if kind == "arm":
         need(set(entry) == ARM_ENTRY_FIELDS, f"an arm entry has exactly {sorted(ARM_ENTRY_FIELDS)}")
         need(isinstance(entry["panel"], str) and bool(entry["panel"]), "panel is not text")
@@ -1047,9 +1119,12 @@ def _open_policy_directory(directory: Path, what: str) -> tuple[int, str]:
         raise
 
 
-def _read_leaf(directory_fd: int, name: str, what: str) -> bytes:
+def _read_leaf(directory_fd: int, name: str, what: str, *, limit: int | None = None) -> bytes:
     """One file of an opened policy directory: opened without following a symlink and without blocking (a FIFO
-    never stalls the reader), refused unless it is a regular file, then read once."""
+    never stalls the reader), refused unless it is a regular file, then read once.
+
+    With ``limit`` at most ``limit + 1`` bytes are read and a file longer than ``limit`` is refused inside the read,
+    before its end is reached (the student readers' byte allowance)."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
     except OSError as error:
@@ -1058,23 +1133,26 @@ def _read_leaf(directory_fd: int, name: str, what: str) -> bytes:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise NativeTrustError(f"{what}: {name} is not a regular file")
-        chunks = []
-        while chunk := os.read(fd, 1 << 20):
+        chunks, total = [], 0
+        while chunk := os.read(fd, 1 << 20 if limit is None else min(1 << 20, limit + 1 - total)):
             chunks.append(chunk)
+            total += len(chunk)
+            if limit is not None and total > limit:
+                raise _ByteAllowanceError(f"{what}: {name} exceeds its {limit}-byte allowance")
         return b"".join(chunks)
     finally:
         os.close(fd)
 
 
-def _lexical_policy_path(path: object) -> tuple[Path, str]:
-    """A registry-epoch policy path: absolute, with no empty, ``.`` or ``..`` component and no trailing slash (an
-    alias or an escape is refused, not normalised)."""
+def _lexical_policy_path(path: object, noun: str = "run policy") -> tuple[Path, str]:
+    """A registry-epoch policy (or student, or checkpoint: ``noun``) path: absolute, with no empty, ``.`` or ``..``
+    component and no trailing slash (an alias or an escape is refused, not normalised)."""
     text = os.fspath(path)
     if not isinstance(text, str):
-        raise TypeError("a run-policy path must be text")
-    what = f"run policy {text}"
+        raise TypeError(f"a {noun} path must be text")
+    what = f"{noun} {text}"
     if not text.startswith("/"):
-        raise NativeTrustError(f"{what}: a run policy in a registry epoch is named by an absolute path")
+        raise NativeTrustError(f"{what}: a {noun} in a registry epoch is named by an absolute path")
     parts = text[1:].split("/")
     if ".." in parts:
         raise NativeTrustError(f"{what}: '..' components are refused (a path may not escape or alias)")
@@ -1296,13 +1374,267 @@ def read_verified_run_policy(path, *, expected_epoch: str | None, purpose: str,
     return _read_policy_files(directory, route="historical", check_summary=historical)
 
 
+# --- native students (DISTILL-10X M2) ----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class VerifiedStudentFiles:
+    """A gym-1.2.9 student read once: its summary and every file of its chosen checkpoint, and the route that admitted
+    them. Only ``read_verified_student`` and ``read_verified_checkpoint`` construct it.
+
+    ``path`` is the raw text the caller gave (the student directory, or its chosen checkpoint directory);
+    ``relative`` is the student directory's repository-relative path. ``route`` is ``pinned`` (the S1 import) or
+    ``admitted`` (``entry`` is the registry's ``student`` entry). ``checkpoint`` maps each file name of the chosen
+    checkpoint ``chosen_name`` to its bytes."""
+
+    path: str
+    relative: str
+    summary: bytes
+    chosen_name: str
+    checkpoint: Mapping[str, bytes]
+    route: str
+    entry: Mapping | None = None
+
+    @property
+    def summary_sha256(self) -> str:
+        return _sha256(self.summary)
+
+    @property
+    def checkpoint_digest(self) -> dict:
+        """The checkpoint digest mapping ``{"sha256", "files"}`` of the bytes read (``provenance.checkpoint``)."""
+        return checkpoint_sha256_of(self.checkpoint)
+
+    @property
+    def checkpoint_sha256(self) -> str:
+        """The checkpoint digest string (an actor's ``expected_checkpoint_sha256``)."""
+        return self.checkpoint_digest["sha256"]
+
+
+def _student_digests(files: VerifiedStudentFiles) -> dict[str, str]:
+    """``{summary.json, <chosen>/<name>: SHA-256}`` of the bytes read: what a student entry's ``digests`` records."""
+    return {SUMMARY: files.summary_sha256,
+            **{f"{files.chosen_name}/{name}": _sha256(data) for name, data in sorted(files.checkpoint.items())}}
+
+
+def student_chosen_name(summary: Mapping) -> str | None:
+    """The basename of a student summary's ``chosen.checkpoint``, if it is a plain directory name (else None)."""
+    chosen = summary.get("chosen") if isinstance(summary, Mapping) else None
+    value = chosen.get("checkpoint") if isinstance(chosen, Mapping) else None
+    name = value.rpartition("/")[2] if isinstance(value, str) else ""
+    if name in ("", ".", "..") or ".partial-" in name:
+        return None
+    return name
+
+
+def _resume_refused(what: str, expected_epoch: str) -> NativeTrustError:
+    sources = ", ".join(sorted({ruled.source_epoch for ruled in RULED_IMPORTS.values()
+                                if ruled.target_epoch == expected_epoch})) or "no epoch"
+    return NativeTrustError(f"{what}: resume is refused in rules epoch {expected_epoch}, which loads only the "
+                            f"receipted Ruling-1 imports from {sources}, for evaluation and warm start")
+
+
+def _read_chosen_checkpoint(directory_fd: int, chosen: str, what: str, consumed: int) -> dict[str, bytes]:
+    """Every file of the chosen checkpoint directory, each read once within the remaining byte allowance; the
+    directory, opened no-follow, must hold exactly the regular files read."""
+    try:
+        fd = os.open(chosen, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+    except OSError as error:
+        reason = "is a symlink" if error.errno == errno.ELOOP else f"cannot be opened ({error.strerror})"
+        raise NativeTrustError(f"{what}: its chosen checkpoint {chosen} {reason}") from None
+    try:
+        names = sorted(os.listdir(fd))
+        files: dict[str, bytes] = {}
+        for name in names:
+            files[name] = _read_leaf(fd, name, f"{what} {chosen}", limit=MAX_STUDENT_BYTES - consumed)
+            consumed += len(files[name])
+        if sorted(os.listdir(fd)) != names:
+            raise NativeTrustError(f"{what}: its chosen checkpoint {chosen} changed while it was read")
+    finally:
+        os.close(fd)
+    if not files:
+        raise NativeTrustError(f"{what}: its chosen checkpoint {chosen} is empty")
+    return files
+
+
+def _check_student_epoch(summary: Mapping, files: VerifiedStudentFiles, expected_epoch: str, what: str) -> None:
+    """Every rules epoch the bytes record (the summary's ``rules_epoch`` and identity mappings, and the chosen
+    checkpoint's metadata mappings, which is required) is ``expected_epoch``."""
+    recorded = []
+    if "rules_epoch" in summary:
+        recorded.append(summary["rules_epoch"])
+    identity = summary.get("identity")
+    mappings = identity.get("accepted_raw_mode_mappings") if isinstance(identity, Mapping) else None
+    if isinstance(mappings, Mapping):
+        recorded.append(identity_epoch(mappings))
+    if "metadata.json" not in files.checkpoint:
+        raise NativeTrustError(f"{what}: its chosen checkpoint {files.chosen_name} has no metadata.json")
+    metadata = _loads(files.checkpoint["metadata.json"], f"{what} {files.chosen_name}/metadata.json")
+    identity = metadata.get("identity")
+    mappings = identity.get("accepted_raw_mode_mappings") if isinstance(identity, Mapping) else None
+    if not isinstance(mappings, Mapping):
+        raise NativeTrustError(f"{what}: its chosen checkpoint metadata declares no raw-mode mappings")
+    recorded.append(identity_epoch(mappings))
+    for found in recorded:
+        _mismatch(found, expected_epoch, what)
+
+
+def _pinned_student_name(files: VerifiedStudentFiles) -> str | None:
+    """The pinned student import whose summary or checkpoint digest the bytes read have (a tampered import is then
+    refused against its receipt, naming what changed); None for neither."""
+    matches = [name for name, pin in PINNED_IMPORTS.items()
+               if name in RULED_IMPORTS and RULED_IMPORTS[name].kind == "student"
+               and (pin.get("target_summary_sha256") == files.summary_sha256
+                    or pin.get("target_checkpoint_sha256") == files.checkpoint_sha256)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _bind_pinned_student(files: VerifiedStudentFiles, summary: Mapping, name: str, expected_epoch: str, what: str,
+                         directory_fd: int) -> VerifiedStudentFiles:
+    """The pinned import (S1), from descriptor reads only: its receipt (read through the same directory descriptor)
+    is verified over the bytes already read (``_verify_receipt``'s snapshot), the directory holds nothing else, and
+    both import markers (the summary's and the checkpoint metadata's) are checked in those bytes."""
+    ruled = RULED_IMPORTS[name]
+    pair = _pair(name, ruled, expected_epoch)
+    root = repository_root() / files.relative
+    # The receipt spends what remains of the student's byte allowance, and is itself at most MAX_METADATA_BYTES.
+    consumed = len(files.summary) + sum(len(data) for data in files.checkpoint.values())
+    try:
+        receipt_bytes = _read_leaf(directory_fd, RECEIPT_NAME, what,
+                                   limit=min(_checkpoint.MAX_METADATA_BYTES, MAX_STUDENT_BYTES - consumed))
+    except _ByteAllowanceError:
+        raise
+    except NativeTrustError:
+        raise EpochImportError(f"{root} has no receipt {RECEIPT_NAME} that is a regular file{pair}") from None
+    extra = sorted(set(os.listdir(directory_fd)) - {SUMMARY, RECEIPT_NAME, files.chosen_name})
+    for entry in extra:
+        mode = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False).st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise EpochImportError(f"Ruling-1 import {root} contains {entry}, which is not a regular file (symlinks, "
+                                   f"FIFOs and other special entries are refused){pair}")
+    if extra or files.chosen_name != STUDENT_CHECKPOINT:
+        raise EpochImportError(f"{root} does not match its receipt: {', '.join(extra or [files.chosen_name])} "
+                               f"added, removed or changed{pair}")
+    receipt = _verify_receipt(root, name, PINNED_IMPORTS[name], expected_epoch,
+                              snapshot=(receipt_bytes, _student_digests(files)))
+    block = epoch_import_block(name, ruled)
+    if summary.get("epoch_import") != block or summary.get("rules_epoch") != expected_epoch:
+        raise EpochImportError(f"{what} does not carry the epoch_import marker{pair}")
+    metadata = _loads(files.checkpoint["metadata.json"], f"{what} {STUDENT_CHECKPOINT}/metadata.json")
+    marker = metadata.get("parent_checkpoint")
+    if (not isinstance(marker, dict) or marker.get("epoch_import") != block
+            or marker.get("sha256") != receipt["source_checkpoint_sha256"]):
+        raise EpochImportError(f"{what} {STUDENT_CHECKPOINT} does not carry the epoch_import marker{pair}")
+    return dataclasses.replace(files, route="pinned")
+
+
+def _admitted_student(files: VerifiedStudentFiles, expected_epoch: str, purpose: str,
+                      what: str) -> VerifiedStudentFiles:
+    """Exactly one production ``student`` entry has the student's path and the digests of the bytes read, with a
+    pinned config; an admitted student loads for evaluation only."""
+    entries = registry_entries(expected_epoch)
+    matches = [entry for entry in entries if entry["kind"] == "student" and entry["path"] == files.relative]
+    if not matches:
+        sources = ", ".join(sorted({ruled.source_epoch for ruled in RULED_IMPORTS.values()
+                                    if ruled.target_epoch == expected_epoch})) or "no epoch"
+        raise NativeTrustError(f"{what} is not a pinned Ruling-1 import and not admitted to the {expected_epoch} "
+                               f"native registry: rules epoch {expected_epoch} loads only the receipted imports from "
+                               f"{sources} and the students admitted from successful supervised training jobs")
+    if len(matches) > 1:
+        raise NativeTrustError(f"{what} is admitted more than once (seq {[entry['seq'] for entry in matches]})")
+    entry = matches[0]
+    if entry["scope"] != "production":
+        raise NativeTrustError(f"{what} is admitted with scope {entry['scope']} (seq {entry['seq']}); a student "
+                               "loads only from a production entry")
+    if purpose != "evaluate":
+        raise NativeTrustError(f"{what}: an admitted native student loads for evaluation only, not {purpose} "
+                               f"(seq {entry['seq']})")
+    read = _student_digests(files)
+    differ = sorted(name for name in set(read) | set(entry["digests"]) if read.get(name) != entry["digests"].get(name))
+    if differ:
+        raise NativeTrustError(f"{what}: the files read are not the admitted digests (seq {entry['seq']}): "
+                               f"{', '.join(differ)} added, removed or changed")
+    if entry["inputs"]["config_sha256"] not in NATIVE_STUDENT_CONFIGS:
+        raise NativeTrustError(f"{what}: its entry (seq {entry['seq']}) cites no pinned native student config")
+    return dataclasses.replace(files, route="admitted", entry=MappingProxyType(dict(entry)))
+
+
+def _read_verified_student(path, *, expected_epoch: str, purpose: str, checkpoint: bool) -> VerifiedStudentFiles:
+    if purpose not in _PURPOSES:
+        raise ValueError(f"purpose must be one of {_PURPOSES}")
+    if expected_epoch not in REGISTRY_EPOCHS:
+        raise ValueError(f"the verified student readers are for a registry epoch ({', '.join(sorted(REGISTRY_EPOCHS))}"
+                         f"), not {expected_epoch!r}")
+    # 1. The raw text, before anything is opened: plain and absolute, no symlink component, and a directory.
+    target, what = _lexical_policy_path(path, _NOUNS["checkpoint" if checkpoint else "student"])
+    if purpose == "resume":
+        raise _resume_refused(what, expected_epoch)
+    directory = target.parent if checkpoint else target
+    try:
+        policy_relative_path(target, what)
+        # 2. One descriptor walk from the trusted root, then each file read once within MAX_STUDENT_BYTES.
+        directory_fd, relative = _open_policy_directory(directory, what)
+    except NativeTrustError as error:  # where it may live: name what the epoch loads
+        sources = ", ".join(sorted({ruled.source_epoch for ruled in RULED_IMPORTS.values()
+                                    if ruled.target_epoch == expected_epoch})) or "no epoch"
+        raise NativeTrustError(f"{error}; it is not a pinned Ruling-1 import or an admitted native student: rules "
+                               f"epoch {expected_epoch} loads only the receipted imports from {sources} and the "
+                               "admitted native students, under the repository root") from None
+    try:
+        summary_bytes = _read_leaf(directory_fd, SUMMARY, what,
+                                   limit=min(_checkpoint.MAX_METADATA_BYTES, MAX_STUDENT_BYTES))
+        summary = _loads(summary_bytes, f"{what} {SUMMARY}")
+        chosen = student_chosen_name(summary)
+        if chosen is None:
+            raise NativeTrustError(f"{what}: its summary chooses no plain checkpoint directory")
+        if checkpoint and target.name != chosen:
+            raise NativeTrustError(f"{what} is not its student's chosen checkpoint {chosen}")
+        files = VerifiedStudentFiles(
+            path=os.fspath(path), relative=relative, summary=summary_bytes, chosen_name=chosen,
+            checkpoint=MappingProxyType(_read_chosen_checkpoint(directory_fd, chosen, what, len(summary_bytes))),
+            route="registry")
+        # 3. The route: the pinned S1 import, or an admitted entry; then every epoch the bytes record.
+        pinned = _pinned_student_name(files)
+        if pinned is not None:
+            files = _bind_pinned_student(files, summary, pinned, expected_epoch, what, directory_fd)
+    finally:
+        os.close(directory_fd)
+    if pinned is None:
+        files = _admitted_student(files, expected_epoch, purpose, what)
+    _check_student_epoch(summary, files, expected_epoch, what)
+    return files
+
+
+def read_verified_student(path: str, *, expected_epoch: str, purpose: str) -> VerifiedStudentFiles:
+    """The one gym-1.2.9 student reader: its summary and every file of its chosen checkpoint are read once, and the
+    returned bytes are what every later check, receipt and load use.
+
+    Before anything is opened the raw text ``path`` must be absolute and plain (no ``..``, ``//``, ``/./`` or trailing
+    slash; ``_lexical_policy_path``) and have no symlink component below the repository root
+    (``policy_relative_path``); ``resume`` is refused. The directory is then reached from a root descriptor
+    (``_open_policy_directory``); ``summary.json`` (at most ``MAX_METADATA_BYTES``) and every file of the checkpoint its
+    ``chosen.checkpoint`` basename names are read with ``_read_leaf`` within ``MAX_STUDENT_BYTES`` in all, each refused
+    inside its read once past the allowance. Every rules epoch the bytes record must be ``expected_epoch``. Accepted:
+
+    - **pinned**: the S1 import, its receipt verified over the descriptor reads, both markers in the bytes read;
+      ``evaluate`` and ``warm_start``;
+    - **admitted**: exactly one production ``student`` entry with this path and the digests of the bytes read, its
+      config pinned (``NATIVE_STUDENT_CONFIGS``); ``evaluate`` only."""
+    return _read_verified_student(path, expected_epoch=expected_epoch, purpose=purpose, checkpoint=False)
+
+
+def read_verified_checkpoint(path: str, *, expected_epoch: str, purpose: str) -> VerifiedStudentFiles:
+    """``read_verified_student`` for a checkpoint directory, which must be ``<student dir>/<chosen>``: the summary is
+    read from the parent's descriptor and must choose this checkpoint."""
+    return _read_verified_student(path, expected_epoch=expected_epoch, purpose=purpose, checkpoint=True)
+
+
 def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpose: str) -> None:
     """Refuse ``path`` unless it may load in rules epoch ``expected_epoch`` for ``purpose``.
 
     ``kind`` is ``checkpoint`` (a checkpoint directory), ``student`` (a distillation output: ``summary.json`` and its
-    chosen ``checkpoint-best``) or ``run-policy`` (a run-policy directory, which ``read_verified_run_policy`` decides,
-    in scope ``production``). ``expected_epoch`` None is a pre-epoch identity (historical). Checkpoints and students
-    stay receipt-only in a receipt-only epoch: no registry entry ever admits one."""
+    chosen checkpoint) or ``run-policy`` (a run-policy directory, which ``read_verified_run_policy`` decides, in scope
+    ``production``). ``expected_epoch`` None is a pre-epoch identity (historical). In a registry epoch a student or
+    checkpoint is decided by ``read_verified_student`` or ``read_verified_checkpoint`` (the pinned import, or an
+    admitted ``student`` entry); in another receipt-only epoch it stays receipt-only (``_require_pinned``)."""
     if kind not in LOADABLE_KINDS:
         raise ValueError(f"loadable kind must be one of {LOADABLE_KINDS}")
     if purpose not in _PURPOSES:
@@ -1311,6 +1643,10 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
         raise ValueError("the expected rules epoch must be non-empty text or None")
     if kind == "run-policy":  # the raw spelling: a registry epoch refuses an aliased path, never normalises it
         read_verified_run_policy(path, expected_epoch=expected_epoch, purpose=purpose)
+        return
+    if expected_epoch in REGISTRY_EPOCHS:  # the raw spelling too
+        reader = read_verified_checkpoint if kind == "checkpoint" else read_verified_student
+        reader(path, expected_epoch=expected_epoch, purpose=purpose)
         return
     path = Path(path)
     if expected_epoch in RECEIPT_ONLY_EPOCHS:
@@ -1321,13 +1657,15 @@ def require_loadable(kind: str, path: Path, *, expected_epoch: str | None, purpo
 
 __all__ = [
     "ARM_ENTRY_FIELDS", "BATCH_ENTRY_FIELDS", "EPOCH_IMPORT_SCHEMA", "IMPORT_ROOT", "LEGACY_BATCH_ENTRY_FIELDS",
-    "LOADABLE_KINDS", "MAX_LINEAGE_DEPTH", "PINNED_IMPORTS",
+    "LOADABLE_KINDS", "MAX_LINEAGE_DEPTH", "MAX_STUDENT_BYTES", "NATIVE_STUDENT_CONFIGS", "PINNED_IMPORTS",
     "POLICY_ENTRY_KINDS", "RECEIPT_NAME", "RECEIPT_ONLY_EPOCHS", "RECEIPT_SCHEMA", "REGISTRY_DIR", "REGISTRY_EPOCHS",
-    "REGISTRY_KINDS", "RULED_IMPORTS", "RULING_1", "RUN_POLICY_ENTRY_FIELDS", "SCOPES", "STUDENT_TEMPLATES",
+    "REGISTRY_KINDS", "RULED_IMPORTS", "RULING_1", "RUN_POLICY_ENTRY_FIELDS", "S1B_CONFIG_SHA256", "SCOPES",
+    "STUDENT_ENTRY_FIELDS", "STUDENT_INPUTS", "STUDENT_TEMPLATES",
     "ZERO_SHA256", "DirectoryDurabilityError", "EpochImportError", "NativeTrustError", "PublicationDurabilityError",
-    "Receipt", "RuledImport", "VerifiedPolicyFiles",
+    "Receipt", "RuledImport", "VerifiedPolicyFiles", "VerifiedStudentFiles",
     "canonical_entry_line", "epoch_import_block", "expected_import_context", "identity_epoch", "import_run_policy",
     "import_student", "mapping_epoch", "parse_registry", "policy_lineage", "policy_relative_path", "publish_directory",
-    "read_verified_run_policy", "registry_entries", "registry_lock_path", "registry_path", "repository_root",
-    "require_loadable", "ruled_import", "template_identity", "verify_published",
+    "read_verified_checkpoint", "read_verified_run_policy", "read_verified_student", "registry_entries",
+    "registry_lock_path", "registry_path", "repository_root", "require_loadable", "ruled_import",
+    "student_chosen_name", "template_identity", "verify_published",
 ]

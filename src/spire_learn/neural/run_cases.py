@@ -9,7 +9,12 @@ Pinned rules (plan "Pinned constants"):
 
 - **Fight selection.** Every ``supported`` start, except Act 1 hallway fights (``kind == "hallway"``, Ruling X), which
   are kept when the first byte of ``sha256("s3-hallway:" + case_id)`` is < 64. ``case_id`` is the chunk's
-  ``run-NNN/fight-NNN``.
+  ``run-NNN/fight-NNN``. This is selection ``s3``, the default; a manifest that names no ``selection`` is ``s3``.
+- **Selection ``elite-boss-v1``** (DISTILL-10X M2, the user's uniform choice of 2026-12-15). A ``supported`` start is
+  kept iff its ``kind`` is ``elite`` or ``boss`` and the first byte of ``sha256("dx-keep:" + case_id)`` is < 78; every
+  other supported start is excluded as ``dx_unselected``. The manifest records ``"selection": "elite-boss-v1"`` and
+  the rule as ``rules.selection_elite_boss``. Every other stage-3 rule (the split, shard identity, reset seeds, the
+  record cap and the packing) is unchanged. ``plan_train_shards`` is the pure plan of both selections.
 - **Validation split.** A run, with all its fights, is validation when the first byte of
   ``sha256("s3-val:" + record_sha256)`` is < 13. Train and validation fights go to separate shards (train first).
 - **Shard identity.** Cycle c's shard j has global index ``10000·c + j`` (j < 4096); the case at position ``local`` resets
@@ -86,6 +91,10 @@ CYCLE_ORDINAL_STRIDE = 2**20
 SHARD_ORDINAL_STRIDE = 256
 HALLWAY_KEEP_BELOW = 64  # 25%
 VALIDATION_BELOW = 13  # about 5%
+S3_SELECTION, ELITE_BOSS_SELECTION = "s3", "elite-boss-v1"
+SELECTIONS = (S3_SELECTION, ELITE_BOSS_SELECTION)
+DX_KEEP_BELOW = 78  # about 30%
+DX_KINDS = frozenset({"elite", "boss"})
 RS_PANEL, RS_PARTITION, RS_PANEL_SIZE = "selection-256", "selection", 256
 R3_SEED = 2026120101
 RS_ORDINAL_BASE = 2**33 + 2**20
@@ -131,10 +140,17 @@ MAX_RECORD_BYTES = 8 * 2**20
 
 FIGHT_KINDS = ("hallway", "elite", "boss", "event", "other")
 THINNED = "act1_hallway_unselected"
+DX_UNSELECTED = "dx_unselected"
 OVER_CAP = "record_over_cap"
 NOT_CHOSEN = "not_chosen"
 EXCLUSION_REASONS = (run_recipes.UNSUPPORTED_BOUNDARY, run_recipes.INCOMPATIBLE_REPLAY, run_recipes.CENSORED,
                      THINNED, OVER_CAP)
+# A train manifest's exclusions by selection, each reason counted from zero.
+_SELECTION_EXCLUSIONS = {
+    S3_SELECTION: EXCLUSION_REASONS,
+    ELITE_BOSS_SELECTION: (run_recipes.UNSUPPORTED_BOUNDARY, run_recipes.INCOMPATIBLE_REPLAY, run_recipes.CENSORED,
+                           DX_UNSELECTED, OVER_CAP),
+}
 
 _START_KEYS = frozenset({"case_id", "entry_id", "run_id", "record_sha256", "steps", "act", "floor", "boss", "kind",
                          "encounter", "partition", "start_class"})
@@ -155,6 +171,11 @@ _RULES = {
     "shard_identity": "global index 10000*c + j, j < 4096",
     "reset_seed": "environment_seed_for('train', replica=201, ordinal=c*2**20 + j*256 + local)",
 }
+_ELITE_BOSS_RULES = {
+    "selection_elite_boss": "supported starts of kind elite or boss, kept iff sha256('dx-keep:' + case_id)[0] < 78",
+    **{key: value for key, value in _RULES.items() if key != "selection"},
+}
+_SELECTION_RULES = {S3_SELECTION: _RULES, ELITE_BOSS_SELECTION: _ELITE_BOSS_RULES}
 _RS_RULES = {
     "selection": "per run: supported boss or elite start with the smallest sha256('rs256:' + case_id), "
                  "else the smallest over all supported starts",
@@ -205,12 +226,30 @@ def validation_split(record_sha256: str) -> str:
     return "validation" if _first_byte("s3-val:" + record_sha256) < VALIDATION_BELOW else "train"
 
 
-def _selection(starts: Iterable[Mapping]) -> tuple[list[dict], Counter]:
-    """The selected starts (copies, input order) and the excluded ones counted by reason."""
+def dx_selected(case_id: str) -> bool:
+    """Whether ``elite-boss-v1`` keeps a supported elite or boss start: ``sha256("dx-keep:" + case_id)`` first byte
+    < 78."""
+    return _first_byte("dx-keep:" + case_id) < DX_KEEP_BELOW
+
+
+def _check_selection(selection: object) -> str:
+    if not isinstance(selection, str) or selection not in SELECTIONS:
+        raise RunCasesError(f"selection must be one of {', '.join(SELECTIONS)}")
+    return selection
+
+
+def _selection(starts: Iterable[Mapping], selection: str = S3_SELECTION) -> tuple[list[dict], Counter]:
+    """The starts ``selection`` keeps (copies, input order) and the excluded ones counted by reason."""
+    _check_selection(selection)
     chosen, excluded = [], Counter()
     for start in starts:
         if start["start_class"] != run_recipes.SUPPORTED:
             excluded[start["start_class"]] += 1
+        elif selection == ELITE_BOSS_SELECTION:
+            if start["kind"] in DX_KINDS and dx_selected(start["case_id"]):
+                chosen.append(dict(start))
+            else:
+                excluded[DX_UNSELECTED] += 1
         elif start["act"] == 1 and start["kind"] == "hallway" and not hallway_selected(start["case_id"]):
             excluded[THINNED] += 1
         else:
@@ -610,18 +649,28 @@ class _Fight:
 
     @property
     def key(self) -> tuple[int, int]:
-        return _run_index(self.start["run_id"]), _fight_number(self.start["case_id"])
+        return _start_key(self.start)
 
 
-def _pack(fights: Sequence[_Fight]) -> list[list[_Fight]]:
-    """Consecutive shards of at most 256 entries and 64 MiB of distinct records; nothing is dropped."""
+def _start_key(start: Mapping) -> tuple[int, int]:
+    return _run_index(start["run_id"]), _fight_number(start["case_id"])
+
+
+def _fight_record(fight: _Fight) -> tuple[str, int]:
+    return fight.start["record_sha256"], fight.record_size
+
+
+def _pack(fights: Sequence, record_of=_fight_record) -> list[list]:
+    """Consecutive shards of at most 256 entries and 64 MiB of distinct records; nothing is dropped.
+
+    ``record_of(item)`` is an item's record (SHA-256, size); by default the item is a ``_Fight``."""
     shards, current, held, total = [], [], set(), 0
     for fight in fights:
-        digest = fight.start["record_sha256"]
-        extra = 0 if digest in held else fight.record_size
+        digest, size = record_of(fight)
+        extra = 0 if digest in held else size
         if current and (len(current) == MAX_SHARD_ENTRIES or total + extra > MAX_SHARD_RECORD_BYTES):
             shards.append(current)
-            current, held, total, extra = [], set(), 0, fight.record_size
+            current, held, total, extra = [], set(), 0, size
         current.append(fight)
         if digest not in held:
             held.add(digest)
@@ -712,10 +761,42 @@ def _publish(out: Path, build) -> dict:
     return json.loads((out / "manifest.json").read_text(encoding="utf-8"))
 
 
-def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder: Mapping | None = None) -> dict:
-    """Cycle ``cycle``'s training shards from successful ``stage2-train`` recording chunks of ``COLLECT_ROUND(cycle)``.
+def plan_train_shards(starts: Sequence[Mapping], record_sizes: Mapping[str, int], *,
+                      selection: str) -> tuple[list[tuple[str, list[dict]]], Counter]:
+    """The pure shard plan of a cycle's training build over its ``fight_starts`` rows: ``selection``'s fights, those
+    whose record (``record_sizes``: bytes by record SHA-256) is over the Gym's 8 MiB cap excluded, sorted by (run,
+    fight), split by run record and packed, train shards first.
+
+    Returns ``(split, starts)`` per shard in shard-index order (the starts are copies) and the exclusions by reason,
+    each of the selection's reasons counted from zero. ``build_train_shards`` builds exactly this plan."""
+    selection = _check_selection(selection)
+    excluded = Counter(dict.fromkeys(_SELECTION_EXCLUSIONS[selection], 0))
+    chosen, dropped = _selection(starts, selection)
+    excluded.update(dropped)
+    kept = []
+    for start in chosen:
+        size = record_sizes.get(start["record_sha256"])
+        if type(size) is not int or size < 0:
+            raise RunCasesError(f"{start['case_id']}: no size for its record {start['record_sha256']}")
+        if size > MAX_RECORD_BYTES:
+            excluded[OVER_CAP] += 1
+        else:
+            kept.append(start)
+    kept.sort(key=_start_key)
+    record_of = lambda start: (start["record_sha256"], record_sizes[start["record_sha256"]])  # noqa: E731
+    plan = [(split, shard) for split in ("train", "validation")
+            for shard in _pack([start for start in kept if validation_split(start["record_sha256"]) == split],
+                               record_of)]
+    return plan, excluded
+
+
+def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder: Mapping | None = None,
+                       selection: str = S3_SELECTION) -> dict:
+    """Cycle ``cycle``'s training shards from successful ``stage2-train`` recording chunks of ``COLLECT_ROUND(cycle)``,
+    by ``selection`` (``s3`` or ``elite-boss-v1``): the shards of ``plan_train_shards``.
 
     ``builder`` (optional) is recorded as is, for the build's own learner revision and dirty state."""
+    selection = _check_selection(selection)
     round_index = collect_round(cycle)
     read = _read_chunks(chunks, panel=TRAIN_PANEL, partition=TRAIN_PARTITION, seed=S2_TRAIN_SEED)
     epoch = PINNED_CONTRACT.rules_epoch  # every source was admitted in it (_check_provenance)
@@ -725,27 +806,17 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
     # COLLECT_RUNS: the cycle-start (stage-2) run policy with the cycle's current student (both checked with the
     # summary); their hashes are recorded in the identity.
     identity = read[0].identity
-    excluded = Counter(dict.fromkeys(EXCLUSION_REASONS, 0))
-    selected = []
-    for fight in _fights(read, lambda chunk: chunk.starts):
-        chosen, dropped = _selection([fight.start])
-        excluded.update(dropped)
-        if not chosen:
-            continue
-        if fight.record_size > MAX_RECORD_BYTES:
-            excluded[OVER_CAP] += 1
-            continue
-        selected.append(fight)
+    fights = {fight.start["case_id"]: fight for fight in _fights(read, lambda chunk: chunk.starts)}
+    sizes = {chunk.records[run_id]: chunk.record_sizes[run_id] for chunk in read for run_id in chunk.run_ids}
+    plan, excluded = plan_train_shards([fight.start for fight in fights.values()], sizes, selection=selection)
+    packed = [(split, [fights[start["case_id"]] for start in shard]) for split, shard in plan]
+    selected = [fight for _, shard in packed for fight in shard]
     if not selected:
         # A collection failure, never an empty manifest (read_manifest refuses one). Counts only.
         counts = ", ".join(f"{reason} {count}" for reason, count in excluded.items())
         raise RunCasesError(f"no fight start was selected from {sum(len(chunk.starts) for chunk in read)} starts "
                             f"in {len(read)} chunks (exclusions: {counts}); nothing is published")
     split_of = lambda fight: validation_split(fight.start["record_sha256"])  # noqa: E731
-    selected.sort(key=lambda fight: fight.key)
-    packed = ([("train", shard) for shard in _pack([fight for fight in selected if split_of(fight) == "train"])]
-              + [("validation", shard) for shard in _pack([fight for fight in selected
-                                                            if split_of(fight) == "validation"])])
     if len(packed) > SHARDS_PER_CYCLE:
         raise RunCasesError(f"{len(packed)} shards exceed the cycle's {SHARDS_PER_CYCLE}")
     run_splits = Counter(validation_split(digest) for chunk in read for digest in chunk.records.values())
@@ -767,10 +838,10 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
             block = _write_shard(staging / "shards" / name, rows, fights, annotations, "train",
                                  identity["character"], identity["ascension"])
             shards.append({"name": name, "index": index, "split": split, **block})
-        return {
+        manifest = {
             "schema": SCHEMA, "role": TRAIN_ROLE, "cycle": cycle, "round": round_index, "identity": identity,
             "rules_epoch": epoch, "gym_revision": identity["gym_revision"],
-            "sources": [chunk.source() for chunk in read], "rules": _RULES,
+            "sources": [chunk.source() for chunk in read], "rules": _SELECTION_RULES[selection],
             "caps": {"entries": MAX_SHARD_ENTRIES, "shard_record_bytes": MAX_SHARD_RECORD_BYTES,
                      "record_bytes": MAX_RECORD_BYTES},
             "counts": {"starts": sum(len(chunk.starts) for chunk in read),
@@ -780,6 +851,9 @@ def build_train_shards(chunks: Sequence[Path], *, cycle: int, out: Path, builder
                        "record_bytes": sum(shard["record_bytes"] for shard in shards)},
             "exclusions": dict(excluded), "shards": shards, "builder": None if builder is None else dict(builder),
         }
+        if selection != S3_SELECTION:  # an s3 manifest names no selection, as before selections existed
+            manifest["selection"] = selection
+        return manifest
 
     return _publish(out, build)
 
@@ -1010,6 +1084,16 @@ def record_rules_id(data: bytes) -> str:
     return rules_id
 
 
+def manifest_selection(data: Mapping) -> str:
+    """A train manifest's selection: ``elite-boss-v1`` when it names it, ``s3`` when it names none (every manifest
+    built before selections existed, and every ``s3`` build since). Any other value is refused unechoed."""
+    if "selection" not in data:
+        return S3_SELECTION
+    if data["selection"] != ELITE_BOSS_SELECTION:
+        raise RunCasesError(f"a train manifest's selection must be {ELITE_BOSS_SELECTION!r} or absent ({S3_SELECTION})")
+    return ELITE_BOSS_SELECTION
+
+
 def parse_manifest(data: bytes, manifest: Path, *, role: str, expected_epoch: str) -> dict:
     """``read_manifest`` over manifest bytes the caller has already read (and hashed): one snapshot for both."""
     if role not in ROLE_SPLITS:
@@ -1036,7 +1120,18 @@ def parse_manifest(data: bytes, manifest: Path, *, role: str, expected_epoch: st
         cycle = _cycle(data.get("cycle"))
         if data.get("round") != collect_round(cycle):
             raise RunCasesError(f"{manifest}: round is not COLLECT_ROUND({cycle})")
+        try:
+            selection = manifest_selection(data)
+        except RunCasesError as error:
+            raise RunCasesError(f"{manifest}: {error}") from None
+        rules = data.get("rules")
+        if selection == ELITE_BOSS_SELECTION and rules != _ELITE_BOSS_RULES:
+            raise RunCasesError(f"{manifest}: an {ELITE_BOSS_SELECTION} manifest does not record its rules")
+        if selection == S3_SELECTION and isinstance(rules, dict) and "selection_elite_boss" in rules:
+            raise RunCasesError(f"{manifest}: names no selection but records the {ELITE_BOSS_SELECTION} rule")
     else:
+        if "selection" in data:
+            raise RunCasesError(f"{manifest}: an rs-eval manifest names no selection")
         # Dispatch on the panel (RS-256 manifests carry "panel": "RS-256"); an unknown panel is refused.
         _rs_panel_rules(data.get("panel"), Path(manifest))
         if data["panel"] != RS256_PANEL:
@@ -1209,9 +1304,12 @@ __all__ = [
     "build_rs_panel",
     "build_train_shards",
     "collect_round",
+    "dx_selected",
     "hallway_selected",
     "load_shard",
+    "manifest_selection",
     "parse_manifest",
+    "plan_train_shards",
     "read_manifest",
     "record_rules_id",
     "rs129_reset_seed",

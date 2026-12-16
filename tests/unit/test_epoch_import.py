@@ -39,7 +39,9 @@ from spire_learn.neural import checkpoint as checkpoint_module
 from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import run_policy, stage2_player
 from spire_learn.neural.checkpoint import CheckpointCompatibilityError, identity_payload, preflight_checkpoint
-from spire_learn.neural.checkpoint_digest import checkpoint_sha256
+from spire_learn.neural.checkpoint_digest import (
+    checkpoint_sha256, checkpoint_sha256_from_digests, checkpoint_sha256_of,
+)
 from spire_learn.neural.gym_contracts import (
     GYM_V1_2_8_CONTRACT, PINNED_CONTRACT, STANDARD_COMPACT_PRESET, EpochMismatchError,
 )
@@ -168,13 +170,27 @@ def pin_fixture_import(test: unittest.TestCase, root: Path, name: str = "s1") ->
 
     For tests of other loader behaviour whose fixture is not a real import: the summary gains the import's
     ``rules_epoch`` and ``epoch_import`` marker, a receipt (with the real ruled source SHAs) is written over the
-    directory's final files, and ``PINNED_IMPORTS`` holds it. Its checkpoint metadata is left as the fixture wrote it,
-    so a full checkpoint preflight still refuses it (that path is tested above with real imports)."""
+    directory's final files, and ``PINNED_IMPORTS`` holds it. A student's chosen checkpoint metadata gains only the
+    import's marker and target mapping (the verified reader checks both markers), so a full checkpoint preflight still
+    refuses it (that path is tested above with real imports). A gym-1.2.9 student is read only under the repository
+    root: a fixture outside it gets its parent directory as the test root."""
+    resolved = Path(root).resolve()
+    if not resolved.is_relative_to(ei.repository_root()):
+        test.enterContext(patch.object(ei, "_TEST_ROOT", resolved.parent))
     ruled = ei.RULED_IMPORTS[name]
+    block = ei.epoch_import_block(name, ruled)
     path = root / "summary.json"
     summary = json.loads(path.read_text())
-    summary.update(rules_epoch=ruled.target_epoch, epoch_import=ei.epoch_import_block(name, ruled))
+    summary.update(rules_epoch=ruled.target_epoch, epoch_import=block)
     path.write_text(json.dumps(summary))
+    if ruled.kind == "student":
+        metadata_path = root / ei.student_chosen_name(summary) / "metadata.json"
+        metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+        metadata.setdefault("identity", {}).setdefault("accepted_raw_mode_mappings",
+                                                       {"standard-standalone": NEW_MAPPING})
+        metadata["parent_checkpoint"] = {"sha256": ruled.source_checkpoint_sha256, "rules_epoch": ruled.source_epoch,
+                                         "epoch_import": block}
+        metadata_path.write_text(json.dumps(metadata))
     (root / ei.RECEIPT_NAME).unlink(missing_ok=True)  # a fixture rewritten in place is pinned afresh
     document, receipt_sha = ei._write_receipt(root, name, ruled)
     pin = {"receipt_sha256": receipt_sha, "target_summary_sha256": document["target_summary_sha256"]}
@@ -259,7 +275,12 @@ class RulingTests(unittest.TestCase):
         self.assertNotIn("structural_only", inspect.signature(preflight_checkpoint).parameters)
         identity = ei.template_identity(TARGET_TEMPLATE)
         with tempfile.TemporaryDirectory() as directory:
-            checkpoint = write_checkpoint(Path(directory) / "checkpoint-best", identity, training=False)
+            # A gym-1.2.9 checkpoint is read only under the repository root, as a student's chosen checkpoint: the
+            # temporary directory stands in for the root, so the refusal below is the trust boundary's.
+            root = Path(directory).resolve()
+            self.enterContext(patch.object(ei, "_TEST_ROOT", root))
+            checkpoint = write_checkpoint(root / "student/checkpoint-best", identity, training=False)
+            (root / "student/summary.json").write_text(json.dumps({"chosen": {"checkpoint": "checkpoint-best"}}))
             with self.assertRaises(TypeError):
                 preflight_checkpoint(checkpoint, identity, purpose="evaluate", structural_only=True)
             checkpoint_module._structural_preflight(checkpoint, identity, purpose="evaluate")  # format and identity
@@ -310,7 +331,9 @@ class StudentImportTests(_Imports):
         self.pinned(s1=receipt)
         for purpose in ("evaluate", "warm_start"):
             preflight_checkpoint(target, identity, purpose=purpose)
-        with self.assertRaises(CheckpointCompatibilityError):  # F2: the state check (no training.pt) runs first
+        # DISTILL-10X M2: in gym-1.2.9 the verified reader refuses resume on the raw path, before anything is read
+        # (it replaced F2's order, where the state check of the model-only import ran first).
+        with self.assertRaisesRegex(ei.NativeTrustError, "resume is refused"):
             preflight_checkpoint(target, identity, purpose="resume")
         with self.assertRaisesRegex(EpochMismatchError, "resume is refused"):
             ei.require_loadable("checkpoint", target, expected_epoch=NEW, purpose="resume")
@@ -537,9 +560,11 @@ class DefaultEntryTests(_Imports):
         with self.assertRaises(TorchReached):
             self.full_run_checkpoint_player(ppo, OLD_MAPPING)
         preflight_checkpoint(ppo, old_identity, purpose="evaluate")
-        # Hand-edited to +gym-1.2.9: refused by the full-run checkpoint: player before any model load.
-        relabelled = self.root / "ppo-relabelled"
+        # Hand-edited to +gym-1.2.9: refused by the full-run checkpoint: player before any model load (in gym-1.2.9 a
+        # checkpoint is read as its student's chosen checkpoint, so it is given a summary that chooses it).
+        relabelled = self.root / "ppo-relabelled/checkpoint-best"
         shutil.copytree(ppo, relabelled)
+        (relabelled.parent / "summary.json").write_text(json.dumps({"chosen": {"checkpoint": "checkpoint-best"}}))
         metadata["identity"]["accepted_raw_mode_mappings"] = {"standard-standalone": NEW_MAPPING}
         (relabelled / "metadata.json").write_text(json.dumps(metadata))
         with self.assertRaisesRegex(EpochMismatchError, f"not a pinned Ruling-1 import.*{NEW}.*{OLD}"):
@@ -915,7 +940,9 @@ class PinsTests(unittest.TestCase):
         identity = ei.template_identity(TARGET_TEMPLATE)
         for purpose in ("evaluate", "warm_start"):
             preflight_checkpoint(s1 / "checkpoint-best", identity, purpose=purpose)
-        with self.assertRaises(CheckpointCompatibilityError):
+        # DISTILL-10X M2: the verified reader refuses resume on the raw path, before anything is read.
+        with self.assertRaisesRegex(ei.NativeTrustError, f"resume is refused in rules epoch {NEW}, which loads only "
+                                                         f"the receipted Ruling-1 imports from {OLD}"):
             preflight_checkpoint(s1 / "checkpoint-best", identity, purpose="resume")
         policy_sha = ei.PINNED_IMPORTS["stage2-policy"]["target_summary_sha256"]
         self.assertEqual(stage2_player.stage2_summary(policy, policy_sha, expected_epoch=NEW)["rules_epoch"], NEW)
@@ -1076,7 +1103,7 @@ class NativeBoundaryTests(_Imports):
         with self.assertRaisesRegex(EpochMismatchError, "not admitted"):
             ei.read_verified_run_policy(self.root / "native", expected_epoch=NEW, purpose="evaluate")
 
-    def test_combat_checkpoints_stay_receipt_only(self):
+    def test_combat_checkpoints_need_a_student_entry(self):
         from scripts.neural import native_registry
 
         identity = ei.template_identity(TARGET_TEMPLATE)
@@ -1084,25 +1111,351 @@ class NativeBoundaryTests(_Imports):
         checkpoint = write_checkpoint(directory / "checkpoint-best", identity, training=False)
         (directory / "summary.json").write_text(json.dumps({"rules_epoch": NEW, "chosen": {
             "checkpoint": "checkpoint-best"}}))
-        # Even a registry entry naming these directories admits nothing: checkpoints and students never read it.
+        # A registry entry of another kind naming these directories admits nothing: only a student entry does
+        # (DISTILL-10X M2), and the run-policy reader is never consulted.
         for path in (checkpoint, directory):
             native_registry._append_entry(NEW, {
                 "kind": "run-policy", "scope": "production", "job": "fixture.ckpt.a1",
                 "path": path.relative_to(self.root).as_posix(), "digests": {"summary.json": "1" * 64},
                 "job_record_sha256": "2" * 64, "parent_sha256": "3" * 64, "depth": 1, "round": 9, "reward": None,
                 "inputs": {"batch_seq": 1, "config_sha256": "4" * 64, "g_run": "5" * 40}})
-        with patch.object(ei, "registry_entries", side_effect=_fail("registry_entries")), \
-                patch.object(ei, "read_verified_run_policy", side_effect=_fail("read_verified_run_policy")):
+        unadmitted = "not a pinned Ruling-1 import and not admitted"
+        with patch.object(ei, "read_verified_run_policy", side_effect=_fail("read_verified_run_policy")):
             for purpose in ("evaluate", "warm_start"):
                 with self.subTest(purpose=purpose):
-                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                    with self.assertRaisesRegex(ei.NativeTrustError, unadmitted):
                         ei.require_loadable("checkpoint", checkpoint, expected_epoch=NEW, purpose=purpose)
-                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                    with self.assertRaisesRegex(ei.NativeTrustError, unadmitted):
                         preflight_checkpoint(checkpoint, identity, purpose=purpose)
-                    with self.assertRaisesRegex(EpochMismatchError, "not a pinned Ruling-1 import"):
+                    with self.assertRaisesRegex(ei.NativeTrustError, unadmitted):
                         ei.require_loadable("student", directory, expected_epoch=NEW, purpose=purpose)
             with self.assertRaisesRegex(EpochMismatchError, "resume is refused"):
                 ei.require_loadable("checkpoint", checkpoint, expected_epoch=NEW, purpose="resume")
+
+
+# DISTILL-10X M2 Task 2: native students. S1's pinned checkpoint digest is every admitted student's parent.
+S1CK = ei.PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+NATIVE_STUDENT = "artifacts/development/neural-combat/distill/gym-1.2.9/distill-10x/train/dx2-train.fit.a1/train"
+DATASET_SHA = "d" * 64
+
+
+def write_native_student(root: Path, relative: str = NATIVE_STUDENT, *, chosen: str = "checkpoint-best") -> Path:
+    """A trainer-shaped native gym-1.2.9 student under ``root``: a complete summary choosing ``chosen`` (by the
+    trainer's absolute path), that checkpoint and a final one, and a train log."""
+    identity = ei.template_identity(TARGET_TEMPLATE)
+    student = root / relative
+    write_checkpoint(student / chosen, identity)
+    if chosen != "checkpoint-final":
+        write_checkpoint(student / "checkpoint-final", identity, weights=b"final weights")
+    (student / "train_log.jsonl").write_text("{}\n")
+    trained = {key: getattr(identity, key) for key in ("model_id", "features_id", "action_id", "objective_id")}
+    summary = {"schema": "spire-learn-distill-train-summary-v1", "status": "complete",
+               "identity": {**trained, "config_hashes": dict(identity.config_hashes)},
+               "chosen": {"step": 250, "checkpoint": str(student / chosen)},
+               "final": {"step": 2625, "checkpoint": str(student / "checkpoint-final")},
+               "run_metadata": {"config_file_sha256": ei.S1B_CONFIG_SHA256, "dataset_manifest_sha256": DATASET_SHA},
+               "provenance": {"dataset_manifest_sha256": DATASET_SHA},
+               "init_student": {"checkpoint_sha256": S1CK, "path": "/s1", "training_summary_sha256": "e" * 64}}
+    (student / "summary.json").write_text(json.dumps(summary, indent=1))
+    return student
+
+
+def student_digests(student: Path, chosen: str = "checkpoint-best") -> dict:
+    """The digests a student entry records: the summary and every file of the chosen checkpoint."""
+    digests = {"summary.json": sha(student / "summary.json")}
+    for path in sorted((student / chosen).iterdir()):
+        digests[f"{chosen}/{path.name}"] = sha(path)
+    return digests
+
+
+def student_entry(root: Path, student: Path, **changes) -> dict:
+    """A student entry for ``student`` (what ``native_registry.append_student`` would append)."""
+    return {"kind": "student", "scope": "production", "job": "dx2-train.fit.a1",
+            "path": student.relative_to(root).as_posix(),
+            "digests": changes.pop("digests") if "digests" in changes else student_digests(student),
+            "job_record_sha256": "2" * 64, "parent_sha256": S1CK,
+            "inputs": {"config_sha256": ei.S1B_CONFIG_SHA256, "dataset_sha256": DATASET_SHA, "g_run": "5" * 40},
+            **changes}
+
+
+class NativeStudentTests(_Imports):
+    """DISTILL-10X M2 Task 2: a native student entry, and the one verified student and checkpoint reader."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop(ei.RUNNER_OUTPUT_ENV, None)
+
+    def admit(self, student: Path, **changes) -> dict:
+        from scripts.neural import native_registry
+
+        return native_registry._append_entry(NEW, student_entry(self.root, student, **changes))
+
+    def read(self, path, *, checkpoint: bool = False, purpose: str = "evaluate") -> ei.VerifiedStudentFiles:
+        reader = ei.read_verified_checkpoint if checkpoint else ei.read_verified_student
+        return reader(str(path), expected_epoch=NEW, purpose=purpose)
+
+    def test_student_entry_shape(self):
+        self.assertEqual(ei.NATIVE_STUDENT_CONFIGS, frozenset({ei.S1B_CONFIG_SHA256}))
+        self.assertEqual(ei.S1B_CONFIG_SHA256, sha(ROOT / "configs/neural/distill-gym-1.2.9/s1b.toml"))
+        self.assertIn("student", ei.REGISTRY_KINDS)
+        self.assertEqual(ei.STUDENT_ENTRY_FIELDS, frozenset({
+            "seq", "prev_sha256", "kind", "scope", "job", "path", "digests", "job_record_sha256", "parent_sha256",
+            "inputs"}))
+        self.assertEqual(ei.MAX_STUDENT_BYTES, 257 * 1024 * 1024)
+        self.assertEqual(ei.MAX_STUDENT_BYTES,
+                         checkpoint_module.MAX_CHECKPOINT_BYTES + checkpoint_module.MAX_METADATA_BYTES)
+        student = write_native_student(self.root)
+
+        def parse(entry: dict) -> tuple:
+            line = ei.canonical_entry_line({"seq": 1, "prev_sha256": ei.ZERO_SHA256, **entry})
+            return ei.parse_registry(line + b"\n", what="registry")
+
+        good = student_entry(self.root, student)
+        self.assertEqual(parse(good)[0]["kind"], "student")
+        inputs = good["inputs"]
+        smoke_config = sha(ROOT / "configs/neural/distill-gym-1.2.9/s1b-smoke.toml")
+        for case, entry, pattern in (
+                ("extra field", {**good, "round": 1}, "a student entry has exactly"),
+                ("missing field", {key: value for key, value in good.items() if key != "inputs"},
+                 "a student entry has exactly"),
+                ("parent not S1CK", {**good, "parent_sha256": "3" * 64}, "parent_sha256 is not the S1 import"),
+                ("unpinned config", {**good, "inputs": {**inputs, "config_sha256": "4" * 64}},
+                 "not a pinned native student config"),
+                ("the smoke config", {**good, "inputs": {**inputs, "config_sha256": smoke_config}},
+                 "not a pinned native student config"),
+                ("a list config", {**good, "inputs": {**inputs, "config_sha256": [ei.S1B_CONFIG_SHA256]}},
+                 "not a pinned native student config"),
+                ("an object config", {**good, "inputs": {**inputs, "config_sha256": {"sha": ei.S1B_CONFIG_SHA256}}},
+                 "not a pinned native student config"),
+                ("inputs without g_run", {**good, "inputs": {key: value for key, value in inputs.items()
+                                                             if key != "g_run"}},
+                 "inputs is exactly"),
+                ("two chosen checkpoints", {**good, "digests": {**good["digests"], "checkpoint-final/model.pt": "5" * 64}},
+                 "one chosen checkpoint"),
+                ("no summary", {**good, "digests": {key: value for key, value in good["digests"].items()
+                                                    if key != "summary.json"}}, "one chosen checkpoint"),
+                ("an aliased path", {**good, "path": f"{good['path']}/../train"}, "plain repository-relative")):
+            with self.subTest(case=case), self.assertRaisesRegex(ei.NativeTrustError, pattern):
+                parse(entry)
+
+    def test_native_student_routes(self):
+        student = write_native_student(self.root)
+        entry = self.admit(student)
+        chosen = {name.removeprefix("checkpoint-best/"): digest for name, digest in entry["digests"].items()
+                  if name.startswith("checkpoint-best/")}
+        for checkpoint, path in ((False, student), (True, student / "checkpoint-best")):
+            with self.subTest(checkpoint=checkpoint):
+                files = self.read(path, checkpoint=checkpoint)
+                self.assertEqual((files.route, files.entry["seq"], files.path, files.relative, files.chosen_name),
+                                 ("admitted", entry["seq"], str(path), NATIVE_STUDENT, "checkpoint-best"))
+                self.assertEqual(files.summary, (student / "summary.json").read_bytes())
+                self.assertEqual(files.summary_sha256, entry["digests"]["summary.json"])
+                self.assertEqual(dict(files.checkpoint), {child.name: child.read_bytes() for child in
+                                                          (student / "checkpoint-best").iterdir()})
+                self.assertEqual(files.checkpoint_sha256, checkpoint_sha256_from_digests(chosen))
+                with self.assertRaises(dataclasses.FrozenInstanceError):
+                    files.route = "pinned"
+        ei.require_loadable("student", str(student), expected_epoch=NEW, purpose="evaluate")
+        ei.require_loadable("checkpoint", str(student / "checkpoint-best"), expected_epoch=NEW, purpose="evaluate")
+        # A student whose summary chooses its final checkpoint is read through that one.
+        final = write_native_student(self.root, f"{NATIVE_STUDENT}-final", chosen="checkpoint-final")
+        self.admit(final, job="dx2-train.fit.a2", job_record_sha256="6" * 64,
+                   digests=student_digests(final, "checkpoint-final"))
+        self.assertEqual(self.read(final / "checkpoint-final", checkpoint=True).chosen_name, "checkpoint-final")
+        with self.assertRaisesRegex(ei.NativeTrustError, "not its student's chosen checkpoint"):
+            self.read(student / "checkpoint-final", checkpoint=True)
+
+    def test_verified_digest_shapes(self):
+        student = write_native_student(self.root)
+        self.admit(student)
+        files = self.read(student)
+        directory = checkpoint_sha256(student / "checkpoint-best")
+        self.assertEqual(files.checkpoint_digest, directory)
+        self.assertEqual(set(files.checkpoint_digest), {"sha256", "files"})
+        self.assertIsInstance(files.checkpoint_sha256, str)
+        self.assertEqual(files.checkpoint_sha256, files.checkpoint_digest["sha256"])
+        self.assertEqual(files.checkpoint_sha256, checkpoint_sha256_from_digests(directory["files"]))
+        self.assertEqual(checkpoint_sha256_of(files.checkpoint), directory)
+
+    def test_native_student_refusals(self):
+        student = write_native_student(self.root)
+        entry = self.admit(student)
+        checkpoint = student / "checkpoint-best"
+        text = str(student)
+        sibling = write_native_student(self.root, NATIVE_STUDENT.replace("fit.a1", "fit.a2"))
+        link = self.root / "artifacts/development/neural-combat/linked"
+        link.symlink_to(student.parent)
+        refusals = [
+            ("warm_start", lambda: self.read(student, purpose="warm_start"), "evaluation only"),
+            ("checkpoint warm_start", lambda: self.read(checkpoint, checkpoint=True, purpose="warm_start"),
+             "evaluation only"),
+            ("resume", lambda: self.read(student, purpose="resume"), "resume is refused"),
+            ("unadmitted sibling", lambda: self.read(sibling), "not a pinned Ruling-1 import and not admitted"),
+            ("//", lambda: self.read(text.replace("/train/", "//train/")), "aliased path"),
+            ("/./", lambda: self.read(text.replace("/train/", "/./train/")), "aliased path"),
+            ("..", lambda: self.read(f"{text}/../{student.name}"), "'..' components are refused"),
+            ("trailing slash", lambda: self.read(f"{text}/"), "aliased path"),
+            ("relative", lambda: self.read(NATIVE_STUDENT), "named by an absolute path"),
+            ("symlinked component", lambda: self.read(link / student.name), "is a symlink"),
+            ("checkpoint alias", lambda: self.read(f"{checkpoint}/", checkpoint=True), "aliased path"),
+        ]
+        for case, call, pattern in refusals:
+            with self.subTest(case=case), self.assertRaisesRegex(ei.NativeTrustError, pattern):
+                call()
+
+        def changed(case: str, edit, undo, pattern: str = "not the admitted digests") -> None:
+            edit()
+            try:
+                for reader in (lambda: self.read(student), lambda: self.read(checkpoint, checkpoint=True)):
+                    with self.subTest(case=case), self.assertRaisesRegex(ei.NativeTrustError, pattern):
+                        reader()
+            finally:
+                undo()
+            self.assertEqual(self.read(student).route, "admitted")
+
+        extra = checkpoint / "extra.bin"
+        changed("extra file", lambda: extra.write_bytes(b"x"), extra.unlink)
+        for name in ("summary.json", "checkpoint-best/model.pt"):
+            original = (student / name).read_bytes()
+            changed(f"changed {name}", lambda name=name: (student / name).write_bytes(original + b" "),
+                    lambda name=name, original=original: (student / name).write_bytes(original))
+        # Two matching entries, and a smoke-scope entry.
+        from scripts.neural import native_registry
+
+        native_registry._append_entry(NEW, student_entry(self.root, student, job="dx2-train.fit.a3"))
+        with self.assertRaisesRegex(ei.NativeTrustError, "admitted more than once"):
+            self.read(student)
+        smoke = write_native_student(self.root, NATIVE_STUDENT.replace("train/dx2", "smoke/dx2"))
+        self.admit(smoke, scope="smoke", job="dx2-smoke.fit.a1")
+        with self.assertRaisesRegex(ei.NativeTrustError, "scope smoke"):
+            self.read(smoke)
+        self.assertEqual(entry["seq"], 1)
+
+    def test_native_student_byte_allowance(self):
+        """One oversized leaf, the last one included, is refused inside its read; the summary has its own cap."""
+        student = write_native_student(self.root)
+        self.admit(student)
+        checkpoint = student / "checkpoint-best"
+        names = sorted(path.name for path in checkpoint.iterdir())
+        self.assertEqual(names[-1], "training.pt")
+        sizes = {name: (checkpoint / name).stat().st_size for name in names}
+        summary_size = (student / "summary.json").stat().st_size
+        real_read = os.read
+        for name in ("model.pt", names[-1]):
+            with self.subTest(oversized=name):
+                original = (checkpoint / name).read_bytes()
+                (checkpoint / name).write_bytes(original + b"\0" * (3 << 20))
+                before = summary_size + sum(sizes[other] for other in names if other < name)
+                read = []
+
+                def counting(fd, count, read=read):
+                    data = real_read(fd, count)
+                    read.append(len(data))
+                    return data
+
+                try:
+                    with patch.object(ei, "MAX_STUDENT_BYTES", before + sizes[name]), \
+                            patch("os.read", counting), \
+                            self.assertRaisesRegex(ei.NativeTrustError, f"{name} exceeds"):
+                        self.read(student)
+                finally:
+                    (checkpoint / name).write_bytes(original)
+                self.assertLessEqual(sum(read), before + sizes[name] + 1)  # never read to EOF
+                self.assertEqual(self.read(student).route, "admitted")
+        # The allowance itself admits exactly the student's bytes.
+        with patch.object(ei, "MAX_STUDENT_BYTES", summary_size + sum(sizes.values())):
+            self.assertEqual(self.read(student).route, "admitted")
+        # The summary over MAX_METADATA_BYTES, however large the allowance.
+        summary = json.loads((student / "summary.json").read_bytes())
+        summary["padding"] = "x" * checkpoint_module.MAX_METADATA_BYTES
+        (student / "summary.json").write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ei.NativeTrustError, "summary.json exceeds"):
+            self.read(student)
+
+    def test_read_leaf_limit(self):
+        directory = self.root / "leaf"
+        directory.mkdir()
+        (directory / "data").write_bytes(b"0123456789")
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertEqual(ei._read_leaf(fd, "data", "leaf"), b"0123456789")
+            self.assertEqual(ei._read_leaf(fd, "data", "leaf", limit=10), b"0123456789")
+            with self.assertRaisesRegex(ei.NativeTrustError, "data exceeds its 9-byte allowance"):
+                ei._read_leaf(fd, "data", "leaf", limit=9)
+        finally:
+            os.close(fd)
+
+    def test_pinned_s1_unchanged(self):
+        _, dest, receipt = self.import_student()
+        self.pinned(s1=receipt)
+        pin = ei.PINNED_IMPORTS["s1"]
+        # Only descriptor reads: no path read, tree walk or directory digest is used on this route.
+        with patch.object(ei, "registry_entries", side_effect=_fail("registry_entries")), \
+                patch.object(ei, "_tree_files", side_effect=_fail("_tree_files")), \
+                patch.object(ei, "checkpoint_sha256", side_effect=_fail("checkpoint_sha256")), \
+                patch.object(Path, "read_bytes", _fail("Path.read_bytes")), \
+                patch.object(Path, "open", _fail("Path.open")):
+            for checkpoint, path in ((False, dest), (True, dest / "checkpoint-best")):
+                for purpose in ("evaluate", "warm_start"):
+                    with self.subTest(checkpoint=checkpoint, purpose=purpose):
+                        files = self.read(path, checkpoint=checkpoint, purpose=purpose)
+                        self.assertEqual((files.route, files.entry, files.chosen_name),
+                                         ("pinned", None, "checkpoint-best"))
+                        self.assertEqual(files.summary_sha256, pin["target_summary_sha256"])
+                        self.assertEqual(files.checkpoint_sha256, pin["target_checkpoint_sha256"])
+                        ei.require_loadable("checkpoint" if checkpoint else "student", str(path),
+                                            expected_epoch=NEW, purpose=purpose)
+        for checkpoint, path in ((False, dest), (True, dest / "checkpoint-best")):
+            with self.subTest(checkpoint=checkpoint, purpose="resume"), self.assertRaisesRegex(
+                    ei.NativeTrustError, f"resume is refused in rules epoch {NEW}, which loads only the receipted "
+                                         f"Ruling-1 imports from {OLD}, for evaluation and warm start"):
+                self.read(path, checkpoint=checkpoint, purpose="resume")
+        # The receipt spends the rest of the student's byte allowance: the exact total is accepted, one byte less is
+        # refused inside the receipt read (the last file read), naming it.
+        total = sum(path.stat().st_size for path in dest.rglob("*") if path.is_file())
+        receipt_size = (dest / ei.RECEIPT_NAME).stat().st_size
+        with patch.object(ei, "MAX_STUDENT_BYTES", total):
+            self.assertEqual(self.read(dest).route, "pinned")
+        for checkpoint, path in ((False, dest), (True, dest / "checkpoint-best")):
+            with self.subTest(allowance=total - 1, checkpoint=checkpoint), \
+                    patch.object(ei, "MAX_STUDENT_BYTES", total - 1), \
+                    self.assertRaisesRegex(ei.NativeTrustError,
+                                           f"{ei.RECEIPT_NAME} exceeds its {receipt_size - 1}-byte allowance"):
+                self.read(path, checkpoint=checkpoint)
+        # The receipt is the pinned file; a stray file is not in the receipted tree.
+        stray = dest / "stray.json"
+        stray.write_text("{}")
+        with self.assertRaisesRegex(ei.EpochImportError, "stray.json added"):
+            self.read(dest)
+        stray.unlink()
+        receipt_path = dest / ei.RECEIPT_NAME
+        original = receipt_path.read_bytes()
+        receipt_path.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ei.EpochImportError, "does not match its pinned SHA-256"):
+            self.read(dest)
+        receipt_path.write_bytes(original)
+        # Both markers are checked in the bytes read: a re-receipted import without one is refused.
+        ruled = ei.RULED_IMPORTS["s1"]
+        for case, where, edit in (
+                ("summary marker", dest / "summary.json", lambda document: document.pop("epoch_import")),
+                ("checkpoint marker", dest / "checkpoint-best/metadata.json",
+                 lambda document: document["parent_checkpoint"].update(epoch_import={"name": "other"}))):
+            saved = where.read_bytes()
+            document = json.loads(saved)
+            edit(document)
+            where.write_text(json.dumps(document))
+            receipt_path.unlink()
+            remade, remade_sha = ei._write_receipt(dest, "s1", ruled)
+            with self.subTest(case=case), patch.object(ei, "PINNED_IMPORTS", MappingProxyType({"s1": {
+                    "receipt_sha256": remade_sha, "target_summary_sha256": remade["target_summary_sha256"],
+                    "target_checkpoint_sha256": remade["target_checkpoint_sha256"]}})), \
+                    self.assertRaisesRegex(ei.EpochImportError, "does not carry the epoch_import marker"):
+                self.read(dest)
+            where.write_bytes(saved)
+            receipt_path.unlink()
+            receipt_path.write_bytes(original)
+        self.assertEqual(self.read(dest).route, "pinned")
 
 
 def _fail_torch_load(*args, **kwargs):

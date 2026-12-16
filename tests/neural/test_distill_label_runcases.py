@@ -220,7 +220,7 @@ class RunCasesLabelNativeTests(unittest.TestCase):
         manifest = label.verify_chunk(output, expected)
         self.assertEqual(manifest["observation"]["gym_revision"], self.run_cases.RECIPE_GYM_REVISIONS[0])
         counts = manifest["counts"]
-        self.assertEqual(counts["fights"], {"teacher": 2, "mixed": 2})
+        self.assertEqual(counts["fights_by_type"], {"teacher": 2, "mixed": 2})
         self.assertGreater(counts["player_moves"], 0)
         self.assertEqual(manifest["shards"]["validation"][label.shard_name(index)]["rows"], 0)
         self.assertEqual(manifest["provenance"]["mixed_player"]["training_summary_sha256"],

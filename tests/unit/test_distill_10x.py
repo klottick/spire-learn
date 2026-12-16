@@ -1,4 +1,4 @@
-"""DISTILL-10X M1: the host controller (``scripts/neural/distill_10x.py``) and its evidence contracts.
+"""DISTILL-10X M1 and M2: the host controller (``scripts/neural/distill_10x.py``) and its evidence contracts.
 
 Every test works in temporary roots under ``~/scratch/spire-learn/tmp``: a gated root (the ledger header's root, clean
 at ``G_1`` through ``run_search_steps._TEST_IO``, or a real temporary git checkout for the clean-shell runbook test), a
@@ -9,9 +9,13 @@ the printed ledger commands run through ``cpu_budget.main``. No container runs. 
 
 from __future__ import annotations
 
+import argparse
+from collections import Counter
 import contextlib
+import copy
 from fractions import Fraction
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -28,6 +32,8 @@ from unittest.mock import patch
 
 from scripts.neural import cpu_budget as cb
 from scripts.neural import distill_10x as dx
+from scripts.neural import distill_label_entry as label
+from scripts.neural import distill_train_entry
 from scripts.neural import full_run_entry as full
 from scripts.neural import gated_tests_entry
 from scripts.neural import native_registry as nr
@@ -35,11 +41,20 @@ from scripts.neural import pg_long as pl
 from scripts.neural import recipe_eval_entry
 from scripts.neural import run_search_steps as rss
 from scripts.neural import runtime_container as rc
+from scripts.neural import search_teacher_entry as teacher_entry
 from scripts.neural import standard_results
+from scripts.neural import student_eval_entry
 from spire_learn.neural import censor
+from spire_learn.neural import distill_train
 from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import rollout_batch as rb
 from spire_learn.neural import run_cases
+from spire_learn.neural import run_recipes
+from spire_learn.neural.config import load_distill_config
+from spire_learn.neural.gym_contracts import PINNED_CONTRACT
+from tests.unit import test_distill_label_runcases as label_tests
+from tests.unit import test_epoch_import as epoch_tests
+from tests.unit import test_full_run_entry as run_tests
 from tests.unit import test_run_cases as cases_tests
 
 REPO = Path(__file__).resolve().parents[2]
@@ -102,6 +117,7 @@ class Env:
         self.stack.enter_context(patch.object(ei, "_ROOT", self.controller))
         self.stack.enter_context(patch.object(ei, "_TEST_ROOT", None))
         self.stack.enter_context(patch.object(ei, "_HOST_ROOT", None))
+        self.stack.enter_context(patch.object(dx, "M1_REVISION", G_1))  # M1's evidence revision is the fixture's G_1
         self.stack.enter_context(patch.dict(os.environ))
         os.environ.pop(ei.RUNNER_OUTPUT_ENV, None)
         self.header = {"root": str(self.root), "profile": str(self.root / "configs/neural/gym-1.2.9/runtime.json"),
@@ -385,7 +401,9 @@ class GeneratedCommandTests(_Case):
                             self.assertIn(args.kinds, (("boss",), ("elite",)))
                             self.assertEqual(args.out, prepared.job_dir / "eval")
                             if args.student is not None:
-                                self.assertEqual((args.student, args.teacher, args.seed), (env.plan.s1, None, None))
+                                # --student parses as the raw text (DISTILL-10X M2 Task 3): the rendered spelling.
+                                self.assertEqual((args.student, args.teacher, args.seed),
+                                                 (str(env.plan.s1), None, None))
                             else:
                                 self.assertEqual((args.teacher, args.teachers, args.allow_uncalibrated, args.seed,
                                                   args.parallel),
@@ -454,6 +472,30 @@ class GeneratedCommandTests(_Case):
                 args = cb._build_parser().parse_args(command[2:])
                 self.assertEqual(args.state_dir, str(state))
             self.assertEqual((state / cb.LEDGER_NAME).read_bytes(), ledger_bytes)  # spec never admits
+
+            # M2 (Task 8): the M2 part's dx is M1's with G_1 replaced by G_2, and runs `dx spec dx2-gated` from the
+            # same clean shell. This ledger holds no M1 lane, so the controller, reached at G_2, STOPs on M1's
+            # evidence (dx-rss unsettled at G_1) and writes nothing.
+            m2 = re.search(r"```bash\n(.*?)```", text.split("## M2 shell setup", 1)[1], re.S).group(1)
+            self.assertEqual(m2, block.replace("G_1", "G_2").replace("recorded at R0", "recorded at M2-R0"))
+            spec2 = state / "state/specs/dx2-gated.json"
+            after_m1 = (state / cb.LEDGER_NAME).read_bytes()
+
+            def run2(env: dict) -> subprocess.CompletedProcess:
+                return subprocess.run(["bash", "--noprofile", "--norc", "-c", m2 + "\ndx spec dx2-gated"], env=env,
+                                      cwd=base, capture_output=True, text=True, timeout=120)
+
+            unset = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_1": head})
+            self.assertNotEqual(unset.returncode, 0)
+            self.assertIn("set G_2 to the merge SHA recorded at M2-R0", unset.stderr)
+            other = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": "0" * 40})
+            self.assertEqual(other.returncode, dx.EXIT_VOID, other.stderr)  # $G is not clean at that G_2
+            reached = run2({"HOME": str(home), "PATH": os.environ["PATH"], "G_2": head})
+            self.assertEqual(reached.returncode, dx.EXIT_STOP, reached.stderr)
+            self.assertIn("lane dx-rss is not admitted, not closed", reached.stderr)
+            self.assertEqual(reached.stdout, "")
+            self.assertFalse(spec2.exists())
+            self.assertEqual((state / cb.LEDGER_NAME).read_bytes(), after_m1)
 
     def test_cli_option_order(self):
         with self.env() as env:
@@ -1895,6 +1937,2332 @@ class ConstantsTests(unittest.TestCase):
         self.assertEqual(dx.TEACHERS_SHA256, sha((REPO / rss.TEACHERS).read_bytes()))
         self.assertEqual(dx.ASCENSION, full.ASCENSION)
         self.assertEqual((dx.EXIT_OK, dx.EXIT_VOID, dx.EXIT_STOP), (pl.EXIT_OK, pl.EXIT_ERROR, pl.EXIT_STOP))
+
+
+# == DISTILL-10X M2 Task 6: the M2 lanes, the booking forecast, the collection, labels, dataset and admission ==========
+
+G_2 = "b2" * 20
+# M1's seven stored lane specs as the fixture walk writes them, with the temporary base path replaced by ``$BASE``:
+# SHA-256 computed at cada1af (``git archive cada1af`` into ~/scratch, the same walk) before Task 6's first edit.
+M1_GOLDENS = {
+    "dx-gated": "282ce4e2839951e49f5c8bd4c353898ae4f2170a3d177d2ca7c0919204930a0b",
+    "dx-smoke-rec": "7b5a7c7591bece6461771ad376651b40d6da2891d8e1824158968782ec3d3967",
+    "dx-smoke-eval": "4df8ee5b9668cf030f368969aaec99c4c78cdb29a1aeaca40561e04c30cba58f",
+    "dx-rss": "12566adbd5446df0671a8755e4a7dafbe777d3788aebd0ae841eee6c94de9a4b",
+    "dx-rs-s1": "f1bdd74a2ad17887868221d36278ce86e05c9b785845e611a36e3b6c843ed29c",
+    "dx-rs-10x": "026ceca9cc72a096ac97f4ce3f8de8fbfadf911517d2a7b7039b75879b0e82bf",
+    "dx-col": "358868bf55d9e31060db9b0792a3f50f80aaf0246f87d1b136c20733e60d32b1",
+}
+# The lanes whose own prerequisite is Task 7's (the smoke and the gate documents): they stand met here.
+TASK7_LANES = ("dx2-rs-s1", "dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x")
+
+
+def dx_split(index: int) -> str:
+    return "validation" if index % 4 == 1 else "train"
+
+
+class _Parsed(Exception):
+    pass
+
+
+def parse_main(main, argv: list[str]):
+    """The namespace an entry's ``main`` parses ``argv`` into, without running it (its own parser)."""
+    real = argparse.ArgumentParser.parse_args
+
+    def capture(self, args=None, namespace=None):
+        raise _Parsed(real(self, args, namespace))
+
+    with patch.object(argparse.ArgumentParser, "parse_args", capture):
+        try:
+            main(argv)
+        except _Parsed as parsed:
+            return parsed.args[0]
+    raise AssertionError("the entry never parsed its argv")
+
+
+def fake_s1(text, *args, **kwargs) -> dict:
+    """``full_run_entry.resolve_student`` standing in for the pinned S1 (the labeller's mixed player's receipt)."""
+    return {"checkpoint": f"{text}/checkpoint-best", "checkpoint_digest": {"sha256": S1CK, "files": {}},
+            "checkpoint_sha256": S1CK, "training_summary_sha256": S1_SUMMARY, "chosen_step": 1,
+            "chosen_name": "checkpoint-best"}
+
+
+class M2Env(Env):
+    """``Env`` with M2's revision ``G_2``: M2 lanes' records run at ``G_2``, M1's at ``G_1``; the gated root holds
+    the S1b configs; recording chunks of rounds 34 and 35 carry elite and boss starts over both splits."""
+
+    def __init__(self):
+        super().__init__()
+        self.plan2 = rss.Plan(root=self.root, state_dir=self.state, g_run=G_2)
+        for config in (dx.S1B_CONFIG, dx.S1B_SMOKE_CONFIG):
+            (self.root / config).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / config, self.root / config)
+
+    def call2(self, *argv) -> tuple[int, dict | None, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = dx.main(["--state-dir", str(self.state), "--g-run", G_2, *argv])
+        text = out.getvalue()
+        return code, (json.loads(text) if text.strip() else None), err.getvalue()
+
+    @contextlib.contextmanager
+    def facts2(self):
+        with rss.bind_root(self.root):
+            yield pl.Facts(self.plan2)
+
+    def build2(self, lane: str):
+        with self.facts2() as facts:
+            return dx.build_lane(self.plan2, facts, lane, facts.lanes())
+
+    def record(self, lane: str, job: dict, **options) -> dict:
+        options.setdefault("revision", G_2 if lane.startswith("dx2-") else G_1)
+        return super().record(lane, job, **options)
+
+    def output_for(self, job: dict, *, fights=smoke_fights, edit=None):
+        if job["kind"] == "rollout-chunk" and int(flag(job["args"], "--round")) in (34, 35):
+            return self.recording_output(job, revision=G_1 if int(flag(job["args"], "--round")) == 34 else G_2)
+        if job["kind"] in ("label-chunk", "distill-train") or (
+                job["kind"] == "rollout-chunk" and int(flag(job["args"], "--round")) == dx.REPORT_ROUND):
+            return self.trivial_output(job)
+        return super().output_for(job, fights=fights, edit=edit)
+
+    def recording_output(self, job: dict, *, revision: str):
+        first, count = runs_of(job)
+        round_index = int(flag(job["args"], "--round"))
+
+        def build(output: Path) -> None:
+            cases_tests.write_chunk(output.parent, output.name, first=first, count=count, round_index=round_index,
+                                    fights=label_tests.dx_fights, splits=dx_split, sample=True, policy=POLICY28,
+                                    student=S1_SUMMARY, checkpoint=S1CK)
+            path = output / "summary.json"
+            summary = json.loads(path.read_text())
+            summary["provenance"].update(
+                rules_epoch="gym-1.2.9", combat_player="student",
+                learner={"revision": revision, "dirty": False, "dirty_paths": [], "source": "runner"},
+                stage2={"policy_summary_sha256": POLICY28, "round": round_index, "sample": True},
+                run_seeds=[full.stage2_train_seed("ironclad", round_index, i) for i in range(first, first + count)])
+            path.write_text(json.dumps(summary))
+        return build
+
+    def label_output(self, index: int, *, smoke: bool, manifest: Path | None = None, seed: int | None = None):
+        """A label chunk of shard ``index`` as ``distill_label_entry.run_chunk`` writes it (its Gym, numpy and torch
+        faked), of the scheduled collection (or ``manifest``), the pinned teacher and S1 as the mixed player."""
+        manifest = dx.collection_manifest(self.plan2, smoke=smoke) if manifest is None else manifest
+
+        def build(output: Path) -> None:
+            args = label_tests.chunk_args(
+                manifest, str(self.plan2.s1), (index, 1), teacher=dx.TEACHER,
+                seed=(dx.SMOKE_LABEL_SEED if smoke else dx.LABEL_SEED) if seed is None else seed,
+                mixed_every=label.MIXED_EVERY, roundtrip_every=label.ROUNDTRIP_EVERY,
+                case_limit=dx.SMOKE_CASE_LIMIT if smoke else None, run_cases_sha256=sha(manifest.read_bytes()),
+                drop_fault_censored=not smoke)
+            with label_tests.labelling(), \
+                    patch.object(teacher_entry, "_teacher",
+                                 return_value=(label_tests.TEACHER, dx.TEACHER_CONFIG_SHA256, False)), \
+                    patch.object(full, "resolve_student", fake_s1):
+                label.run_chunk(args, output)
+        return build
+
+    def train_output(self, dataset_sha: str, **summary_changes):
+        """A trainer-shaped warm-started S1b output attesting ``dataset_sha``, the pinned config file and its
+        canonical config and S1, with the trainer's own ``dataset`` receipt (``distill_train.open_dataset`` of the
+        dataset manifest); ``summary_changes`` override the attested fields."""
+        canonical = load_distill_config(REPO / dx.S1B_CONFIG).config_sha256
+
+        def build(output: Path) -> None:
+            opened = distill_train.open_dataset(dx.dataset_path(self.plan2, smoke=False)).identity()
+            student = epoch_tests.write_native_student(self.root, output.relative_to(self.root).as_posix())
+            summary = json.loads((student / "summary.json").read_text())
+            summary["run_metadata"] = {"operation": "distill-train", "config_sha256": canonical,
+                                       "config_file_sha256": dx.S1B_CONFIG_SHA256,
+                                       "dataset_manifest_sha256": dataset_sha}
+            summary["provenance"] = {"dataset_manifest_sha256": dataset_sha}
+            summary["dataset"] = opened
+            for key, value in summary_changes.items():
+                summary[key] = {**summary[key], **value}
+            (student / "summary.json").write_text(json.dumps(summary, indent=1))
+        return build
+
+    def rerecord(self, lane: str, job: dict, **options) -> dict:
+        """Replace a job's record and output (the ledger booking stays): a test's forged evidence."""
+        jid = cb.job_id(lane, job["label"])
+        shutil.rmtree(cb.job_directory(self.header, job["kind"], lane, jid))
+        (self.state / cb.JOBS_SUBDIR / f"{jid}.json").unlink()
+
+        class Booked:
+            def start_job(self, *args):
+                pass
+
+            def end_job(self, *args):
+                pass
+
+        with patch.object(self, "ledger", lambda: contextlib.nullcontext(Booked())):
+            return self.record(lane, job, **options)
+
+    def lane(self, case: unittest.TestCase, lane: str, *, build_for=None, charge_for=None, close: bool = True):
+        """``spec <lane>`` at ``G_2`` and its three printed commands, each job's output ``build_for(job)`` (default
+        the trivial one) and charge ``charge_for(job)`` (default ``CHARGE``)."""
+        code, out, err = self.call2("spec", lane)
+        case.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+        admit, run, closing = out["commands"]
+        self.budget(admit)
+        spec = json.loads(Path(flag(run, "--spec")).read_text())
+        for job in spec["jobs"]:
+            build = build_for(job) if build_for is not None else self.trivial_output(job)
+            self.record(lane, job, build=build, charge=charge_for(job) if charge_for is not None else CHARGE)
+        if close:
+            self.budget(closing)
+        return out
+
+    def jobs_of(self, lane: str) -> list[dict]:
+        return [json.loads(path.read_text()) for path in sorted((self.state / cb.JOBS_SUBDIR).glob(f"{lane}.*.json"))]
+
+    def build_collection(self, *, smoke: bool = False, out: Path | None = None) -> Path:
+        """``run_cases_entry.py train --selection elite-boss-v1`` over the collection lane's chunks."""
+        chunks = [Path(rec["entry_output"]) for rec in self.jobs_of(dx.COLLECTION_LANES[smoke])]
+        out = dx.collection_manifest(self.plan2, smoke=smoke).parent if out is None else out
+        out.parent.mkdir(parents=True, exist_ok=True)
+        run_cases.build_train_shards(chunks, cycle=dx.COLLECTION[smoke][0], out=out,
+                                     selection=run_cases.ELITE_BOSS_SELECTION)
+        return out / "manifest.json"
+
+
+def planned_of(manifest: Path) -> dict:
+    shards = json.loads(manifest.read_text())["shards"]
+    return {split: tuple(block["entries"] for block in shards if block["split"] == split)
+            for split in ("train", "validation")}
+
+
+@contextlib.contextmanager
+def m2_fakes(env: M2Env):
+    """Every M2 prerequisite stands met (each is tested on its own; the label lanes' returns the fake collection pin)
+    and H's PASS at G_1; the collection pins, c1 and the admitted student are fakes, and the dataset manifest
+    exists."""
+    def pin(plan, *, smoke):
+        if smoke:
+            shards = [(30000, "train", 3), (30001, "train", 3), (30002, "validation", 2)]
+        else:
+            entries = [(split, n) for split in ("train", "validation") for n in dx.PLANNED[split]]
+            shards = [(20000 + j, split, n) for j, (split, n) in enumerate(entries)]
+        return {"manifest": dx.collection_manifest(plan, smoke=smoke), "sha256": ("f" if smoke else "e") * 64,
+                "shards": shards}
+
+    student = str(cb.entry_output_path(env.header, "distill-train", "dx2-train", dx.TRAIN_JOB))
+    dataset = dx.dataset_path(env.plan2, smoke=False)
+    dataset.parent.mkdir(parents=True, exist_ok=True)
+    dataset.write_text('{"schema": "fake"}\n')
+    with patch.object(dx, "collection_handoff", lambda plan, facts: None), \
+            patch.dict(dx.M2_PREREQUISITES, {  # the label lanes' collection check returns the collection it checked
+                "dx2-smoke-lab": lambda plan, facts: pin(plan, smoke=True),
+                "dx2-lab1": lambda plan, facts: pin(plan, smoke=False),
+                "dx2-lab": lambda plan, facts: {"collection_sha256": "e" * 64,
+                                                "checked_collection_sha256": "e" * 64}}, clear=True), \
+            patch.object(dx, "collection_pin", pin), \
+            patch.object(dx, "c1_of", lambda facts: {"job": "dx2-lab1.s-20000.a1", "c1": 39.72,
+                                                     "collection_sha256": "e" * 64,
+                                                     "charge_cpu_s": 10168.32, "fights": 256, "wall_s": 1462.0}), \
+            patch.object(dx, "student_pin", lambda facts: student):
+        yield
+
+
+def walk2(case: unittest.TestCase, env: M2Env, until: str | None = None, *, before=None) -> dict:
+    """M1 at G_1 (``walk``), then every M2 lane's ``spec`` at G_2 and its printed commands, up to ``until``;
+    ``before(lane)`` runs before each spec. Call inside ``m2_fakes``."""
+    walk(case, env)
+    env.git.head = G_2
+    outs = {}
+    for lane in dx.M2_ORDER:
+        if lane == until:
+            break
+        if before is not None:
+            before(lane)
+        code, out, err = env.call2("spec", lane)
+        case.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+        outs[lane] = out
+        env.run_printed(out)
+    return outs
+
+
+class _M2Case(unittest.TestCase):
+    @contextlib.contextmanager
+    def env(self):
+        env = M2Env()
+        try:
+            yield env
+        finally:
+            env.close()
+
+
+class M1EvidenceTests(_M2Case):
+    def test_m1_specs_regenerate_byte_identically(self):
+        with self.env() as env:
+            walk(self, env)
+            for lane in dx.LANE_ORDER:
+                with self.subTest(lane=lane):
+                    stored = dx.spec_path(env.plan, lane).read_text()
+                    self.assertEqual(sha(stored.replace(str(env.base), "$BASE").encode()), M1_GOLDENS[lane])
+                    self.assertEqual(dx.spec_text(env.build(lane)[0]), stored)
+            env.git.head = G_2  # M2's revision: M1's lanes still regenerate and settle through m1_facts at G_1
+            with env.facts2() as facts:
+                m1 = dx.m1_facts(facts.plan)
+                self.assertEqual((m1.plan.g_run, m1.plan.root, m1.plan.state_dir), (G_1, env.root, env.state))
+                for lane in dx.LANE_ORDER:
+                    spec, _ = dx._settled(m1, lane)
+                    self.assertEqual(sha(dx.spec_text(spec).replace(str(env.base), "$BASE").encode()),
+                                     M1_GOLDENS[lane])
+
+    def test_m1_evidence_read_at_g1(self):
+        with self.env() as env, m2_fakes(env):
+            walk(self, env)
+            env.git.head = G_2
+            with env.facts2() as facts:
+                dx.settled(dx.m1_facts(facts.plan), "dx-col")
+                with self.assertRaisesRegex(dx.Stop, "dx-col"):  # read at G_2, M1's records are not settled
+                    dx.settled(facts, "dx-col")
+                with patch.object(dx, "M1_REVISION", "c3" * 20), self.assertRaisesRegex(dx.Stop, "dx-col|dx-rss"):
+                    dx.m1_evidence(facts.plan)
+            with patch.object(dx, "M1_REVISION", G_2):  # M1's evidence at another revision STOPs every M2 lane
+                code, _, err = env.call2("spec", "dx2-gated")
+            self.assertEqual(code, dx.EXIT_STOP, err)
+            self.assertFalse(dx.spec_path(env.plan2, "dx2-gated").exists())
+            def h_fails(plan, facts):
+                raise dx.Stop("H is FAIL")
+
+            with patch.object(dx, "collection_handoff", h_fails):  # H's PASS is re-derived for every M2 lane
+                self.assertEqual(env.call2("spec", "dx2-gated")[0], dx.EXIT_STOP)
+            code, out, err = env.call2("spec", "dx2-gated")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(out["m1"]["g_1"], G_1)
+
+
+class M2LaneTests(_M2Case):
+    def test_kinds_render(self):
+        self.assertEqual({kind: (spec.root, spec.output, spec.output_flag, spec.entry, spec.scopes, spec.gameplay)
+                          for kind, spec in cb.KINDS.items() if kind in ("label-chunk", "distill-train")},
+                         {"label-chunk": ("distill/gym-1.2.9/distill-10x/label", "label", "--output",
+                                          "distill_label_entry.py", ("production",), False),
+                          "distill-train": ("distill/gym-1.2.9/distill-10x/train", "train", "--output",
+                                            "distill_train_entry.py", ("production",), False)})
+        with self.env() as env, m2_fakes(env):
+            outs = walk2(self, env, until="dx2-rs-s1b")
+            label_job = outs["dx2-lab1"]["lane_spec"]["jobs"][0]
+            train = outs["dx2-train"]["lane_spec"]["jobs"][0]
+            for lane, job, output in (("dx2-lab1", label_job, "label"), ("dx2-train", train, "train")):
+                prepared = cb.Prepared(cb.JobSpec.from_json(job, lane), env.header)
+                self.assertEqual(prepared.job_dir, env.root / cb.NEURAL_COMBAT / cb.KINDS[job["kind"]].root / lane
+                                 / prepared.job_id)
+                self.assertEqual(prepared.entry_output, prepared.job_dir / output)
+                self.assertEqual(prepared.runner_argv[prepared.runner_argv.index("--memory") + 1], "24g")
+                self.assertNotIn("--gpu", prepared.runner_argv)
+            self.assertEqual(cb.job_id("dx2-train", train["label"]), dx.TRAIN_JOB)
+            # The student entry's job kind is the registry's.
+            self.assertEqual(train["kind"], nr.STUDENT_JOB_KIND)
+
+    def test_generated_commands_parse(self):
+        with self.env() as env, m2_fakes(env):
+            outs = walk2(self, env)
+            self.assertEqual(list(outs), list(dx.M2_ORDER))
+            selectors, kinds = [], set()
+            for lane, out in outs.items():
+                spec = out["lane_spec"]
+                self.assertEqual(json.loads(Path(out["spec_file"]).read_text()), spec)
+                self.assertNotIn("spare", spec)
+                for command, shell in zip(out["commands"], out["shell"]):
+                    self.assertEqual(command[:2], ["python3.12", str(env.root / "scripts/neural/cpu_budget.py")])
+                    self.assertEqual(shlex.split(shell), command)
+                    args = cb._build_parser().parse_args(command[2:])
+                    self.assertEqual((args.command, args.state_dir, args.cap), (command[2], str(env.state), 700.0))
+                admit = cb._build_parser().parse_args(out["commands"][0][2:])
+                self.assertEqual((admit.name, admit.reservation, admit.stop_censored_at, admit.abandon_cpu_s_per_run),
+                                 (lane, out["reservation_core_h"], None, None))
+                self.assertEqual(out["forecast"]["lane"], lane)
+                for job in spec["jobs"]:
+                    with self.subTest(lane=lane, label=job["label"]):
+                        prepared = cb.Prepared(cb.JobSpec.from_json(job, lane), env.header)
+                        runner = rc.build_parser().parse_args(prepared.runner_argv[2:])
+                        entry_args = runner.entry_args[1:] if runner.entry_args[:1] == ["--"] else runner.entry_args
+                        kinds.add(job["kind"])
+                        self.assertNotIn("--gpu", entry_args)
+                        self.check_job(env, lane, job, entry_args, prepared, selectors)
+            # dx2-gated runs, serially, the chain test, the trainer and the two re-pin selectors; never the historical
+            # gym-1.2.4 label selectors (coordinator ruling, revised).
+            self.assertEqual(selectors, ["--distill-10x", "--distill-train", "--repin-129-gym", "--repin-129-censor"])
+            self.assertEqual(selectors, list(dx.M2_SELECTORS))
+            self.assertEqual(kinds, {"gated-selector", "rollout-chunk", "label-chunk", "distill-train",
+                                     "recipe-eval"})
+
+    def check_job(self, env, lane, job, entry_args, prepared, selectors):
+        plan = env.plan2
+        if job["kind"] == "gated-selector":
+            self.assertEqual(len(entry_args), 1)
+            self.assertIn(entry_args[0], gated_tests_entry.NATIVE_SUITES)
+            selectors.append(entry_args[0])
+        elif job["kind"] == "label-chunk":
+            smoke = lane == "dx2-smoke-lab"
+            args = parse_main(label.main, entry_args)
+            self.assertEqual((args.run_cases, args.run_cases_sha256, args.drop_fault_censored),
+                             (dx.collection_manifest(plan, smoke=smoke), ("f" if smoke else "e") * 64, not smoke))
+            self.assertEqual((args.teacher, args.teachers, args.allow_uncalibrated, args.seed),
+                             (dx.TEACHER, env.root / rss.TEACHERS, True, 2026121403 if smoke else 2026121401))
+            self.assertEqual((args.mixed_student, args.mixed_checkpoint, args.mixed_every, args.roundtrip_every),
+                             (str(plan.s1), None, 5, 50))
+            self.assertEqual((args.shards[1], args.case_limit, args.parallel), (1, 4 if smoke else None, 8))
+            self.assertEqual(args.output, prepared.job_dir / "label")
+        elif job["kind"] == "distill-train":
+            smoke = lane == "dx2-smoke-train"
+            args = parse_main(distill_train_entry.main, entry_args)
+            self.assertEqual((args.config, args.dataset, args.init_student, args.output),
+                             (env.root / (dx.S1B_SMOKE_CONFIG if smoke else dx.S1B_CONFIG),
+                              dx.dataset_path(plan, smoke=smoke), str(plan.s1), prepared.job_dir / "train"))
+            self.assertEqual(job["timeout"], 1800 if smoke else 14400)
+        elif job["kind"] == "recipe-eval":
+            args = recipe_eval_entry.build_parser().parse_args(entry_args)
+            self.assertEqual((args.manifest, args.out),
+                             (dx.manifest_path(plan, smoke=False), prepared.job_dir / "eval"))
+            if lane == "dx2-rs-10x":
+                self.assertEqual((args.teacher, args.seed), (dx.TEACHER, 2026121402))
+            else:
+                student = str(plan.s1) if lane == "dx2-rs-s1" else str(cb.entry_output_path(
+                    env.header, "distill-train", "dx2-train", dx.TRAIN_JOB))
+                self.assertEqual((args.student, args.teacher), (student, None))
+        else:
+            args = full.build_parser().parse_args(entry_args)
+            self.assertEqual(args.combat_player, ("student", str(plan.s1)))
+            self.assertEqual(args.output, prepared.job_dir / "run")
+            if lane == "dx2-smoke-rec":
+                self.assertTrue(args.record_replay and args.noncombat_player.sample)
+                self.assertEqual((args.round, args.runs, args.seed), (35, (65280, 256), rss.ROLLOUT_SEED))
+                return
+            self.assertFalse(args.record_replay or args.noncombat_player.sample)
+            self.assertNotIn("sample=on", flag(entry_args, "--noncombat-player"))
+            self.assertEqual((args.panel, args.round, args.seed, args.parallel), ("stage2-train", 37, 2026120201, 8))
+            arm = (dict((label_, arm) for label_, arm, _, _ in dx.SMOKE_REPORT)[job["label"]]
+                   if lane == "dx2-smoke-rep" else dx.REPORT_LANES[lane][0])
+            search = {"s1": None, "s1-student": ("student", str(plan.s1)), "10x": ("teacher", dx.TEACHER),
+                      "s1b": ("student", str(cb.entry_output_path(env.header, "distill-train", "dx2-train",
+                                                                  dx.TRAIN_JOB)))}[arm]
+            self.assertEqual(args.search_player, search)
+            if search is not None:
+                self.assertEqual(flag(entry_args, "--search-kinds"), "elite,boss")
+            if arm == "10x":
+                self.assertEqual(args.teachers, env.root / rss.TEACHERS)
+
+    def test_m2_order(self):
+        with self.env() as env, m2_fakes(env):
+            def next_refuses(lane):  # before ``lane`` is even specced, the lane after it refuses
+                later = dx.M2_ORDER[dx.M2_ORDER.index(lane) + 1:]
+                if later:
+                    code, _, err = env.call2("spec", later[0])
+                    self.assertEqual(code, dx.EXIT_STOP, f"{later[0]} before {lane}: {err}")
+                    self.assertFalse(dx.spec_path(env.plan2, later[0]).exists())
+            walk2(self, env, until="dx2-train", before=next_refuses)
+            # A lane admitted (and its job recorded) but not closed still refuses its successor.
+            code, out, err = env.call2("spec", "dx2-train")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            env.run_printed(out, close=False)
+            self.assertEqual(env.call2("spec", "dx2-rs-s1b")[0], dx.EXIT_STOP)
+            env.budget(out["commands"][2])
+            for lane in dx.M2_ORDER[dx.M2_ORDER.index("dx2-rs-s1b"):]:
+                next_refuses(lane)
+                code, out, err = env.call2("spec", lane)
+                self.assertEqual(code, dx.EXIT_OK, err)
+                env.run_printed(out)
+            with env.ledger() as ledger:
+                self.assertEqual({name for name in ledger.snapshot()["lanes"] if name.startswith("dx2-")},
+                                 set(dx.M2_ORDER))
+            self.assertEqual(env.call2("spec", "dx2-gated")[0], dx.EXIT_STOP)  # lane names are never reused
+            self.assertEqual(env.call2("spec", "dx2-nope")[0], dx.EXIT_VOID)  # no such lane
+
+    def test_smoke_disjoint(self):
+        def runs(round_index, first, count):
+            return {(round_index, index) for index in range(first, first + count)}
+
+        smoke_round, smoke_first, smoke_size, smoke_chunks = dx.RECORDING["dx2-smoke-rec"]
+        smoke = runs(smoke_round, smoke_first, smoke_size * smoke_chunks)
+        self.assertEqual(smoke, runs(35, 65280, 256))
+        smoke_rep = set().union(*(runs(dx.REPORT_ROUND, first, dx.REPORT_CHUNK) for _, _, first, _ in dx.SMOKE_REPORT))
+        self.assertEqual(smoke_rep, runs(37, 65280, 24))
+        production = {"report": runs(37, 0, dx.REPORT_RUNS),
+                      "rs129": runs(run_cases.RS129_ROUND, 0, len(run_cases.RS129_SOURCE_INDICES)),
+                      "rs129-smoke": runs(run_cases.RS129_ROUND, run_cases.RS129_SMOKE_INDICES.start,
+                                          len(run_cases.RS129_SMOKE_INDICES)),
+                      **{lane: runs(r, f, s * c) for lane, (r, f, s, c) in dx.RECORDING.items()
+                         if lane != "dx2-smoke-rec"}}
+        for name, played in production.items():
+            with self.subTest(name=name):
+                self.assertFalse(played & smoke)
+                self.assertFalse(played & smoke_rep)
+        # The smoke's cycle-3 shards and reset ordinals never meet cycle 2's 20000-20038.
+        production_ordinals = {2 * 2**20 + j * 256 + local for j in range(39) for local in range(256)}
+        smoke_ordinals = {3 * 2**20 + j * 256 + local for j in range(4096) for local in range(256)}
+        self.assertFalse(production_ordinals & smoke_ordinals)
+        self.assertEqual(run_cases.shard_index(3, 0), 30000)
+        self.assertGreater(run_cases.shard_index(3, 0), run_cases.shard_index(2, 38))
+        self.assertEqual(run_cases.train_reset_seed(3, 0, 0), run_cases.environment_seed_for(
+            "train", replica=201, ordinal=3 * 2**20))
+        self.assertEqual((dx.COLLECTION, dx.SMOKE_LABEL_SEED, dx.LABEL_SEED), ({False: (2, 34), True: (3, 35)},
+                                                                                2026121403, 2026121401))
+
+    def test_replay_argv_equals_m1(self):
+        with self.env() as env, m2_fakes(env):
+            walk(self, env)
+            env.git.head = G_2
+            for m1_lane, m2_lane in (("dx-rs-s1", "dx2-rs-s1"), ("dx-rs-10x", "dx2-rs-10x")):
+                m1_jobs = env.build(m1_lane)[0]["jobs"]
+                m2_jobs = env.build2(m2_lane)[0]["jobs"]
+                self.assertEqual([(job["label"], job["kind"], job["cpus"], job["args"], job["expect"])
+                                  for job in m1_jobs],
+                                 [(job["label"], job["kind"], job["cpus"], job["args"], job["expect"])
+                                  for job in m2_jobs])
+                m1_dirs = [cb.job_directory(env.header, job["kind"], m1_lane, cb.job_id(m1_lane, job["label"]))
+                           for job in m1_jobs]
+                m2_dirs = [cb.job_directory(env.header, job["kind"], m2_lane, cb.job_id(m2_lane, job["label"]))
+                           for job in m2_jobs]
+                self.assertTrue(all(a != b for a, b in zip(m1_dirs, m2_dirs)))  # only the job directory differs
+            self.assertEqual([job["timeout"] for job in env.build2("dx2-rs-10x")[0]["jobs"]], [11820, 4860])
+            self.assertEqual([job["timeout"] for job in env.build2("dx2-rs-s1")[0]["jobs"]], [3600, 3600])
+
+
+# -- the forecast, the label rule and the projection -----------------------------------------------------------------
+
+C_LAB = 45.187  # the worksheet's commitment at dx2-lab
+LAB1_SPEND = 256 * 39.72 / 3600
+C_PRE = C_LAB - LAB1_SPEND  # before dx2-lab1's spend
+L_LAB = 768.403 - 156.5299  # the ledger committed at dx2-lab (its forecast peak is 768.403)
+L_PRE = L_LAB - LAB1_SPEND
+
+
+class ForecastTests(unittest.TestCase):
+    def values(self, lane, **options):
+        options = {"commitment": 0.0, "ledger_committed": 0.0, "ledger_cap": 800.0, "c": dx.LABEL_CPU_S_ESTIMATE,
+                   **options}
+        if "reservation" not in options:
+            options["reservation"] = dx.lane_estimates(options["c"])[lane][1]
+        return dx.forecast_values(lane, **options)
+
+    def test_booking_need(self):
+        self.assertEqual(dx.booking_need(10.0, (1.0, 5.0), []), 15.0)
+        # need = C + max(R_k, E_k + max_j(E between + R_j)): the third term peaks.
+        self.assertEqual(dx.booking_need(10.0, (1.0, 5.0), [(2.0, 3.0), (1.0, 8.0)]), 10.0 + 1.0 + 2.0 + 8.0)
+        self.assertEqual(dx.booking_need(10.0, (1.0, 12.0), [(2.0, 3.0), (1.0, 8.0)]), 22.0)  # R_k peaks
+        self.assertEqual(dx.booking_need(0.0, (0.0, 1.0), [(5.0, 1.0), (5.0, 1.0)]), 6.0)  # E_0 + R_1
+        # Equality fits; 1e-6 over refuses: the project cap and the ledger cap are separate checks.
+        reservation = dx.M2_RESERVATIONS["dx2-rep-10x"]
+        at_cap = self.values("dx2-rep-10x", commitment=240.0 - reservation)
+        self.assertEqual(at_cap["peak_lane"], "dx2-rep-10x")
+        self.assertAlmostEqual(at_cap["need_core_h"], 240.0, places=9)
+        self.assertTrue(at_cap["project_fits"] and at_cap["ledger_fits"])
+        over = self.values("dx2-rep-10x", commitment=240.0 - reservation + 1e-6)
+        self.assertFalse(over["project_fits"])
+        self.assertTrue(over["ledger_fits"])
+        ledger_at = self.values("dx2-rep-10x", commitment=100.0, ledger_committed=800.0 - reservation)
+        self.assertTrue(ledger_at["project_fits"] and ledger_at["ledger_fits"])
+        ledger_over = self.values("dx2-rep-10x", commitment=100.0, ledger_committed=800.0 - reservation + 1e-6)
+        self.assertTrue(ledger_over["project_fits"])
+        self.assertFalse(ledger_over["ledger_fits"])
+        self.assertAlmostEqual(ledger_over["ledger_need_core_h"], 800.0 + 1e-6, places=9)
+
+    def test_label_reservation(self):
+        rule = dx.label_rule(39.72, 1462.0)
+        self.assertEqual((rule["timeout_s"], rule["f_rest"], rule["f_last2"]), (4440, 9458, 281))
+        self.assertEqual(rule["bound_core_h"], 37920 / 3600)
+        self.assertEqual(rule["reservation_core_h"], 156.5299)  # exactly the approved term
+        self.assertEqual(dx.label_reservation(39.72), 156.5299)
+        self.assertAlmostEqual(rule["last_launch_floor_core_h"], 122.319567, places=6)
+        self.assertTrue(rule["floor_fits"])
+        self.assertEqual(dx.label_rule(39.72, 1000.0)["timeout_s"], 3600)  # at least an hour
+        self.assertEqual(dx.label_rule(39.72, 1200.0)["timeout_s"], 3600)
+        self.assertEqual(dx.label_rule(39.72, 1201.0)["timeout_s"], 3660)
+        self.assertEqual(dx.planned_fights(), {"total": 9714, "first": 256, "rest": 9458, "last2": 281, "shards": 39})
+        for bad in (0, -1.0, math.inf, math.nan):
+            with self.assertRaises(rss.StepsError):
+                dx.label_rule(bad, 1462.0)
+
+    def test_c1_from_dx2_lab1_alone(self):
+        """c1 reads only dx2-lab1 (its charge over its chunk's attempted fights), so dx2-lab's spec regenerates
+        byte-identically after dx2-lab settles, whatever it spent."""
+        env = M2Env()
+        try:
+            with m2_fakes(env):
+                walk2(self, env, until="dx2-train")
+                stored = dx.spec_path(env.plan2, "dx2-lab").read_text()
+                self.assertEqual(dx.spec_text(env.build2("dx2-lab")[0]), stored)
+            read = []
+
+            def labels(facts, lane):
+                read.append(lane)
+                if lane != "dx2-lab1":
+                    raise AssertionError(f"c1 read lane {lane}")
+                return [{"job": "dx2-lab1.s-20000.a1", "counts": {"fights": 4}, "run_cases_sha256": "e" * 64}]
+
+            with env.facts2() as facts, patch.object(dx, "labels_contract", labels):
+                measured = dx.c1_of(facts)
+            self.assertEqual(read, ["dx2-lab1"])
+            self.assertEqual((measured["c1"], measured["fights"], measured["wall_s"], measured["collection_sha256"]),
+                             (CHARGE / 4, 4, 90.0, "e" * 64))
+        finally:
+            env.close()
+
+    def test_last_launch_floor_stops(self):
+        rule = dx.label_rule(10.0, 1462.0)
+        self.assertEqual((rule["timeout_s"], rule["reservation_core_h"]), (4440, 39.408334))
+        self.assertAlmostEqual(rule["last_launch_floor_core_h"], 46.558333, places=6)
+        self.assertFalse(rule["floor_fits"])
+        self.assertTrue(dx.floor_fits(39.408334, 39.408334))  # a floor equal to the approved term passes
+        self.assertFalse(dx.floor_fits(39.408334 + 1e-6, 39.408334))
+        env = M2Env()
+        try:
+            with m2_fakes(env):
+                walk2(self, env, until="dx2-lab")
+                with patch.object(dx, "c1_of", lambda facts: {"job": "dx2-lab1.s-20000.a1", "c1": 10.0,
+                                                              "charge_cpu_s": 2560.0, "fights": 256,
+                                                              "wall_s": 1462.0, "collection_sha256": "e" * 64}):
+                    code, out, err = env.call2("spec", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_STOP)
+            self.assertIn("last-launch floor above the approved reservation", err)
+            self.assertIsNone(out)
+            self.assertFalse(dx.spec_path(env.plan2, "dx2-lab").exists())
+            with env.ledger() as ledger:
+                self.assertNotIn("dx2-lab", ledger.snapshot()["lanes"])  # nothing booked
+        finally:
+            env.close()
+
+    def test_worksheet(self):
+        estimates = dx.lane_estimates(dx.LABEL_CPU_S_ESTIMATE)
+        self.assertAlmostEqual(estimates["dx2-lab"][0], 104.353, places=3)
+        at_lab = self.values("dx2-lab", commitment=C_LAB, ledger_committed=L_LAB)
+        self.assertEqual(at_lab["peak_lane"], "dx2-lab")
+        self.assertAlmostEqual(at_lab["need_core_h"], 201.717, places=3)
+        self.assertAlmostEqual(at_lab["ledger_need_core_h"], 768.403, places=3)
+        # From the first M2 booking the same peak, at dx2-lab (the training reservation sits under it).
+        before = sum(estimates[lane][0] for lane in dx.M2_ORDER[:dx.M2_ORDER.index("dx2-lab")])
+        at_gated = self.values("dx2-gated", commitment=C_LAB - before)
+        self.assertEqual(at_gated["peak_lane"], "dx2-lab")
+        self.assertAlmostEqual(at_gated["need_core_h"], 201.717, places=3)
+        at_train = self.values("dx2-train", commitment=C_LAB + estimates["dx2-lab"][0])
+        self.assertEqual((at_train["peak_lane"], at_train["reservation_core_h"]), ("dx2-train", 32.666667))
+        self.assertAlmostEqual(at_train["need_core_h"], 182.207, places=3)
+
+    def test_projection_below_170_but_infeasible(self):
+        def verdict(c1):
+            spent = 256 * c1 / 3600  # dx2-lab1's own spend is already in both commitments
+            return dx.projection_verdict(c1, wall_s=1462.0, commitment=C_PRE + spent, ledger_committed=L_PRE + spent,
+                                         ledger_cap=800.0)
+
+        stop = verdict(55.0)
+        self.assertAlmostEqual(stop["projected_core_h"], 148.4, places=1)
+        self.assertAlmostEqual(stop["forecast"]["need_core_h"], 263.0, places=1)
+        self.assertEqual(stop["verdict"], "STOP")
+        self.assertIn("project cap", stop["reason"])
+        abandon = verdict(63.1)
+        self.assertAlmostEqual(abandon["projected_core_h"], 170.3, places=1)
+        self.assertEqual(abandon["verdict"], "ABANDON")
+        go = verdict(39.72)
+        self.assertEqual((go["verdict"], go["reason"]), ("GO", None))
+        self.assertAlmostEqual(go["projected_core_h"], 107.2, places=1)
+        ledger = verdict(47.7)
+        self.assertTrue(ledger["forecast"]["project_fits"])
+        self.assertEqual(ledger["verdict"], "STOP")
+        self.assertIn("ledger", ledger["reason"])
+        floor = dx.projection_verdict(10.0, wall_s=1462.0, commitment=C_PRE, ledger_committed=L_PRE, ledger_cap=800.0)
+        self.assertEqual(floor["verdict"], "STOP")
+        self.assertIn("last-launch floor above the approved reservation", floor["reason"])
+
+    def test_train_lane_builder_is_timing_free(self):
+        self.assertEqual(list(inspect.signature(dx.train_lane).parameters), ["dataset_sha", "plan"])
+        env = M2Env()
+        try:
+            built = dx.train_lane("d" * 64, plan=env.plan2)
+            (job,) = built["lane_spec"]["jobs"]
+            self.assertEqual((job["timeout"], job["cpus"], built["timeout_s"], built["reservation_core_h"]),
+                             (14400, 8, 14400, 32.666667))
+            self.assertEqual(built["reservation_core_h"], dx.M2_RESERVATIONS["dx2-train"])
+            with self.assertRaises(rss.StepsError):
+                dx.train_lane("not a sha", plan=env.plan2)
+            with m2_fakes(env):
+                walk2(self, env, until="dx2-train")
+                with env.facts2() as facts:
+                    spec, _, used = dx.build_lane(env.plan2, facts, "dx2-train", facts.lanes())
+                self.assertEqual(spec, built["lane_spec"])
+                self.assertEqual(used["dataset_sha256"], sha(dx.dataset_path(env.plan2, smoke=False).read_bytes()))
+                # Every predecessor must be settled, the smoke fine-tune included.
+                smoke_spec = dx.spec_path(env.plan2, "dx2-smoke-train")
+                smoke_spec.write_text(smoke_spec.read_text().replace("1800", "1801"))
+                code, _, err = env.call2("spec", "dx2-train")
+            self.assertEqual(code, dx.EXIT_STOP)
+            self.assertIn("dx2-smoke-train", err)
+            self.assertFalse(dx.spec_path(env.plan2, "dx2-train").exists())
+        finally:
+            env.close()
+
+
+# -- the chain: collection, labels, dataset, admission ---------------------------------------------------------------
+
+class ChainEnv(M2Env):
+    """M1 at G_1 with a real (small) dx-col; M2's lanes at G_2 with real smoke and production collections (three
+    entries a shard, so the labels span several shards), real label chunks and a trainer-shaped S1b. Only Task 7's
+    prerequisites (the smoke and gate documents) stand met."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack.enter_context(patch.dict(dx.RECORDING, {"dx-col": (34, 0, 8, 2),
+                                                           "dx2-smoke-rec": (35, 65280, 16, 1)}))
+        self.stack.enter_context(patch.object(run_cases, "MAX_SHARD_ENTRIES", 3))
+        self.stack.enter_context(patch.object(dx, "collection_handoff", lambda plan, facts: None))  # H's PASS
+        self.stack.enter_context(patch.dict(dx.M2_PREREQUISITES, {lane: (lambda plan, facts: None)
+                                                                 for lane in TASK7_LANES}))
+
+    def m1(self, case) -> None:
+        self.play_predecessor()
+        with prerequisites_met():
+            for lane in dx.LANE_ORDER:
+                code, out, err = self.call("spec", lane)
+                case.assertEqual(code, dx.EXIT_OK, err)
+                self.run_printed(out, real=lane == "dx-col")
+        self.git.head = G_2
+
+    def collection(self, case, *, smoke: bool = False) -> Path:
+        manifest = self.build_collection(smoke=smoke)
+        if not smoke:
+            self.stack.enter_context(patch.dict(dx.PLANNED, planned_of(manifest), clear=True))
+        code, out, err = self.call2("collection", "--smoke", "--manifest", str(manifest)) if smoke else \
+            self.call2("collection", "--manifest", str(manifest))
+        case.assertEqual(code, dx.EXIT_OK, err)
+        case.assertEqual(out["sha256"], sha(manifest.read_bytes()))
+        return manifest
+
+    def label_lane(self, case, lane: str, *, charge_for=None, close: bool = True):
+        smoke = lane == "dx2-smoke-lab"
+        return self.lane(case, lane, close=close, charge_for=charge_for,
+                         build_for=lambda job: self.label_output(int(flag(job["args"], "--shards").split(":")[0]),
+                                                                 smoke=smoke))
+
+    def lab1_charge(self) -> float:
+        """dx2-lab1's charge: a c1 at which the two-job floor fits (2 x bound against 1.5 x c1 x F_rest)."""
+        figures = dx.planned_fights()
+        c1 = 2.2 * 2 * rss.bound_core_h(8, 3600) * 3600 / (0.5 * figures["rest"] + figures["last2"])
+        return c1 * figures["first"]
+
+    def through(self, case, stage: str) -> dict:
+        """The chain up to ``stage``: ``m1``, ``collection``, ``lab1``, ``lab``, ``dataset``, ``train``, ``admit``."""
+        stages = ("m1", "collection", "lab1", "lab", "dataset", "train", "admit")
+        got = {}
+        self.m1(case)
+        if stage == "m1":
+            return got
+        self.lane(case, "dx2-gated")
+        self.lane(case, "dx2-smoke-rec", build_for=self.output_for)
+        got["smoke_manifest"] = self.collection(case, smoke=True)
+        self.label_lane(case, "dx2-smoke-lab")
+        code, got["smoke_dataset"], err = self.call2("dataset", "--smoke")
+        case.assertEqual(code, dx.EXIT_OK, err)
+        for lane in ("dx2-smoke-train", "dx2-smoke-rep", "dx2-rs-s1", "dx2-rs-10x"):
+            self.lane(case, lane)
+        got["manifest"] = self.collection(case)
+        if stage == "collection":
+            return got
+        self.label_lane(case, "dx2-lab1", charge_for=lambda job: self.lab1_charge())
+        code, got["projection"], err = self.call2("projection")
+        case.assertEqual(code, dx.EXIT_OK, err)
+        if stage == "lab1":
+            return got
+        got["lab"] = self.label_lane(case, "dx2-lab")
+        if stage == "lab":
+            return got
+        code, got["dataset"], err = self.call2("dataset")
+        case.assertEqual(code, dx.EXIT_OK, err)
+        if stage == "dataset":
+            return got
+        got["train"] = self.lane(case, "dx2-train",
+                                 build_for=lambda job: self.train_output(got["dataset"]["dataset_sha256"]))
+        if stage == "train":
+            return got
+        code, got["admit"], err = self.call2("admit")
+        case.assertEqual(code, dx.EXIT_OK, err)
+        assert stage in stages
+        return got
+
+
+class _ChainCase(unittest.TestCase):
+    @contextlib.contextmanager
+    def chain(self):
+        env = ChainEnv()
+        try:
+            yield env
+        finally:
+            env.close()
+
+
+def forge_shard(manifest: Path, name: str, edit) -> None:
+    """Rewrite shard ``name`` with every internal digest recomputed: ``edit(rows, notes, records)`` edits its cases
+    rows, annotations and records (SHA-256 -> bytes) in place."""
+    data = json.loads(manifest.read_text())
+    block = next(block for block in data["shards"] if block["name"] == name)
+    directory = manifest.parent / "shards" / name
+    cases = json.loads((directory / "cases.json").read_text())
+    notes = json.loads((directory / "annotations.json").read_text())
+    records = {path.stem: path.read_bytes() for path in (directory / "records").iterdir()}
+    edit(cases["cases"], notes, records)
+    rows = cases["cases"]
+    used = {row["entry"]["recipe"]["record_sha256"] for row in rows}
+    records = {digest: data_ for digest, data_ in records.items() if digest in used}
+    shutil.rmtree(directory / "records")
+    (directory / "records").mkdir()
+    for digest, data_ in records.items():
+        (directory / "records" / f"{digest}.record").write_bytes(data_)
+    catalog = run_recipes.recipe_catalog([{"id": row["entry"]["id"], "recipe": row["entry"]["recipe"]} for row in rows])
+    digests = {}
+    for file, value in (("catalog.json", catalog), ("cases.json", cases), ("annotations.json", notes)):
+        text = json.dumps(value, sort_keys=True, indent=1) + "\n"
+        (directory / file).write_text(text)
+        digests[file.split(".")[0] + "_sha256"] = sha(text.encode())
+    block.update(entries=len(rows), records=sorted(records), record_bytes=sum(map(len, records.values())), **digests)
+    manifest.write_text(json.dumps(data, sort_keys=True, indent=1) + "\n")
+
+
+def reindented(data: bytes) -> bytes:
+    """The same JSON document in other bytes (another indent): a same-shape manifest with another SHA-256."""
+    return (json.dumps(json.loads(data), sort_keys=True, indent=2) + "\n").encode()
+
+
+def reposition(rows: list[dict], name: str, cycle: int = 2) -> None:
+    """Each row's lineage and reset seed for its (possibly new) position, as the builder writes them."""
+    index = int(name.split("-")[1])
+    for local, row in enumerate(rows):
+        source = row["case_id"].split("/", 1)[1]
+        row["lineage_id"] = f"s3-c{cycle}:{source}:{index}.{local}"
+        row["environment_seed"] = run_cases.train_reset_seed(cycle, index - 10000 * cycle, local)
+
+
+class CollectionTests(_ChainCase):
+    def test_collection_join_refuses(self):
+        with self.chain() as env:
+            env.through(self, "collection")
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            honest = manifest.parent.with_name("honest")
+            shutil.copytree(manifest.parent, honest)
+            data = json.loads(manifest.read_text())
+            train = [block["name"] for block in data["shards"] if block["split"] == "train"]
+            starts = [json.loads(line) for rec in env.jobs_of("dx-col")
+                      for line in (Path(rec["entry_output"]) / "fight_starts.jsonl").read_text().splitlines()]
+            train_runs = {start["run_id"] for start in starts if dx_split(int(start["run_id"][4:])) == "train"}
+            eligible = [start for start in starts if start["kind"] in ("elite", "boss")
+                        and start["run_id"] in train_runs]
+            chosen = next(start["case_id"] for start in eligible if run_cases.dx_selected(start["case_id"]))
+            unchosen = next(start["case_id"] for start in eligible if not run_cases.dx_selected(start["case_id"]))
+            real_selected, real_split = run_cases.dx_selected, run_cases.validation_split
+            moved = next(start["record_sha256"] for start in starts if start["case_id"] == chosen)
+            rs_chunk = cases_tests.write_chunk(env.base, "rs-source", first=0, count=8, round_index=36,
+                                               fights=label_tests.dx_fights, splits=dx_split, sample=True,
+                                               policy=POLICY28, student=S1_SUMMARY, checkpoint=S1CK)
+            rs_starts = {row["case_id"]: row for row in map(json.loads, (rs_chunk / "fight_starts.jsonl")
+                                                            .read_text().splitlines())}
+
+            def rebuild(*patches):
+                shutil.rmtree(manifest.parent)
+                with contextlib.ExitStack() as stack:
+                    for item in patches:
+                        stack.enter_context(item)
+                    env.build_collection()
+
+            def restore():
+                shutil.rmtree(manifest.parent)
+                shutil.copytree(honest, manifest.parent)
+
+            def rs129_case(rows, notes, records):
+                row = rows[0]
+                start = rs_starts[row["case_id"].split("/", 1)[1]]
+                records[start["record_sha256"]] = (rs_chunk / "records" / f"{start['run_id']}.record").read_bytes()
+                row["entry"]["recipe"] = {"record_sha256": start["record_sha256"], "steps": start["steps"]}
+
+            def swapped(rows, notes, records):
+                rows[0], rows[1] = rows[1], rows[0]
+                reposition(rows, train[0])
+
+            def wrong_seed(rows, notes, records):
+                rows[0]["environment_seed"] += 1
+
+            def other_source():
+                document = json.loads(manifest.read_text())
+                rss_job = env.jobs_of("dx-rss")[0]
+                document["sources"][0].update(summary_sha256=rss_job["end"]["digests"]["run/summary.json"],
+                                              chunk=rss_job["entry_output"])
+                manifest.write_text(json.dumps(document, sort_keys=True, indent=1) + "\n")
+
+            forgeries = {
+                "an unselected start": lambda: rebuild(patch.object(  # one selected start out, one unselected in
+                    run_cases, "dx_selected",
+                    lambda case_id: real_selected(case_id) != (case_id in (chosen, unchosen)))),
+                "a case in the other split": lambda: rebuild(patch.object(
+                    run_cases, "validation_split",
+                    lambda digest: "validation" if digest == moved else real_split(digest))),
+                "an RS-129 case": lambda: forge_shard(manifest, train[0], rs129_case),
+                "two cases swapped in order": lambda: forge_shard(manifest, train[0], swapped),
+                "a wrong reset seed": lambda: forge_shard(manifest, train[0], wrong_seed),
+                "a source not a dx-col job": other_source,
+            }
+            for case, forge in forgeries.items():
+                with self.subTest(case=case):
+                    restore()
+                    forge()
+                    self.assertNotEqual(sha(manifest.read_bytes()), sha((honest / "manifest.json").read_bytes()))
+                    code, out, err = env.call2("collection", "--manifest", str(manifest))
+                    self.assertEqual(code, dx.EXIT_VOID, f"{case}: {err}")
+                    self.assertIsNone(out)
+            restore()
+            self.assertEqual(env.call2("collection", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            planned = planned_of(manifest)
+            with patch.dict(dx.PLANNED, {**planned, "train": (*planned["train"], 1)}):  # valid, but not PLANNED
+                code, _, err = env.call2("collection", "--manifest", str(manifest))
+            self.assertEqual(code, dx.EXIT_STOP, err)
+            self.assertIn("not PLANNED", err)
+            # Only the scheduled manifest; the smoke one is not production's.
+            self.assertEqual(env.call2("collection", "--manifest", str(honest / "manifest.json"))[0], dx.EXIT_VOID)
+            self.assertEqual(env.call2("collection", "--smoke", "--manifest", str(manifest))[0], dx.EXIT_VOID)
+
+    def test_label_spec_pins_the_collection_its_prerequisite_checked(self):
+        with self.chain() as env:
+            env.through(self, "collection")
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # the same collection, other bytes: it passes the join
+            manifest.write_bytes(variant)
+            self.assertEqual(env.call2("collection", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            manifest.write_bytes(original)
+            real = dx.M2_PREREQUISITES["dx2-lab1"]
+
+            def swapped_after(plan, facts):
+                checked = real(plan, facts)
+                manifest.write_bytes(variant)  # replaced between the check and the lane builder's read
+                return checked
+
+            with patch.dict(dx.M2_PREREQUISITES, {"dx2-lab1": swapped_after}):
+                code, out, err = env.call2("spec", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIn("its prerequisite checked", err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, "dx2-lab1")))
+            with env.facts2() as facts:
+                self.assertNotIn("dx2-lab1", facts.lanes())
+            manifest.write_bytes(original)
+            code, out, err = env.call2("spec", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            spec = json.loads(dx.spec_path(env.plan2, "dx2-lab1").read_text())
+            self.assertIn(sha(original), json.dumps(spec))
+
+    def test_bulk_label_spec_pins_the_collection_behind_lab1_and_its_check(self):
+        with self.chain() as env:
+            env.through(self, "lab1")  # the GO projection written
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # the same collection, other bytes: it passes the join
+            real_pin, real_contract = dx.collection_pin, dx.collection_contract
+
+            def seen_by(real):
+                def read(*args, **kwargs):  # the variant visible to this read alone, the original to every other
+                    manifest.write_bytes(variant)
+                    try:
+                        return real(*args, **kwargs)
+                    finally:
+                        manifest.write_bytes(original)
+                return read
+
+            real_build = dx.build_m2_lane
+
+            def build_seeing_variant(plan, facts, lane, lanes):
+                # Only the bulk builder's own pin read (its first) sees the variant; dx2-lab1's settlement and
+                # evidence reads after it see the original.
+                calls = []
+
+                def pin(*args, **kwargs):
+                    calls.append(1)
+                    return (seen_by(real_pin) if len(calls) == 1 else real_pin)(*args, **kwargs)
+
+                if lane != "dx2-lab":
+                    return real_build(plan, facts, lane, lanes)
+                with patch.object(dx, "collection_pin", pin):
+                    return real_build(plan, facts, lane, lanes)
+
+            builder = lambda: patch.object(dx, "build_m2_lane", build_seeing_variant)  # noqa: E731
+            check = lambda: patch.object(dx, "collection_contract", seen_by(real_contract))  # noqa: E731
+            cases = {"the lane builder's pin": ([builder], "its prerequisite checked"),
+                     "the prerequisite's collection check": ([check], "its prerequisite checked"),
+                     "both, the dx2-lab1 chunk of the original": ([builder, check],
+                                                                  "dx2-lab1's chunk was labelled from")}
+            for case, (swaps, message) in cases.items():
+                with self.subTest(case=case):
+                    with contextlib.ExitStack() as stack:
+                        for swap in swaps:
+                            stack.enter_context(swap())
+                        code, out, err = env.call2("spec", "dx2-lab")
+                    self.assertEqual(code, dx.EXIT_VOID, err)
+                    self.assertIn(message, err)
+                    self.assertIsNone(out)
+                    self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, "dx2-lab")))
+                    with env.facts2() as facts:
+                        self.assertNotIn("dx2-lab", facts.lanes())
+                    self.assertEqual(manifest.read_bytes(), original)
+            code, out, err = env.call2("spec", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            spec = json.loads(dx.spec_path(env.plan2, "dx2-lab").read_text())
+            self.assertIn(sha(original), json.dumps(spec))
+            self.assertNotIn(sha(variant), json.dumps(spec))
+            projection = json.loads(dx.gate_document(env.plan2, "projection.json").read_text())
+            self.assertEqual(projection["lab1"]["collection_sha256"], sha(original))
+
+    def test_production_numbers(self):
+        self.assertEqual(dx.PLANNED, {"train": (256,) * 35 + (217,), "validation": (256, 256, 25)})
+        self.assertEqual((sum(dx.PLANNED["train"]), len(dx.PLANNED["train"]), sum(dx.PLANNED["validation"])),
+                         (9177, 36, 537))
+        self.assertEqual((dx.M1_REVISION, dx.PROJECT_CAP_M2, dx.TRAIN_TIMEOUT_S, dx.TRAIN_EXPECTED_CORE_H),
+                         ("cada1af05b54a4eeca0e3527c47164f4f2988e24", 240.0, 14400, 5.834))
+        self.assertEqual((dx.LABEL_CPU_S_ESTIMATE, dx.ABANDON_CORE_H, dx.TRAIN_JOB), (39.72, 170.0, "dx2-train.fit.a1"))
+        self.assertEqual(dx.S1B_CONFIG_SHA256, ei.S1B_CONFIG_SHA256)
+        self.assertEqual(dx.S1B_CONFIG_SHA256, sha((REPO / dx.S1B_CONFIG).read_bytes()))
+        self.assertEqual(dx.S1B_SMOKE_CONFIG_SHA256, sha((REPO / dx.S1B_SMOKE_CONFIG).read_bytes()))
+        self.assertNotIn(dx.S1B_SMOKE_CONFIG_SHA256, ei.NATIVE_STUDENT_CONFIGS)
+        for lane, cpus_timeouts in (("dx2-lab1", [(8, 7200)]), ("dx2-train", [(8, 14400)]),
+                                    ("dx2-smoke-rep", [(8, 600), (8, 600), (8, 2460)]),
+                                    ("dx2-rs-10x", [(8, 11820), (8, 4860)])):
+            self.assertAlmostEqual(dx.M2_RESERVATIONS[lane], sum(rss.bound_core_h(c, t) for c, t in cpus_timeouts),
+                                   places=5)
+
+
+class LabelsAndDatasetTests(_ChainCase):
+    def test_labels_and_dataset(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            code, out, err = env.call2("labels", "dx2-lab1")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            (job,) = out["jobs"]
+            self.assertEqual(job["shard"], 20000)
+            self.assertEqual(out["totals"]["fights"], dx.PLANNED["train"][0])
+            # A partial lane (admitted, its jobs recorded, not closed) and a lane that is not a label lane.
+            env.label_lane(self, "dx2-lab", close=False)
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_STOP)
+            self.assertEqual(env.call2("labels", "dx2-rs-s1")[0], dx.EXIT_VOID)
+            with env.facts2() as facts, self.assertRaises(rss.StepsError):
+                dx.labels_contract(facts, "dx2-rs-s1")
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_STOP)
+            with env.ledger() as ledger:
+                ledger.close_lane("dx2-lab")
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_OK)
+            lab = env.jobs_of("dx2-lab")
+            chunk = Path(lab[0]["entry_output"])
+            # A changed output.
+            path = chunk / label.REPORT
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_VOID)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)
+            path.write_bytes(original)
+            # A chunk of another manifest (re-recorded, so its record digests it).
+            other = env.build_collection(out=env.base / "other")
+            other_data = json.loads(other.read_text())
+            other_data["builder"] = {"note": "another manifest"}
+            other.write_text(json.dumps(other_data, sort_keys=True, indent=1) + "\n")
+            spec = json.loads(dx.spec_path(env.plan2, "dx2-lab").read_text())
+            job_spec = spec["jobs"][0]
+            index = int(flag(job_spec["args"], "--shards").split(":")[0])
+            saved = (cb.job_directory(env.header, "label-chunk", "dx2-lab", lab[0]["job_id"]), lab[0])
+            backup = env.base / "saved-job"
+            shutil.copytree(saved[0], backup)
+            env.rerecord("dx2-lab", job_spec, build=env.label_output(index, smoke=False, manifest=other))
+            code, _, err = env.call2("labels", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_VOID)
+            self.assertIn("run_cases", err)
+            shutil.rmtree(saved[0])
+            shutil.copytree(backup, saved[0])
+            env.write_record(saved[1])
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_OK)
+            # A shard twice or missing, and a chunk-manifest digest not the record's (through derive_dataset).
+            real = dx.labels_contract
+
+            def twice(facts, lane):
+                jobs = real(facts, lane)
+                return jobs + jobs[:1] if lane == "dx2-lab" else jobs
+
+            def missing(facts, lane):
+                jobs = real(facts, lane)
+                return jobs[1:] if lane == "dx2-lab" else jobs
+
+            def other_digest(facts, lane):
+                jobs = real(facts, lane)
+                return [{**jobs[0], "chunk_manifest_sha256": "0" * 64}, *jobs[1:]]
+
+            for case, labels in (("a shard twice", twice), ("a shard missing", missing),
+                                 ("a chunk-manifest digest not the record's", other_digest)):
+                with self.subTest(case=case), patch.object(dx, "labels_contract", labels):
+                    code, _, err = env.call2("dataset")
+                    self.assertEqual(code, dx.EXIT_VOID, err)
+                    self.assertFalse(dx.dataset_path(env.plan2, smoke=False).exists())
+                    self.assertFalse(dx.gate_document(env.plan2, "dataset.json").exists())
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            data = dx.dataset_path(env.plan2, smoke=False).read_bytes()
+            self.assertEqual(document["dataset_sha256"], sha(data))
+            manifest = json.loads(data)
+            self.assertEqual(len(manifest["chunks"]), dx.planned_fights()["shards"])
+            for item in manifest["chunks"]:  # relative to the manifest's directory
+                chunk_dir = (dx.dataset_path(env.plan2, smoke=False).parent / item["path"]).resolve()
+                self.assertFalse(Path(item["path"]).is_absolute())
+                self.assertEqual(item["chunk_manifest_sha256"], sha((chunk_dir / label.CHUNK_MANIFEST).read_bytes()))
+            self.assertEqual(distill_train.load_dataset_manifest(dx.dataset_path(env.plan2, smoke=False))[1],
+                             document["dataset_sha256"])
+            self.assertEqual(document["fights"], dx.planned_fights()["total"])
+            self.assertEqual(document["fights"], document["emitting"] + sum(document["zero_row"].values())
+                             + sum(document["fault_dropped"].values()))
+            self.assertEqual((document["decision_rows"], document["steps"], document["batch_rows"]),
+                             (224000, 2625, 512))
+            self.assertIn("total-row figure", document["decision_rows_note"])
+            self.assertEqual(document["projected_passes"], 2625 * 512 / document["rows"]["train"])
+            self.assertEqual(set(document), {"schema", "smoke", "g_run", "dataset", "dataset_sha256",
+                                             "collection_sha256", "jobs", "fights", "emitting", "rows",
+                                             "fault_dropped", "zero_row", "escaped", "decision_rows",
+                                             "decision_rows_note", "steps", "batch_rows", "projected_passes"})
+            with env.facts2() as facts:
+                self.assertEqual(dx.derive_dataset(facts), (document, data))
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)  # never written twice
+
+    def test_dataset_joins_each_chunk_to_the_collection_checked_now(self):
+        with self.chain() as env:
+            env.through(self, "lab")
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # same shape, passes the join; the labels pin the original
+            manifest.write_bytes(variant)
+            self.assertEqual(env.call2("collection", "--manifest", str(manifest))[0], dx.EXIT_OK)
+            # Left in place, the label lanes' settlement refuses it (their specs regenerate with another SHA).
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_STOP)
+            manifest.write_bytes(original)
+            real = dx.collection_contract
+
+            def swapped_during(facts, path, *, smoke=False):  # the variant checked, the original read by the labels
+                manifest.write_bytes(variant)
+                try:
+                    return real(facts, path, smoke=smoke)
+                finally:
+                    manifest.write_bytes(original)
+
+            with patch.object(dx, "collection_contract", swapped_during):
+                code, out, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIn("labelled from collection", err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+            self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "dataset.json")))
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_OK)
+
+    def test_interrupted_dataset_publication_resumes(self):
+        with self.chain() as env:
+            env.through(self, "lab")
+            path, doc = dx.dataset_path(env.plan2, smoke=False), dx.gate_document(env.plan2, "dataset.json")
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            data, written = path.read_bytes(), doc.read_bytes()
+            # Interrupted after the manifest's link: exactly the derived bytes, no document.
+            doc.unlink()
+            code, resumed, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((resumed, doc.read_bytes(), path.read_bytes()), (document, written, data))
+            # A manifest that is not the derived one, or a document already written, is refused.
+            doc.unlink()
+            path.write_bytes(data + b" ")
+            code, out, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_VOID, err)
+            self.assertIsNone(out)
+            self.assertFalse(os.path.lexists(doc))
+            self.assertEqual(path.read_bytes(), data + b" ")
+            path.write_bytes(data)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_OK)
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_VOID)
+            self.assertEqual((path.read_bytes(), doc.read_bytes()), (data, written))
+            with env.facts2() as facts:
+                self.assertEqual(dx.dataset_handoff(facts), document)
+
+    def test_smoke_and_production_destinations(self):
+        with self.chain() as env:
+            got = env.through(self, "lab")
+            gates = dx.gate_document(env.plan2, "dataset.json").parent
+            smoke = got["smoke_dataset"]
+            self.assertTrue(smoke["smoke"])
+            self.assertEqual(sorted(path.name for path in gates.iterdir()), ["projection.json", "smoke-dataset.json"])
+            self.assertFalse(dx.dataset_path(env.plan2, smoke=False).parent.exists())
+            self.assertEqual(smoke["dataset_sha256"], sha(dx.dataset_path(env.plan2, smoke=True).read_bytes()))
+            self.assertEqual(len(smoke["jobs"]), 2)  # the smoke's first train and first validation shard
+            # A prior smoke run leaves the production verb's paths free, and the smoke never writes them twice.
+            self.assertEqual(env.call2("dataset", "--smoke")[0], dx.EXIT_VOID)
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertFalse(document["smoke"])
+            self.assertEqual(sorted(path.name for path in gates.iterdir()),
+                             ["dataset.json", "projection.json", "smoke-dataset.json"])
+            self.assertNotEqual(document["dataset_sha256"], smoke["dataset_sha256"])
+            with env.facts2() as facts:  # each verb re-derives its own document only
+                self.assertEqual(dx.dataset_handoff(facts, smoke=True), smoke)
+                self.assertEqual(dx.dataset_handoff(facts), document)
+
+
+class AdmissionTests(_ChainCase):
+    def assert_unadmitted(self, env, path: Path) -> None:
+        """Every consumer refuses the student: load_student, recipe evaluation (its resolve_student) and
+        full_run_entry's student players."""
+        identity = student_eval_entry.check_template(full.STUDENT_TEMPLATE, {"gym_revision": full.GYM_REVISION,
+                                                                            "gpu_wait": {}})
+        with rss.bind_root(env.root):
+            for name, load in (("load_student", lambda: student_eval_entry.load_student(str(path), identity)),
+                               ("recipe evaluation", lambda: recipe_eval_entry._default_dependencies()
+                                ["resolve_student"](str(path))),
+                               ("full_run_entry", lambda: full.resolve_student(str(path)))):
+                with self.subTest(consumer=name), self.assertRaisesRegex(
+                        ei.NativeTrustError, "not a pinned Ruling-1 import and not admitted"):
+                    load()
+
+    def registry_bytes(self, env):
+        with rss.bind_root(env.root):
+            path = ei.registry_path(dx.EPOCH)
+        return path.read_bytes() if path.exists() else None
+
+    def test_admit_refuses_foreign_inputs(self):
+        with self.chain() as env:
+            got = env.through(self, "train")
+            dataset_sha = got["dataset"]["dataset_sha256"]
+            (job,) = got["train"]["lane_spec"]["jobs"]
+            output = cb.entry_output_path(env.header, "distill-train", "dx2-train", dx.TRAIN_JOB)
+            other_config = env.root / "configs/neural/distill-gym-1.2.9/other.toml"
+            other_config.write_text((env.root / dx.S1B_CONFIG).read_text().replace("seed = 1", "seed = 2"))
+            other_args = [str(other_config) if arg == str(env.root / dx.S1B_CONFIG) else arg for arg in job["args"]]
+            # A valid dataset manifest of other chunks: the smoke's chunks.
+            foreign_dataset = sha(dx.dataset_path(env.plan2, smoke=True).read_bytes())
+            opened = distill_train.open_dataset(dx.dataset_path(env.plan2, smoke=False)).identity()
+            smoke_chunks = distill_train.open_dataset(dx.dataset_path(env.plan2, smoke=True)).chunk_manifest_sha256
+            first = next(iter(opened["chunk_manifest_sha256"]))
+            foreign_chunks = {**opened["chunk_manifest_sha256"], first: next(iter(smoke_chunks.values()))}
+            cases = {
+                "another config file, its own config_file_sha256": (
+                    dict(args=other_args, build=env.train_output(dataset_sha, run_metadata={
+                        "config_file_sha256": sha(other_config.read_bytes())})), dx.EXIT_STOP),
+                "the pinned argv, another config file attested": (
+                    dict(build=env.train_output(dataset_sha, run_metadata={
+                        "config_file_sha256": sha(other_config.read_bytes())})), dx.EXIT_VOID),
+                "the pinned argv, another canonical config": (
+                    dict(build=env.train_output(dataset_sha, run_metadata={"config_sha256": "c" * 64})),
+                    dx.EXIT_VOID),
+                "a foreign dataset (a valid manifest of other chunks)": (
+                    dict(build=env.train_output(foreign_dataset)), dx.EXIT_VOID),
+                "the right dataset manifest, a foreign chunk manifest opened": (
+                    dict(build=env.train_output(dataset_sha, dataset={"chunk_manifest_sha256": foreign_chunks})),
+                    dx.EXIT_VOID),
+                "the right dataset manifest, another chunk path opened": (
+                    dict(build=env.train_output(dataset_sha, dataset={"chunk_manifest_sha256": {
+                        **{key: value for key, value in opened["chunk_manifest_sha256"].items() if key != first},
+                        first + "-elsewhere": opened["chunk_manifest_sha256"][first]}})), dx.EXIT_VOID),
+                "a receipt naming another dataset manifest": (
+                    dict(build=env.train_output(dataset_sha, dataset={"dataset_manifest_sha256": foreign_dataset})),
+                    dx.EXIT_VOID),
+                "a warm start other than S1": (
+                    dict(build=env.train_output(dataset_sha, init_student={"checkpoint_sha256": "a" * 64})),
+                    dx.EXIT_VOID),
+            }
+            before = self.registry_bytes(env)
+            for case, (options, expected) in cases.items():
+                with self.subTest(case=case):
+                    env.rerecord("dx2-train", job, **options)
+                    code, out, err = env.call2("admit")
+                    self.assertEqual(code, expected, err)
+                    self.assertIsNone(out)
+                    self.assertEqual(self.registry_bytes(env), before)
+                    self.assertEqual(env.call2("student")[0], dx.EXIT_STOP)
+                    self.assert_unadmitted(env, output)
+
+    def test_admit_student_spec_chain(self):
+        with self.chain() as env:
+            got = env.through(self, "admit")
+            admitted = got["admit"]
+            output = cb.entry_output_path(env.header, "distill-train", "dx2-train", dx.TRAIN_JOB)
+            self.assertEqual((admitted["seq"], admitted["job"], admitted["path"]), (1, dx.TRAIN_JOB, str(output)))
+            self.assertEqual(admitted["dataset_sha256"], got["dataset"]["dataset_sha256"])
+            with rss.bind_root(env.root):
+                (entry,) = ei.registry_entries(dx.EPOCH)
+            self.assertEqual((entry["kind"], entry["scope"], entry["job"], entry["inputs"]),
+                             ("student", "production", dx.TRAIN_JOB,
+                              {"config_sha256": dx.S1B_CONFIG_SHA256, "dataset_sha256": admitted["dataset_sha256"],
+                               "g_run": G_2}))
+            code, student, err = env.call2("student")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((student["seq"], student["path"]), (1, str(output)))
+            out = env.lane(self, "dx2-rs-s1b")
+            for job in out["lane_spec"]["jobs"]:
+                self.assertEqual(flag(job["args"], "--student"), str(output))
+            self.assertEqual(out["prerequisite"]["seq"], 1)
+            before = self.registry_bytes(env)
+            code, _, err = env.call2("admit")
+            self.assertEqual(code, dx.EXIT_VOID)
+            self.assertIn("already admitted", err)
+            self.assertEqual(self.registry_bytes(env), before)
+            self.assertEqual(env.call2("student")[0], dx.EXIT_OK)
+            # c1 comes from dx2-lab1 alone: dx2-lab's spec regenerates byte-identically now that it has settled.
+            self.assertEqual(dx.spec_text(env.build2("dx2-lab")[0]),
+                             dx.spec_path(env.plan2, "dx2-lab").read_text())
+            # The rest of the M2 order renders (the report lanes' gate prerequisite stands met here), and their
+            # writer-shaped chunks pass the report chunk contract (S1b's against the admitted entry).
+            receipt = dx.admitted_student(student)
+            for lane in ("dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"):
+                arm = dx.REPORT_LANES[lane][0]
+                env.lane(self, lane, build_for=report_build(arm, student=receipt if arm == "s1b" else None))
+            code, out, err = env.call2("sources", "dx2-rep-s1b")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual([job["runs"] for job in out["jobs"]], [[8 * i, 8] for i in range(64)])
+            code, out, err = env.call2("sources", "dx-col")  # M1's evidence, at G_1
+            self.assertEqual(code, dx.EXIT_OK, err)
+
+
+# == DISTILL-10X M2 Task 7: report chunks, the smoke, gate DISTILL-10X and the report =================================
+
+_WRITER: dict = {}
+S1B_PATH = "/abs/s1b-under-test"  # a fake admitted S1b's raw path (only its receipt is read by these checks)
+S1B_DIGESTS = {"summary.json": sha(b"s1b summary"), "checkpoint-best/metadata.json": sha(b"s1b metadata"),
+               "checkpoint-best/model.pt": sha(b"s1b weights")}
+
+
+def s1b_entry(path: str = S1B_PATH) -> dict:
+    """``student_contract``'s result for a fake admitted S1b (seq 1)."""
+    return {"seq": 1, "path": path, "job": dx.TRAIN_JOB, "digests": dict(S1B_DIGESTS), "dataset_sha256": "d" * 64}
+
+
+def admit_once(env, lane: str, reservation: float = 20.0) -> None:
+    """Admit ``lane`` in the ledger unless it is already (records of a test's synthetic jobs book against it)."""
+    with env.ledger() as ledger:
+        if lane not in ledger.snapshot()["lanes"]:
+            ledger.admit_lane(lane, reservation)
+
+
+def jsonl_rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def jsonl_bytes(rows) -> bytes:
+    return "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode()
+
+
+def writer_run(search) -> tuple[dict, list[dict], dict]:
+    """One run as ``full_run_entry``'s own row builders write it (``test_full_run_entry.SearchHarness`` through
+    ``run_chunk``: a hallway, an event, an elite and a boss, all won, then a death on floor 9): its run row, its fight
+    rows and its summary's search provenance. ``search`` is None, ``("teacher", name)`` or ``("student", dir)``."""
+    key = None if search is None else search[0]
+    if key not in _WRITER:
+        TMP.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TMP, prefix="writer-") as directory:
+            output = Path(directory) / "chunk"
+            summary = run_tests.SearchHarness().run(output, run_tests.SearchHarness.args(search=search))
+            (run,) = jsonl_rows(output / "runs.jsonl")
+            fights = jsonl_rows(output / "fights.jsonl")
+        keys = {key_: value for key_, value in summary["provenance"].items()
+                if key_.startswith("search_") or key_ == "branch_refusal_fallback"}
+        _WRITER[key] = (run, fights, keys)
+    return copy.deepcopy(_WRITER[key])
+
+
+def report_chunk_files(first: int, count: int, *, arm: str, student: dict | None = None, learner: str = G_2,
+                       story=None) -> dict[str, bytes]:
+    """A report-shaped argmax chunk (``stage2-train`` round 37 indices ``first:count``, the round-28 policy without
+    sampling, S1 combat) whose rows are the writer's (``writer_run``): no ``player`` field for ``s1``, ``player`` on
+    every row for the teacher (``10x``) and student (``s1-student``, ``s1b``) search arms. The summary's identity is the
+    report's; ``story(index, run, fights)`` edits a run before its counts (fights, outcomes, search fights) are
+    recomputed."""
+    search = None if arm == "s1" else ("teacher", dx.TEACHER) if arm == "10x" else ("student", student["path"])
+    provenance = {
+        "schema": nr.CHUNK_SUMMARY_SCHEMA, "gym_revision": PINNED_CONTRACT.source_revision, "rules_epoch": "gym-1.2.9",
+        "learner": {"revision": learner, "dirty": False, "dirty_paths": [], "source": "runner"},
+        "combat_player": "student", "checkpoint": {"sha256": S1CK, "files": {}},
+        "student": {"training_summary_sha256": S1_SUMMARY}, "noncombat_player": {"kind": "stage2", "sample": False},
+        "stage2": {"policy_summary_sha256": POLICY28, "round": 37, "sample": False, "policy_round": 28,
+                   "research_seed": rss.ROLLOUT_SEED},
+        "panel": {"name": "stage2-train", "partition": "train", "round": 37, "replica": 200, "size": 65536},
+        "partition": "train", "runs": [first, count], "run_seeds": nr._seeds(37, first, count),
+        "seed": rss.ROLLOUT_SEED, "character": "ironclad", "ascension": 20, "smoke": False, "record_replay": False,
+        "records": None}
+    if arm == "10x":
+        provenance.update(writer_run(search)[2])
+    elif search is not None:
+        provenance.update(search_player=f"student:{student['path']}", search_kinds=["elite", "boss"],
+                          search_student={"training_summary_sha256": student["training_summary_sha256"],
+                                          "checkpoint_sha256": student["checkpoint_sha256"], "chosen_step": 2625,
+                                          "chosen_name": "checkpoint-best", "admission": dict(student["admission"])})
+    runs, fights = [], []
+    for index, seed in zip(range(first, first + count), nr._seeds(37, first, count)):
+        run, rows, _ = writer_run(search)
+        run_id = full.run_id(index, panel="stage2-train")
+        rules = run.pop("heuristic_rules")  # the heuristic's choices as a stage-2 run's mechanical ones (no rows)
+        run.update(index=index, run_id=run_id, seed=seed, mechanical=sum(rules.values()),
+                   heuristic_rules={f"mechanical:{rule.partition(':')[2]}": n for rule, n in rules.items()})
+        for bonus in run["bonus_fights"]:
+            bonus["case_id"] = bonus["case_id"].replace("run-000", run_id)
+        for number, row in enumerate(rows):
+            row.update(run=index, run_id=run_id, case_id=f"{run_id}/fight-{number:03d}")
+        if story is not None:
+            story(index, run, rows)
+        run.update(fights=len(rows), fight_outcomes=dict(Counter(row["outcome"] for row in rows)))
+        if "search_fights" in run:
+            run["search_fights"] = sum(row.get("player") == "search" for row in rows)
+        runs.append(run)
+        fights.extend(rows)
+    summary = {"schema": nr.CHUNK_SUMMARY_SCHEMA, "aggregates": {"runs": count}, "provenance": provenance}
+    return {"summary.json": json.dumps(summary).encode(), "runs.jsonl": jsonl_bytes(runs),
+            "fights.jsonl": jsonl_bytes(fights), "policy_decisions.jsonl": b"", "report.json": b"{}\n"}
+
+
+def edit_json(files: dict, name: str, edit) -> None:
+    value = json.loads(files[name])
+    edit(value)
+    files[name] = json.dumps(value).encode()
+
+
+def edit_rows(files: dict, name: str, edit) -> None:
+    rows = [json.loads(line) for line in files[name].splitlines()]
+    edit(rows)
+    files[name] = jsonl_bytes(rows)
+
+
+def files_build(files: dict):
+    def build(output: Path) -> None:
+        output.mkdir(parents=True)
+        for name, data in files.items():
+            (output / name).write_bytes(data)
+    return build
+
+
+def report_build(arm: str, *, student=None, story=None, edit=None):
+    """A report job's output builder: ``report_chunk_files`` of the job's ``--runs``, then ``edit(files)``."""
+    def build_for(job: dict):
+        first, count = runs_of(job)
+        files = report_chunk_files(first, count, arm=arm, student=student, story=story)
+        if edit is not None:
+            edit(files)
+        return files_build(files)
+    return build_for
+
+
+# The smoke dataset's re-derived, job-attested chunk map (``_dataset_evidence``'s second value) in these fixtures.
+SMOKE_CHUNKS = {"/dx/smoke/label-30000/chunk-manifest.json": sha(b"chunk 30000"),
+                "/dx/smoke/label-30002/chunk-manifest.json": sha(b"chunk 30002")}
+
+
+def smoke_train_build(dataset_sha: str, *, chosen_step: int = 100, parent=dx.WARM_START, leftover: bool = False,
+                      published=None, chunks=None, steps=None, training_steps=None, **summary_changes):
+    """The smoke fine-tune's output as ``distill_train`` publishes it: ``checkpoint-final``, plus ``checkpoint-best``
+    when the chosen step is not the last, each a real checkpoint directory whose metadata carries ``parent`` and its
+    role's step (``run_metadata.step`` and ``training_state.optimizer_step``: 100 for the final, the chosen step for
+    the best; ``steps`` and ``training_steps`` override them by directory); the summary choosing ``chosen_step`` of
+    100, with the trainer's ``dataset`` receipt of ``dataset_sha`` and ``chunks`` (default ``SMOKE_CHUNKS``).
+    ``published`` overrides the directories written, ``leftover`` leaves an empty ``candidates/`` and
+    ``summary_changes`` override summary fields."""
+    best = "checkpoint-final" if chosen_step == 100 else "checkpoint-best"
+    published = sorted({"checkpoint-final", best}) if published is None else published
+    identity = ei.template_identity(epoch_tests.TARGET_TEMPLATE)
+    role = {"checkpoint-final": 100, "checkpoint-best": chosen_step, "candidates": 50}
+
+    def build(output: Path) -> None:
+        output.mkdir(parents=True)
+        for name in published:
+            directory = epoch_tests.write_checkpoint(output / name, identity, weights=name.encode())
+            metadata = json.loads((directory / "metadata.json").read_text())
+            metadata["parent_checkpoint"] = parent
+            step = (steps or {}).get(name, role[name])
+            metadata["run_metadata"] = {**metadata["run_metadata"], "step": step}
+            metadata["training_state"] = epoch_tests.distill_state((training_steps or {}).get(name, step))
+            (directory / "metadata.json").write_text(json.dumps(metadata, indent=1))
+        (output / "train_log.jsonl").write_text("{}\n")
+        if leftover:
+            (output / "candidates").mkdir()
+        summary = {"schema": nr.TRAIN_SUMMARY_SCHEMA, "status": "complete",
+                   "counters": {"optimizer_steps": 100, "rows_seen": 51200},
+                   "chosen": {"step": chosen_step, "checkpoint": f"/job/train/{best}"},
+                   "final": {"step": 100, "checkpoint": "/job/train/checkpoint-final"},
+                   "run_metadata": {"config_file_sha256": dx.S1B_SMOKE_CONFIG_SHA256},
+                   "provenance": {"dataset_manifest_sha256": dataset_sha},
+                   "dataset": {"dataset_manifest_sha256": dataset_sha,
+                               "chunk_manifest_sha256": dict(SMOKE_CHUNKS if chunks is None else chunks)},
+                   "init_student": {"checkpoint_sha256": S1CK, "path": "/s1", "training_summary_sha256": S1_SUMMARY}}
+        for key, value in summary_changes.items():
+            summary[key] = {**summary[key], **value} if isinstance(value, dict) else value
+        (output / "summary.json").write_text(json.dumps(summary, indent=1))
+    return build
+
+
+def eval_summary(env, manifest: Path, player: str, kinds: str, outcome_of, *, student: dict | None = None) -> dict:
+    """``arm_summary`` (``recipe_eval_entry``'s v2 summary) of an M2 arm job at ``G_2``; S1b's records ``student``'s
+    checkpoint, summary and admission."""
+    summary = arm_summary(env, manifest, "10x" if player == "10x" else "s1", kinds,
+                          lambda _, job: outcome_of(player, job))
+    summary["learner_revision"] = G_2
+    summary["provenance"]["learner"] = {"revision": G_2, "dirty": False}
+    if player == "s1b":
+        summary["checkpoint_sha256"] = student["checkpoint_sha256"]
+        summary["provenance"]["student"] = {"training_summary_sha256": student["training_summary_sha256"],
+                                            "admission": dict(student["admission"])}
+    return summary
+
+
+def gate_pass(player: str, job: dict) -> tuple:
+    """On the 12-case panel: S1 wins 0..1, S1b 0..7 and 10x 0..9 (W_1 2, W_b 8, W_10 10: 12 >= 8; c 6, d 0, p 1/32),
+    with no censor; S1's case 11 escapes (a non-win, never censored)."""
+    i = job["panel_index"]
+    if player == "s1" and i == 11:
+        return ("escaped",)
+    return ("win",) if i < {"s1": 2, "s1b": 8, "10x": 10}[player] else ("loss",)
+
+
+def gate_fail(player: str, job: dict) -> tuple:
+    """S1b wins only 0..4 (12 >= 8 fails as 6 < 8; c 3, d 0, p 1/4): valid evidence below the gate."""
+    return ("win",) if job["panel_index"] < {"s1": 2, "s1b": 5, "10x": 10}[player] else ("loss",)
+
+
+def fault_censor(index, run, rows):
+    """A Ruling-2 Capacity fault in the run's boss fight (its last): the fight and the run carry the same detail."""
+    boss = rows[-1]
+    boss.update(outcome="censored", censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL), encounter=None,
+                hp_after_cleanup=None)
+    run.update(censored=True, censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL),
+               censor_fight=boss["case_id"], censor_at={"act": 1, "floor": boss["floor"]}, terminal_reason=None,
+               death=None)
+
+
+def fault_outside(index, run, rows):
+    """A Ruling-2 Capacity fault outside combat after the boss: no censored fight (``censor_fight`` None)."""
+    run.update(censored=True, censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL), censor_fight=None,
+               censor_at={"act": 1, "floor": 9}, terminal_reason=None, death=None)
+
+
+def cap_censor(index, run, rows):
+    """The turn cap in the boss fight: a cap censor carries no detail and no censor fight."""
+    rows[-1].update(outcome="censored", censor_reason="turn_cap", encounter=None, hp_after_cleanup=None)
+    run.update(censored=True, censor_reason="turn_cap", censor_at={"act": 1, "floor": rows[-1]["floor"]},
+               terminal_reason=None, death=None)
+
+
+def clear_then_censor(index, run, rows):
+    """The Act 1 boss won, then the turn cap in an Act 2 hallway fight: the Act 1 clear stays known."""
+    floor = run["floors_reached"]  # the floor observed at the censor
+    hallway = {**copy.deepcopy(rows[0]), "case_id": f"{run['run_id']}/fight-{len(rows):03d}", "act": 2,
+               "floor": floor, "outcome": "censored", "censor_reason": "turn_cap", "encounter": None,
+               "hp_after_cleanup": None}
+    rows.append(hallway)
+    run.update(censored=True, censor_reason="turn_cap", censor_at={"act": 2, "floor": floor}, terminal_reason=None,
+               death=None, act_reached=2)
+
+
+def report_story(arm: str):
+    """The report arms' runs: S1 the writer's run, but a Capacity fault in its Act 1 boss fight on indices 2 mod 8;
+    10x one floor higher on every third index, and on indices 4 mod 8 the turn cap in an Act 2 fight after its Act 1
+    boss win; S1b loses the Act 1 boss (its last fight, the run's death) on every odd index."""
+    def story(index, run, rows):
+        if arm == "s1" and index % 8 == 2:
+            fault_censor(index, run, rows)
+        if arm == "10x" and index % 3 == 0:
+            run["floors_reached"] += 1
+        if arm == "10x" and index % 8 == 4:
+            clear_then_censor(index, run, rows)
+        if arm == "s1b" and index % 2:
+            rows[-1]["outcome"] = "death"
+    return story
+
+
+class ReportChunkTests(_M2Case):
+    """``report_chunk_contract`` on writer-shaped chunks recorded with real end digests (I6)."""
+
+    LANES = {"s1": "dx2-rep-s1", "s1-student": "dx2-smoke-rep", "10x": "dx2-rep-10x", "s1b": "dx2-rep-s1b"}
+
+    def setUp(self):
+        self.count = 0
+
+    def student(self, env, arm: str):
+        if arm == "s1-student":
+            return dx.pinned_s1_student(env.plan2)
+        return dx.admitted_student(s1b_entry()) if arm == "s1b" else None
+
+    def chunk(self, env, arm: str, *, first: int = 0, edit=None, args=None, story=None, learner: str = G_2):
+        """Record one report job of ``arm`` (its lane admitted) and return its record and span."""
+        lane = self.LANES[arm]
+        admit_once(env, lane)
+        self.count += 1
+        student = self.student(env, arm)
+        job = dx.report_job(env.plan2, f"c-{self.count:03d}", arm, first, 600,
+                            student=student["path"] if arm == "s1b" else None)
+        files = report_chunk_files(first, 8, arm=arm, student=student, story=story, learner=learner)
+        if edit is not None:
+            edit(files)
+        rec = env.record(lane, job, build=files_build(files), args=None if args is None else args(list(job["args"])))
+        return rec, (first, 8)
+
+    def check(self, env, rec, span, arm: str, *, student="default"):
+        student = self.student(env, arm) if student == "default" else student
+        with rss.bind_root(env.root):
+            return dx.report_chunk_contract(rec, span, arm=arm, student=student, g_run=G_2)
+
+    def assert_void(self, env, rec, span, arm: str, text: str, **options):
+        with self.assertRaises(rss.StepsError) as raised:
+            self.check(env, rec, span, arm, **options)
+        self.assertIn(text, str(raised.exception))
+
+    def test_report_chunk_contract(self):
+        with self.env() as env:
+            for arm in ("s1", "s1-student", "10x", "s1b"):
+                with self.subTest(arm=arm):
+                    rec, span = self.chunk(env, arm, first=8)
+                    chunk = self.check(env, rec, span, arm)
+                    self.assertEqual([run["index"] for run in chunk["runs"]], list(range(8, 16)))
+                    rows = [row for rows in chunk["fights"].values() for row in rows]
+                    self.assertEqual(len(rows), 32)
+                    if arm == "s1":
+                        self.assertTrue(all("player" not in row for row in rows))
+                    else:
+                        self.assertEqual({(row["kind"], row["player"]) for row in rows},
+                                         {("hallway", "combat"), ("event", "combat"), ("elite", "search"),
+                                          ("boss", "search")})
+
+            def provenance(change):
+                return {"edit": lambda files: edit_json(files, "summary.json", lambda s: change(s["provenance"]))}
+
+            def fights(change):
+                return {"edit": lambda files: edit_rows(files, "fights.jsonl", change)}
+
+            def swap(flag_, value):
+                def args(argv):
+                    argv[argv.index(flag_) + 1] = value
+                    return argv
+                return {"args": args}
+
+            def first_row(change):
+                return fights(lambda rows: change(rows[0]))
+
+            def elite_combat(rows):
+                next(row for row in rows if row["kind"] == "elite")["player"] = "combat"
+
+            def censor(index, run, rows):
+                run.update(censored=True, censor_reason="turn_cap", terminal_reason=None)  # no censored fight
+
+            cases = {
+                "sampled": ("s1", provenance(lambda p: p["stage2"].update(sample=True)), "sample"),
+                "swapped combat player": ("s1", swap("--combat-player", "student:/abs/other-s1"), "combat player"),
+                "swapped search player (argv)": ("s1b", swap("--search-player", "student:/abs/other-s1b"),
+                                                 "search player"),
+                "swapped search player (provenance)": (
+                    "s1b", provenance(lambda p: p.update(search_player="student:/abs/other-s1b")), "search_player"),
+                "search kinds without boss": ("10x", provenance(lambda p: p.update(search_kinds=["elite"])),
+                                              "search identity"),
+                "search kinds without boss (argv)": ("s1b", swap("--search-kinds", "elite"), "search kinds"),
+                "run index shifted": ("s1", provenance(lambda p: p.update(runs=[1, 8])), "runs"),
+                "seed shifted": ("s1", provenance(lambda p: p.update(run_seeds=p["run_seeds"][1:] + [1])),
+                                 "run seeds"),
+                "run row seed shifted": ("s1", {"edit": lambda files: edit_rows(
+                    files, "runs.jsonl", lambda rows: rows[0].update(seed=rows[0]["seed"] + 1))}, "run rows"),
+                "missing fight row": ("s1", fights(lambda rows: rows.pop()), "fight rows"),
+                "elite played combat": ("10x", fights(elite_combat), "not 'search'"),
+                "search-arm row without player": ("s1-student", first_row(lambda row: row.pop("player")),
+                                                  "no recorded player"),
+                "baseline chunk with a search identity": (
+                    "s1", provenance(lambda p: p.update(search_player="teacher:onemove-10x-v2")), "search provenance"),
+                "baseline rows with a player": ("s1", first_row(lambda row: row.update(player="combat")),
+                                                "records a search player"),
+                "s1b search_student not the entry": (
+                    "s1b", provenance(lambda p: p["search_student"].update(checkpoint_sha256="0" * 64)),
+                    "checkpoint_sha256"),
+                "s1b admission not the entry's": (
+                    "s1b", provenance(lambda p: p["search_student"]["admission"].update(seq=2)), "admission"),
+                "learner at G_1": ("s1", {"learner": G_1}, "learner"),
+                "censored run whose fight rows disagree": ("s1", {"story": censor}, "no fight of the run is censored"),
+            }
+            for name, (arm, options, text) in cases.items():
+                with self.subTest(case=name):
+                    rec, span = self.chunk(env, arm, **options)
+                    self.assert_void(env, rec, span, arm, text)
+            # The pinned S1 as the smoke's student is not S1b, and a 10x chunk is not S1b's.
+            rec, span = self.chunk(env, "s1-student")
+            self.assert_void(env, rec, span, "s1b", "search player", student=dx.admitted_student(s1b_entry()))
+            rec, span = self.chunk(env, "10x")
+            self.assert_void(env, rec, span, "s1b", "student search player",
+                             student=dx.admitted_student(s1b_entry()))
+            # runs.jsonl or fights.jsonl changed after the record: the reader refuses the bytes.
+            for name in ("runs.jsonl", "fights.jsonl"):
+                with self.subTest(changed=name):
+                    rec, span = self.chunk(env, "s1")
+                    path = Path(rec["entry_output"]) / name
+                    path.write_bytes(path.read_bytes().replace(b'"victory"', b'"escaped"', 1))
+                    self.assert_void(env, rec, span, "s1", "is not the file the supervisor digested")
+            with self.assertRaises(ValueError):  # a student arm without its student, or S1 with one
+                self.check(env, *self.chunk(env, "s1b"), "s1b", student=None)
+
+    def test_report_rows_contract(self):
+        """The run and fight rows' public fields, on digest-matching chunks (each written before the supervisor
+        digests it): only the producer's terminal and censor contract, exact indices and floors pass."""
+        with self.env() as env:
+            for name, story in (("a fault censor in the boss fight", fault_censor), ("a turn cap", cap_censor),
+                                ("a fault censor outside combat", fault_outside), ("a clear, then a censor",
+                                                                                   clear_then_censor)):
+                with self.subTest(passes=name):
+                    rec, span = self.chunk(env, "10x", story=story)
+                    self.check(env, rec, span, "10x")
+
+            def runs(change):
+                return {"edit": lambda files: edit_rows(files, "runs.jsonl", lambda rows: change(rows[0]))}
+
+            def both(change_run=None, change_fight=None, story=None):
+                def edit(files):
+                    if change_run is not None:
+                        edit_rows(files, "runs.jsonl", lambda rows: change_run(rows[0]))
+                    if change_fight is not None:
+                        edit_rows(files, "fights.jsonl", lambda rows: change_fight(rows))
+                return {"edit": edit, **({"story": story} if story else {})}
+
+            def last_of_first_run(change):
+                def apply(rows):
+                    change([row for row in rows if row["run"] == rows[0]["run"]][-1])
+                return apply
+
+            def float_index(files):  # load_arm joins by value: 8.0 owns run 8's int-keyed fight rows
+                edit_rows(files, "runs.jsonl", lambda rows: rows[0].update(index=float(rows[0]["index"])))
+
+            cases = {
+                "a float run index (8.0 for 8)": ({"edit": float_index}, "index is not an integer"),
+                "a float fight run (the loader's own refusal)": (
+                    both(change_fight=lambda rows: rows[0].update(run=float(rows[0]["run"]))), "another chunk's run"),
+                "a non-finite floor": (runs(lambda run: run.update(floors_reached=float("nan"))), "floors_reached"),
+                "a float floor": (runs(lambda run: run.update(floors_reached=9.0)), "floors_reached"),
+                "a negative floor": (runs(lambda run: run.update(floors_reached=-1)), "floors_reached"),
+                "an unknown terminal reason": (runs(lambda run: run.update(terminal_reason="quit", death=None)),
+                                               "terminal_reason 'quit'"),
+                "no terminal on an uncensored run": (runs(lambda run: run.update(terminal_reason=None, death=None)),
+                                                     "terminal_reason None"),
+                "a censored run with a terminal": (both(change_run=lambda run: run.update(terminal_reason="death"),
+                                                        story=fault_censor), "records terminal 'death'"),
+                "a censored run with no censor point": (both(change_run=lambda run: run.update(censor_at=None),
+                                                             story=cap_censor), "no censor_at"),
+                "a death record without a death": (runs(lambda run: run.update(terminal_reason="empty_deck")),
+                                                   "its death"),
+                "a heart victory not recorded": (runs(lambda run: run.update(terminal_reason="heart_victory",
+                                                                             death=None)), "heart_victory"),
+                "a death fight before the last": (both(change_fight=lambda rows: rows[0].update(outcome="death"),
+                                                       change_run=lambda run: run.update(fight_outcomes={
+                                                           "death": 1, "victory": 3})), "a death fight"),
+                "a capacity fight with malformed detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(censor_detail={"group": "hand"})),
+                         story=fault_censor), "detail"),
+                "a capacity fight with another detail": (
+                    both(change_fight=last_of_first_run(lambda row: row["censor_detail"].update(required=12)),
+                         story=fault_censor), "is not the run's"),
+                "a capacity fight with no detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.pop("censor_detail")), story=fault_censor),
+                    "is not the run's"),
+                "a fault censor naming another fight": (
+                    both(change_run=lambda run: run.update(censor_fight=run["run_id"] + "/fight-000"),
+                         story=fault_censor), "censor_fight"),
+                "a fault censor without its fight field": (both(change_run=lambda run: run.pop("censor_fight"),
+                                                                story=fault_censor), "censor_fight"),
+                "a cap censor with a fault detail": (
+                    both(change_run=lambda run: run.update(censor_detail=dict(CAPACITY_DETAIL)), story=cap_censor),
+                    "fault censor's detail"),
+                "a cap-censored fight with a detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(censor_detail=dict(CAPACITY_DETAIL))),
+                         story=cap_censor), "without a fault censor"),
+                "an uncensored fight with a detail": (
+                    both(change_fight=lambda rows: rows[0].update(censor_detail=dict(CAPACITY_DETAIL))),
+                    "without a fault censor"),
+                "a censored fight that settles an encounter": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(encounter="hexaghost")),
+                         story=cap_censor), "records encounter"),
+            }
+            for name, (options, text) in cases.items():
+                with self.subTest(case=name):
+                    rec, span = self.chunk(env, "10x", first=8, **options)
+                    self.assert_void(env, rec, span, "10x", text)
+
+
+class SmokeTrainReceiptTests(_M2Case):
+    def receipt(self, env, build) -> dict:
+        lane = "dx2-smoke-train"
+        admit_once(env, lane)
+        job = dx.train_job(env.plan2, smoke=True)
+        jid = cb.job_id(lane, job["label"])
+        if (env.state / cb.JOBS_SUBDIR / f"{jid}.json").exists():
+            rec = env.rerecord(lane, job, build=build)
+        else:
+            rec = env.record(lane, job, build=build)
+        with rss.bind_root(env.root):
+            return dx.smoke_train_receipt(rec, dataset_sha256="d" * 64, chunks=dict(SMOKE_CHUNKS))
+
+    def test_smoke_train_receipt(self):
+        with self.env() as env:
+            got = self.receipt(env, smoke_train_build("d" * 64))  # the chosen step is the last: final only
+            self.assertEqual((got["chosen"], got["chosen_step"], got["published"]),
+                             ("checkpoint-final", 100, ["checkpoint-final"]))
+            got = self.receipt(env, smoke_train_build("d" * 64, chosen_step=50))
+            self.assertEqual((got["chosen"], got["chosen_step"], got["published"]),
+                             ("checkpoint-best", 50, ["checkpoint-best", "checkpoint-final"]))
+            voids = {
+                "chosen checkpoint missing": ({"chosen_step": 50, "published": ["checkpoint-final"]},
+                                              "not exactly the published"),
+                "a best checkpoint beside a final choice": ({"published": ["checkpoint-best", "checkpoint-final"]},
+                                                            "not exactly the published"),
+                "leftover candidates": ({"leftover": True}, "no candidates"),
+                "leftover candidate files": ({"published": ["candidates", "checkpoint-final"]},
+                                             "not exactly the published"),
+                "no warm start in the checkpoint": ({"parent": None}, "parent_checkpoint"),
+                "another warm start": ({"parent": {"sha256": "0" * 64, "purpose": "warm_start"}},
+                                       "parent_checkpoint"),
+                "no warm start in the summary": ({"init_student": {"checkpoint_sha256": None}}, "warm start"),
+                "99 steps": ({"counters": {"optimizer_steps": 99}}, "completed steps"),
+                "the production config": ({"run_metadata": {"config_file_sha256": dx.S1B_CONFIG_SHA256}},
+                                          "config file"),
+                "another dataset": ({"provenance": {"dataset_manifest_sha256": "e" * 64}}, "dataset"),
+                "an incomplete run": ({"status": "failed"}, "status"),
+                "an opened dataset not the smoke's": ({"dataset": {"dataset_manifest_sha256": "e" * 64}},
+                                                      "opened dataset"),
+                "a foreign chunk in the opened map": (
+                    {"chunks": {**SMOKE_CHUNKS, "/dx/smoke/label-30000/chunk-manifest.json": sha(b"foreign")}},
+                    "opened chunks"),
+                "the opened map under another path": (
+                    {"chunks": {f"/elsewhere{path}": digest for path, digest in SMOKE_CHUNKS.items()}},
+                    "opened chunks"),
+                "an opened map missing a chunk": ({"chunks": dict(list(SMOKE_CHUNKS.items())[:1])}, "opened chunks"),
+                "a chosen step not evaluated": ({"chosen_step": 75}, "evaluation steps"),
+                "checkpoint-final at step 50": ({"steps": {"checkpoint-final": 50}}, "role's step 100"),
+                "checkpoint-final's training state at step 50": ({"training_steps": {"checkpoint-final": 50}},
+                                                                 "role's step 100"),
+                "checkpoint-best at step 100 for a chosen 50": (
+                    {"chosen_step": 50, "steps": {"checkpoint-best": 100}}, "role's step 50"),
+                "the final checkpoint at the chosen step 50": (
+                    {"chosen_step": 50, "steps": {"checkpoint-final": 50}}, "role's step 100"),
+            }
+            for name, (options, text) in voids.items():
+                with self.subTest(case=name):
+                    with self.assertRaises(rss.StepsError) as raised:
+                        self.receipt(env, smoke_train_build("d" * 64, **options))
+                    self.assertIn(text, str(raised.exception))
+
+
+def smoke_dataset(facts, *, smoke: bool = False) -> tuple[dict, dict]:
+    """``_dataset_evidence(smoke=True)`` standing met (``collection --smoke``, ``labels`` and ``dataset --smoke`` are
+    tested on their own): the smoke dataset document's fields and its chunk map."""
+    assert smoke
+    return ({"dataset": "/dx/smoke/dataset.json", "dataset_sha256": "d" * 64, "collection_sha256": "f" * 64,
+             "fights": 8, "emitting": 7, "rows": {"train": 120, "validation": 40}, "fault_dropped": {},
+             "zero_row": {}, "escaped": 1}, dict(SMOKE_CHUNKS))
+
+
+def smoke_rep_build(env, *, story=None, edit=None, arm_story=None):
+    arms = {label: arm for label, arm, _, _ in dx.SMOKE_REPORT}
+
+    def build_for(job: dict):
+        arm = arms[job["label"]]
+        student = dx.pinned_s1_student(env.plan2) if arm == "s1-student" else None
+        return report_build(arm, student=student, story=story if arm == arm_story else None,
+                            edit=edit if arm == arm_story else None)(job)
+    return build_for
+
+
+class SmokeTests(_M2Case):
+    def test_smoke(self):
+        with self.env() as env, m2_fakes(env), patch.object(dx, "_dataset_evidence", smoke_dataset):
+            walk2(self, env, until="dx2-smoke-train")
+            env.lane(self, "dx2-smoke-train", build_for=lambda job: smoke_train_build("d" * 64, chosen_step=50))
+            env.lane(self, "dx2-smoke-rep", build_for=smoke_rep_build(env))
+            path = dx.gate_document(env.plan2, "m2-smoke.json")
+            stored_rep = json.loads(dx.spec_path(env.plan2, "dx2-smoke-rep").read_text())
+            rep = {job["label"]: job for job in stored_rep["jobs"]}
+            train = json.loads(dx.spec_path(env.plan2, "dx2-smoke-train").read_text())["jobs"][0]
+
+            def void(case, text):
+                code, out, err = env.call2("smoke")
+                self.assertEqual((code, out), (dx.EXIT_VOID, None), case)
+                self.assertIn(text, err)
+                self.assertFalse(path.exists())
+
+            hallways = lambda index, run, rows: [row.update(kind="hallway", player="combat") for row in rows]  # noqa
+            elites = lambda index, run, rows: [row.update(kind="elite", player="search") for row in rows]  # noqa
+            for case, story, text in (("no searched elite or boss fight", hallways, "no elite or boss fight"),
+                                      ("no combat hallway or event fight", elites, "no hallway or event fight")):
+                with self.subTest(case=case):
+                    env.rerecord("dx2-smoke-rep", rep["s1-student"],
+                                 build=smoke_rep_build(env, story=story, arm_story="s1-student")(rep["s1-student"]))
+                    void(case, text)
+            with self.subTest(case="a chunk failing the contract"):
+                sampled = lambda files: edit_json(files, "summary.json",  # noqa: E731
+                                                  lambda s: s["provenance"]["stage2"].update(sample=True))
+                env.rerecord("dx2-smoke-rep", rep["10x"],
+                             build=smoke_rep_build(env, edit=sampled, arm_story="10x")(rep["10x"]))
+                void("sampled", "sample")
+                env.rerecord("dx2-smoke-rep", rep["10x"], build=smoke_rep_build(env)(rep["10x"]))
+            with self.subTest(case="train summary without warm start"):
+                env.rerecord("dx2-smoke-train", train,
+                             build=smoke_train_build("d" * 64, init_student={"checkpoint_sha256": None}))
+                void("warm start", "warm start")
+                env.rerecord("dx2-smoke-train", train, build=smoke_train_build("d" * 64, chosen_step=50))
+            env.rerecord("dx2-smoke-rep", rep["s1-student"], build=smoke_rep_build(env)(rep["s1-student"]))
+            with self.subTest(case="a registry entry citing a smoke job"):
+                cited = ({"kind": "student", "scope": "production", "job": cb.job_id("dx2-smoke-train", train["label"]),
+                          "job_record_sha256": "0" * 64},)
+                with patch.object(ei, "registry_entries", lambda epoch: cited):
+                    void("admitted", "nothing of the smoke is admitted")
+            # spec dx2-rs-s1 needs the SMOKE document re-derived: none is a STOP.
+            with patch.dict(dx.M2_PREREQUISITES, {"dx2-rs-s1": lambda plan, facts: dx.smoke_handoff(facts)}):
+                self.assertEqual(env.call2("spec", "dx2-rs-s1")[0], dx.EXIT_STOP)
+                code, out, err = env.call2("smoke")
+                self.assertEqual(code, dx.EXIT_OK, err)
+                self.assertEqual(out["verdict"], "SMOKE")
+                self.assertEqual(json.loads(path.read_text()), out)
+                self.assertEqual(out["train"]["chosen"], "checkpoint-best")
+                self.assertEqual(set(out["lanes"]), set(dx.SMOKE_LANES))
+                self.assertEqual(out["report_chunks"][cb.job_id("dx2-smoke-rep", "s1-student")]["fights"],
+                                 {"boss search": 8, "elite search": 8, "event combat": 8, "hallway combat": 8})
+                self.assertEqual(out["report_chunks"][cb.job_id("dx2-smoke-rep", "s1")]["fights"],
+                                 {"boss combat": 8, "elite combat": 8, "event combat": 8, "hallway combat": 8})
+                self.assertNotIn(b"seed", path.read_bytes())
+                self.assertEqual(env.call2("smoke")[0], dx.EXIT_VOID)  # never written twice
+                # An edited document is VOID; the re-derived one lets spec dx2-rs-s1 proceed.
+                stored = path.read_bytes()
+                path.write_bytes(stored.replace(b'"SMOKE"', b'"PASS"'))
+                self.assertEqual(env.call2("spec", "dx2-rs-s1")[0], dx.EXIT_VOID)
+                self.assertFalse(dx.spec_path(env.plan2, "dx2-rs-s1").exists())
+                path.write_bytes(stored)
+                code, out, err = env.call2("spec", "dx2-rs-s1")
+                self.assertEqual(code, dx.EXIT_OK, err)
+                self.assertEqual(out["prerequisite"]["verdict"], "SMOKE")
+                self.assertEqual(out["prerequisite"]["sha256"], sha(stored))
+
+
+class GateVerdictTests(unittest.TestCase):
+    def test_gate_verdict(self):
+        verdict = dx.gate_verdict
+        base = dict(w1=573, w10=647, wb_a2=200, w1_a2=200, censored={"s1": 0, "10x": 0, "s1b": 0})
+        self.assertEqual(verdict(wb=610, c=60, d=23, **base), "PASS")  # 2*37 >= 74
+        self.assertEqual(verdict(wb=609, c=59, d=23, **base), "FAIL")  # 72 < 74
+        self.assertEqual(verdict(w1=573, w10=573, wb=573, c=40, d=40, wb_a2=200, w1_a2=200,
+                                 censored=base["censored"]), "FAIL")  # c <= d, even with no margin needed
+        for p, expected in ((Fraction(1, 20), "FAIL"), (Fraction(1, 20) - Fraction(1, 10**9), "PASS")):
+            with patch.object(dx, "mcnemar_exact_p", return_value=p) as exact:
+                self.assertEqual(verdict(wb=610, c=60, d=23, **base), expected)
+            exact.assert_called_once_with(60, 23)
+        self.assertLess(dx.mcnemar_exact_p(60, 23), Fraction(1, 20))
+        self.assertGreaterEqual(dx.mcnemar_exact_p(30, 20), Fraction(1, 20))  # p ~ 0.2: c > d is not enough
+        self.assertEqual(verdict(w1=573, w10=583, wb=583, c=30, d=20, wb_a2=200, w1_a2=200,
+                                 censored=base["censored"]), "FAIL")
+        for drop, expected in ((6, "PASS"), (7, "FAIL")):  # at most 6 fewer Act 2 wins of 324
+            self.assertEqual(verdict(wb=610, c=60, d=23, **{**base, "wb_a2": 200 - drop}), expected, drop)
+        for arm in ("s1", "10x", "s1b"):  # at most 20 censored of 1,024 in each arm
+            for n, expected in ((20, "PASS"), (21, "FAIL")):
+                censored = {**base["censored"], arm: n}
+                self.assertEqual(verdict(wb=610, c=60, d=23, **{**base, "censored": censored}), expected, (arm, n))
+        self.assertEqual(run_cases.RS129_SIZE, dx.GATE_CASES)
+        for bad in (dict(wb=610, c=61, d=23), dict(wb=610.0, c=60, d=23), dict(wb=610, c=True, d=23),
+                    dict(wb=610, c=60, d=23, censored={"s1": 0, "10x": 0}),
+                    dict(wb=610, c=60, d=23, censored={"s1": -1, "10x": 0, "s1b": 0})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verdict(**{**base, **bad})
+        criteria = dx.gate_criteria(wb=610, c=60, d=23, **base)
+        self.assertEqual(set(criteria), {"margin", "mcnemar", "act2", "censors"})
+        self.assertTrue(all(item["pass"] for item in criteria.values()))
+
+
+class GateEnv(M2Env):
+    """M1's dx-rss at G_1 (two 16-run chunks, scaled quotas) with RS-129 built from it, its SHA patched as H's; the
+    three dx2-rs arms at G_2 on it, S1b's ``student_contract`` a fake admitted entry."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack.enter_context(patch.dict(dx.RECORDING, {"dx-rss": (36, 0, 16, 2)}))
+        self.stack.enter_context(cases_tests._patched_quotas(SMALL_QUOTAS))
+        self.entry = s1b_entry(str(cb.entry_output_path(self.header, "distill-train", "dx2-train", dx.TRAIN_JOB)))
+        self.receipt = dx.admitted_student(self.entry)
+        self.stack.enter_context(patch.object(dx, "student_contract", lambda facts: dict(self.entry)))
+        self.stack.enter_context(patch.object(dx, "student_pin", lambda facts: self.entry["path"]))
+        self.manifest = dx.manifest_path(self.plan, smoke=False)
+
+    def build_panel(self) -> None:
+        self.outputs = [Path(rec["entry_output"]) for rec in self.jobs_of("dx-rss")]
+        out = self.manifest.parent
+        out.parent.mkdir(parents=True, exist_ok=True)
+        run_cases.build_rs129_panel(self.outputs, out=out)
+        self.stack.enter_context(patch.object(dx, "RS129_PANEL_SHA256", sha(self.manifest.read_bytes())))
+
+    def rss_job(self, job: dict):
+        return self.output_for(job, fights=cases_tests.production_fights)
+
+    def arm_build(self, lane: str, outcome_of, *, edit=None, text=None):
+        """A dx2-rs job's ``eval/summary.json`` builder: ``eval_summary``, then ``edit(label, summary)`` and
+        ``text(label, data)``."""
+        def build_for(job: dict):
+            label, player, kinds = next(row for row in dx.M2_ARMS[lane] if row[0] == job["label"])[:3]
+            summary = eval_summary(self, self.manifest, player, kinds, outcome_of, student=self.receipt)
+            if edit is not None:
+                edit(label, summary)
+            data = json.dumps(summary, indent=1, sort_keys=True) + "\n"
+            if text is not None:
+                data = text(label, summary, data)
+
+            def build(output: Path) -> None:
+                output.mkdir()
+                (output / "summary.json").write_text(data)
+            return build
+        return build_for
+
+    def play_arms(self, outcome_of=gate_pass) -> None:
+        self.git.head = G_2
+        for lane in ("dx2-rs-s1", "dx2-rs-10x", "dx2-rs-s1b"):
+            builder = self.arm_build(lane, outcome_of)
+            self.play(lane, record=lambda job, lane=lane, builder=builder: self.record(lane, job, build=builder(job)))
+
+
+class GateTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def gate_env(self, outcome_of=gate_pass):
+        env = GateEnv()
+        try:
+            env.play_predecessor()
+            env.play("dx-rss", record=lambda job: env.record("dx-rss", job, build=env.rss_job(job)))
+            env.build_panel()
+            env.play_arms(outcome_of)
+            yield env
+        finally:
+            env.close()
+
+    def gate(self, env):
+        return env.call2("gate")
+
+    def test_gate_document(self):
+        with self.gate_env() as env:
+            code, out, err = self.gate(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            path = dx.gate_document(env.plan2, "gate.json")
+            self.assertEqual(json.loads(path.read_text()), out)
+            self.assertEqual((out["verdict"], out["w1"], out["wb"], out["w10"], out["c"], out["d"]),
+                             ("PASS", 2, 8, 10, 6, 0))
+            self.assertEqual(out["p_value"], float(Fraction(2, 64)))
+            self.assertEqual(out["panel_sha256"], sha(env.manifest.read_bytes()))
+            self.assertEqual(out["student"], {key: env.receipt[key] for key in out["student"]})
+            self.assertEqual(out["student"]["seq"], 1)
+            for player, lane in dx.GATE_LANES:
+                self.assertEqual(out["arms"][player]["jobs"], {jid: nr.load_job(jid)[1] for jid in
+                                                               (cb.job_id(lane, "boss"), cb.job_id(lane, "elite"))})
+            s1 = out["arms"]["s1"]
+            self.assertEqual(s1["outcomes"], {"win": 2, "loss": 9, "escaped": 1, "incomplete": 0})
+            self.assertEqual(s1["censored"], 0)  # escaped is a non-win, not censored
+            self.assertEqual(out["criteria"]["censors"]["censored"], {"s1": 0, "10x": 0, "s1b": 0})
+            self.assertEqual(code, dx.EXIT_OK)
+            self.assertEqual(self.gate(env)[0], dx.EXIT_VOID)  # never written twice
+        with self.gate_env(gate_fail) as env:  # valid evidence below the gate: FAIL, exit 5, still documented
+            code, out, err = self.gate(env)
+            self.assertEqual(code, dx.EXIT_FAIL, err)
+            self.assertEqual((out["verdict"], out["wb"], out["c"], out["d"]), ("FAIL", 5, 3, 0))
+            self.assertFalse(out["criteria"]["margin"]["pass"])
+            self.assertEqual(json.loads(dx.gate_document(env.plan2, "gate.json").read_text()), out)
+
+    def test_gate_censors(self):
+        """Censored is outcome incomplete (a cap or Ruling 2), counted by reason and detail key per arm."""
+        def censored(player, job):
+            i = job["panel_index"]
+            if player == "s1b" and i == 10:
+                return "incomplete", "capacity", CAPACITY_DETAIL
+            if player == "s1b" and i == 11:
+                return "incomplete", "turn_cap"
+            return gate_pass(player, job)
+
+        with self.gate_env(censored) as env:
+            code, out, err = self.gate(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            arm = out["arms"]["s1b"]
+            self.assertEqual((arm["censored"], arm["censored_by_reason"], arm["censored_by_detail"]),
+                             (2, {"capacity": 1, "turn_cap": 1}, {"capacity:hand": 1}))
+            self.assertEqual(out["criteria"]["censors"]["censored"]["s1b"], 2)
+
+    def test_gate_void_inputs(self):
+        with self.gate_env() as env:
+            path = dx.gate_document(env.plan2, "gate.json")
+            jobs = {lane: {job["label"]: job for job in json.loads(dx.spec_path(env.plan, lane).read_text())["jobs"]}
+                    for lane in ("dx2-rs-s1", "dx2-rs-10x", "dx2-rs-s1b")}
+
+            def first_row(change):
+                def edit(label, summary):
+                    change(next(iter(summary["cases"].values())))
+                return {"edit": edit}
+
+            def drop_case(label, summary):
+                summary["cases"].pop(next(iter(summary["cases"])))
+
+            cases = {
+                "an arm at G_1": ("dx2-rs-s1", "boss", {"edit": lambda label, s: s.update(learner_revision=G_1)},
+                                  "learner_revision"),
+                "S1b's checkpoint not the entry's": ("dx2-rs-s1b", "elite", {"edit": lambda label, s: s.update(
+                    checkpoint_sha256=S1CK)}, "checkpoint"),
+                "S1b's admission not the entry's": ("dx2-rs-s1b", "boss", {"edit": lambda label, s: s["provenance"][
+                    "student"]["admission"].update(seq=2)}, "admission"),
+                "S1b's summary not the entry's": ("dx2-rs-s1b", "boss", {"edit": lambda label, s: s["provenance"][
+                    "student"].update(training_summary_sha256=S1_SUMMARY)}, "s1b_summary"),
+                "teacher at another seed": ("dx2-rs-10x", "elite", {"edit": lambda label, s: s.update(seed=7)}, "seed"),
+                "a missing case": ("dx2-rs-s1", "elite", {"edit": drop_case}, "misses"),
+                "a repeated case": ("dx2-rs-s1", "boss", {"text": lambda label, s, data: duplicate_case_text(s)},
+                                    "not strict JSON"),
+                "an unknown outcome": ("dx2-rs-10x", "boss", first_row(lambda row: row.update(outcome="draw")),
+                                       "outcome 'draw'"),
+                "a bad Ruling-2 detail": ("dx2-rs-s1b", "elite", first_row(lambda row: row.update(
+                    outcome="incomplete", terminal_reason=None, censor_reason="capacity",
+                    censor_detail={"group": "hand"})), "capacity"),
+            }
+            for name, (lane, label, options, text) in cases.items():
+                with self.subTest(case=name):
+                    env.rerecord(lane, jobs[lane][label], build=env.arm_build(lane, gate_pass, **options)(
+                        jobs[lane][label]))
+                    code, out, err = self.gate(env)
+                    self.assertEqual((code, out), (dx.EXIT_VOID, None), err)
+                    self.assertIn(text, err)
+                    self.assertFalse(path.exists())
+                    env.rerecord(lane, jobs[lane][label], build=env.arm_build(lane, gate_pass)(jobs[lane][label]))
+            with self.subTest(case="a failed job"):
+                env.rerecord("dx2-rs-s1", jobs["dx2-rs-s1"]["boss"], status="failed",
+                             build=env.arm_build("dx2-rs-s1", gate_pass)(jobs["dx2-rs-s1"]["boss"]))
+                code, _, err = self.gate(env)
+                self.assertEqual(code, dx.EXIT_VOID, err)
+                self.assertIn("dx2-rs-s1", err)
+                env.rerecord("dx2-rs-s1", jobs["dx2-rs-s1"]["boss"],
+                             build=env.arm_build("dx2-rs-s1", gate_pass)(jobs["dx2-rs-s1"]["boss"]))
+            with self.subTest(case="the panel is not H's"), patch.object(dx, "RS129_PANEL_SHA256", "0" * 64):
+                code, _, err = self.gate(env)
+                self.assertEqual(code, dx.EXIT_VOID)
+                self.assertIn("not H's", err)
+            with self.subTest(case="no admitted student"), \
+                    patch.object(dx, "student_contract", side_effect=pl.Stop("no production student entry")):
+                self.assertEqual(self.gate(env)[0], dx.EXIT_VOID)
+            code, out, err = self.gate(env)  # restored: PASS
+            self.assertEqual((code, out["verdict"]), (dx.EXIT_OK, "PASS"), err)
+
+    def test_gate_document_has_no_seeds_or_records(self):
+        with self.gate_env() as env:
+            code, out, err = self.gate(env)
+            self.assertEqual(code, dx.EXIT_OK, err)
+            with env.facts():
+                panel = recipe_eval_entry.load_panel(env.manifest, expected_epoch="gym-1.2.9")
+            numbers = {job["environment_seed"] for job in panel["jobs"]} | {rss.ROLLOUT_SEED, dx.TEACHER_SEED}
+            texts = {job["entry"]["recipe"]["record_sha256"] for job in panel["jobs"]}
+            records = []
+            for output in env.outputs:
+                provenance = json.loads((output / "summary.json").read_text())["provenance"]
+                numbers |= set(provenance["run_seeds"])
+                texts |= set(provenance["records"].values())
+                records += [path.read_bytes() for path in (output / "records").iterdir()]
+            self.assertTrue(numbers and texts and records)
+            document = dx.gate_document(env.plan2, "gate.json").read_bytes()
+            for leaf in leaves(json.loads(document)):
+                self.assertNotIn(leaf, numbers)
+                if isinstance(leaf, str):
+                    self.assertFalse(any(text in leaf for text in texts), leaf)
+                    self.assertFalse(any(str(number) in leaf for number in numbers), leaf)
+            for record in records:
+                self.assertNotIn(record, document)
+            self.assertNotIn(b"seed", document)
+
+
+class ReportWorld(GateEnv):
+    """Every lane of M1 (dx-rss real, the rest trivial) and of M2 in order through ``spec`` and its printed commands:
+    the dx2-rs arms' evaluations on RS-129, writer-shaped report chunks, trivial outputs elsewhere; the report lanes'
+    prerequisite is the real gate handoff. Use inside ``m2_fakes``."""
+
+    REAL = {"dx2-rep-s1": dx._prerequisite_gate, "dx2-rep-s1b": dx._prerequisite_s1b_report,
+            "dx2-rep-10x": dx._prerequisite_gate_10x}
+
+    def walk_m1(self, case) -> None:
+        self.play_predecessor()
+        with prerequisites_met():
+            for lane in dx.LANE_ORDER:
+                code, out, err = self.call("spec", lane)
+                case.assertEqual(code, dx.EXIT_OK, err)
+                self.printed(out, (lambda job: self.rss_job(job)) if lane == "dx-rss" else self.trivial_output)
+        self.build_panel()
+        self.git.head = G_2
+
+    def printed(self, out: dict, build_for) -> None:
+        admit, run, closing = out["commands"]
+        self.budget(admit)
+        spec = json.loads(Path(flag(run, "--spec")).read_text())
+        for job in spec["jobs"]:
+            self.record(spec["lane"], job, build=build_for(job))
+        self.budget(closing)
+
+    def builder(self, lane: str, outcome_of, stories: bool):
+        if lane in ("dx2-rs-s1", "dx2-rs-10x", "dx2-rs-s1b"):
+            return self.arm_build(lane, outcome_of)
+        if lane in ("dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"):
+            arm = dx.REPORT_LANES[lane][0]
+            return report_build(arm, student=self.receipt if arm == "s1b" else None,
+                                story=report_story(arm) if stories else None)
+        return self.trivial_output
+
+    def walk_m2(self, case, *, until: str, outcome_of=gate_fail, stories: bool = True) -> None:
+        for lane in dx.M2_ORDER:
+            if lane == until:
+                return
+            code, out, err = self.call2("spec", lane)
+            case.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+            self.printed(out, self.builder(lane, outcome_of, stories))
+
+
+class ReportTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def world(self, outcome_of=gate_fail, *, until: str = "dx2-rep-s1", gate: bool = True, stories: bool = True):
+        env = ReportWorld()
+        try:
+            with m2_fakes(env), patch.dict(dx.M2_PREREQUISITES, ReportWorld.REAL):
+                env.walk_m1(self)
+                env.walk_m2(self, until="dx2-rep-s1", outcome_of=outcome_of, stories=stories)
+                if gate:
+                    code, out, err = env.call2("gate")
+                    self.assertIn(code, (dx.EXIT_OK, dx.EXIT_FAIL), err)
+                    env.gate = out
+                if until != "dx2-rep-s1":
+                    for lane in ("dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"):
+                        if lane == until:
+                            break
+                        code, out, err = env.call2("spec", lane)
+                        self.assertEqual(code, dx.EXIT_OK, f"spec {lane}: {err}")
+                        self.assertEqual(out["prerequisite"]["gate"]["verdict"], env.gate["verdict"])
+                        env.printed(out, env.builder(lane, outcome_of, stories))
+                yield env
+        finally:
+            env.close()
+
+    def test_report_after_fail(self):
+        with self.world(until="the end") as env:
+            self.assertEqual(env.gate["verdict"], "FAIL")
+            code, out, err = env.call2("report")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(json.loads(dx.gate_document(env.plan2, "report.json").read_text()), out)
+            self.assertEqual(out["gate"]["result"], "FAIL")
+            self.assertEqual(out["gate"]["sha256"], sha(dx.gate_document(env.plan2, "gate.json").read_bytes()))
+            self.assertEqual({arm: out["arms"][arm]["runs"] for arm in ("s1", "s1b", "10x")},
+                             {"s1": 512, "s1b": 512, "10x": 512})
+            for lane in ("dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"):  # each lane's chunks, checked
+                code, sources, err = env.call2("sources", lane)
+                self.assertEqual(code, dx.EXIT_OK, err)
+                self.assertEqual([job["runs"] for job in sources["jobs"]], [[8 * i, 8] for i in range(64)])
+            self.assertEqual(env.call2("report")[0], dx.EXIT_VOID)  # never written twice
+
+    def test_report_lane_specs_need_the_gate(self):
+        with self.world(gate=False) as env:
+            code, _, err = env.call2("spec", "dx2-rep-s1")
+            self.assertEqual(code, dx.EXIT_STOP, err)
+            self.assertIn("gate DISTILL-10X's document", err)
+            self.assertEqual(env.call2("report")[0], dx.EXIT_STOP)
+
+    def test_report_void_inputs(self):
+        with self.world(until="the end") as env:
+            gate, report = dx.gate_document(env.plan2, "gate.json"), dx.gate_document(env.plan2, "report.json")
+            jobs = json.loads(dx.spec_path(env.plan2, "dx2-rep-s1").read_text())["jobs"]
+            builder = env.builder("dx2-rep-s1", gate_fail, True)
+
+            def drop_run(files):
+                edit_rows(files, "runs.jsonl", lambda rows: rows.pop())
+
+            def repeat_run(files):
+                edit_rows(files, "runs.jsonl", lambda rows: rows.__setitem__(-1, dict(rows[-2])))
+
+            for name, edit, text in (("a missing run", drop_run, "run rows"),
+                                     ("a repeated run", repeat_run, "run rows")):
+                with self.subTest(case=name):
+                    rebuilt = report_build("s1", story=report_story("s1"), edit=edit)
+                    env.rerecord("dx2-rep-s1", jobs[5], build=rebuilt(jobs[5]))
+                    code, out, err = env.call2("report")
+                    self.assertEqual((code, out), (dx.EXIT_VOID, None), err)
+                    self.assertIn(text, err)
+                    self.assertFalse(report.exists())
+                    env.rerecord("dx2-rep-s1", jobs[5], build=builder(jobs[5]))
+            stored = gate.read_bytes()
+            with self.subTest(case="an edited gate document"):
+                gate.write_bytes(stored.replace(b'"FAIL"', b'"PASS"'))
+                code, _, err = env.call2("report")
+                self.assertEqual(code, dx.EXIT_VOID, err)
+                self.assertIn("re-derived now", err)
+                self.assertFalse(report.exists())
+            with self.subTest(case="no gate document"):
+                gate.unlink()
+                self.assertEqual(env.call2("report")[0], dx.EXIT_STOP)
+                self.assertFalse(report.exists())
+            with self.subTest(case="a gate VOID now"):
+                gate.write_bytes(stored)
+                rs = json.loads(dx.spec_path(env.plan2, "dx2-rs-s1").read_text())["jobs"][0]
+                at_g1 = env.arm_build("dx2-rs-s1", gate_fail, edit=lambda label, s: s.update(learner_revision=G_1))
+                env.rerecord("dx2-rs-s1", rs, build=at_g1(rs))
+                self.assertEqual(env.call2("report")[0], dx.EXIT_STOP)
+                env.rerecord("dx2-rs-s1", rs, build=env.arm_build("dx2-rs-s1", gate_fail)(rs))
+            for name, error in (("a malformed RS-129 manifest", run_cases.RunCasesError("malformed manifest")),
+                                ("an unreadable panel file", FileNotFoundError("shards/rs-000/cases.json"))):
+                with self.subTest(case=f"the gate's evidence breaks with {name}"), \
+                        patch.object(dx, "_panel_contract", side_effect=error):  # a reader's own error, not VOID
+                    code, _, err = env.call2("report")
+                    self.assertEqual(code, dx.EXIT_STOP, err)
+                    self.assertIn("gate DISTILL-10X is VOID now", err)
+                    self.assertFalse(report.exists())
+            code, out, err = env.call2("report")
+            self.assertEqual(code, dx.EXIT_OK, err)
+
+    def test_report_is_descriptive(self):
+        with self.world(until="the end") as env:
+            code, out, err = env.call2("report")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            keys = set()
+
+            def walk_keys(value):
+                if isinstance(value, dict):
+                    keys.update(value)
+                    for item in value.values():
+                        walk_keys(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        walk_keys(item)
+
+            walk_keys(out)
+            self.assertNotIn("verdict", keys)
+            s1, s1b, ten = (out["arms"][arm] for arm in ("s1", "s1b", "10x"))
+            self.assertEqual((s1["mean_floors"], ten["mean_floors"]), (9.0, 9 + 171 / 512))
+            # A clear observed before a later censor counts (10x's 64 turn caps came after their Act 1 boss wins).
+            self.assertEqual((s1["act1_boss_clears"], s1b["act1_boss_clears"], ten["act1_boss_clears"]),
+                             (448, 256, 512))
+            self.assertEqual((s1["boss_clear_unresolved"], ten["boss_clear_unresolved"],
+                              s1b["boss_clear_unresolved"]),
+                             ({"act1": 64, "act2": 64}, {"act1": 0, "act2": 64}, {"act1": 0, "act2": 0}))
+            self.assertEqual((s1["act2_boss_clears"], s1["act3_reached"]), (0, 0))
+            self.assertEqual(s1["deaths"], {"runs": 448, "by_act_kind": {"act 1 outside a fight": 448}})
+            self.assertEqual(s1b["deaths"], {"runs": 512, "by_act_kind": {"act 1 boss": 256,
+                                                                          "act 1 outside a fight": 256}})
+            self.assertEqual(s1["censored"], {"runs": 64, "censored_by_reason": {"capacity": 64},
+                                              "censored_by_detail": {"capacity:hand": 64}})
+            self.assertEqual(ten["censored"], {"runs": 64, "censored_by_reason": {"turn_cap": 64},
+                                               "censored_by_detail": {}})
+            self.assertEqual(s1["floors_at_censor"], {"runs": 64, "by_floor": {"9": 64}})
+            self.assertEqual(ten["floors_at_censor"], {"runs": 64, "by_floor": {"9": 43, "10": 21}})
+            self.assertEqual(s1b["floors_at_censor"], {"runs": 0, "by_floor": {}})
+            self.assertEqual(s1["cpu_s_per_run"], 64 * CHARGE / 512)
+            self.assertEqual(s1["search_fights"], {"total": 0, "by_kind": {}})
+            self.assertEqual(ten["search_fights"], {"total": 1024, "by_kind": {"boss": 512, "elite": 512}})
+            self.assertEqual(s1["jobs"], {jid: nr.load_job(jid)[1] for jid in s1["jobs"]})
+            self.assertEqual(len(s1["jobs"]), 64)
+            versus = out["against_s1"]
+            self.assertEqual({key: versus["10x"][key] for key in ("runs", "higher", "lower", "ties", "censored_pairs")},
+                             {"runs": 512, "higher": 171, "lower": 0, "ties": 341, "censored_pairs": 128})
+            # S1's 64 Capacity faults in the Act 1 boss fight leave its clear unresolved: those pairs are excluded,
+            # never counted as 10x-only clears (a would be 64).
+            self.assertEqual(versus["10x"]["act1_boss_clear"], {"pairs": 448, "excluded": 64, "a": 0, "b": 0,
+                                                                "p_value": 1.0})
+            self.assertEqual(versus["10x"]["act2_boss_clear"], {"pairs": 384, "excluded": 128, "a": 0, "b": 0,
+                                                                "p_value": 1.0})
+            self.assertEqual({key: versus["s1b"]["act1_boss_clear"][key] for key in ("pairs", "excluded", "a", "b")},
+                             {"pairs": 448, "excluded": 64, "a": 0, "b": 256})
+            self.assertEqual(versus["s1b"]["censored_pairs"], 64)
+            self.assertEqual(versus["s1b"]["act1_boss_clear"]["p_value"], float(dx.mcnemar_exact_p(0, 256)))
+            self.assertEqual(out["student"]["seq"], 1)
+            document = dx.gate_document(env.plan2, "report.json").read_bytes()
+            self.assertNotIn(b"seed", document)
+            numbers = set(nr._seeds(37, 0, 512))
+            for leaf in leaves(json.loads(document)):
+                self.assertNotIn(leaf, numbers)
 
 
 if __name__ == "__main__":

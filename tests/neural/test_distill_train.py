@@ -6,8 +6,10 @@ with ``gated_tests_entry.py --distill-train``. Shards are written with the real 
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -564,6 +566,169 @@ class DistillTrainTests(unittest.TestCase):
             self.train.train_student(distill_config(hyper, eval_every=2), self.schema, mixed,
                                      self.root / "exact-run", log_every=1)
 
+    # --- reads bound to the verified shards --------------------------------------------------
+
+    def pinned_copy(self, name: str):
+        """A fresh copy of the three fixture shards, verified: the dataset and its pins."""
+        import shutil
+
+        refs: dict[str, list] = {"train": [], "validation": []}
+        for ref in (self.shard_a, self.shard_b, self.validation):
+            copy = self.root / "pinned" / name / ref.path.name
+            shutil.copytree(ref.path, copy)
+            refs[ref.series].append(replace(ref, path=copy,
+                                            manifest_sha256=self.train._file_sha256(copy / "manifest.json")))
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=tuple(refs["train"]),
+                                     validation=tuple(refs["validation"]))
+        pins: dict = {}
+        rows = self.train.verify_dataset(dataset, self.schema, pins=pins)
+        self.assertEqual(rows, sum(ref.rows for ref in dataset.train + dataset.validation))
+        return dataset, pins
+
+    @staticmethod
+    def swap(path: Path, *, change: bool = True) -> None:
+        """Replace ``path`` by a new file (a new inode): one bit flipped, or the same bytes."""
+        data = bytearray(path.read_bytes())
+        if change:
+            data[-1] ^= 1
+        staged = path.with_name(path.name + ".staged")
+        staged.write_bytes(bytes(data))
+        os.replace(staged, path)
+
+    @staticmethod
+    def rewrite_in_place(path: Path) -> None:
+        """Flip one bit of ``path`` in place (same inode and size); its mtime moves on by a second."""
+        status = path.stat()
+        data = bytearray(path.read_bytes())
+        data[-1] ^= 1
+        with path.open("r+b") as handle:
+            handle.write(bytes(data))
+        os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
+
+    def fit_config(self):
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=1e-3, batch_rows=4, gradient_steps=2,
+                                       data_fraction=1.0)
+        return distill_config(hyper, eval_every=2)
+
+    def test_verified_reads_unchanged_dataset_passes(self):
+        np = self.np
+        dataset, pins = self.pinned_copy("unchanged")
+        refs = dataset.train + dataset.validation
+        self.assertEqual(set(pins), set(refs))
+        for ref in refs:
+            pin = pins[ref]
+            manifest = json.loads((ref.path / "manifest.json").read_text())
+            self.assertEqual(pin.manifest_sha256, ref.manifest_sha256)
+            self.assertEqual(set(pin.files), set(manifest["files"]))
+            for name, identity in pin.files.items():
+                self.assertEqual(identity, self.train.file_identity(os.stat(ref.path / f"{name}.npy")), name)
+        # Pinned reads give the same labels and batches as unpinned ones, through LRU reopens.
+        pinned = self.train.ShardSet(dataset.train, self.schema, pins=pins, open_limit=1)
+        self.addCleanup(pinned.close)
+        plain = self.shard_set(*dataset.train)
+        for ours, theirs in zip(pinned.labels, plain.labels):
+            for name in ("legal_offsets", "values", "choice", "root", "outcome", "run_hash"):
+                np.testing.assert_array_equal(getattr(ours, name), getattr(theirs, name), name)
+        items = self.items([(0, 0), (1, 1), (0, 3), (1, 2)])
+        for _ in range(2):
+            batch = self.train.collate_observations(pinned, items)
+            expected = self.train.collate_observations(plain, items)
+            self.assertTrue(self.torch.equal(batch.action_mask, expected.action_mask))
+        self.assertEqual(pinned.peak_open, 1)
+        self.assertEqual(self.train.reverify_pins(pins), sum(ref.rows for ref in refs))
+        # A pinned fit rehashes every shard after the fit and otherwise runs exactly as an unpinned one.
+        config = self.fit_config()
+        output = self.root / "pinned" / "unchanged-run"
+        summary = self.train.train_student(config, self.schema, dataset, output, log_every=1, pins=pins)
+        reference = self.train.train_student(config, self.schema, dataset, self.root / "pinned" / "plain-run",
+                                             log_every=1)
+        self.assertEqual(summary["status"], "complete")
+        self.assertEqual(summary["evaluations"], reference["evaluations"])
+        self.assertEqual(summary["counters"], reference["counters"])
+        events = [json.loads(line) for line in (output / "train_log.jsonl").read_text().splitlines()]
+        (reverified,) = [event for event in events if event["event"] == "reverified"]
+        self.assertEqual(reverified, {"event": "reverified", "shards": 3, "rows": sum(ref.rows for ref in refs)})
+        self.assertLess(events.index(reverified), [event["event"] for event in events].index("complete"))
+        # A ref without a pin is refused.
+        with self.assertRaisesRegex(self.train.DistillError, "without a verification pin"):
+            self.train.ShardSet(dataset.train, self.schema, pins={dataset.train[0]: pins[dataset.train[0]]})
+
+    def test_label_copy_refuses_a_file_replaced_after_verification(self):
+        from spire_learn.neural.distill_data import ShardError
+
+        for case in ("swapped", "in place"):
+            with self.subTest(case=case):
+                dataset, pins = self.pinned_copy(f"labels-{case}")
+                target = dataset.train[1].path / "labels.values.npy"
+                (self.swap if case == "swapped" else self.rewrite_in_place)(target)
+                with self.assertRaisesRegex(ShardError, "labels.values fails its sha256"):
+                    self.train.ShardSet(dataset.train, self.schema, pins=pins)
+                step = mock.Mock(side_effect=AssertionError("train_step was called"))
+                with mock.patch.object(self.train, "train_step", step), \
+                        self.assertRaisesRegex(ShardError, "labels.values fails its sha256"):
+                    self.train.train_student(self.fit_config(), self.schema, dataset,
+                                             self.root / "pinned" / f"labels-{case}-run", pins=pins)
+                step.assert_not_called()
+        # A label file and its manifest replaced together, consistently: the manifest is not the verified one.
+        dataset, pins = self.pinned_copy("labels-and-manifest")
+        shard = dataset.train[0].path
+        self.swap(shard / "labels.values.npy")
+        manifest = json.loads((shard / "manifest.json").read_text())
+        manifest["files"]["labels.values"]["sha256"] = self.train._file_sha256(shard / "labels.values.npy")
+        (shard / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ShardError, "not the verified manifest"):
+            self.train.ShardSet(dataset.train, self.schema, pins=pins)
+        self.shard_set(*dataset.train)  # an unpinned read cannot tell
+
+    def test_observation_reopen_refuses_a_file_replaced_after_verification(self):
+        from spire_learn.neural.distill_data import ShardError
+
+        cases = {"changed bytes": lambda path: self.swap(path),
+                 "the same bytes in a new file": lambda path: self.swap(path, change=False),
+                 "changed in place": self.rewrite_in_place}
+        for case, replace_file in cases.items():
+            with self.subTest(case=case):
+                dataset, pins = self.pinned_copy(f"observations-{case}")
+                shards = self.train.ShardSet(dataset.train, self.schema, pins=pins, open_limit=1)
+                self.addCleanup(shards.close)
+                self.train.collate_observations(shards, self.items([(0, 0)]))
+                self.train.collate_observations(shards, self.items([(1, 0)]))  # unmaps shard 0
+                replace_file(dataset.train[0].path / "action_mask.npy")
+                with self.assertRaisesRegex(ShardError, "action_mask is not the verified file"):
+                    self.train.collate_observations(shards, self.items([(0, 0)]))
+                self.train.collate_observations(shards, self.items([(1, 1)]))  # an untouched shard still reopens
+
+    def test_post_fit_reverify_refuses_a_file_replaced_during_the_fit(self):
+        """A file the fit never reopens (a label, copied at the start), replaced during the fit: no summary."""
+        cases = {"changed bytes": lambda path: self.swap(path),
+                 "swapped and restored": lambda path: self.swap(path, change=False)}
+        for case, replace_file in cases.items():
+            with self.subTest(case=case):
+                dataset, pins = self.pinned_copy(f"fit-{case}")
+                target = dataset.validation[0].path / "labels.turn.npy"
+                calls = []
+                real_step = self.train.train_step
+
+                def step(*args, **kwargs):
+                    result = real_step(*args, **kwargs)
+                    calls.append(1)
+                    if len(calls) == 2:
+                        replace_file(target)
+                    return result
+
+                output = self.root / "pinned" / f"fit-{case}-run"
+                with mock.patch.object(self.train, "train_step", step), \
+                        self.assertRaisesRegex(self.train.DistillError, "changed after verification"):
+                    self.train.train_student(self.fit_config(), self.schema, dataset, output, log_every=1, pins=pins)
+                self.assertEqual(len(calls), 2)
+                events = [json.loads(line)["event"] for line in (output / "train_log.jsonl").read_text().splitlines()]
+                self.assertIn("validation", events)
+                self.assertNotIn("reverified", events)
+                self.assertNotIn("complete", events)
+                self.assertFalse((output / "checkpoint-final").exists())
+                with self.assertRaisesRegex(self.train.DistillError, "labels.turn is not the verified file"):
+                    self.train.reverify_pins(pins)
+
     # --- training run ------------------------------------------------------------------------
 
     def test_final_step_evaluated(self):
@@ -607,7 +772,11 @@ class DistillTrainTests(unittest.TestCase):
         kept = sorted(path.name for path in output.iterdir() if path.is_dir())
         self.assertEqual(kept, ["checkpoint-final"] if chosen == 5 else ["checkpoint-best", "checkpoint-final"])
         self.assertIn(chosen, summary["chosen"]["tied_steps"])
+        # A cold start records no initial student, and a config built in code has no file digest.
+        self.assertIsNone(summary["init_student"])
+        self.assertIsNone(summary["run_metadata"]["config_file_sha256"])
         loaded = load_checkpoint(output / "checkpoint-final", config.identity, purpose="resume", device="cpu")
+        self.assertIsNone(loaded.metadata["parent_checkpoint"])
         state = loaded.metadata["training_state"]
         self.assertEqual((state["optimizer_step"], state["next_environment_seed_ordinal"]), (5, 0))
         self.assertEqual(state["hyperparameter_id"], config.identity.config_hashes["distill"])
@@ -624,6 +793,84 @@ class DistillTrainTests(unittest.TestCase):
         self.assertEqual(repeat["evaluations"], summary["evaluations"])
         with self.assertRaises(Exception):
             self.train.train_student(config, self.schema, dataset, output)
+
+
+    # --- warm start --------------------------------------------------------------------------
+
+    def warm_start(self, tensors):
+        return self.train.WarmStart(tensors=tensors, checkpoint_sha256="2" * 64, training_summary_sha256="3" * 64,
+                                    path="/students/s1")
+
+    def test_warm_start_weights_before_first_step(self):
+        from spire_learn.neural import checkpoint as checkpoint_module
+
+        torch = self.torch
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=3e-4, batch_rows=4, gradient_steps=3,
+                                       data_fraction=1.0, microbatch_rows=2)
+        config = replace(distill_config(hyper, eval_every=2), source_sha256="1" * 64)
+        donor = self.train.build_student(replace(config, seed=99), self.schema, device="cpu")
+        tensors = {name: tensor.detach().clone() for name, tensor in donor.state_dict().items()}
+        fresh = self.train.build_student(config, self.schema, device="cpu").state_dict()
+        self.assertFalse(all(torch.equal(fresh[name], tensors[name]) for name in tensors))
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(self.shard_a, self.shard_b),
+                                     validation=(self.validation,))
+        first, parents = [], []
+        real_step, real_save = self.train.train_step, checkpoint_module.save_checkpoint
+
+        def recording_step(policy, optimizer, *args, **kwargs):
+            if not first:  # the student as step 1 sees it, and the optimizer it steps
+                first.append(({name: tensor.detach().clone() for name, tensor in policy.state_dict().items()},
+                              len(optimizer.state), [group["lr"] for group in optimizer.param_groups]))
+            return real_step(policy, optimizer, *args, **kwargs)
+
+        def recording_save(path, **kwargs):
+            parents.append(kwargs["metadata"]["parent_checkpoint"])
+            return real_save(path, **kwargs)
+
+        output = self.root / "warm-run"
+        with mock.patch.object(self.train, "train_step", recording_step), \
+                mock.patch.object(checkpoint_module, "save_checkpoint", recording_save):
+            summary = self.train.train_student(config, self.schema, dataset, output, log_every=1,
+                                               init=self.warm_start(tensors))
+        state, optimizer_entries, rates = first[0]
+        self.assertEqual(set(state), set(tensors))
+        for name, tensor in tensors.items():
+            self.assertTrue(torch.equal(state[name], tensor), name)
+        self.assertEqual((optimizer_entries, rates), (0, [3e-4]))  # a fresh optimizer at the config's rate
+        parent = {"sha256": "2" * 64, "purpose": "warm_start"}
+        self.assertEqual(parents, [parent, parent])  # steps 2 and 3
+        for kept in (path for path in output.iterdir() if path.is_dir()):
+            metadata = json.loads((kept / "metadata.json").read_text())
+            self.assertEqual(metadata["parent_checkpoint"], parent, kept.name)
+        self.assertEqual(summary["init_student"], {"path": "/students/s1", "checkpoint_sha256": "2" * 64,
+                                                   "training_summary_sha256": "3" * 64})
+        self.assertEqual(summary["run_metadata"]["config_file_sha256"], "1" * 64)
+
+    def test_warm_start_refuses_another_model(self):
+        torch = self.torch
+        hyper = DistillHyperparameters(tau=0.1, learning_rate=3e-4, batch_rows=4, gradient_steps=2,
+                                       data_fraction=1.0, microbatch_rows=2)
+        config = distill_config(hyper, eval_every=2)
+        tensors = {name: tensor.detach().clone()
+                   for name, tensor in self.train.build_student(config, self.schema, device="cpu").state_dict().items()}
+        name = next(key for key, value in tensors.items() if value.dim())
+        others = {
+            "missing tensor": {key: value for key, value in tensors.items() if key != name},
+            "renamed tensor": {("renamed." + key if key == name else key): value for key, value in tensors.items()},
+            "extra tensor": {**tensors, "extra.weight": torch.zeros(2)},
+            "other shape": {**tensors, name: torch.zeros(*(size + 1 for size in tensors[name].shape))},
+        }
+        dataset = self.train.Dataset(chunks=(), chunk_manifest_sha256={}, train=(self.shard_a, self.shard_b),
+                                     validation=(self.validation,))
+        for index, (case, other) in enumerate(others.items()):
+            output = self.root / f"refused-{index}"
+            step = mock.Mock(side_effect=AssertionError("train_step was called"))
+            with self.subTest(case=case), mock.patch.object(self.train, "train_step", step), \
+                    self.assertRaises(RuntimeError):
+                self.train.train_student(config, self.schema, dataset, output, log_every=1,
+                                         init=self.warm_start(other))
+            step.assert_not_called()
+            self.assertEqual(list((output / "candidates").iterdir()), [])
 
 
 if __name__ == "__main__":

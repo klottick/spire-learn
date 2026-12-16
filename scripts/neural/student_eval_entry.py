@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -39,7 +40,9 @@ if __package__ in (None, ''):
 from spire_learn.neural.panel_eval import (  # noqa: E402  (after the sys.path set-up)
     Budget, GpuGate, Journal, Stop, evaluate_panel, json_safe,
 )
-from spire_learn.neural.epoch_import import identity_epoch, require_loadable  # noqa: E402
+from spire_learn.neural import epoch_import  # noqa: E402
+from spire_learn.neural.checkpoint_digest import checkpoint_sha256 as checkpoint_digest_of  # noqa: E402
+from spire_learn.neural.epoch_import import identity_epoch  # noqa: E402
 
 PLAN_SCHEMA = 'spire-learn-student-eval-plan-v1'
 SUMMARY_SCHEMA = 'spire-learn-student-eval-summary-v1'
@@ -130,14 +133,8 @@ def check_template(template: Path, plan: Mapping) -> dict:
     return identity
 
 
-def load_student(student: Path, identity: Mapping) -> dict:
-    """The finished distillation run's chosen checkpoint, checked against the template identity and loadable in its
-    rules epoch (``epoch_import.require_loadable``)."""
-    student = Path(student)
-    if not student.is_absolute():
-        raise ValueError('--student must be an absolute path')
-    data = (student / 'summary.json').read_bytes()
-    summary = json.loads(data)
+def _check_summary(summary: object, identity: Mapping) -> tuple[Mapping, str]:
+    """The student summary's ``chosen`` block and checkpoint name, checked against the template identity."""
     if not isinstance(summary, dict) or summary.get('schema') != DISTILL_SUMMARY_SCHEMA:
         raise ValueError('the student summary is not a distillation training summary')
     if summary.get('status') != 'complete':
@@ -153,18 +150,54 @@ def load_student(student: Path, identity: Mapping) -> dict:
     name = Path(str(chosen.get('checkpoint', ''))).name
     if name not in CHECKPOINT_NAMES or type(chosen.get('step')) is not int:
         raise ValueError('the student summary names no chosen checkpoint-best or checkpoint-final')
-    # Resolved in the run's own directory, so a run mounted elsewhere still evaluates its checkpoint.
-    checkpoint = student / name
-    if not checkpoint.is_dir():
-        raise ValueError(f'the chosen checkpoint is missing: {checkpoint}')
-    # Loadable in the template's rules epoch: in gym-1.2.9 only the pinned Ruling-1 import (S1), checked against its
-    # receipt; in a historical epoch, a student recorded in that epoch.
-    require_loadable('student', student, purpose='evaluate',
-                     expected_epoch=identity_epoch(identity.get('accepted_raw_mode_mappings') or {}))
-    return {'training_output': str(student), 'training_summary_sha256': hashlib.sha256(data).hexdigest(),
-            'chosen_step': chosen['step'], 'chosen_name': name, 'checkpoint': str(checkpoint),
+    return chosen, name
+
+
+def load_student(student: str, identity: Mapping, *, purpose: str = 'evaluate') -> dict:
+    """The finished distillation run's chosen checkpoint, checked against the template identity and loadable in its
+    rules epoch for ``purpose``.
+
+    In a registry epoch (the template identity's) the first act is ``epoch_import.read_verified_student`` on the raw
+    text ``student``: nothing under it is opened before, an alias is refused, and the summary checks, the record and
+    its receipts come from the bytes that reader read. ``checkpoint_sha256`` (the digest string an actor's
+    ``expected_checkpoint_sha256`` takes) and ``checkpoint_digest`` (``{"sha256", "files"}``, a summary's
+    ``provenance.checkpoint``) are the verified checkpoint files'; ``admission`` is ``{route, seq, scope}`` (``pinned``
+    with seq and scope null, or the admitted entry's). In a historical epoch the path is read as before
+    (``require_loadable``) and the digests are those of the chosen checkpoint directory (route ``historical``)."""
+    epoch = identity_epoch(identity.get('accepted_raw_mode_mappings') or {})
+    if epoch in epoch_import.REGISTRY_EPOCHS:
+        files = epoch_import.read_verified_student(student, expected_epoch=epoch, purpose=purpose)
+        data = files.summary
+        summary = json.loads(data)
+        chosen, name = _check_summary(summary, identity)
+        if name != files.chosen_name:
+            raise ValueError(f'the student summary chooses {name}, not the verified checkpoint {files.chosen_name}')
+        directory, checkpoint = files.path, f'{files.path}/{name}'
+        digest = files.checkpoint_digest
+        entry = files.entry
+        admission = {'route': files.route, 'seq': None if entry is None else entry['seq'],
+                     'scope': None if entry is None else entry['scope']}
+    else:
+        student = Path(student)
+        if not student.is_absolute():
+            raise ValueError('--student must be an absolute path')
+        data = (student / 'summary.json').read_bytes()
+        summary = json.loads(data)
+        chosen, name = _check_summary(summary, identity)
+        # Resolved in the run's own directory, so a run mounted elsewhere still evaluates its checkpoint.
+        path = student / name
+        if not path.is_dir():
+            raise ValueError(f'the chosen checkpoint is missing: {path}')
+        # Loadable in the template's rules epoch: a student recorded in that epoch.
+        epoch_import.require_loadable('student', student, purpose=purpose, expected_epoch=epoch)
+        directory, checkpoint = str(student), str(path)
+        digest = checkpoint_digest_of(path)
+        admission = {'route': 'historical', 'seq': None, 'scope': None}
+    return {'training_output': directory, 'training_summary_sha256': hashlib.sha256(data).hexdigest(),
+            'chosen_step': chosen['step'], 'chosen_name': name, 'checkpoint': checkpoint,
+            'checkpoint_sha256': digest['sha256'], 'checkpoint_digest': digest, 'admission': admission,
             'tied_steps': chosen.get('tied_steps'), 'final_step': (summary.get('final') or {}).get('step'),
-            'identity': trained}
+            'identity': summary.get('identity') or {}}
 
 
 def _default_dependencies() -> dict[str, Callable]:
@@ -240,7 +273,7 @@ def measure_inference(config, checkpoint: Path, gate) -> dict:
     return result
 
 
-def run_student_eval(root: Path, plan_path: Path, student: Path, output: Path, *, panel: str = 'selection',
+def run_student_eval(root: Path, plan_path: Path, student: str, output: Path, *, panel: str = 'selection',
                      dependencies: Mapping[str, Callable] | None = None,
                      clock: Callable[[], float] = time.monotonic) -> dict:
     """Evaluate the student's chosen checkpoint on one panel and time its inference; writes summary.json."""
@@ -324,14 +357,15 @@ def run_student_eval(root: Path, plan_path: Path, student: Path, output: Path, *
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--plan', required=True, type=Path)
-    parser.add_argument('--student', required=True, type=Path, help='a finished distill_train_entry output')
+    # The raw text: in a registry epoch the verified reader refuses an alias, never a normalised spelling of one.
+    parser.add_argument('--student', required=True, type=str, help='a finished distill_train_entry output')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--panel', choices=('selection', 'boss'), default='selection')
     arguments = parser.parse_args(argv)
     from scripts.neural.baseline_entry import _validate_runner_contract
     for name in ('root', 'output', 'student'):
-        if not getattr(arguments, name).is_absolute():
+        if not os.path.isabs(getattr(arguments, name)):
             print(f'--{name} must be an absolute path', file=sys.stderr)
             return 2
     plan_path = arguments.plan if arguments.plan.is_absolute() else arguments.root / arguments.plan

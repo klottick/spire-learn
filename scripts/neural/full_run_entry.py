@@ -29,14 +29,30 @@ Every boundary is routed by ``parse_lifecycle(combat_view()["info"]).active``: c
   ``ROOT_REFUSAL_CLASSES`` plays the teacher's ``playout_choice`` and is counted; any other refusal
   class, and every ``RunStateError`` at a live root, is a fault and raises.
 - ``checkpoint:<path>`` plays ``CheckpointPlayer(deterministic=True)`` on the bridged ``CombatFrame``
-  (the PPO r1 checkpoint: ``label.MIXED_MODEL_CONFIG``, one value head, the win/loss objective).
+  (the PPO r1 checkpoint: ``label.MIXED_MODEL_CONFIG``, one value head, the win/loss objective). The text is
+  forwarded as given and dispatched once, in ``run_chunk`` after ``_check_gym``, on the rules epoch of the live
+  mapping its actor's identity uses: in a registry epoch ``epoch_import.read_verified_checkpoint`` reads the raw
+  text before any hash or open (an alias is refused), ``provenance.checkpoint`` is the digest of the bytes read and
+  the worker's actor loads the raw text with that digest as ``expected_checkpoint_sha256``; in a historical epoch
+  the path is resolved against the repository root and hashed as before.
 - ``student:<absolute distill_train output dir>`` plays a distilled student the same way (reflex argmax,
   same bridged frame, policy built through the model-family registry). The checkpoint is resolved as
   ``student_eval_entry.load_student`` does (``summary.json``'s ``chosen.checkpoint``, delta 12), against the
   identity and model config (three value heads) of ``STUDENT_TEMPLATE``, the student-eval template; any
   difference, a missing summary, an unknown family or a non-finite legal logit raises. ``--teachers`` is
   refused without ``--search-player``. ``summary.json`` records the resolved checkpoint, its file hashes and the
-  training summary sha256.
+  training summary sha256: in a registry epoch the digests of the bytes ``load_student`` verified (the raw text,
+  never normalised), which the worker's actor must read (``expected_checkpoint_sha256``). ``provenance.student``
+  keeps its pre-M2 fields (the digests are ``provenance.checkpoint``; ``STUDENT_RECEIPT_FIELDS``).
+
+``--search-player student:<absolute dir> --search-kinds K[,K...]`` hands the listed kinds' fights of a ``checkpoint:``
+or ``student:`` run to a second student (S1b at elites and bosses), resolved and verified as ``student:`` is: every
+decision of such a fight is ``player2.act(frame, legal)`` on the same bridged public frame, root ``policy``; no search
+runs, so there is no branch refusal or fallback. It takes no ``--teachers``; ``teacher:`` combat players, ``stage1``
+and ``--record-replay`` are refused as below. Provenance adds ``search_player`` (``student:<dir>``),
+``search_kinds`` and ``search_student`` (its ``training_summary_sha256``, ``checkpoint_sha256``, ``chosen_step``,
+``chosen_name`` and ``admission``), with no teacher fields; fight rows add ``player`` and run rows
+``search_fights``, as with a teacher.
 
 ``--search-player teacher:<name> --search-kinds K[,K...]`` (K from ``SEARCH_KINDS``: hallway, elite, boss, event;
 distinct, at least one) hands whole fights of a ``checkpoint:`` or ``student:`` run to a search teacher, loaded from
@@ -49,9 +65,9 @@ refused because a search branch hit a Capacity fault or an ``issued_combat_cards
 player's move (``player.act``, provenance ``branch_refusal_fallback: "combat_player"``); every other refused root (the
 Gym's ``ROOT_REFUSAL_CLASSES``) keeps ``_decision``'s public fallback move, as on Gym v1.2.8. A ``teacher:`` combat
 player (teacher-only) plays the public fallback for both. A branch refusal never censors the live fight; a Capacity
-fault from the next live step still does (below). Refused: either flag without
-the other, a search player that is not ``teacher:``, no ``--teachers``, a ``teacher:`` combat player, a ``stage1``
-non-combat player and ``--record-replay``. The Gym check reads the search teacher. With a search player the summary
+fault from the next live step still does (below). Refused: either flag without the other, a search player that is
+not ``teacher:`` or ``student:``, no ``--teachers`` (with ``teacher:``), a ``teacher:`` combat player, a ``stage1``
+non-combat player and ``--record-replay``. The Gym check reads the search teacher. With a search teacher the summary
 provenance adds ``search_player``, ``search_kinds`` (in ``SEARCH_KINDS`` order), ``search_config_sha256``,
 ``search_teacher_config``, ``search_teachers_sha256`` and ``search_calibrated``; each fight row adds ``player``
 (``search`` or ``combat``) and each run row ``search_fights``. Without it the outputs are unchanged except that every
@@ -155,6 +171,7 @@ from spire_learn.neural.worker_faults import WorkerFault, fault_from  # noqa: F4
 from spire_learn.neural.noncombat_heuristic import HEURISTIC_ID, CardPriority, Choice, NoncombatHeuristic, RoomFlags
 from spire_learn.neural import run_recipes
 from spire_learn.neural import censor as fault_censors
+from spire_learn.neural import epoch_import as ei
 from spire_learn.neural import search_view
 from spire_learn.neural import win_counters
 from spire_learn.neural.scenario_support import content_sha256
@@ -190,6 +207,9 @@ _TEST_RUN_CAPACITIES: dict | None = None
 SCHEMA = "spire-learn-full-run-v1"
 PARTITION = "selection"
 STUDENT_TEMPLATE = _ROOT / PINNED_STUDENT_TEMPLATE
+# resolve_student's receipt fields (DISTILL-10X M2), kept out of ``provenance.student``: the digests are recorded as
+# ``provenance.checkpoint`` and handed to the actor.
+STUDENT_RECEIPT_FIELDS = ("checkpoint_digest", "checkpoint_sha256", "admission")
 CHARACTER = "ironclad"
 ASCENSION = 20
 OUTPUT_ROOT = Path("artifacts/development/neural-combat/full-run")
@@ -456,12 +476,14 @@ def search_request_error(combat_kind: str, search_player, search_kinds, teachers
         return "--search-kinds needs --search-player" if search_kinds is not None else None
     if search_kinds is None:
         return "--search-player needs --search-kinds"
-    if search_player[0] != "teacher":
-        return "--search-player must be teacher:<name>"
-    if teachers is None:
-        return "--search-player needs --teachers"
+    if search_player[0] not in ("teacher", "student"):
+        return "--search-player must be teacher:<name> or student:<absolute directory>"
     if combat_kind == "teacher":
         return "--search-player is for a checkpoint: or student: combat player, not teacher:"
+    if search_player[0] == "teacher" and teachers is None:
+        return "--search-player needs --teachers"
+    if search_player[0] == "student" and teachers is not None:
+        return "--search-player student: takes no --teachers (it plays its fights by reflex, never a search)"
     if noncombat.kind == "stage1":
         return "--search-player is not for a stage1 non-combat player (its elite probe plays the combat player)"
     if record_replay:
@@ -489,14 +511,16 @@ def student_model(template: Path = STUDENT_TEMPLATE):
     return identity, model_config
 
 
-def resolve_student(directory: str, template: Path = STUDENT_TEMPLATE) -> dict:
-    """The finished distillation output's chosen checkpoint record, checked against the template identity."""
+def resolve_student(directory: str, template: Path = STUDENT_TEMPLATE, *, purpose: str = "evaluate") -> dict:
+    """The finished distillation output's chosen checkpoint record, checked against the template identity
+    (``student_eval_entry.load_student``: in a registry epoch the raw text ``directory`` is read once by the verified
+    reader, never normalised, and the record's ``checkpoint_sha256`` and ``checkpoint_digest`` are those bytes')."""
     from scripts.neural import student_eval_entry as student_eval
 
     declared = student_eval.check_template(template, {"gym_revision": GYM_REVISION, "gpu_wait": {}})
     if student_model(template)[1].value_heads != 3:
         raise ValueError("the student template must declare three value heads")
-    return student_eval.load_student(Path(directory), declared)
+    return student_eval.load_student(directory, declared, purpose=purpose)
 
 
 def _runs(text: str) -> tuple[int, int]:
@@ -525,16 +549,24 @@ class PlayContext:
     mapping: str | None
     priority_path: str
     gym_revision: str
-    student_template: str | None = None  # student: the template whose identity and model config the policy uses
+    student_template: str | None = None  # student (combat or search): the template whose identity and model config
+    # the policy uses
     character: str = CHARACTER
     noncombat: NoncombatSpec = NoncombatSpec()
     panel: str = LEGACY_PANEL
     round_index: int | None = None
     policy_summary_sha256: str | None = None
     record_replay: bool = False  # --record-replay: the RunEnv records and the result carries fight starts
-    search_teacher: object = None  # --search-player: the teacher that plays fights of the kinds below
+    search_teacher: object = None  # --search-player teacher:: the teacher that plays fights of the kinds below
     search_kinds: tuple[str, ...] = ()  # --search-kinds, in SEARCH_KINDS order
     rules_epoch: str | None = None  # the live contract's epoch (after _check_gym); run policies must be from it
+    # The digest string the parent verified for ``checkpoint`` (a registry-epoch checkpoint:, or a student:); the
+    # worker's actor refuses any other bytes (``CheckpointPlayer(expected_checkpoint_sha256=)``). None: a historical
+    # checkpoint:, loaded by path as before.
+    checkpoint_sha256: str | None = None
+    search_player: str | None = None  # --search-player as recorded (teacher:<name> or student:<dir>); None without
+    search_checkpoint: str | None = None  # --search-player student:: its chosen checkpoint (the raw text's)
+    search_checkpoint_sha256: str | None = None  # and the digest string its parent verified
 
 
 # --- per-process resources ------------------------------------------------------------------
@@ -561,8 +593,9 @@ def compact_descriptor() -> dict:
 
 def _resources(context: PlayContext, env):
     """(bridge, compact View, heuristic, player, turn column), built once per process."""
-    key = ("resources", context.player_kind, context.checkpoint, context.priority_path, context.gym_revision,
-           context.student_template, context.character, context.noncombat)
+    key = ("resources", context.player_kind, context.checkpoint, context.checkpoint_sha256, context.mapping,
+           context.priority_path, context.gym_revision, context.student_template, context.character,
+           context.noncombat)
     if key not in _CACHE:
         from spire_learn.neural.compact_bridge import CompactBridge
         from spire_learn.neural.schema import parse_combat_descriptor
@@ -573,19 +606,39 @@ def _resources(context: PlayContext, env):
         bridge = CompactBridge(env.combat_observation_spec(), compact, schema)
         heuristic = NoncombatHeuristic(env.observation_spec(), CardPriority.load(context.priority_path))
         player = None
-        if context.player_kind == "student":
-            from spire_learn.neural.policy_player import CheckpointPlayer
-
-            identity, model_config = student_model(Path(context.student_template))
-            player = CheckpointPlayer(context.checkpoint, schema, seed=0, model_config=model_config,
-                                      expected_identity=identity, deterministic=True)
-        if context.player_kind == "checkpoint":
-            from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
-
-            player = CheckpointPlayer(context.checkpoint, schema, seed=0, model_config=label.MIXED_MODEL_CONFIG,
-                                      expected_identity=standard_ff_identity(label.MIXED_MODEL_CONFIG, context.mapping),
-                                      deterministic=True)
+        if context.player_kind in ("student", "checkpoint"):
+            player = _checkpoint_actor(context.player_kind, context.checkpoint, context.checkpoint_sha256, context,
+                                       schema)
         _CACHE[key] = (bridge, View(compact), heuristic, player, label._turn_column(compact))
+    return _CACHE[key]
+
+
+def _checkpoint_actor(kind: str, checkpoint: str, checkpoint_sha256: str | None, context: PlayContext, schema):
+    """A deterministic ``CheckpointPlayer`` over ``checkpoint`` (the text as the parent verified it), refusing any
+    bytes but ``checkpoint_sha256``'s: a ``student`` with the template's identity and model config, or the PPO r1
+    ``checkpoint`` with the Standard FF identity of the live mapping."""
+    from spire_learn.neural.policy_player import CheckpointPlayer, standard_ff_identity
+
+    if kind == "student":
+        identity, model_config = student_model(Path(context.student_template))
+    else:
+        model_config = label.MIXED_MODEL_CONFIG
+        identity = standard_ff_identity(model_config, context.mapping)
+    return CheckpointPlayer(checkpoint, schema, seed=0, model_config=model_config, expected_identity=identity,
+                            deterministic=True, expected_checkpoint_sha256=checkpoint_sha256)
+
+
+def _search_actor(context: PlayContext):
+    """The ``--search-player student:`` actor, built once per process from the parent's verified checkpoint and
+    digest (``context.search_checkpoint`` and ``search_checkpoint_sha256``)."""
+    key = ("search-actor", context.search_checkpoint, context.search_checkpoint_sha256, context.gym_revision,
+           context.student_template)
+    if key not in _CACHE:
+        from spire_learn.neural.schema import parse_combat_descriptor
+
+        schema = parse_combat_descriptor(compact_descriptor(), revision=context.gym_revision)
+        _CACHE[key] = _checkpoint_actor("student", context.search_checkpoint, context.search_checkpoint_sha256,
+                                        context, schema)
     return _CACHE[key]
 
 
@@ -717,7 +770,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                                  research_seed=job.research_seed, run_index=job.index)
     stage1 = noncombat if context.noncombat.kind == "stage1" else None
     stage2 = noncombat if context.noncombat.kind == "stage2" else None
-    searched_run = context.search_teacher is not None
+    searched_run = context.search_player is not None
+    # --search-player student:: player 2 plays the searched kinds' fights by reflex.
+    search_actor = _search_actor(context) if context.search_checkpoint is not None else None
     from spire_learn.neural.run_record import BOSS_HIDDEN, RunObservationReader
 
     run_reader = RunObservationReader(env.observation_spec())
@@ -842,7 +897,9 @@ def play_run(env, job: RunJob, context: PlayContext) -> dict:
                 finish_fight(lifecycle, combat["obs"], censor)
                 break
             searched = fight["kind"] in context.search_kinds
-            if player is not None and not searched:
+            if searched and search_actor is not None:
+                action, root = search_actor.act(frame, legal), "policy"
+            elif player is not None and not searched:
                 action, root = player.act(frame, legal), "policy"
             else:
                 seed = label.derive_seed(job.research_seed, job.index, decisions)
@@ -1314,11 +1371,9 @@ def run_chunk(args, output: Path) -> dict:
             raise ValueError("teacher:<name> needs --teachers")
         teacher, teacher_sha, calibrated = entry._teacher(args.teachers, value, None, allow_uncalibrated=True)
         entry.refuse_value_blend(teacher, "full runs (teacher:<name>)")
-    elif kind != "student":
-        checkpoint = label.checkpoint_sha256(Path(value))
-    search_teacher = None
+    search_teacher = search_student = None
     search_provenance = {}
-    if search_player is not None:
+    if search_player is not None and search_player[0] == "teacher":
         search_teacher, search_sha, search_calibrated = entry._teacher(args.teachers, search_player[1], None,
                                                                        allow_uncalibrated=True)
         entry.refuse_value_blend(search_teacher, "full runs (--search-player)")
@@ -1329,12 +1384,31 @@ def run_chunk(args, output: Path) -> dict:
             "branch_refusal_fallback": "combat_player"}
     # A teacher combat player and a search player are never both set (search_request_error).
     gym_build, live_revision, live, mapping = _check_gym(teacher if search_teacher is None else search_teacher)
+    checkpoint_sha256 = None  # the digest string the worker's actor must read (None: a historical checkpoint:)
+    if kind == "checkpoint":
+        # The one dispatch point of checkpoint:, on the epoch of the identity its actor loads with
+        # (standard_ff_identity of this mapping). A registry epoch reads the raw text once, verified, before any
+        # hash or open: an alias is refused, never normalised, and the receipt is the bytes read.
+        epoch = ei.mapping_epoch(mapping)
+        if epoch in ei.REGISTRY_EPOCHS:
+            files = ei.read_verified_checkpoint(value, expected_epoch=epoch, purpose="evaluate")
+            checkpoint, checkpoint_sha256 = files.checkpoint_digest, files.checkpoint_sha256
+        else:  # historical: today's resolution, hash and actor path
+            value = str((_ROOT / value).resolve())
+            checkpoint = label.checkpoint_sha256(Path(value))
     if kind == "student":
         # After _check_gym (the plan's order): the student loads in its template's rules epoch (the template is
-        # checked against GYM_REVISION), and _check_gym has just required the live Gym to be in that epoch.
+        # checked against GYM_REVISION), and _check_gym has just required the live Gym to be in that epoch. The
+        # receipts are the digests of the bytes load_student verified, never a second read.
         student = resolve_student(value)
         model_config = student_model()[1]
-        checkpoint = label.checkpoint_sha256(Path(student["checkpoint"]))
+        checkpoint, checkpoint_sha256 = student["checkpoint_digest"], student["checkpoint_sha256"]
+    if search_player is not None and search_player[0] == "student":
+        search_student = resolve_student(search_player[1])
+        search_provenance = {
+            "search_player": f"student:{search_player[1]}", "search_kinds": list(search_kinds),
+            "search_student": {key: search_student[key] for key in (
+                "training_summary_sha256", "checkpoint_sha256", "chosen_step", "chosen_name", "admission")}}
     priority = CardPriority.load(args.priority)
     if not relaxed and priority.sha256 != PRIORITY_SHA256:
         raise ValueError("--priority is not the pre-registered priority list (only --smoke may use another)")
@@ -1355,12 +1429,17 @@ def run_chunk(args, output: Path) -> dict:
                                                                   student["checkpoint"] if student else str(value)),
                           mapping=mapping if kind == "checkpoint" else None,
                           priority_path=str(args.priority), gym_revision=live_revision,
-                          student_template=str(STUDENT_TEMPLATE) if student else None,
+                          student_template=str(STUDENT_TEMPLATE) if student or search_student else None,
                           character=character, noncombat=noncombat, panel=panel,
                           round_index=stage2_provenance["round"] if stage2_provenance else round_index,
                           policy_summary_sha256=policy_provenance["policy_summary_sha256"] if policy_provenance else None,
                           record_replay=record_replay, search_teacher=search_teacher,
-                          search_kinds=tuple(search_kinds or ()), rules_epoch=live.rules_epoch)
+                          search_kinds=tuple(search_kinds or ()), rules_epoch=live.rules_epoch,
+                          checkpoint_sha256=checkpoint_sha256,
+                          search_player=None if search_player is None else search_provenance["search_player"],
+                          search_checkpoint=None if search_student is None else search_student["checkpoint"],
+                          search_checkpoint_sha256=None if search_student is None else search_student[
+                              "checkpoint_sha256"])
     panel_provenance = None
     if not args.smoke:
         settings = panel_settings(panel, character, round_index=round_index)
@@ -1377,8 +1456,12 @@ def run_chunk(args, output: Path) -> dict:
         "teachers_sha256": None if args.teachers is None or kind != "teacher" else label._file_sha256(args.teachers),
         "calibrated": calibrated, "uncalibrated_allowed": True if kind == "teacher" else None,
         "checkpoint": checkpoint, "checkpoint_model_config": model_config_hash_payload(model_config) if checkpoint else None,
-        "student": None if student is None else {**student, "template": str(STUDENT_TEMPLATE.relative_to(_ROOT)),
-                                                  "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
+        # The pre-M2 projection: the verified digests are provenance.checkpoint (and the actor's), and the admission
+        # is not a play field, so the S3 gates' across-arm comparison is unchanged.
+        "student": None if student is None else {
+            **{key: value for key, value in student.items() if key not in STUDENT_RECEIPT_FIELDS},
+            "template": str(STUDENT_TEMPLATE.relative_to(_ROOT)),
+            "template_sha256": label._file_sha256(STUDENT_TEMPLATE)},
         "checkpoint_deterministic": True if checkpoint else None,
         "noncombat_player": noncombat.describe(),
         **search_provenance,
@@ -1486,9 +1569,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--combat-player", type=parse_player, required=True,
                         help="teacher:<name> (from --teachers), checkpoint:<directory> or student:<absolute distill_train output directory>")
     parser.add_argument("--teachers", type=Path, help="teacher configs for teacher:<name> and --search-player")
-    parser.add_argument("--search-player", type=parse_player, metavar="teacher:<name>",
-                        help="a teacher from --teachers that plays the --search-kinds fights of a checkpoint: or "
-                             "student: combat player")
+    parser.add_argument("--search-player", type=parse_player, metavar="teacher:<name>|student:<dir>",
+                        help="a teacher from --teachers, or an absolute distill_train output played by reflex, that "
+                             "plays the --search-kinds fights of a checkpoint: or student: combat player")
     parser.add_argument("--search-kinds", type=parse_search_kinds, metavar="K[,K...]",
                         help=f"the fight kinds --search-player plays: distinct, from {', '.join(SEARCH_KINDS)}")
     parser.add_argument("--runs", type=_runs, required=True, metavar="FIRST:COUNT",
@@ -1569,8 +1652,8 @@ def main(argv=None):
                      "only a smoke may play another list")
     if args.teachers is not None:
         args.teachers = (_ROOT / args.teachers).resolve()
-    if kind == "checkpoint":
-        args.combat_player = (kind, str((_ROOT / value).resolve()))
+    # checkpoint: is forwarded as given: run_chunk dispatches on its actor's rules epoch (a registry epoch refuses an
+    # alias; a historical one resolves it as before).
     # Spawned workers inherit these before any numeric library starts its thread pools.
     os.environ.update(dict.fromkeys(label._THREAD_VARIABLES, "1"))
     summary = run_chunk(args, output)

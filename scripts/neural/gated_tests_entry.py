@@ -233,6 +233,8 @@ NATIVE_SUITES = {
         "tests.integration.test_capacity_censor_native.FightCensorTests",
         "tests.integration.test_capacity_censor_native.PanelCensorTests",
     ),
+    # DISTILL-10X M2: S1's warm start, S1b's publication, its admission and every consumer of the admitted student.
+    "--distill-10x": "tests.integration.test_distill_10x_native",
     # Task 4, conditional on probe (d)'s fixture: probe (e) first, then the dense Run censor shapes.
     "--repin-129-dense-run": (
         "tests.integration.test_capacity_censor_native.DenseRunTests.test_harness_accepts_capacities",

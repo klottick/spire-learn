@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 import math
 import os
@@ -31,9 +32,11 @@ import shutil
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
+from numpy.lib import format as npy_format
 
 from spire_learn.contracts import ContractError
 from spire_learn.neural.contracts import BufferArray, CombatFrame
+from spire_learn.neural.distill_train import FileChangedError, file_identity, sha256_unchanged
 from spire_learn.neural.schema import CombatSchema, TensorSpec, validate_frame
 
 SHARD_SCHEMA = "spire-learn-distill-shard-v1"
@@ -415,13 +418,40 @@ _LABEL_NAMES = {f"{LABEL_PREFIX}{name}" for name in _LABEL_FILES}
 _PER_ROW_LABELS = _LABEL_NAMES - {"labels.legal_offsets", "labels.legal", "labels.values"}
 
 
-class ShardReader:
-    """Read-only access to one shard; arrays are memory-mapped lazily on first use."""
+def _map_npy(handle) -> np.ndarray:
+    """The read-only ``np.memmap`` of an open ``.npy`` file, mapped from that descriptor (as ``np.load(path,
+    mmap_mode="r")`` maps a path)."""
+    handle.seek(0)
+    version = npy_format.read_magic(handle)
+    if version == (1, 0):
+        shape, fortran_order, dtype = npy_format.read_array_header_1_0(handle)
+    elif version == (2, 0):
+        shape, fortran_order, dtype = npy_format.read_array_header_2_0(handle)
+    else:
+        raise ValueError(f"unsupported .npy format version {version}")
+    if dtype.hasobject:
+        raise ValueError("an object array cannot be memory-mapped")
+    return np.memmap(handle, dtype=dtype, mode="r", shape=shape, order="F" if fortran_order else "C",
+                     offset=handle.tell())
 
-    def __init__(self, path: Path | str, schema: CombatSchema | None = None):
+
+class ShardReader:
+    """Read-only access to one shard; arrays are memory-mapped lazily on first use.
+
+    Each file is mapped from a descriptor whose identity (``distill_train.file_identity``) is recorded in
+    ``identities``; ``verify`` maps only the file it hashed and records it in ``verified_identities``. With
+    ``manifest_sha256`` only manifest bytes with that sha256 are parsed. With ``pins`` (file name to identity, the
+    manifest's exact file set) a file is mapped only while it keeps its pinned identity (``ShardError`` otherwise).
+    """
+
+    def __init__(self, path: Path | str, schema: CombatSchema | None = None, *,
+                 manifest_sha256: str | None = None, pins: Mapping[str, tuple[int, ...]] | None = None):
         self.path = Path(path)
         try:
-            manifest = json.loads((self.path / MANIFEST).read_text())
+            data = (self.path / MANIFEST).read_bytes()
+            if manifest_sha256 is not None and hashlib.sha256(data).hexdigest() != manifest_sha256:
+                raise ShardError("shard manifest is not the verified manifest")
+            manifest = json.loads(data)
             if manifest.get("schema") != SHARD_SCHEMA:
                 raise ShardError("shard schema is not accepted")
             rows, files, observation = manifest["rows"], manifest["files"], manifest["observation"]
@@ -434,7 +464,12 @@ class ShardReader:
         self.schema = schema
         if schema is not None and observation != _schema_identity(schema):
             raise ShardError("shard observation schema does not match the given CombatSchema")
+        if pins is not None and set(pins) != set(files):
+            raise ShardError("shard manifest lists other files than were verified")
+        self._pins = None if pins is None else {name: tuple(identity) for name, identity in pins.items()}
         self._cache: dict[str, np.ndarray] = {}
+        self.identities: dict[str, tuple[int, ...]] = {}
+        self.verified_identities: dict[str, tuple[int, ...]] = {}
 
     def __enter__(self) -> "ShardReader":
         return self
@@ -473,10 +508,37 @@ class ShardReader:
             raise ShardError(f"shard has no file {name}")
         if name not in self._cache:
             try:
-                self._cache[name] = np.load(self.path / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                with (self.path / f"{name}.npy").open("rb") as handle:
+                    identity = file_identity(os.fstat(handle.fileno()))
+                    if self._pins is not None and identity != self._pins[name]:
+                        raise ShardError(f"shard file {name} is not the verified file (its identity changed)")
+                    array = _map_npy(handle)  # the mapping keeps its own descriptor of this file
+            except ShardError:
+                raise
             except (OSError, ValueError, EOFError) as error:
                 raise ShardError(f"shard file {name} is unreadable: {error}") from None
+            self._cache[name] = array
+            self.identities[name] = identity
         return self._cache[name]
+
+    def read_verified(self, name: str) -> np.ndarray:
+        """An in-memory copy of ``name`` made from the exact bytes read, whose sha256 is the manifest's
+        (``ShardError`` otherwise). The hash binds the copy, so no identity is checked."""
+        entry = self.manifest["files"].get(name)
+        if not isinstance(entry, dict):
+            raise ShardError(f"shard has no file {name}")
+        try:
+            data = (self.path / f"{name}.npy").read_bytes()
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ShardError(f"shard file {name} fails its sha256")
+            array = np.array(np.load(io.BytesIO(data), allow_pickle=False))
+        except ShardError:
+            raise
+        except (OSError, ValueError, EOFError, KeyError, TypeError) as error:
+            raise ShardError(f"shard file {name} is unreadable: {error}") from None
+        if array.dtype.str != entry["dtype"] or list(array.shape) != entry["shape"]:
+            raise ShardError(f"shard file {name} dtype/shape differs from its manifest")
+        return array
 
     def verify(self, schema: CombatSchema | None = None) -> None:
         """Hashes, required files, shapes, CSR structure and label codes; only ``ShardError`` escapes."""
@@ -503,9 +565,14 @@ class ShardReader:
         if missing := required - set(listed):
             raise ShardError(f"shard manifest lacks required files: {sorted(missing)}")
         for name, entry in listed.items():
-            if _file_sha256(self.path / f"{name}.npy") != entry["sha256"]:
+            with (self.path / f"{name}.npy").open("rb") as handle:
+                digest, identity = sha256_unchanged(handle)
+            if digest != entry["sha256"]:
                 raise ShardError(f"shard file {name} fails its sha256")
             array = self.array(name)
+            if self.identities[name] != identity:  # the mapped file is the one hashed
+                raise FileChangedError(f"shard file {name} changed between its hash and its mapping")
+            self.verified_identities[name] = identity
             if array.dtype.str != entry["dtype"] or list(array.shape) != entry["shape"]:
                 raise ShardError(f"shard file {name} dtype/shape differs from its manifest")
         rows = self.rows

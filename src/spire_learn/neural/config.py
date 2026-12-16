@@ -953,6 +953,9 @@ class DistillConfig:
     labelled chunks the trainer accepts: drop-in releases of the configured revision's rules epoch,
     the configured revision included, each with the same compact view fingerprint. None (the
     default) is exact matching on the configured revision.
+
+    ``source_sha256`` is the SHA-256 of the exact bytes ``load_distill_config`` read and parsed (one read), so a
+    run can attest the config file it trained from; None for a config built in code.
     """
 
     source: Path
@@ -973,6 +976,7 @@ class DistillConfig:
     # The TOML table the student came from: "model" (the FF student) or "transformer".
     model_table: str = "model"
     accepted_gym_revisions: tuple[str, ...] | None = None
+    source_sha256: str | None = None
 
 
 def _accepted_gym_revisions(value: object, *, revision: str, preset: str, fingerprint: str) -> tuple[str, ...]:
@@ -1005,8 +1009,8 @@ def load_distill_config(path: Path) -> DistillConfig:
     """Parse a strict distillation training TOML without touching shards, devices or torch."""
     source = Path(path).resolve()
     try:
-        with source.open("rb") as stream:
-            raw = tomllib.load(stream)
+        data = source.read_bytes()  # read once: the attested digest is of the bytes parsed
+        raw = tomllib.loads(data.decode("utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"cannot read distillation config {source}: {exc}") from exc
     # Exactly one student table: [model] (the FF student), [transformer] or [transformer_cardmeta].
@@ -1096,6 +1100,7 @@ def load_distill_config(path: Path) -> DistillConfig:
         device=device, runtime_gpu_uuid=runtime_gpu_uuid, seed=seed, eval_every=eval_every,
         model=model, distill=hyperparameters,
         identity=identity, model_table=model_table, accepted_gym_revisions=accepted_gym_revisions,
+        source_sha256=hashlib.sha256(data).hexdigest(),
     )
 
 

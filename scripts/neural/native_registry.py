@@ -14,7 +14,8 @@ path (``epoch_import._TEST_ROOT`` is the unit tests' override of the root). The 
 
 **The chain.** JSON lines, one canonical object per line (``epoch_import.canonical_entry_line``: sorted keys, no
 spaces). Every entry has ``seq`` (its 1-based line number), ``prev_sha256`` (the SHA-256 of the previous line's bytes,
-without its newline; 64 zeros on line 1), ``kind`` (``batch``, ``run-policy``, ``boss-init`` or ``arm``) and ``scope``
+without its newline; 64 zeros on line 1), ``kind`` (``batch``, ``run-policy``, ``boss-init``, ``arm`` or ``student``) and
+``scope``
 (``production``, ``smoke`` or ``qualification``). A write rereads and verifies the chain, appends one line and replaces
 the file atomically (temporary file, fsync, ``os.replace``, directory fsync), so a reader sees a whole chain.
 
@@ -57,6 +58,20 @@ the file atomically (temporary file, fsync, ``os.replace``, directory fsync), so
      jobs,                 # [job ID, ...], the evaluation jobs in index order
      digests,              # {job ID: {path relative to the job directory: SHA-256}}, from each job record
      job_record_sha256s}   # {job ID: SHA-256 of its host job record file} (preflight ruling C4)
+
+**The ``student`` entry** (DISTILL-10X M2; exactly these fields, ``epoch_import.STUDENT_ENTRY_FIELDS``)::
+
+    {seq, prev_sha256, kind: "student", scope: "production",
+     job,                 # the admitted distill-train job's ID
+     path,                # the student directory, repository-relative POSIX (the job's designated output)
+     digests,             # {"summary.json": SHA-256, "<chosen>/<file>": SHA-256 for each file of the chosen checkpoint}
+     job_record_sha256,   # SHA-256 of the host job record file's bytes
+     parent_sha256,       # S1's pinned checkpoint digest (the summary's init_student.checkpoint_sha256)
+     inputs}              # {config_sha256, dataset_sha256, g_run}: the pinned config, the dataset manifest, the revision
+
+``student_evidence`` derives these fields from the host record alone (no uniqueness check, no write) and
+``append_student`` appends them, its absence check and append under one lock. There is no CLI: DISTILL-10X's
+``dx admit`` is the only caller.
 
 An entry admitted before Task 8 has no ``win_counters`` (``epoch_import.LEGACY_BATCH_ENTRY_FIELDS``). Its recheck
 accepts counterless chunks only when its jobs ran at ``PRE_COUNTER_REVISION`` or an ancestor (Git ancestry), and such
@@ -675,6 +690,8 @@ def recheck_entry(entry: dict, entries=(), *, checked: dict | None = None) -> No
     - ``boss-init``: the job is a ``boss-init`` job that succeeded at its registration revision, with the entry's
       path, digests and parent. (Task 3b adds its role checks.)
     - ``arm``: every check ``admit-arm`` ran, rerun from the records it cites (``_recheck_arm``, Task 9).
+    - ``student``: ``student_evidence`` rerun from the cited job with the entry's inputs; the entry's fields must be
+      exactly what it derives. No uniqueness test runs, so an admitted entry rechecks cleanly.
 
     A run-policy trained on a counted reward (any but ``floors``) relies on its batch's ``win_counters`` marker, so
     that batch is rechecked first (``_recheck_batch``: the marker is re-derived from its chunks; fix round 2).
@@ -691,6 +708,14 @@ def recheck_entry(entry: dict, entries=(), *, checked: dict | None = None) -> No
         return
     if kind == "arm":
         _recheck_arm(entry, entries)
+        return
+    if kind == "student":
+        inputs = entry["inputs"]
+        derived = student_evidence(job=entry["job"], g_run=inputs["g_run"], config_sha=inputs["config_sha256"],
+                                   dataset_sha=inputs["dataset_sha256"])
+        recorded = {key: value for key, value in entry.items() if key not in ("seq", "prev_sha256")}
+        differ = sorted(key for key in set(derived) | set(recorded) if derived.get(key) != recorded.get(key))
+        _need(not differ, f"registry entry seq {seq}: its {', '.join(differ)} are not what its host evidence derives")
         return
     _need(kind in ei.POLICY_ENTRY_KINDS, f"registry entry seq {seq}: no host recheck exists for a {kind} entry yet")
     jid = entry["job"]
@@ -1314,6 +1339,86 @@ def admit_policy(*, job: str, batch_seq: int, config_sha: str, scope: str, g_run
             "job_record_sha256": record_sha, "parent_sha256": parent, "depth": depth, "round": round_index,
             "reward": reward,
             "inputs": {"batch_seq": batch_seq, "config_sha256": config_sha, "g_run": g_run}})
+
+
+# -- the native student (DISTILL-10X M2) ----------------------------------------------------------------------------
+
+# The job kind a native student is trained by, and the trainer's summary schema (``distill_train_entry``).
+STUDENT_JOB_KIND = "distill-train"
+TRAIN_SUMMARY_SCHEMA = "spire-learn-distill-train-summary-v1"
+
+
+def student_evidence(*, job: str, g_run: str, config_sha: str, dataset_sha: str) -> dict:
+    """The evidence a native student entry rests on, checked from host job ``job``'s record alone; returns the entry
+    fields it derives (without ``seq``/``prev_sha256``). No uniqueness test and no write (``append_student`` does
+    those).
+
+    The job is a rendered production ``distill-train`` record, successful at ``g_run``, with its designated output
+    unchanged since it ended. Its summary (read once, the recorded digest) is a complete trainer summary attesting the
+    bytes the trainer consumed: ``run_metadata.config_file_sha256 == config_sha``, a pinned native student config
+    (``epoch_import.NATIVE_STUDENT_CONFIGS``); ``provenance.dataset_manifest_sha256 == dataset_sha``; and
+    ``init_student.checkpoint_sha256`` is the S1 import's. The checkpoint its ``chosen.checkpoint`` basename names has
+    its files (``metadata.json`` and ``model.pt`` among them) in the record digests."""
+    _need(ei._is_sha256(config_sha) and config_sha in ei.NATIVE_STUDENT_CONFIGS,
+          f"config SHA-256 {config_sha!r} is not a pinned native student config "
+          f"({', '.join(sorted(ei.NATIVE_STUDENT_CONFIGS))})")
+    _need(ei._is_sha256(dataset_sha), "the dataset SHA-256 must be a lowercase SHA-256")
+    _need(isinstance(g_run, str) and _REVISION.match(g_run) is not None, "--g-run must be a 40-hex revision")
+    state_directory()  # the trust root: the supervisor's host state, outside the repository
+    rec, record_sha = load_job(job)
+    _require_job_role(rec, STUDENT_JOB_KIND, "production")
+    require_success(rec, g_run=g_run)
+    designated, relative = require_designated_output(rec)
+    require_current_digests(rec)
+    digests = _output_digests(rec)
+    _need(ei.SUMMARY in digests, f"job {job}: its output has no {ei.SUMMARY}")
+    _, summary = read_output_summary(designated, digests, job)
+    _need(summary.get("schema") == TRAIN_SUMMARY_SCHEMA and summary.get("status") == "complete",
+          f"job {job}: its summary is not a complete {TRAIN_SUMMARY_SCHEMA} summary")
+    run_metadata, provenance, init = (summary.get(key) for key in ("run_metadata", "provenance", "init_student"))
+    found = run_metadata.get("config_file_sha256") if isinstance(run_metadata, dict) else None
+    _need(found == config_sha, f"job {job}: its summary's run_metadata.config_file_sha256 is {found!r}, not the pinned "
+                               f"config {config_sha}")
+    found = provenance.get("dataset_manifest_sha256") if isinstance(provenance, dict) else None
+    _need(found == dataset_sha, f"job {job}: its summary's provenance.dataset_manifest_sha256 is {found!r}, not the "
+                                f"dataset {dataset_sha}")
+    s1ck = ei.PINNED_IMPORTS["s1"]["target_checkpoint_sha256"]
+    found = init.get("checkpoint_sha256") if isinstance(init, dict) else None
+    _need(found == s1ck, f"job {job}: its summary's init_student.checkpoint_sha256 is {found!r}, not the S1 import's "
+                         f"{s1ck}")
+    chosen = ei.student_chosen_name(summary)
+    _need(chosen is not None, f"job {job}: its summary chooses no plain checkpoint directory")
+    prefix = f"{chosen}/"
+    files = {name: digest for name, digest in digests.items() if name.startswith(prefix)}
+    _need({f"{prefix}metadata.json", f"{prefix}model.pt"} <= set(files)
+          and all("/" not in name[len(prefix):] for name in files),
+          f"job {job}: its chosen checkpoint {chosen}'s files are not in the record digests")
+    return {"kind": "student", "scope": "production", "job": job, "path": relative,
+            "digests": {ei.SUMMARY: digests[ei.SUMMARY], **dict(sorted(files.items()))},
+            "job_record_sha256": record_sha, "parent_sha256": s1ck,
+            "inputs": {"config_sha256": config_sha, "dataset_sha256": dataset_sha, "g_run": g_run}}
+
+
+def append_student(fields: dict) -> int:
+    """Append a ``student`` entry (``student_evidence``'s fields) and return its seq. Under the registry lock the
+    verified chain is reread and ``require_unadmitted`` refuses a job, record, path or summary already in any entry;
+    the absence check and the append share that one lock."""
+    expected = ei.STUDENT_ENTRY_FIELDS - {"seq", "prev_sha256"}
+    _need(isinstance(fields, dict) and fields.get("kind") == "student" and set(fields) == expected,
+          f"a student entry to append has exactly {sorted(expected)}, with kind student")
+    _need(isinstance(fields["digests"], dict), "a student entry's digests is a mapping")
+    epoch = registry_epoch()
+    with registry_lock(epoch):
+        try:
+            entries = ei.registry_entries(epoch)
+        except ei.NativeTrustError as error:
+            raise AdmissionRefused(str(error)) from None
+        require_unadmitted(entries, fields["job"], fields["job_record_sha256"], fields["path"],
+                           fields["digests"].get(ei.SUMMARY))
+        try:
+            return _append_locked(epoch, dict(fields))["seq"]
+        except ei.NativeTrustError as error:
+            raise AdmissionRefused(f"the student entry does not verify: {error}") from None
 
 
 # -- admit-arm and the admitted-arm reader (Task 9, spec §6) -------------------------------------------------------

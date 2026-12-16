@@ -7,6 +7,7 @@ import json
 import os
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -509,6 +510,26 @@ class StandardTurnCapGateTests(unittest.TestCase):
             # Native routes, not the tensor suite (no sampled-row reservation).
             self.assertNotIn(module, entry.MODULES)
         self.assertEqual(entry.MODULES, MODULES)
+
+    def test_distill_10x_selects_the_chain_module_and_a_skip_fails_it(self):
+        from scripts.neural import gated_tests_entry as entry
+
+        module = "tests.integration.test_distill_10x_native"
+        with patch.dict(os.environ, {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
+             patch.object(unittest.defaultTestLoader, "loadTestsFromName", return_value=_Suite(1)) as load:
+            self.assertEqual(entry.main(["--distill-10x"]), 0)
+        load.assert_called_once_with(module)
+        # A native route, not the tensor suite (no sampled-row reservation).
+        self.assertNotIn(module, entry.MODULES)
+        self.assertEqual(entry.MODULES, MODULES)
+        # The real module holds the one chain test. Off the runtime container (no numpy or torch) it skips, and the
+        # skip fails the selector.
+        suite = unittest.defaultTestLoader.loadTestsFromName(module)
+        self.assertEqual([test.id() for test in entry._test_cases(suite)],
+                         [f"{module}.Distill10xChainTests.test_publication_admission_and_consumers"])
+        with patch.dict(os.environ, {"SPIRE_LEARN_RUN_NATIVE_INTEGRATION": "1"}), \
+             patch.dict(sys.modules, {"numpy": None, "torch": None}), redirect_stderr(io.StringIO()):
+            self.assertEqual(entry.main(["--distill-10x"]), 1)
 
     def test_repin_129_gym_selects_the_v1_2_9_smoke_tests_across_modules(self):
         from scripts.neural import gated_tests_entry as entry

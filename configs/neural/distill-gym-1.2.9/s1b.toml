@@ -1,0 +1,51 @@
+# DISTILL-10X M2 student S1b: a warm-started fine-tune of S1 (the pinned gym-1.2.9 Ruling-1 import, given to the
+# trainer with --init-student) on the 10x teacher's elite and boss labels, Gym v1.2.9, CPU only, one config and
+# one seed. This file grants no execution authority.
+#
+# As S3-C1 (configs/neural/distill-gym-1.2.8/s3-c1.toml): S1's FF network and S1's distill settings (tau, learning
+# rate, batch and data fraction). Changed: device = "cpu" with no [runtime] table; gym_revision v1.2.9 with no
+# accepted_gym_revisions (every label chunk is labelled at M2's revision); the raw-mode mapping suffix +gym-1.2.9;
+# the output root; seed 1, eval_every 250; and gradient_steps with the identity's distill hash recomputed.
+#
+# Step count: the decision's "about 224k rows" are total rows (train plus validation). The step count is fixed in
+# advance, gradient_steps = round(17120 * 224000 / 1460864) = 2625 (S1's 17,120 steps over its 1,460,864 train
+# rows, scaled to those 224k rows), and does not follow the realised row count; the summary reports the realised
+# passes over the train rows.
+schema = "spire-learn-distill-config-v1"
+mode = "standard-standalone"
+output_root = "../../../artifacts/development/neural-combat/distill/gym-1.2.9/distill-10x/train"
+device = "cpu"
+seed = 1
+eval_every = 250
+
+[environment]
+gym_revision = "7130cd19d52d5af6d19c87ed84bf268258029173"
+standard_view_layout = "compact"
+standard_view_preset = "standard-combat-compact-v1"
+standard_view_fingerprint = "49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8"
+
+[model]
+embedding_width = 16
+hidden_width = 64
+max_parameters = 10000000
+value_heads = 3
+
+[distill]
+tau = 0.021474358974358898  # S1's middle tau (delta 11), from distill/tau-dataset-v1/tau.json
+learning_rate = 0.0003
+batch_rows = 512
+gradient_steps = 2625  # round(17120 * 224000 / 1460864), fixed in advance
+data_fraction = 1.0
+
+[identity]
+model_id = "spire-learn-combat-ff-standard-v1"
+features_id = "spire-learn-combat-features-standard-v1"
+action_id = "spire-learn-combat-dispatch-v1"
+objective_id = "spire-learn-combat-distill-v1"
+
+[identity.accepted_raw_mode_mappings]
+standard-standalone = "spire-learn-standard-combat-compact-v1@49cd162afb9710bc6a27ed78eb6ef6dd84af83ae20317e0fffb106b5963ec3e8+gym-1.2.9"
+
+[identity.config_hashes]
+model = "70e30870de99753f202861dee764bfd1a27d9c9e1fc216e5ac4db055ebfe33d8"
+distill = "5cf0611b33b572c447f71395e26f807a89f3ec96b53cef346f1bce499694845f"

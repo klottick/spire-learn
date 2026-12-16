@@ -1,7 +1,8 @@
 """Play combat moves from a saved policy checkpoint (torch; runtime container only).
 
 ``CheckpointPlayer`` loads a checkpoint for evaluation on CPU, refuses one whose identity or model
-config differs from the expected one, and picks one legal action per public compact frame: a sample
+config differs from the expected one (or, given ``expected_checkpoint_sha256``, whose files read are not the digest
+its parent verified: ``load_checkpoint``), and picks one legal action per public compact frame: a sample
 from its own seeded generator, or the argmax with ``deterministic=True``. A single legal action is
 played without consulting the policy. It never builds a training runtime (no ``create_runtime``).
 
@@ -61,7 +62,8 @@ class CheckpointPlayer:
     """A reflex combat player over one policy checkpoint of a registered model family."""
 
     def __init__(self, path: Path | str, schema: CombatSchema, *, seed: int, expected_identity: NeuralIdentity,
-                 model_config: ModelConfig, deterministic: bool = False):
+                 model_config: ModelConfig, deterministic: bool = False,
+                 expected_checkpoint_sha256: str | None = None):
         if not isinstance(expected_identity, NeuralIdentity):
             raise TypeError("expected_identity must be a NeuralIdentity")
         # The family registry: an unknown model_id is refused, and the config must be the family's type.
@@ -76,7 +78,9 @@ class CheckpointPlayer:
 
         pin_torch_threads(torch)
         self._torch = torch
-        loaded = load_checkpoint(Path(path), expected_identity, purpose="evaluate", device="cpu")
+        # ``path`` as given: in a registry epoch the verified reader refuses an alias, so it is never normalised here.
+        loaded = load_checkpoint(path, expected_identity, purpose="evaluate", device="cpu",
+                                 expected_checkpoint_sha256=expected_checkpoint_sha256)
         policy = build_family_policy(expected_identity.model_id, schema, model_config, seed=0, device="cpu",
                                      objective_id=expected_identity.objective_id, model_id=expected_identity.model_id,
                                      features_id=expected_identity.features_id)

@@ -942,10 +942,9 @@ TRAIN_JOB = "dx2-train.fit.a1"
 M2_ORDER = ("dx2-gated", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-smoke-train", "dx2-smoke-rep", "dx2-rs-s1",
             "dx2-rs-10x", "dx2-lab1", "dx2-lab", "dx2-train", "dx2-rs-s1b", "dx2-rep-s1", "dx2-rep-s1b",
             "dx2-rep-10x")
-# dx2-gated's selectors, serial. The two label selectors (--distill-native, --distill-runcases) run the labeller's
-# container tests that M2 edited (coordinator ruling, Task 8).
-M2_SELECTORS = ("--distill-10x", "--distill-train", "--distill-native", "--distill-runcases", "--repin-129-gym",
-                "--repin-129-censor")
+# dx2-gated's selectors, serial. The historical label selectors (--distill-native, --distill-runcases) read gym-1.2.4
+# inputs and cannot pass on gym-1.2.9 (docs/gym-repin.md); the live dx2-smoke-lab lane exercises the native labeller.
+M2_SELECTORS = ("--distill-10x", "--distill-train", "--repin-129-gym", "--repin-129-censor")
 # PLANNED (the collection's only accepted build): each shard's entries in shard-index order from 10000·2 + 0, train
 # shards first. 9,714 fights: 9,177 train in 20000-20035 (35 x 256, then 217), 537 validation in 20036-20038.
 PLANNED = {"train": (256,) * 35 + (217,), "validation": (256, 256, 25)}

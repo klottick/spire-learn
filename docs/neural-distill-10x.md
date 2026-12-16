@@ -343,8 +343,10 @@ unless:
 
   - The ledger cap stays 800. M2's project cap (240 core-h) is the controller's own.
   - Then lane `dx2-gated`. It runs, serially at `G_2`, the gated selectors `--distill-10x`, `--distill-train`,
-    `--distill-native`, `--distill-runcases`, `--repin-129-gym` and `--repin-129-censor`. Each must pass; a skipped
-    test fails its selector.
+    `--repin-129-gym` and `--repin-129-censor`. Each must pass; a skipped test fails its selector. The native
+    labeller is exercised at `G_2` by the smoke label lane `dx2-smoke-lab` (M2-R1). The old gym-1.2.4 label container
+    tests (`--distill-native`, `--distill-runcases`) are not run at this epoch: they refuse their gym-1.2.4 inputs on
+    v1.2.9 (`docs/gym-repin.md:182`).
 - **M2-R1. The smoke.** No smoke failure is replayed. Each is a STOP and becomes a fix PR.
   - Lane `dx2-smoke-rec`, then `dx sources dx2-smoke-rec`.
   - Build the smoke collection from the one recorded chunk, then check it. `dx collection` runs only if the build

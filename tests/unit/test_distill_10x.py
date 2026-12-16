@@ -2284,10 +2284,9 @@ class M2LaneTests(_M2Case):
                         kinds.add(job["kind"])
                         self.assertNotIn("--gpu", entry_args)
                         self.check_job(env, lane, job, entry_args, prepared, selectors)
-            # dx2-gated runs, serially, the chain test, the trainer, the two label selectors (coordinator ruling) and
-            # the two re-pin selectors.
-            self.assertEqual(selectors, ["--distill-10x", "--distill-train", "--distill-native", "--distill-runcases",
-                                         "--repin-129-gym", "--repin-129-censor"])
+            # dx2-gated runs, serially, the chain test, the trainer and the two re-pin selectors; never the historical
+            # gym-1.2.4 label selectors (coordinator ruling, revised).
+            self.assertEqual(selectors, ["--distill-10x", "--distill-train", "--repin-129-gym", "--repin-129-censor"])
             self.assertEqual(selectors, list(dx.M2_SELECTORS))
             self.assertEqual(kinds, {"gated-selector", "rollout-chunk", "label-chunk", "distill-train",
                                      "recipe-eval"})

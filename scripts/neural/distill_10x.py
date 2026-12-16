@@ -1930,6 +1930,78 @@ def _report_routing(jid: str, chunk: dict, arm: str) -> None:
                         f"{searched} search rows")
 
 
+TERMINALS = ("death", "empty_deck", "act3_no_keys", "heart_victory")  # full_run_entry's accepted terminal reasons
+
+
+def _report_rows(jid: str, chunk: dict) -> None:
+    """The run and fight rows' public fields the report reads, as ``full_run_entry.play_run`` writes them (on top of
+    ``load_arm``, which joins by value, and ``check_arm_completeness``):
+
+    - every run's ``index`` and every fight's ``run`` an exact int (not ``8.0`` or ``True``);
+    - ``floors_reached`` a nonnegative int, ``victory`` and ``heart_victory`` booleans, equal (a non-legacy panel's
+      victory is the Heart), and true when the terminal is ``heart_victory``;
+    - the terminal and censor contract: a censored run has no terminal reason, a cap or Ruling-2 reason and its
+      ``censor_at``; an uncensored run one of ``TERMINALS`` and no ``censor_at``; ``death`` is set exactly on a
+      ``death`` terminal; a run ends in a ``death`` fight only on a ``death`` terminal, and only in its last fight;
+    - fault detail on both sides of the join: a fault-censored run carries ``censor_detail`` (``detail_key`` valid)
+      and ``censor_fight``, which is None (outside combat: no censored fight) or exactly its censored fight, whose
+      ``censor_reason`` and ``censor_detail`` are the run's; a cap-censored run, a cap-censored fight and an
+      uncensored fight carry no ``censor_detail`` (a cap-censored or uncensored run no ``censor_fight`` either); a
+      censored fight settles no encounter.
+
+    Any breach is VOID."""
+    for run in chunk["runs"]:
+        where = f"job {jid}: run {run.get('index')!r}"
+        rows = chunk["fights"].get(run["index"], [])
+        if type(run["index"]) is not int:
+            raise _void(f"{where}: its index is not an integer")
+        if any(type(row.get("run")) is not int for row in rows):
+            raise _void(f"{where}: a fight row's run is not an integer")
+        floors = run.get("floors_reached")
+        if type(floors) is not int or floors < 0:
+            raise _void(f"{where}: floors_reached {floors!r} is not a nonnegative integer")
+        victory, heart = run.get("victory"), run.get("heart_victory")
+        terminal, censored, reason = run.get("terminal_reason"), run["censored"], run.get("censor_reason")
+        if type(victory) is not bool or type(heart) is not bool or victory != heart or (
+                terminal == "heart_victory" and not heart):
+            raise _void(f"{where}: victory {victory!r} and heart_victory {heart!r} disagree with terminal "
+                        f"{terminal!r}")
+        if censored:
+            if terminal is not None or not isinstance(run.get("censor_at"), dict):
+                raise _void(f"{where}: a censored run records terminal {terminal!r} or no censor_at")
+        elif terminal not in TERMINALS or type(terminal) is not str or run.get("censor_at") is not None:
+            raise _void(f"{where}: terminal_reason {terminal!r} is not one of {', '.join(TERMINALS)} (or a censor "
+                        "point is recorded on an uncensored run)")
+        if (terminal == "death") != isinstance(run.get("death"), dict) or (
+                terminal != "death" and run.get("death") is not None):
+            raise _void(f"{where}: its death {run.get('death')!r} disagrees with terminal {terminal!r}")
+        deaths = [k for k, row in enumerate(rows) if row["outcome"] == "death"]
+        if deaths and (terminal != "death" or deaths != [len(rows) - 1]):
+            raise _void(f"{where}: a death fight at {deaths} does not end a run whose terminal is death")
+        fault = censored and reason in fault_censors.FAULT_CENSOR_REASONS
+        censored_rows = [row for row in rows if row["outcome"] == "censored"]
+        if fault:
+            if "censor_detail" not in run or "censor_fight" not in run:
+                raise _void(f"{where}: its {reason} censor records no censor_detail or censor_fight")
+            target = run["censor_fight"]
+            wanted = [] if target is None else [target]
+            if target is not None and type(target) is not str or [row["case_id"] for row in censored_rows] != wanted:
+                raise _void(f"{where}: its censor_fight {target!r} is not its censored fight "
+                            f"{[row['case_id'] for row in censored_rows]}")
+            for row in censored_rows:
+                if not _exact(row.get("censor_detail"), run["censor_detail"]) or "censor_detail" not in row:
+                    raise _void(f"{where}: its censored fight's detail {row.get('censor_detail')!r} is not the run's "
+                                f"{run['censor_detail']!r}")
+        elif "censor_detail" in run or "censor_fight" in run:
+            raise _void(f"{where}: a {'cap-censored' if censored else 'uncensored'} run records a fault censor's "
+                        "detail or fight")
+        for row in rows:
+            if "censor_detail" in row and not (fault and row["outcome"] == "censored"):
+                raise _void(f"{where}: fight {row['case_id']!r} records a censor_detail without a fault censor")
+            if row["outcome"] == "censored" and row.get("encounter") is not None:
+                raise _void(f"{where}: censored fight {row['case_id']!r} records encounter {row['encounter']!r}")
+
+
 def report_chunk_contract(rec: dict, span: tuple[int, int], *, arm: str, student: dict | None = None,
                           g_run: str) -> dict:
     """An argmax report chunk (I6), read through the arm gate's digest-checked path (``nr.check_arm_chunk``'s
@@ -1940,9 +2012,10 @@ def report_chunk_contract(rec: dict, span: tuple[int, int], *, arm: str, student
     ``student``'s path, checkpoint and summary hashes and admission (``s1-student``, the pinned S1; ``s1b``, the
     admitted entry's). The effective argv is the arm's. ``runs.jsonl`` and ``fights.jsonl`` are read once each through
     that reader and parsed by ``repin_determinism.load_arm`` (run rows exactly the span's runs, fight rows
-    ``fight-000`` onwards), then ``check_arm_completeness`` (``check_run_censor`` included), then the routing of every
-    fight row. Seeds are read only to check the schedule. Returns the summary, run rows and fight rows by run index;
-    any breach is VOID."""
+    ``fight-000`` onwards), then ``check_arm_completeness`` (``check_run_censor`` included), the report's own row
+    contract (``_report_rows``: exact indices, floors, the terminal and censor contract and fault detail on both sides
+    of the run/fight join), then the routing of every fight row. Seeds are read only to check the schedule. Returns
+    the summary, run rows and fight rows by run index; any breach is VOID."""
     if arm not in REPORT_ARMS or (arm in STUDENT_ARMS) != (student is not None):
         raise ValueError(f"report_chunk_contract: arm {arm!r} with student {student!r}")
     jid, span = rec["job_id"], tuple(span)
@@ -1955,6 +2028,7 @@ def report_chunk_contract(rec: dict, span: tuple[int, int], *, arm: str, student
         _report_argv(rec, span, arm=arm, student=student)
         chunk = completeness.load_arm("report", [Path(rec["entry_output"])], seeds=True, read=reader)
         nr.check_arm_completeness(chunk)
+        _report_rows(jid, chunk)
     except (ValueError, KeyError, TypeError, AttributeError) as error:  # AdmissionRefused, DeterminismError too
         raise _void(f"job {jid}: its report chunk: {error}") from None
     _report_routing(jid, chunk, arm)
@@ -2009,19 +2083,24 @@ def _fight_rows(chunk: dict) -> list[dict]:
 
 SMOKE_LANES = ("dx2-gated", "dx2-smoke-rec", "dx2-smoke-lab", "dx2-smoke-train", "dx2-smoke-rep")
 SMOKE_STEPS = 100  # s1b-smoke.toml's gradient_steps
+SMOKE_EVAL_STEPS = (50, 100)  # its eval_every 50: the steps a checkpoint can be chosen at
 FINAL_CHECKPOINT, BEST_CHECKPOINT = "checkpoint-final", "checkpoint-best"
 WARM_START = {"sha256": S1CK, "purpose": "warm_start"}  # each published checkpoint's parent_checkpoint
 SMOKE_SCHEMA = "spire-learn-distill-10x-m2-smoke-v1"
 
 
-def smoke_train_receipt(rec: dict, *, dataset_sha256: str) -> dict:
+def smoke_train_receipt(rec: dict, *, dataset_sha256: str, chunks: dict) -> dict:
     """The smoke train job's receipt attests its exact inputs and outputs: its designated output unchanged since it
-    ended; a complete trainer summary (read once, the recorded digest) of the smoke dataset ``dataset_sha256``, the
-    pinned ``s1b-smoke.toml`` file and S1's warm start, with 100 completed steps; and the checkpoints as
-    ``distill_train`` publishes them: ``checkpoint-final`` always, and the chosen one (``checkpoint-final`` itself
-    when the chosen step is the last, otherwise ``checkpoint-best``), with no ``candidates/`` left and no other
-    directory. Each named directory's files are in the record digests (``metadata.json`` and ``model.pt`` among them)
-    and its ``metadata.json`` carries the warm-start ``parent_checkpoint``. Any breach is VOID."""
+    ended; a complete trainer summary (read once, the recorded digest) of the smoke dataset ``dataset_sha256``, both
+    as its outer provenance and in its ``dataset`` receipt, whose chunk map must be exactly ``chunks`` (Task 6's
+    re-derived, job-attested map, as ``admit`` compares it); the pinned ``s1b-smoke.toml`` file and S1's warm start,
+    with 100 completed steps; and the checkpoints as ``distill_train`` publishes them: ``checkpoint-final`` always,
+    and the chosen one (``checkpoint-final`` itself when the chosen evaluation step is the last, otherwise
+    ``checkpoint-best``; the pinned config evaluates at ``SMOKE_EVAL_STEPS``), with no ``candidates/`` left and no
+    other directory. Each named directory's files are in the record digests (``metadata.json`` and ``model.pt``
+    among them), and its ``metadata.json`` carries the warm-start ``parent_checkpoint`` and the step of its role
+    (``run_metadata.step`` and ``training_state.optimizer_step``: 100 for the final, the chosen step for the best).
+    Any breach is VOID."""
     jid = rec["job_id"]
     try:
         designated, _ = nr.require_designated_output(rec)
@@ -2030,22 +2109,25 @@ def smoke_train_receipt(rec: dict, *, dataset_sha256: str) -> dict:
         _, summary = nr.read_output_summary(designated, digests, jid)
     except nr.AdmissionRefused as error:
         raise _void(f"job {jid}: {error}") from None
-    run_metadata, provenance, init, counters, final, chosen = (
+    run_metadata, provenance, init, counters, final, chosen, opened = (
         summary.get(key) if isinstance(summary.get(key), dict) else {}
-        for key in ("run_metadata", "provenance", "init_student", "counters", "final", "chosen"))
+        for key in ("run_metadata", "provenance", "init_student", "counters", "final", "chosen", "dataset"))
     found = {"schema": summary.get("schema"), "status": summary.get("status"),
              "dataset": provenance.get("dataset_manifest_sha256"),
+             "opened dataset": opened.get("dataset_manifest_sha256"),
+             "opened chunks": opened.get("chunk_manifest_sha256"),
              "config file": run_metadata.get("config_file_sha256"), "warm start": init.get("checkpoint_sha256"),
              "completed steps": counters.get("optimizer_steps"), "final step": final.get("step")}
     wanted = {"schema": nr.TRAIN_SUMMARY_SCHEMA, "status": "complete", "dataset": dataset_sha256,
-              "config file": S1B_SMOKE_CONFIG_SHA256, "warm start": S1CK, "completed steps": SMOKE_STEPS,
-              "final step": SMOKE_STEPS}
+              "opened dataset": dataset_sha256, "opened chunks": chunks, "config file": S1B_SMOKE_CONFIG_SHA256,
+              "warm start": S1CK, "completed steps": SMOKE_STEPS, "final step": SMOKE_STEPS}
     for name in wanted:
         if not _exact(found[name], wanted[name]):
             raise _void(f"job {jid}: its train summary attests {name} {found[name]!r}, not {wanted[name]!r}")
     step = chosen.get("step")
-    if type(step) is not int or not 1 <= step <= SMOKE_STEPS:
-        raise _void(f"job {jid}: its train summary chooses step {step!r}, not one of its {SMOKE_STEPS} steps")
+    if type(step) is not int or step not in SMOKE_EVAL_STEPS:
+        raise _void(f"job {jid}: its train summary chooses step {step!r}, not one of its evaluation steps "
+                    f"{list(SMOKE_EVAL_STEPS)}")
     name = ei.student_chosen_name(summary)
     expected = FINAL_CHECKPOINT if step == SMOKE_STEPS else BEST_CHECKPOINT
     final_name = final.get("checkpoint").rpartition("/")[2] if isinstance(final.get("checkpoint"), str) else None
@@ -2053,6 +2135,7 @@ def smoke_train_receipt(rec: dict, *, dataset_sha256: str) -> dict:
         raise _void(f"job {jid}: its summary chooses {name!r} at step {step} (final {final_name!r}), not the trainer's "
                     f"{expected} with {FINAL_CHECKPOINT}")
     published = sorted({FINAL_CHECKPOINT, expected})
+    steps = {FINAL_CHECKPOINT: SMOKE_STEPS, BEST_CHECKPOINT: step}
     try:
         fd, _ = ei._open_policy_directory(designated, f"job {jid} output")
         try:
@@ -2077,6 +2160,11 @@ def smoke_train_receipt(rec: dict, *, dataset_sha256: str) -> dict:
         if not _exact(parent, WARM_START):
             raise _void(f"job {jid}: its {directory} carries parent_checkpoint {parent!r}, not the warm start "
                         f"{WARM_START!r}")
+        recorded = {key: (metadata.get(key) if isinstance(metadata.get(key), dict) else {}).get(field)
+                    for key, field in (("run_metadata", "step"), ("training_state", "optimizer_step"))}
+        if not all(_exact(value, steps[directory]) for value in recorded.values()):
+            raise _void(f"job {jid}: its {directory} records steps {recorded}, not its role's step "
+                        f"{steps[directory]}")
     return {"job": jid, "summary_sha256": digests[ei.SUMMARY], "chosen": name, "chosen_step": step,
             "published": published, "completed_steps": SMOKE_STEPS}
 
@@ -2103,20 +2191,22 @@ def _routing_counts(rows: list[dict]) -> dict:
 
 def derive_smoke(facts) -> dict:
     """The M2 smoke's document, derived read-only: the five smoke lanes settled; ``collection --smoke``, ``labels``
-    and ``dataset --smoke`` passing (``dataset_handoff`` re-runs the first two inside ``derive_dataset``); the smoke
-    train job's receipt (``smoke_train_receipt``), with nothing of the smoke in the registry; the three report-shaped
-    chunks passing ``report_chunk_contract`` as ``s1``, ``s1-student`` and ``10x``; and the ``s1-student`` chunk
-    with at least one elite or boss fight played ``search`` and one hallway or event fight played ``combat``. Any
-    breach, an unsettled lane included, is VOID."""
+    and ``dataset --smoke`` passing (``_dataset_evidence``, ``dataset_handoff``'s, re-runs the first two inside
+    ``derive_dataset`` and gives the re-derived chunk map); the smoke train job's receipt (``smoke_train_receipt``,
+    against that map), with nothing of the smoke in the registry; the three report-shaped chunks passing
+    ``report_chunk_contract`` as ``s1``, ``s1-student`` and ``10x``; and the ``s1-student`` chunk with at least one
+    elite or boss fight played ``search`` and one hallway or event fight played ``combat``. Any breach, an unsettled
+    lane included, is VOID."""
     plan = facts.plan
     try:
         lanes = facts.lanes()
         records = {lane: _settled(facts, lane, lanes)[1] for lane in SMOKE_LANES}
-        dataset = dataset_handoff(facts, smoke=True)
+        dataset, chunks = _dataset_evidence(facts, smoke=True)  # dataset_handoff's document and its chunk map
         train = records["dx2-smoke-train"]
         if len(train) != 1:
             raise _void(f"lane dx2-smoke-train holds {sorted(train)}, not exactly one train job")
-        receipt = smoke_train_receipt(next(iter(train.values())), dataset_sha256=dataset["dataset_sha256"])
+        receipt = smoke_train_receipt(next(iter(train.values())), dataset_sha256=dataset["dataset_sha256"],
+                                      chunks=chunks)
         chunks = report_jobs(facts, "dx2-smoke-rep")
     except Stop as stop:
         raise _void(f"the M2 smoke: {stop}") from None
@@ -2294,9 +2384,9 @@ def gate_handoff(facts) -> dict:
     path = gate_document(facts.plan, "gate.json")
     if not os.path.lexists(path):
         raise Stop(f"the report needs gate DISTILL-10X's document {path} (dx gate): there is none")
-    try:
+    try:  # any evidence error re-deriving the gate (a VOID, or a reader's own error such as RunCasesError)
         derived = derive_gate(facts)
-    except rss.StepsError as error:
+    except (rss.StepsError, ValueError, KeyError, TypeError, OSError, cb.BudgetRefused) as error:
         raise Stop(f"gate DISTILL-10X is VOID now ({error}): no report") from None
     document = _handoff(path, derived, "gate DISTILL-10X's document")
     if document["verdict"] not in ("PASS", "FAIL"):
@@ -2317,10 +2407,21 @@ def _boss_cleared(rows: list[dict], act: int) -> bool:
     return any(row["kind"] == "boss" and row["act"] == act and row["outcome"] == "victory" for row in rows)
 
 
+def _boss_status(run: dict, rows: list[dict], act: int) -> bool | None:
+    """A run's Act ``act`` boss clear as the report knows it: True once a won boss fight of that act is observed (a
+    later censor leaves it known), False for an uncensored run that did not clear it, and None (unresolved) for a
+    censored run that had not cleared it, whether the censor fell in that boss fight or before it (Ruling 2 settles
+    neither; the RS-129 gate's own non-win rule is not this report's)."""
+    if _boss_cleared(rows, act):
+        return True
+    return None if run["censored"] else False
+
+
 def report_arm(lane: str, jobs: list[dict]) -> dict:
     """One report arm's descriptive counts over its checked chunks: runs, mean floors, Act 1 and Act 2 boss clears
-    (runs that won that act's boss fight), Act 3 reach, deaths by the act and kind of the fight that ended the run,
-    censored runs by reason and detail key, CPU-s per run (the jobs' charged CPU-s) and search fights by kind."""
+    (runs that won that act's boss fight) and how many of each are unresolved by a censor (``_boss_status``), Act 3
+    reach, deaths by the act and kind of the fight that ended the run, censored runs by reason and detail key and
+    the floors observed at their censors, CPU-s per run (the jobs' charged CPU-s) and search fights by kind."""
     runs = [run for job in jobs for run in job["chunk"]["runs"]]
     fights = {run["index"]: job["chunk"]["fights"].get(run["index"], []) for job in jobs
               for run in job["chunk"]["runs"]}
@@ -2333,8 +2434,13 @@ def report_arm(lane: str, jobs: list[dict]) -> dict:
     cpu = sum(job["record"]["end"]["charged_cpu_s"] for job in jobs)
     return {"lane": lane, "jobs": {job["job"]: job["record_sha256"] for job in jobs}, "runs": len(runs),
             "mean_floors": sum(run["floors_reached"] for run in runs) / len(runs),
+            "floors_at_censor": {"runs": sum(run["censored"] for run in runs),
+                                 "by_floor": {str(floor): n for floor, n in sorted(Counter(
+                                     run["floors_reached"] for run in runs if run["censored"]).items())}},
             "act1_boss_clears": sum(_boss_cleared(fights[run["index"]], 1) for run in runs),
             "act2_boss_clears": sum(_boss_cleared(fights[run["index"]], 2) for run in runs),
+            "boss_clear_unresolved": {f"act{act}": sum(_boss_status(run, fights[run["index"]], act) is None
+                                                       for run in runs) for act in (1, 2)},
             "act3_reached": sum(run["act_reached"] >= 3 for run in runs),
             "deaths": {"runs": sum(deaths.values()), "by_act_kind": dict(sorted(deaths.items()))},
             "censored": {"runs": sum(run["censored"] for run in runs), **fault_censors.tallies(runs)},
@@ -2344,8 +2450,9 @@ def report_arm(lane: str, jobs: list[dict]) -> dict:
 
 def report_paired(arm: list[dict], s1: list[dict]) -> dict:
     """A search arm against S1, run by run on the same indices (the same seeds): the paired floor signs and mean
-    difference, and the exact McNemar p of each act's boss clear (``a``: only the search arm clears it, ``b``: only
-    S1)."""
+    difference (descriptive, with ``censored_pairs``: pairs where either arm's floors were observed at a censor), and
+    the exact McNemar p of each act's boss clear (``a``: only the search arm clears it, ``b``: only S1) over the pairs
+    whose status is known in both arms, ``excluded`` counting the pairs a censor left unresolved in either."""
     def by_index(jobs):
         return {run["index"]: (run, job["chunk"]["fights"].get(run["index"], [])) for job in jobs
                 for run in job["chunk"]["runs"]}
@@ -2355,11 +2462,15 @@ def report_paired(arm: list[dict], s1: list[dict]) -> dict:
         raise _void("the report: a search arm and S1 do not play the same runs")
     diffs = [mine[i][0]["floors_reached"] - theirs[i][0]["floors_reached"] for i in sorted(mine)]
     out = {"runs": len(diffs), "higher": sum(diff > 0 for diff in diffs), "lower": sum(diff < 0 for diff in diffs),
-           "ties": sum(diff == 0 for diff in diffs), "mean_floor_diff": sum(diffs) / len(diffs)}
+           "ties": sum(diff == 0 for diff in diffs), "mean_floor_diff": sum(diffs) / len(diffs),
+           "censored_pairs": sum(mine[i][0]["censored"] or theirs[i][0]["censored"] for i in mine)}
     for act in (1, 2):
-        a = sum(_boss_cleared(mine[i][1], act) and not _boss_cleared(theirs[i][1], act) for i in mine)
-        b = sum(_boss_cleared(theirs[i][1], act) and not _boss_cleared(mine[i][1], act) for i in mine)
-        out[f"act{act}_boss_clear"] = {"a": a, "b": b, "p_value": float(mcnemar_exact_p(a, b))}
+        status = {i: (_boss_status(*mine[i], act), _boss_status(*theirs[i], act)) for i in mine}
+        known = [pair for pair in status.values() if None not in pair]
+        a = sum(ours and not other for ours, other in known)
+        b = sum(other and not ours for ours, other in known)
+        out[f"act{act}_boss_clear"] = {"pairs": len(known), "excluded": len(status) - len(known), "a": a, "b": b,
+                                       "p_value": float(mcnemar_exact_p(a, b))}
     return out
 
 

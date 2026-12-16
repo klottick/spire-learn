@@ -3318,15 +3318,24 @@ def report_build(arm: str, *, student=None, story=None, edit=None):
     return build_for
 
 
+# The smoke dataset's re-derived, job-attested chunk map (``_dataset_evidence``'s second value) in these fixtures.
+SMOKE_CHUNKS = {"/dx/smoke/label-30000/chunk-manifest.json": sha(b"chunk 30000"),
+                "/dx/smoke/label-30002/chunk-manifest.json": sha(b"chunk 30002")}
+
+
 def smoke_train_build(dataset_sha: str, *, chosen_step: int = 100, parent=dx.WARM_START, leftover: bool = False,
-                      published=None, **summary_changes):
+                      published=None, chunks=None, steps=None, training_steps=None, **summary_changes):
     """The smoke fine-tune's output as ``distill_train`` publishes it: ``checkpoint-final``, plus ``checkpoint-best``
-    when the chosen step is not the last, each a real checkpoint directory whose metadata carries ``parent``; the
-    summary choosing ``chosen_step`` of 100. ``published`` overrides the directories written, ``leftover`` leaves an
-    empty ``candidates/`` and ``summary_changes`` override summary fields."""
+    when the chosen step is not the last, each a real checkpoint directory whose metadata carries ``parent`` and its
+    role's step (``run_metadata.step`` and ``training_state.optimizer_step``: 100 for the final, the chosen step for
+    the best; ``steps`` and ``training_steps`` override them by directory); the summary choosing ``chosen_step`` of
+    100, with the trainer's ``dataset`` receipt of ``dataset_sha`` and ``chunks`` (default ``SMOKE_CHUNKS``).
+    ``published`` overrides the directories written, ``leftover`` leaves an empty ``candidates/`` and
+    ``summary_changes`` override summary fields."""
     best = "checkpoint-final" if chosen_step == 100 else "checkpoint-best"
     published = sorted({"checkpoint-final", best}) if published is None else published
     identity = ei.template_identity(epoch_tests.TARGET_TEMPLATE)
+    role = {"checkpoint-final": 100, "checkpoint-best": chosen_step, "candidates": 50}
 
     def build(output: Path) -> None:
         output.mkdir(parents=True)
@@ -3334,6 +3343,9 @@ def smoke_train_build(dataset_sha: str, *, chosen_step: int = 100, parent=dx.WAR
             directory = epoch_tests.write_checkpoint(output / name, identity, weights=name.encode())
             metadata = json.loads((directory / "metadata.json").read_text())
             metadata["parent_checkpoint"] = parent
+            step = (steps or {}).get(name, role[name])
+            metadata["run_metadata"] = {**metadata["run_metadata"], "step": step}
+            metadata["training_state"] = epoch_tests.distill_state((training_steps or {}).get(name, step))
             (directory / "metadata.json").write_text(json.dumps(metadata, indent=1))
         (output / "train_log.jsonl").write_text("{}\n")
         if leftover:
@@ -3344,6 +3356,8 @@ def smoke_train_build(dataset_sha: str, *, chosen_step: int = 100, parent=dx.WAR
                    "final": {"step": 100, "checkpoint": "/job/train/checkpoint-final"},
                    "run_metadata": {"config_file_sha256": dx.S1B_SMOKE_CONFIG_SHA256},
                    "provenance": {"dataset_manifest_sha256": dataset_sha},
+                   "dataset": {"dataset_manifest_sha256": dataset_sha,
+                               "chunk_manifest_sha256": dict(SMOKE_CHUNKS if chunks is None else chunks)},
                    "init_student": {"checkpoint_sha256": S1CK, "path": "/s1", "training_summary_sha256": S1_SUMMARY}}
         for key, value in summary_changes.items():
             summary[key] = {**summary[key], **value} if isinstance(value, dict) else value
@@ -3379,12 +3393,51 @@ def gate_fail(player: str, job: dict) -> tuple:
     return ("win",) if job["panel_index"] < {"s1": 2, "s1b": 5, "10x": 10}[player] else ("loss",)
 
 
+def fault_censor(index, run, rows):
+    """A Ruling-2 Capacity fault in the run's boss fight (its last): the fight and the run carry the same detail."""
+    boss = rows[-1]
+    boss.update(outcome="censored", censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL), encounter=None,
+                hp_after_cleanup=None)
+    run.update(censored=True, censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL),
+               censor_fight=boss["case_id"], censor_at={"act": 1, "floor": boss["floor"]}, terminal_reason=None,
+               death=None)
+
+
+def fault_outside(index, run, rows):
+    """A Ruling-2 Capacity fault outside combat after the boss: no censored fight (``censor_fight`` None)."""
+    run.update(censored=True, censor_reason="capacity", censor_detail=dict(CAPACITY_DETAIL), censor_fight=None,
+               censor_at={"act": 1, "floor": 9}, terminal_reason=None, death=None)
+
+
+def cap_censor(index, run, rows):
+    """The turn cap in the boss fight: a cap censor carries no detail and no censor fight."""
+    rows[-1].update(outcome="censored", censor_reason="turn_cap", encounter=None, hp_after_cleanup=None)
+    run.update(censored=True, censor_reason="turn_cap", censor_at={"act": 1, "floor": rows[-1]["floor"]},
+               terminal_reason=None, death=None)
+
+
+def clear_then_censor(index, run, rows):
+    """The Act 1 boss won, then the turn cap in an Act 2 hallway fight: the Act 1 clear stays known."""
+    floor = run["floors_reached"]  # the floor observed at the censor
+    hallway = {**copy.deepcopy(rows[0]), "case_id": f"{run['run_id']}/fight-{len(rows):03d}", "act": 2,
+               "floor": floor, "outcome": "censored", "censor_reason": "turn_cap", "encounter": None,
+               "hp_after_cleanup": None}
+    rows.append(hallway)
+    run.update(censored=True, censor_reason="turn_cap", censor_at={"act": 2, "floor": floor}, terminal_reason=None,
+               death=None, act_reached=2)
+
+
 def report_story(arm: str):
-    """The report arms' runs: S1 the writer's run; 10x one floor higher on every third index; S1b loses the Act 1
-    boss (its last fight, the run's death) on every odd index."""
+    """The report arms' runs: S1 the writer's run, but a Capacity fault in its Act 1 boss fight on indices 2 mod 8;
+    10x one floor higher on every third index, and on indices 4 mod 8 the turn cap in an Act 2 fight after its Act 1
+    boss win; S1b loses the Act 1 boss (its last fight, the run's death) on every odd index."""
     def story(index, run, rows):
+        if arm == "s1" and index % 8 == 2:
+            fault_censor(index, run, rows)
         if arm == "10x" and index % 3 == 0:
             run["floors_reached"] += 1
+        if arm == "10x" and index % 8 == 4:
+            clear_then_censor(index, run, rows)
         if arm == "s1b" and index % 2:
             rows[-1]["outcome"] = "death"
     return story
@@ -3515,6 +3568,90 @@ class ReportChunkTests(_M2Case):
             with self.assertRaises(ValueError):  # a student arm without its student, or S1 with one
                 self.check(env, *self.chunk(env, "s1b"), "s1b", student=None)
 
+    def test_report_rows_contract(self):
+        """The run and fight rows' public fields, on digest-matching chunks (each written before the supervisor
+        digests it): only the producer's terminal and censor contract, exact indices and floors pass."""
+        with self.env() as env:
+            for name, story in (("a fault censor in the boss fight", fault_censor), ("a turn cap", cap_censor),
+                                ("a fault censor outside combat", fault_outside), ("a clear, then a censor",
+                                                                                   clear_then_censor)):
+                with self.subTest(passes=name):
+                    rec, span = self.chunk(env, "10x", story=story)
+                    self.check(env, rec, span, "10x")
+
+            def runs(change):
+                return {"edit": lambda files: edit_rows(files, "runs.jsonl", lambda rows: change(rows[0]))}
+
+            def both(change_run=None, change_fight=None, story=None):
+                def edit(files):
+                    if change_run is not None:
+                        edit_rows(files, "runs.jsonl", lambda rows: change_run(rows[0]))
+                    if change_fight is not None:
+                        edit_rows(files, "fights.jsonl", lambda rows: change_fight(rows))
+                return {"edit": edit, **({"story": story} if story else {})}
+
+            def last_of_first_run(change):
+                def apply(rows):
+                    change([row for row in rows if row["run"] == rows[0]["run"]][-1])
+                return apply
+
+            def float_index(files):  # load_arm joins by value: 8.0 owns run 8's int-keyed fight rows
+                edit_rows(files, "runs.jsonl", lambda rows: rows[0].update(index=float(rows[0]["index"])))
+
+            cases = {
+                "a float run index (8.0 for 8)": ({"edit": float_index}, "index is not an integer"),
+                "a float fight run (the loader's own refusal)": (
+                    both(change_fight=lambda rows: rows[0].update(run=float(rows[0]["run"]))), "another chunk's run"),
+                "a non-finite floor": (runs(lambda run: run.update(floors_reached=float("nan"))), "floors_reached"),
+                "a float floor": (runs(lambda run: run.update(floors_reached=9.0)), "floors_reached"),
+                "a negative floor": (runs(lambda run: run.update(floors_reached=-1)), "floors_reached"),
+                "an unknown terminal reason": (runs(lambda run: run.update(terminal_reason="quit", death=None)),
+                                               "terminal_reason 'quit'"),
+                "no terminal on an uncensored run": (runs(lambda run: run.update(terminal_reason=None, death=None)),
+                                                     "terminal_reason None"),
+                "a censored run with a terminal": (both(change_run=lambda run: run.update(terminal_reason="death"),
+                                                        story=fault_censor), "records terminal 'death'"),
+                "a censored run with no censor point": (both(change_run=lambda run: run.update(censor_at=None),
+                                                             story=cap_censor), "no censor_at"),
+                "a death record without a death": (runs(lambda run: run.update(terminal_reason="empty_deck")),
+                                                   "its death"),
+                "a heart victory not recorded": (runs(lambda run: run.update(terminal_reason="heart_victory",
+                                                                             death=None)), "heart_victory"),
+                "a death fight before the last": (both(change_fight=lambda rows: rows[0].update(outcome="death"),
+                                                       change_run=lambda run: run.update(fight_outcomes={
+                                                           "death": 1, "victory": 3})), "a death fight"),
+                "a capacity fight with malformed detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(censor_detail={"group": "hand"})),
+                         story=fault_censor), "detail"),
+                "a capacity fight with another detail": (
+                    both(change_fight=last_of_first_run(lambda row: row["censor_detail"].update(required=12)),
+                         story=fault_censor), "is not the run's"),
+                "a capacity fight with no detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.pop("censor_detail")), story=fault_censor),
+                    "is not the run's"),
+                "a fault censor naming another fight": (
+                    both(change_run=lambda run: run.update(censor_fight=run["run_id"] + "/fight-000"),
+                         story=fault_censor), "censor_fight"),
+                "a fault censor without its fight field": (both(change_run=lambda run: run.pop("censor_fight"),
+                                                                story=fault_censor), "censor_fight"),
+                "a cap censor with a fault detail": (
+                    both(change_run=lambda run: run.update(censor_detail=dict(CAPACITY_DETAIL)), story=cap_censor),
+                    "fault censor's detail"),
+                "a cap-censored fight with a detail": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(censor_detail=dict(CAPACITY_DETAIL))),
+                         story=cap_censor), "without a fault censor"),
+                "an uncensored fight with a detail": (
+                    both(change_fight=lambda rows: rows[0].update(censor_detail=dict(CAPACITY_DETAIL))),
+                    "without a fault censor"),
+                "a censored fight that settles an encounter": (
+                    both(change_fight=last_of_first_run(lambda row: row.update(encounter="hexaghost")),
+                         story=cap_censor), "records encounter"),
+            }
+            for name, (options, text) in cases.items():
+                with self.subTest(case=name):
+                    rec, span = self.chunk(env, "10x", first=8, **options)
+                    self.assert_void(env, rec, span, "10x", text)
+
 
 class SmokeTrainReceiptTests(_M2Case):
     def receipt(self, env, build) -> dict:
@@ -3527,7 +3664,7 @@ class SmokeTrainReceiptTests(_M2Case):
         else:
             rec = env.record(lane, job, build=build)
         with rss.bind_root(env.root):
-            return dx.smoke_train_receipt(rec, dataset_sha256="d" * 64)
+            return dx.smoke_train_receipt(rec, dataset_sha256="d" * 64, chunks=dict(SMOKE_CHUNKS))
 
     def test_smoke_train_receipt(self):
         with self.env() as env:
@@ -3554,6 +3691,23 @@ class SmokeTrainReceiptTests(_M2Case):
                                           "config file"),
                 "another dataset": ({"provenance": {"dataset_manifest_sha256": "e" * 64}}, "dataset"),
                 "an incomplete run": ({"status": "failed"}, "status"),
+                "an opened dataset not the smoke's": ({"dataset": {"dataset_manifest_sha256": "e" * 64}},
+                                                      "opened dataset"),
+                "a foreign chunk in the opened map": (
+                    {"chunks": {**SMOKE_CHUNKS, "/dx/smoke/label-30000/chunk-manifest.json": sha(b"foreign")}},
+                    "opened chunks"),
+                "the opened map under another path": (
+                    {"chunks": {f"/elsewhere{path}": digest for path, digest in SMOKE_CHUNKS.items()}},
+                    "opened chunks"),
+                "an opened map missing a chunk": ({"chunks": dict(list(SMOKE_CHUNKS.items())[:1])}, "opened chunks"),
+                "a chosen step not evaluated": ({"chosen_step": 75}, "evaluation steps"),
+                "checkpoint-final at step 50": ({"steps": {"checkpoint-final": 50}}, "role's step 100"),
+                "checkpoint-final's training state at step 50": ({"training_steps": {"checkpoint-final": 50}},
+                                                                 "role's step 100"),
+                "checkpoint-best at step 100 for a chosen 50": (
+                    {"chosen_step": 50, "steps": {"checkpoint-best": 100}}, "role's step 50"),
+                "the final checkpoint at the chosen step 50": (
+                    {"chosen_step": 50, "steps": {"checkpoint-final": 50}}, "role's step 100"),
             }
             for name, (options, text) in voids.items():
                 with self.subTest(case=name):
@@ -3562,13 +3716,13 @@ class SmokeTrainReceiptTests(_M2Case):
                     self.assertIn(text, str(raised.exception))
 
 
-def smoke_dataset(facts, *, smoke: bool = False) -> dict:
-    """``dataset_handoff(smoke=True)`` standing met (``collection --smoke``, ``labels`` and ``dataset --smoke`` are
-    tested on their own): the smoke dataset document's fields."""
+def smoke_dataset(facts, *, smoke: bool = False) -> tuple[dict, dict]:
+    """``_dataset_evidence(smoke=True)`` standing met (``collection --smoke``, ``labels`` and ``dataset --smoke`` are
+    tested on their own): the smoke dataset document's fields and its chunk map."""
     assert smoke
-    return {"dataset": "/dx/smoke/dataset.json", "dataset_sha256": "d" * 64, "collection_sha256": "f" * 64,
-            "fights": 8, "emitting": 7, "rows": {"train": 120, "validation": 40}, "fault_dropped": {},
-            "zero_row": {}, "escaped": 1}
+    return ({"dataset": "/dx/smoke/dataset.json", "dataset_sha256": "d" * 64, "collection_sha256": "f" * 64,
+             "fights": 8, "emitting": 7, "rows": {"train": 120, "validation": 40}, "fault_dropped": {},
+             "zero_row": {}, "escaped": 1}, dict(SMOKE_CHUNKS))
 
 
 def smoke_rep_build(env, *, story=None, edit=None, arm_story=None):
@@ -3584,7 +3738,7 @@ def smoke_rep_build(env, *, story=None, edit=None, arm_story=None):
 
 class SmokeTests(_M2Case):
     def test_smoke(self):
-        with self.env() as env, m2_fakes(env), patch.object(dx, "dataset_handoff", smoke_dataset):
+        with self.env() as env, m2_fakes(env), patch.object(dx, "_dataset_evidence", smoke_dataset):
             walk2(self, env, until="dx2-smoke-train")
             env.lane(self, "dx2-smoke-train", build_for=lambda job: smoke_train_build("d" * 64, chosen_step=50))
             env.lane(self, "dx2-smoke-rep", build_for=smoke_rep_build(env))
@@ -4013,6 +4167,14 @@ class ReportTests(unittest.TestCase):
                 env.rerecord("dx2-rs-s1", rs, build=at_g1(rs))
                 self.assertEqual(env.call2("report")[0], dx.EXIT_STOP)
                 env.rerecord("dx2-rs-s1", rs, build=env.arm_build("dx2-rs-s1", gate_fail)(rs))
+            for name, error in (("a malformed RS-129 manifest", run_cases.RunCasesError("malformed manifest")),
+                                ("an unreadable panel file", FileNotFoundError("shards/rs-000/cases.json"))):
+                with self.subTest(case=f"the gate's evidence breaks with {name}"), \
+                        patch.object(dx, "_panel_contract", side_effect=error):  # a reader's own error, not VOID
+                    code, _, err = env.call2("report")
+                    self.assertEqual(code, dx.EXIT_STOP, err)
+                    self.assertIn("gate DISTILL-10X is VOID now", err)
+                    self.assertFalse(report.exists())
             code, out, err = env.call2("report")
             self.assertEqual(code, dx.EXIT_OK, err)
 
@@ -4035,23 +4197,40 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("verdict", keys)
             s1, s1b, ten = (out["arms"][arm] for arm in ("s1", "s1b", "10x"))
             self.assertEqual((s1["mean_floors"], ten["mean_floors"]), (9.0, 9 + 171 / 512))
+            # A clear observed before a later censor counts (10x's 64 turn caps came after their Act 1 boss wins).
             self.assertEqual((s1["act1_boss_clears"], s1b["act1_boss_clears"], ten["act1_boss_clears"]),
-                             (512, 256, 512))
+                             (448, 256, 512))
+            self.assertEqual((s1["boss_clear_unresolved"], ten["boss_clear_unresolved"],
+                              s1b["boss_clear_unresolved"]),
+                             ({"act1": 64, "act2": 64}, {"act1": 0, "act2": 64}, {"act1": 0, "act2": 0}))
             self.assertEqual((s1["act2_boss_clears"], s1["act3_reached"]), (0, 0))
-            self.assertEqual(s1["deaths"], {"runs": 512, "by_act_kind": {"act 1 outside a fight": 512}})
+            self.assertEqual(s1["deaths"], {"runs": 448, "by_act_kind": {"act 1 outside a fight": 448}})
             self.assertEqual(s1b["deaths"], {"runs": 512, "by_act_kind": {"act 1 boss": 256,
                                                                           "act 1 outside a fight": 256}})
-            self.assertEqual(s1["censored"], {"runs": 0, "censored_by_reason": {}, "censored_by_detail": {}})
+            self.assertEqual(s1["censored"], {"runs": 64, "censored_by_reason": {"capacity": 64},
+                                              "censored_by_detail": {"capacity:hand": 64}})
+            self.assertEqual(ten["censored"], {"runs": 64, "censored_by_reason": {"turn_cap": 64},
+                                               "censored_by_detail": {}})
+            self.assertEqual(s1["floors_at_censor"], {"runs": 64, "by_floor": {"9": 64}})
+            self.assertEqual(ten["floors_at_censor"], {"runs": 64, "by_floor": {"9": 43, "10": 21}})
+            self.assertEqual(s1b["floors_at_censor"], {"runs": 0, "by_floor": {}})
             self.assertEqual(s1["cpu_s_per_run"], 64 * CHARGE / 512)
             self.assertEqual(s1["search_fights"], {"total": 0, "by_kind": {}})
             self.assertEqual(ten["search_fights"], {"total": 1024, "by_kind": {"boss": 512, "elite": 512}})
             self.assertEqual(s1["jobs"], {jid: nr.load_job(jid)[1] for jid in s1["jobs"]})
             self.assertEqual(len(s1["jobs"]), 64)
             versus = out["against_s1"]
-            self.assertEqual({key: versus["10x"][key] for key in ("runs", "higher", "lower", "ties")},
-                             {"runs": 512, "higher": 171, "lower": 0, "ties": 341})
-            self.assertEqual(versus["10x"]["act1_boss_clear"], {"a": 0, "b": 0, "p_value": 1.0})
-            self.assertEqual({key: versus["s1b"]["act1_boss_clear"][key] for key in ("a", "b")}, {"a": 0, "b": 256})
+            self.assertEqual({key: versus["10x"][key] for key in ("runs", "higher", "lower", "ties", "censored_pairs")},
+                             {"runs": 512, "higher": 171, "lower": 0, "ties": 341, "censored_pairs": 128})
+            # S1's 64 Capacity faults in the Act 1 boss fight leave its clear unresolved: those pairs are excluded,
+            # never counted as 10x-only clears (a would be 64).
+            self.assertEqual(versus["10x"]["act1_boss_clear"], {"pairs": 448, "excluded": 64, "a": 0, "b": 0,
+                                                                "p_value": 1.0})
+            self.assertEqual(versus["10x"]["act2_boss_clear"], {"pairs": 384, "excluded": 128, "a": 0, "b": 0,
+                                                                "p_value": 1.0})
+            self.assertEqual({key: versus["s1b"]["act1_boss_clear"][key] for key in ("pairs", "excluded", "a", "b")},
+                             {"pairs": 448, "excluded": 64, "a": 0, "b": 256})
+            self.assertEqual(versus["s1b"]["censored_pairs"], 64)
             self.assertEqual(versus["s1b"]["act1_boss_clear"]["p_value"], float(dx.mcnemar_exact_p(0, 256)))
             self.assertEqual(out["student"]["seq"], 1)
             document = dx.gate_document(env.plan2, "report.json").read_bytes()

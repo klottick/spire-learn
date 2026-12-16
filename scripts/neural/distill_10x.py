@@ -1481,7 +1481,8 @@ def label_totals(jobs: list[dict]) -> dict:
 
 def c1_of(facts) -> dict:
     """c1 from the closed ``dx2-lab1`` alone: its reconciled CPU-s per attempted fight (the lane's one job's charge
-    over its verified chunk manifest's ``counts.fights``) and its job's charged wall."""
+    over its verified chunk manifest's ``counts.fights``), its job's charged wall and the collection its verified
+    chunk was labelled from (``collection_sha256``: the chunk's ``run_cases_sha256``)."""
     (job,) = labels_contract(facts, "dx2-lab1")
     rec = facts.record(job["job"])
     charge = facts.lanes()["dx2-lab1"]["reconciled_cpu_s"]
@@ -1490,7 +1491,7 @@ def c1_of(facts) -> dict:
     if type(fights) is not int or fights <= 0 or end.get("charge_start_t") is None or end.get("charge_end_t") is None:
         raise _void(f"lane dx2-lab1: job {job['job']} has no attempted fights or no charged wall")
     return {"job": job["job"], "c1": charge / fights, "charge_cpu_s": charge, "fights": fights,
-            "wall_s": end["charge_end_t"] - end["charge_start_t"]}
+            "wall_s": end["charge_end_t"] - end["charge_start_t"], "collection_sha256": job["run_cases_sha256"]}
 
 
 # -- documents re-derived --------------------------------------------------------------------------------------------
@@ -1531,13 +1532,22 @@ def cmd_projection(facts) -> tuple[dict, int]:
 
 
 def projection_handoff(facts) -> dict:
-    """``spec dx2-lab``'s prerequisite: a GO projection, re-derived now (a changed commitment or ledger is a STOP)."""
+    """``spec dx2-lab``'s prerequisite: a GO projection, re-derived now (a changed commitment or ledger is a STOP),
+    with the collection its ``dx2-lab1`` chunk was labelled from."""
     document = _handoff(gate_document(facts.plan, "projection.json"), derive_projection(facts), "the projection",
                         mismatch=Stop)
     if document["verdict"] != "GO":
         raise Stop(f"the projection is {document['verdict']}: {document['reason']}")
     return {"verdict": "GO", "projected_core_h": document["projected_core_h"],
-            "c1_cpu_s_per_fight": document["lab1"]["c1"]}
+            "c1_cpu_s_per_fight": document["lab1"]["c1"], "collection_sha256": document["lab1"]["collection_sha256"]}
+
+
+def _prerequisite_bulk_labels(plan, facts):
+    """``dx2-lab``'s: the GO projection (its ``collection_sha256`` the dx2-lab1 chunk's), then the collection
+    checked again now (``checked_collection_sha256``)."""
+    projection = projection_handoff(facts)
+    checked = collection_contract(facts, collection_manifest(plan, smoke=False))
+    return {**projection, "checked_collection_sha256": checked["sha256"]}
 
 
 def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
@@ -1827,7 +1837,7 @@ M2_PREREQUISITES = {
     "dx2-rs-s1": lambda plan, facts: smoke_handoff(facts),
     "dx2-rs-10x": _prerequisite_teachers,
     "dx2-lab1": _prerequisite_collection(False),
-    "dx2-lab": lambda plan, facts: projection_handoff(facts),
+    "dx2-lab": _prerequisite_bulk_labels,
     "dx2-train": lambda plan, facts: dataset_handoff(facts),
     "dx2-rs-s1b": lambda plan, facts: student_contract(facts),
     "dx2-rep-s1": _prerequisite_gate,
@@ -1845,7 +1855,9 @@ def cmd_spec_m2(facts, lane: str) -> dict:
     """An M2 lane's spec: every earlier M2 lane settled at ``--g-run``; ``dx-rss`` and ``dx-col`` settled and H's
     PASS re-derived at ``G_1`` (``m1_evidence``); the lane's own prerequisite; then the forecast (the project cap
     and the ledger cap checked separately, and the ledger admitting the reservation) and, for ``dx2-lab``, the
-    last-launch floor. Only then is the spec written (exclusive create) and its three commands printed."""
+    last-launch floor. A label lane's jobs must pin the collection its prerequisite checked (``dx2-lab``: also the one
+    its ``dx2-lab1`` chunk was labelled from, in the GO projection and as the builder read it); otherwise VOID. Only
+    then is the spec written (exclusive create) and its three commands printed."""
     plan = facts.plan
     lanes = facts.lanes()
     for earlier in M2_ORDER[:M2_ORDER.index(lane)]:
@@ -1858,9 +1870,15 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         raise _void(f"{path} exists: a spec is never written twice")
     checked = m2_prerequisite(plan, facts, lane)
     spec, reservation, built = build_lane(plan, facts, lane, lanes)
-    if lane in ("dx2-smoke-lab", "dx2-lab1") and built["collection_sha256"] != checked["sha256"]:
-        raise _void(f"lane {lane}'s label jobs would pin collection {built['collection_sha256']}, not the collection "
-                    f"{checked['sha256']} its prerequisite checked: the manifest changed in between")
+    if lane in ("dx2-smoke-lab", "dx2-lab1", "dx2-lab"):  # the jobs pin the one collection every read saw
+        seen = {"its prerequisite checked": checked["sha256"]} if lane != "dx2-lab" else {
+            "its prerequisite checked": checked["checked_collection_sha256"],
+            "dx2-lab1's chunk was labelled from (the GO projection's)": checked["collection_sha256"],
+            "dx2-lab1's chunk was labelled from (read by the lane builder)": built["lab1"]["collection_sha256"]}
+        for what, value in seen.items():
+            if built["collection_sha256"] != value:
+                raise _void(f"lane {lane}'s label jobs would pin collection {built['collection_sha256']}, not the "
+                            f"collection {value} {what}: the manifest changed in between")
     fc = forecast(facts, lane, reservation=reservation)
     if not fc["project_fits"]:
         raise Stop(f"the project cap: booking {lane} needs {fc['need_core_h']:.6f} core-h (peak at "

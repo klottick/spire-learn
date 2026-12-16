@@ -2128,9 +2128,12 @@ def m2_fakes(env: M2Env):
     with patch.object(dx, "collection_handoff", lambda plan, facts: None), \
             patch.dict(dx.M2_PREREQUISITES, {  # the label lanes' collection check returns the collection it checked
                 "dx2-smoke-lab": lambda plan, facts: pin(plan, smoke=True),
-                "dx2-lab1": lambda plan, facts: pin(plan, smoke=False)}, clear=True), \
+                "dx2-lab1": lambda plan, facts: pin(plan, smoke=False),
+                "dx2-lab": lambda plan, facts: {"collection_sha256": "e" * 64,
+                                                "checked_collection_sha256": "e" * 64}}, clear=True), \
             patch.object(dx, "collection_pin", pin), \
             patch.object(dx, "c1_of", lambda facts: {"job": "dx2-lab1.s-20000.a1", "c1": 39.72,
+                                                     "collection_sha256": "e" * 64,
                                                      "charge_cpu_s": 10168.32, "fights": 256, "wall_s": 1462.0}), \
             patch.object(dx, "student_pin", lambda facts: student):
         yield
@@ -2461,12 +2464,13 @@ class ForecastTests(unittest.TestCase):
                 read.append(lane)
                 if lane != "dx2-lab1":
                     raise AssertionError(f"c1 read lane {lane}")
-                return [{"job": "dx2-lab1.s-20000.a1", "counts": {"fights": 4}}]
+                return [{"job": "dx2-lab1.s-20000.a1", "counts": {"fights": 4}, "run_cases_sha256": "e" * 64}]
 
             with env.facts2() as facts, patch.object(dx, "labels_contract", labels):
                 measured = dx.c1_of(facts)
             self.assertEqual(read, ["dx2-lab1"])
-            self.assertEqual((measured["c1"], measured["fights"], measured["wall_s"]), (CHARGE / 4, 4, 90.0))
+            self.assertEqual((measured["c1"], measured["fights"], measured["wall_s"], measured["collection_sha256"]),
+                             (CHARGE / 4, 4, 90.0, "e" * 64))
         finally:
             env.close()
 
@@ -2483,7 +2487,7 @@ class ForecastTests(unittest.TestCase):
                 walk2(self, env, until="dx2-lab")
                 with patch.object(dx, "c1_of", lambda facts: {"job": "dx2-lab1.s-20000.a1", "c1": 10.0,
                                                               "charge_cpu_s": 2560.0, "fights": 256,
-                                                              "wall_s": 1462.0}):
+                                                              "wall_s": 1462.0, "collection_sha256": "e" * 64}):
                     code, out, err = env.call2("spec", "dx2-lab")
             self.assertEqual(code, dx.EXIT_STOP)
             self.assertIn("last-launch floor above the approved reservation", err)
@@ -2816,6 +2820,66 @@ class CollectionTests(_ChainCase):
             self.assertEqual(code, dx.EXIT_OK, err)
             spec = json.loads(dx.spec_path(env.plan2, "dx2-lab1").read_text())
             self.assertIn(sha(original), json.dumps(spec))
+
+    def test_bulk_label_spec_pins_the_collection_behind_lab1_and_its_check(self):
+        with self.chain() as env:
+            env.through(self, "lab1")  # the GO projection written
+            manifest = dx.collection_manifest(env.plan2, smoke=False)
+            original = manifest.read_bytes()
+            variant = reindented(original)  # the same collection, other bytes: it passes the join
+            real_pin, real_contract = dx.collection_pin, dx.collection_contract
+
+            def seen_by(real):
+                def read(*args, **kwargs):  # the variant visible to this read alone, the original to every other
+                    manifest.write_bytes(variant)
+                    try:
+                        return real(*args, **kwargs)
+                    finally:
+                        manifest.write_bytes(original)
+                return read
+
+            real_build = dx.build_m2_lane
+
+            def build_seeing_variant(plan, facts, lane, lanes):
+                # Only the bulk builder's own pin read (its first) sees the variant; dx2-lab1's settlement and
+                # evidence reads after it see the original.
+                calls = []
+
+                def pin(*args, **kwargs):
+                    calls.append(1)
+                    return (seen_by(real_pin) if len(calls) == 1 else real_pin)(*args, **kwargs)
+
+                if lane != "dx2-lab":
+                    return real_build(plan, facts, lane, lanes)
+                with patch.object(dx, "collection_pin", pin):
+                    return real_build(plan, facts, lane, lanes)
+
+            builder = lambda: patch.object(dx, "build_m2_lane", build_seeing_variant)  # noqa: E731
+            check = lambda: patch.object(dx, "collection_contract", seen_by(real_contract))  # noqa: E731
+            cases = {"the lane builder's pin": ([builder], "its prerequisite checked"),
+                     "the prerequisite's collection check": ([check], "its prerequisite checked"),
+                     "both, the dx2-lab1 chunk of the original": ([builder, check],
+                                                                  "dx2-lab1's chunk was labelled from")}
+            for case, (swaps, message) in cases.items():
+                with self.subTest(case=case):
+                    with contextlib.ExitStack() as stack:
+                        for swap in swaps:
+                            stack.enter_context(swap())
+                        code, out, err = env.call2("spec", "dx2-lab")
+                    self.assertEqual(code, dx.EXIT_VOID, err)
+                    self.assertIn(message, err)
+                    self.assertIsNone(out)
+                    self.assertFalse(os.path.lexists(dx.spec_path(env.plan2, "dx2-lab")))
+                    with env.facts2() as facts:
+                        self.assertNotIn("dx2-lab", facts.lanes())
+                    self.assertEqual(manifest.read_bytes(), original)
+            code, out, err = env.call2("spec", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            spec = json.loads(dx.spec_path(env.plan2, "dx2-lab").read_text())
+            self.assertIn(sha(original), json.dumps(spec))
+            self.assertNotIn(sha(variant), json.dumps(spec))
+            projection = json.loads(dx.gate_document(env.plan2, "projection.json").read_text())
+            self.assertEqual(projection["lab1"]["collection_sha256"], sha(original))
 
     def test_production_numbers(self):
         self.assertEqual(dx.PLANNED, {"train": (256,) * 35 + (217,), "validation": (256, 256, 25)})

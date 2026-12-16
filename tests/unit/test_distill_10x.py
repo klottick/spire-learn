@@ -3763,10 +3763,22 @@ class ResumeTests(_ChainCase):
                                                    "dx2-lab-r.s-20006.a1", "dx2-lab-r.s-20007.a1"]))
             self.assertEqual(sorted(item["shard"] for item in jobs.values()), list(range(20000, 20008)))
             self.assertEqual(got["dataset"]["fights"], dx.planned_fights()["total"])
+            # ``labels dx2-lab`` reports the bulk union (every dx2-lab shard once); the internal read of dx2-lab is
+            # its successful jobs alone.
             code, labels, err = env.call2("labels", "dx2-lab")
             self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((labels["resumed"], labels["lanes"]), (True, ["dx2-lab", "dx2-lab-s", "dx2-lab-r"]))
             self.assertEqual([item["job"] for item in labels["jobs"]],
-                             ["dx2-lab.s-20001.a1", "dx2-lab.s-20002.a1", "dx2-lab.s-20004.a1", "dx2-lab.s-20005.a1"])
+                             ["dx2-lab.s-20001.a1", "dx2-lab.s-20002.a1", "dx2-lab.s-20004.a1", "dx2-lab.s-20005.a1",
+                              "dx2-lab-s.s-20003.a1", "dx2-lab-r.s-20006.a1", "dx2-lab-r.s-20007.a1"])
+            self.assertEqual(sorted(item["shard"] for item in labels["jobs"]),
+                             sorted(shard_of(job) for job in lab["jobs"]))
+            self.assertEqual(labels["totals"]["fights"], sum(dx.PLANNED["train"]) + sum(dx.PLANNED["validation"])
+                             - dx.planned_fights()["first"])
+            with env.facts2() as facts:
+                self.assertEqual([item["job"] for item in dx.labels_contract(facts, "dx2-lab")],
+                                 ["dx2-lab.s-20001.a1", "dx2-lab.s-20002.a1", "dx2-lab.s-20004.a1",
+                                  "dx2-lab.s-20005.a1"])
             for lane in dx.RESUME_LANES:
                 self.assertEqual(env.call2("labels", lane)[0], dx.EXIT_OK)
             # Admitted from the union's dataset; the student and the later lanes read through it.
@@ -3799,6 +3811,9 @@ class ResumeTests(_ChainCase):
             env.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(env.state), "--reason",
                         "test: fix PR, then resume"])
             self.refused(env, "dx2-lab-r", "lane dx2-lab-s is not admitted")  # the rest needs the straggler
+            code, out, err = env.call2("labels", "dx2-lab")  # the bulk union waits for both resume lanes
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            self.assertIn("lane dx2-lab-s is not admitted", err)
             self.refused(env, "dx2-train", "lane dx2-lab-s is not admitted")
             failed = "dx2-lab.s-20003.a1"
             reason = f"lane dx2-lab: job {failed} failed (failed)"
@@ -3823,7 +3838,8 @@ class ResumeTests(_ChainCase):
                 return edit
 
             bookings = {"another job failed": (booking("dx2-lab.s-20002.a1", "failed"), "reconciled 'failed'"),
-                        "the failed job's booking succeeded": (booking(failed, "success"), "do not show the failure")}
+                        "the failed job's booking succeeded": (booking(failed, "success"),
+                                                               "do not both show the failure")}
             for case, (edit, text) in bookings.items():
                 with self.subTest(case=case), ledger_seen(jobs=edit):
                     self.refused(env, "dx2-lab-s", text)
@@ -3851,7 +3867,20 @@ class ResumeTests(_ChainCase):
                 self.refused(env, "dx2-lab-s", f"not clean at --g-run {G_2}")
             with edited(failed, lambda record: record["end"].update(status="success", runner_success=True,
                                                                     output_ok=True)):
-                self.refused(env, "dx2-lab-s", "do not show the failure")
+                self.refused(env, "dx2-lab-s", "do not both show the failure")
+
+            def never_booked(record):  # what recovery writes for a job it never booked, on this booked job
+                record.update(phase="ended", spawn_intent=None, runner=None, deadline_t=None, manifest=None,
+                              container=None, absence_t=None, polls=[], manifest_overdue=False)
+                record["end"] = {"t": record["end"]["t"], "status": "never_booked", "runner_success": False,
+                                 "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
+
+            with edited(failed, never_booked):  # the host reader accepts it alone; its booking contradicts it
+                with rss.bind_root(env.root):
+                    record, _ = nr.load_job(failed)
+                self.assertEqual(record["end"]["status"], "never_booked")
+                self.refused(env, "dx2-lab-s", "contradicts its booking")
+                self.refused(env, "dx2-lab-s", "a never_booked end block on a booked job")
             missing = jobs_dir / "dx2-lab.s-20004.a1.json"
             saved = missing.read_bytes()
             missing.unlink()
@@ -3866,7 +3895,13 @@ class ResumeTests(_ChainCase):
             out = env.label_lane(self, "dx2-lab-s")
             self.assertEqual(out["reservation_core_h"], 32.666667)
             self.refused(env, "dx2-lab-s-2", "never replayed")
+            code, out, err = env.call2("labels", "dx2-lab")
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            self.assertIn("lane dx2-lab-r is not admitted", err)
             env.label_lane(self, "dx2-lab-r")
+            code, out, err = env.call2("labels", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(sorted(item["shard"] for item in out["jobs"]), list(range(20001, 20008)))
 
     def test_rest_floor_above_its_reservation_stops(self):
         with self.chain() as env:

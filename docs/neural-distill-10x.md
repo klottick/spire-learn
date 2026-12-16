@@ -523,9 +523,10 @@ that runs in a container. Run each command on its own and stop at the first nonz
 4. Lane `dx2-lab-r` (the rest): `dx spec dx2-lab-r` and its three printed commands. It labels shards 20016-20038 in
    shard order (jobs `dx2-lab-r.s-20016.a1` onwards), parallel 2, with `dx2-lab`'s 4,380 s timeout, booked
    `ceil_core_h(1.5 x c1 x F_U / 3600)`.
-5. `dx dataset`, recorded as in M2-R4, then on to M2-R5. `labels`, `dataset`, `admit` and every later read take
-   `dx2-lab`'s successful jobs, `dx2-lab-s` and `dx2-lab-r` together, each shard of 20001-20038 exactly once. The
-   failed job is never read, and its charge stays in the project commitment.
+5. `dx dataset`, recorded as in M2-R4, then on to M2-R5. `labels dx2-lab`, `dataset`, `admit` and every later read
+   take `dx2-lab`'s successful jobs, `dx2-lab-s` and `dx2-lab-r` together, each shard of 20001-20038 exactly once:
+   `dx labels dx2-lab` refuses (exit 6) until both resume lanes have settled, then reports all 38 shards. The failed
+   job is never read, and its charge stays in the project commitment.
 
 Each resume lane's job is exactly `dx2-lab`'s for its shard (seed, teacher, collection pin,
 `--drop-fault-censored`). Only the job ID and directory, and the straggler's timeout, differ. `spec dx2-lab-s` and
@@ -533,8 +534,8 @@ Each resume lane's job is exactly `dx2-lab`'s for its shard (seed, teacher, coll
 - `dx2-lab` is closed and was never replayed, the ledger's history holds exactly one HALT naming it, and that HALT
   names one failed job of its schedule;
 - the ledger is not HALTed now;
-- every other booked `dx2-lab` job succeeded at `G_RUN`, every job never booked never started, and the failed job's
-  record and booking show its failure;
+- every other booked `dx2-lab` job succeeded at `G_RUN`, every job never booked never started, the failed job's
+  record and booking both show status `failed`, and every booked record agrees with its booking;
 - the stored GO projection's `lab1` is `c1` re-derived now, and the collection checks again (the whole projection is
   not re-derived: it recorded the commitments before `dx2-lab` ran);
 - the forecast fits the 240 core-h project cap and, separately, the ledger's 800.

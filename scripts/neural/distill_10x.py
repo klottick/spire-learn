@@ -1093,7 +1093,6 @@ def replay_refusal(facts, lane: str, lanes: dict) -> None:
 # -- fix 2: resuming dx2-lab after one failed chunk ------------------------------------------------------------------
 
 _LAB_JOB_FAILED = re.compile(rf"lane {re.escape(LAB)}: job ({re.escape(LAB)}\.[^ ]+) failed \(([^()]*)\)\Z")
-_NOT_FAILED = ("success", "not_launched")  # the supervisor's other end statuses: anything else is a failure
 
 
 def lab_resumed(facts, lanes: dict | None = None) -> bool:
@@ -1112,8 +1111,10 @@ def lab_partial(facts, lanes: dict | None = None) -> dict:
     that one ``lane dx2-lab: job <jid> failed (<outcome>)`` of a scheduled job; its stored spec the one regenerated
     now, admitted with its limits; its booked jobs a subset of its schedule holding that job, with host records for
     exactly them, each the rendering of its scheduled job from the ledger's header with no C11 trip. The failed job's
-    record and booking show a failure (a timeout included); every other booked job succeeded (``require_success`` at
-    ``--g-run`` and a ``success`` booking); the scheduled jobs never booked never started. Any breach is a STOP.
+    record and booking both show status ``failed`` (a timeout included); every other booked job succeeded
+    (``require_success`` at ``--g-run`` and a ``success`` booking); every booked record also passes
+    ``cpu_budget.validate_job_record`` against its booking; the scheduled jobs never booked never started. Any breach
+    is a STOP.
 
     Returns the regenerated spec and what it was built from, the successful jobs' records by job ID, the failed job
     (its ID, scheduled job, record and whether the runner timed it out) and the jobs never started, in schedule
@@ -1149,15 +1150,24 @@ def lab_partial(facts, lanes: dict | None = None) -> dict:
     if len(found) != len(records) or set(found) != set(booked):
         raise Stop(f"lane {LAB}: its host records {sorted(found)} are not exactly its booked jobs {booked}")
     header = _admitted_as_specced(ledger, LAB, spec)
+    logs = nr.state_directory() / cb.LOGS_SUBDIR
     for jid in booked:
-        rec, outcome = found[jid], (ledger["jobs"].get(jid) or {}).get("end_status")
+        booking = ledger["jobs"].get(jid)
+        outcome = (booking or {}).get("end_status")
+        # The host reader validated the record without its booking; validate it against its booking too, so a
+        # record that contradicts its booking (a never_booked end block on a booked job, another lane, CPUs, timeout
+        # or bound) is refused here.
+        checked = cb.validate_job_record(found[jid], jid, booking, logs_dir=logs)
+        if not isinstance(checked, cb.ValidRecord):
+            raise Stop(f"lane {LAB}: job {jid}'s host record contradicts its booking ({checked})")
+        rec = checked.rec
         _check_job(plan, LAB, jid, scheduled[jid], rec, header, success=jid != failed)
-        if jid == failed:
+        if jid == failed:  # an affirmative failure in both: the record's end status and the booking's
             end = rec.get("end") if isinstance(rec.get("end"), dict) else {}
             if (rec.get("phase") != "ended" or rec.get("expected_failure") is not None
-                    or end.get("status") in _NOT_FAILED or outcome in _NOT_FAILED or outcome is None):
+                    or end.get("status") != "failed" or outcome != "failed"):
                 raise Stop(f"lane {LAB}: job {failed}'s record (end status {end.get('status')!r}) and booking (end "
-                           f"status {outcome!r}) do not show the failure its HALT names")
+                           f"status {outcome!r}) do not both show the failure its HALT names")
         elif outcome != "success":
             raise Stop(f"lane {LAB}: job {jid} was reconciled {outcome!r}, not success: only {failed} failed")
     unstarted = [jid for jid in scheduled if jid not in booked]
@@ -1745,8 +1755,9 @@ def labels_contract(facts, lane: str) -> list[dict]:
     (fights = emitting + zero-row + fault-dropped, per shard and in total) and match the report's per-fight
     evidence. Returns each job's shard, chunk directory, recorded chunk-manifest digest and counts.
 
-    A resumed ``dx2-lab`` (fix 2, ``lab_resumed``) is never settled: its chunks are its successful jobs' alone
-    (``lab_partial_chunks``); the resume lanes are label lanes like any other."""
+    A resumed ``dx2-lab`` (fix 2, ``lab_resumed``) is never settled: here, the internal read, its chunks are its
+    successful jobs' alone (``lab_partial_chunks``); the ``labels dx2-lab`` verb and every dataset read take the bulk
+    union (``resumed_bulk_labels``). The resume lanes are label lanes like any other."""
     if lane not in (*LABEL_LANES[False], *LABEL_LANES[True], *RESUME_LANES):
         raise _void(f"{lane} is not a label lane "
                     f"({', '.join((*LABEL_LANES[True], *LABEL_LANES[False], *RESUME_LANES))})")
@@ -1889,10 +1900,17 @@ def label_union(facts, *, smoke: bool = False) -> tuple[tuple[str, ...], list[di
     if smoke or not lab_resumed(facts):
         lanes = LABEL_LANES[smoke]
         return lanes, [job for lane in lanes for job in labels_contract(facts, lane)]
-    lanes = ("dx2-lab1", LAB, *RESUME_LANES)
-    evidence = lab_partial(facts)
     first = labels_contract(facts, "dx2-lab1")
-    bulk = [job for lane in lanes[1:] for job in labels_contract(facts, lane)]
+    return ("dx2-lab1", LAB, *RESUME_LANES), first + resumed_bulk_labels(facts)
+
+
+def resumed_bulk_labels(facts) -> list[dict]:
+    """A resumed ``dx2-lab``'s bulk labels (fix 2), as ``label_union`` and ``labels dx2-lab`` read them: its
+    successful jobs' chunks (``lab_partial_chunks``), then the settled ``dx2-lab-s``'s and ``dx2-lab-r``'s (an
+    unsettled resume lane is a STOP), covering ``dx2-lab``'s scheduled shards exactly once and never its failed job
+    (otherwise VOID)."""
+    evidence = lab_partial(facts)
+    bulk = [job for lane in (LAB, *RESUME_LANES) for job in labels_contract(facts, lane)]
     wanted = sorted(_shard_of(job) for job in evidence["spec"]["jobs"])
     found = [job["shard"] for job in bulk]
     if sorted(found) != wanted or len(set(found)) != len(found):
@@ -1900,7 +1918,7 @@ def label_union(facts, *, smoke: bool = False) -> tuple[tuple[str, ...], list[di
                     f"{LAB}'s scheduled {wanted} exactly once")
     if any(job["job"] == evidence["failed"]["job"] for job in bulk):
         raise _void(f"the resumed {LAB}'s labels hold its failed job {evidence['failed']['job']}")
-    return lanes, first + bulk
+    return bulk
 
 
 def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
@@ -3043,8 +3061,13 @@ def main(argv=None) -> int:
             elif args.command == "collection":
                 out = collection_contract(facts, args.manifest, smoke=args.smoke)
             elif args.command == "labels":
-                jobs = labels_contract(facts, args.lane)
-                out = {"lane": args.lane, "jobs": jobs, "totals": label_totals(jobs)}
+                if args.lane == LAB and lab_resumed(facts):  # fix 2: the logical dx2-lab is the bulk union
+                    jobs = resumed_bulk_labels(facts)
+                    out = {"lane": args.lane, "resumed": True, "lanes": [LAB, *RESUME_LANES], "jobs": jobs,
+                           "totals": label_totals(jobs)}
+                else:
+                    jobs = labels_contract(facts, args.lane)
+                    out = {"lane": args.lane, "jobs": jobs, "totals": label_totals(jobs)}
             elif args.command == "projection":
                 out, code = cmd_projection(facts)
             elif args.command == "dataset":

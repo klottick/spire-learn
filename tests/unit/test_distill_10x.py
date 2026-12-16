@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -2517,6 +2518,42 @@ class LaneReplayTests(_M2Case):
             self.refused(env, "dx2-gated-3", "replayed at most once")
             self.assertEqual(env.call2("spec", "dx2-gated-4")[0], dx.EXIT_VOID)  # no such lane
             self.assertEqual(env.call2("spec", "dx-gated-2")[0], dx.EXIT_VOID)  # M1 lanes have no replay
+
+    def test_runbook_smoke_collection_reads_the_sources_recording(self):
+        """M2-R1's build block takes its ``--chunks`` from ``dx sources dx2-smoke-rec``'s ``lane`` and
+        ``jobs[0].job``: the replay's recording when ``dx2-smoke-rec`` was replayed, its own otherwise."""
+        text = (REPO / "docs/neural-distill-10x.md").read_text().split("# DISTILL-10X M2 runbook (S1b)", 1)[1]
+        roots = re.search(r"```bash\n(G=.*?)```", text, re.S).group(1)
+        section = text.split("- **M2-R1. The smoke.**", 1)[1].split("- **M2-R2.", 1)[0]
+        block = textwrap.dedent(re.search(r"```bash\n(.*?)```", section, re.S).group(1))
+        for replayed in (False, True):
+            with self.subTest(replayed=replayed), self.env() as env, m2_fakes(env):
+                walk(self, env)
+                env.git.head = G_2
+                env.lane(self, "dx2-gated")
+                if replayed:
+                    env.replay(self, "dx2-smoke-rec", build_for=env.output_for)
+                else:
+                    env.lane(self, "dx2-smoke-rec", build_for=env.output_for)
+                code, sources, err = env.call2("sources", "dx2-smoke-rec")
+                self.assertEqual(code, dx.EXIT_OK, err)
+                lane = "dx2-smoke-rec-2" if replayed else "dx2-smoke-rec"
+                (rec,) = env.jobs_of(lane)
+                calls = env.base / "calls"
+                entry = env.base / "fake-gated/scripts/neural/run_cases_entry.py"
+                entry.parent.mkdir(parents=True)
+                entry.write_text(f"import sys\nopen({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
+                stub = (f"dx() {{ if [ \"$1\" = sources ]; then printf '%s' {shlex.quote(json.dumps(sources))}; "
+                        f"else echo \"dx $*\" >> {shlex.quote(str(calls))}; fi; }}\n")
+                gated = roots.replace("G=/home/klottick/repos/spire-learn-gated", f"G={shlex.quote(str(env.root))}")
+                script = stub + gated + f"G={shlex.quote(str(entry.parents[2]))}\n" + block  # FR stays the root's
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], capture_output=True, text=True,
+                                      env={"PATH": os.environ["PATH"], "HOME": str(env.base)}, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                build, collection = calls.read_text().splitlines()
+                chunks = build.split("--chunks ", 1)[1].split(" ", 1)[0]
+                self.assertEqual(chunks, rec["entry_output"])
+                self.assertTrue(collection.startswith("dx collection --smoke --manifest "))
 
     def test_replay_refused_without_a_halt(self):
         with self.env() as env, m2_fakes(env):

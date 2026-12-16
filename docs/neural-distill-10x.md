@@ -370,13 +370,16 @@ or exit 2 when the evidence it reads is breached) unless:
     v1.2.9 (`docs/gym-repin.md:182`).
 - **M2-R1. The smoke.** A smoke failure is a STOP and becomes a fix PR. It is replayed only on a user ruling
   (Replaying a failed M2 lane).
-  - Lane `dx2-smoke-rec`, then `dx sources dx2-smoke-rec`.
-  - Build the smoke collection from the one recorded chunk, then check it. `dx collection` runs only if the build
-    exited 0:
+  - Lane `dx2-smoke-rec`, then `dx sources dx2-smoke-rec`. Its `lane` and `jobs[0].job` name the recording the
+    collection is built from: `dx2-smoke-rec`'s own, or its replay `dx2-smoke-rec-2`'s.
+  - Build the smoke collection from that one recorded chunk, then check it. Each command runs only if the one before
+    it exited 0:
 
     ```bash
-    python3.12 "$G/scripts/neural/run_cases_entry.py" train --cycle 3 --selection elite-boss-v1 \
-      --chunks "$FR/dx2-smoke-rec/dx2-smoke-rec.c-000.a1/run" --out "$DX/smoke/run-cases" \
+    pick='import json, sys; d = json.load(sys.stdin); print(d["lane"], d["jobs"][0]["job"], sep="/")'
+    sources="$(dx sources dx2-smoke-rec)" && chunk="$(python3.12 -c "$pick" <<<"$sources")" \
+      && python3.12 "$G/scripts/neural/run_cases_entry.py" train --cycle 3 --selection elite-boss-v1 \
+        --chunks "$FR/$chunk/run" --out "$DX/smoke/run-cases" \
       && dx collection --smoke --manifest "$DX/smoke/run-cases/manifest.json"
     ```
 
@@ -471,8 +474,13 @@ A failed M2 lane `L` is replayed only on a user ruling, recorded in the ledger, 
    `L-2` was never specced or admitted. `spec L-3` always refuses (exit 6).
 
 Every later M2 lane runs at that same `G_RUN`. Each reads `L` through `L-2`; `L` itself is never settled, and its
-charge stays in the project commitment. `dx2-lab`'s replay refuses (exit 6): its prerequisite re-derives the
-projection, which records the ledger as it stood before the failure. That needs its own user ruling.
+charge stays in the project commitment. `dx2-lab`'s prerequisite re-derives the GO projection from the commitments
+now, and the stored projection records them as they stood before `dx2-lab` was booked. So `spec dx2-lab-2` refuses
+(exit 6) whenever the failed lane's reconciled charge changes the projection, which any positive charge does; that
+needs its own user ruling. A failure reconciled at zero CPU-s can leave the stored GO matching, and then the usual
+replay checks apply.
+
+M2-R3's `dx-col` paths need no such change: `dx-col` is an M1 lane, and M1's lanes are never replayed.
 
 ## M2 cost table (core-h, expected)
 

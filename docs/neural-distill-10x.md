@@ -418,9 +418,10 @@ or exit 2 when the evidence it reads is breached) unless:
   `$DX/gates/report.json` once.
 - **M2-R8. Results.** Write the M2 results doc in its own PR. It records:
   - `G_2` (and `G_3`, after a replay's pin move), its clean state and the Gym pin, and `G_C` (fix 2's controller
-    pin, `spire-learn-steps` only) after a resume;
+    pin, `spire-learn-steps` only) after a resume, and `G_C2` (fix 3's) after the drop;
   - every document's SHA;
-  - the label counts;
+  - the label counts, and after the drop: shard 20012 and its 256 planned fights left out (9,458 labelled), both
+    failed jobs and their charge, and that the stuck fight is unknown;
   - the realised passes over the train rows: `counters.rows_seen / dataset.train_prefix_rows`, from the train
     `summary.json`. Do not use its `passes`, which counts the permutations started: it reads 6 where about 5.77
     passes were consumed;
@@ -561,6 +562,68 @@ The worksheet at the state `dx2-lab` stopped in (c1 = 40.799175 CPU-s per fight)
 | `dx2-lab-r`: last-launch floor (core-h, a check) | 81.28 |
 | Forecast need at `dx2-lab-s` (peak at `dx2-train`; cap 240) | 190.44 |
 | Ledger need at `dx2-lab-s` (cap 800) | 757.13 |
+
+## Dropping shard 20012 (user ruling 2026-12-17)
+
+`dx2-lab-s` ran shard 20012 alone and timed out again at its 14,400 s bound (job `dx2-lab-s.s-20012.a1`, exit 124,
+no output); one worker spent the four hours on a single fight. The user ruled "Drop 20012, finish M2": the shard's
+256 planned train fights leave the labelled set, so the dataset covers 9,458 fights. `dx2-lab-r` labels the 23
+unstarted shards, and M2 continues as planned. Fix 3 changes only the controller (`DROPPED_SHARDS = (20012,)` in
+`distill_10x.py`). Run each command on its own and stop at the first nonzero exit:
+
+1. Close `dx2-lab-s`, then record the ruling by clearing its HALT:
+
+   ```bash
+   python3.12 "$G/scripts/neural/cpu_budget.py" close-lane --state-dir "$HOME/scratch/spire-learn/run-search" \
+     --cap 700 --name dx2-lab-s
+   python3.12 "$G/scripts/neural/cpu_budget.py" clear-halt --state-dir "$HOME/scratch/spire-learn/run-search" \
+     --cap 700 --reason "<the user's ruling>"
+   ```
+
+2. Move only `spire-learn-steps` to fix 3's merge SHA, with fix 2's checks for that checkout (step 2 of "Resuming
+   bulk labelling after a failed chunk"), and record it as `G_C2`, never overwriting `G_C` or any other record:
+
+   ```bash
+   G_C2="$(git -C /home/klottick/repos/spire-learn-steps rev-parse HEAD)"
+   [ "$G_C2" = "$sha" ] && (set -C; printf '%s\n' "$G_C2" > ~/scratch/spire-learn/distill-10x/G_C2)
+   ```
+
+   `$G` and `G_RUN` stay at `G_3`: never switch `$G`, and never set `G_RUN` to `G_C2`.
+3. Lane `dx2-lab-r`: `dx spec dx2-lab-r` and its three printed commands. Its spec is the one fix 2 renders: shards
+   20016-20038 in shard order, parallel 2, at `dx2-lab`'s 4,380 s timeout, booked `ceil_core_h(1.5 x c1 x F_U /
+   3600)` = 95.504069 core-h, with its last-launch floor (81.28) a check.
+4. `dx labels dx2-lab`. It refuses (exit 6) until `dx2-lab-r` has settled, then reports 37 shards: `dx2-lab`'s 14
+   successes and `dx2-lab-r`'s 23, every shard of 20001-20038 but 20012 exactly once.
+5. `dx dataset`, recorded as in M2-R4. Its document also records `dropped_shards` `[20012]`, `dropped_fights`
+   (256, from the manifest), `dropped_jobs`, `planned_fights` 9,458 with `planned_fights_by_split`, and the ruling
+   (`drop_ruling`). The collection is unchanged and still checks as `PLANNED` (9,714 fights): only the labelled set
+   shrinks. Projected passes use the real train rows. Then on to M2-R5.
+
+The drop holds only when `dx2-lab-s` is closed, the ledger's history holds exactly one HALT naming it (its one job,
+failed), that job's record and booking both say `failed`, the record is valid against its booking and its end shows
+a runner timeout, and its shard is exactly `DROPPED_SHARDS`. In any other state the reading is fix 2's:
+`dx2-lab-r` and every later lane need `dx2-lab-s` settled, and refuse (exit 6). `spec dx2-lab-r` also refuses while
+the ledger is HALTed (so while `dx2-lab-s` is open). In the drop, `dx2-lab-s` is never settled and never read: no
+output of shard 20012, from either failed job, enters the labels, and `dx2-lab-s`'s charge stays in the project
+commitment. A timeout or failure in `dx2-lab-r` is a STOP.
+
+The M2 results doc must report the drop: shard 20012 and its 256 planned train fights left the labelled set (9,458
+of the 9,714 planned fights labelled), both failed jobs and their charge, and that the fight that stalled the worker
+for four hours is unknown (neither failed job left any output to identify it).
+
+The worksheet at the state `dx2-lab-s` stopped in (c1 = 40.799175 CPU-s per fight):
+
+| Figure | Value |
+|---|---:|
+| `dx2-lab-s`'s reconciled charge (core-h) | 6.59 |
+| C after `close-lane dx2-lab-s` (core-h) | 97.80 |
+| Ledger committed after `close-lane dx2-lab-s` (core-h) | 664.48 |
+| `dx2-lab-r`: F_U (fights) | 5,618 |
+| `dx2-lab-r`: R_r = ceil_core_h(1.5 x c1 x F_U / 3,600) (core-h) | 95.504069 |
+| `dx2-lab-r`: E_r = c1 x F_U / 3,600 (core-h) | 63.67 |
+| `dx2-lab-r`: last-launch floor (core-h, a check) | 81.28 |
+| Forecast need at `dx2-lab-r` (peak at `dx2-train`; cap 240) | 194.13 |
+| Ledger need at `dx2-lab-r` (cap 800) | 760.82 |
 
 ## M2 cost table (core-h, expected)
 

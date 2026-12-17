@@ -601,9 +601,11 @@ unstarted shards, and M2 continues as planned. Fix 3 changes only the controller
 
 The drop holds only when `dx2-lab-s` is closed, the ledger's history holds exactly one HALT naming it (its one job,
 failed), that job's record and booking both say `failed`, the record is valid against its booking and its end shows
-a runner timeout, and its shard is exactly `DROPPED_SHARDS`. In any other state the reading is fix 2's:
-`dx2-lab-r` and every later lane need `dx2-lab-s` settled, and refuse (exit 6). `spec dx2-lab-r` also refuses while
-the ledger is HALTed (so while `dx2-lab-s` is open). In the drop, `dx2-lab-s` is never settled and never read: no
+a runner timeout, `dx2-lab`'s failed job of the same shard also timed out, both failed jobs' learners were clean at
+`G_RUN`, its shard is exactly `DROPPED_SHARDS`, and the ledger is not HALTed now. In any other state the reading is
+fix 2's: `dx2-lab-r` and every later lane need `dx2-lab-s` settled, and refuse (exit 6). While the ledger is HALTed,
+every command that depends on the drop refuses (exit 6): `labels dx2-lab`, `dataset`, `admit`, `student`, `gate`,
+`report` and every later M2 `spec`. Nothing continues until the user's ruling clears the HALT. In the drop, `dx2-lab-s` is never settled and never read: no
 output of shard 20012, from either failed job, enters the labels, and `dx2-lab-s`'s charge stays in the project
 commitment. A timeout or failure in `dx2-lab-r` is a STOP.
 

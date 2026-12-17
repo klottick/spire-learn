@@ -80,6 +80,12 @@ distill_10x.py ... report                                 # the three-arm report
   now and the collection checked again. ``dx2-lab`` is then read only through its partial evidence (its successful
   jobs), and the labels are the union with ``dx2-lab-s`` and ``dx2-lab-r``, each shard exactly once. Otherwise both
   lanes STOP and are no one's predecessors. Neither is replayed. Nothing of this runs in a container.
+- **Dropping the straggler's shard** (fix 3, user ruling 2026-12-17, ``DROPPED_SHARDS``): when ``dx2-lab-s`` closed
+  on its one job's runner timeout (exactly one HALT naming it, the record and booking both ``failed``, the record
+  valid against its booking) and its shard is exactly ``DROPPED_SHARDS`` (``straggler_drop``), ``dx2-lab-s`` is no
+  predecessor (its charge stays in C), ``dx2-lab-r`` and every later lane proceed without it, and the bulk labels are
+  ``dx2-lab``'s successes and ``dx2-lab-r``, every scheduled shard but the dropped one exactly once. The dataset
+  document records the drop; the collection's ``PLANNED`` check is unchanged. Any other state reads as fix 2.
 - **The collection** (I5): the manifest read once (its SHA-256 is the collection SHA), ``elite-boss-v1`` of cycle 2
   round 34 (the smoke: 3, 35) with the identity pins, its sources exactly the recording lane's jobs by recorded
   digest, and every shard exactly ``run_cases.plan_train_shards`` recomputed from the jobs' recorded fight starts and
@@ -1269,17 +1275,140 @@ def resume_handoff(plan: rss.Plan, facts) -> dict:
             "checked_collection_sha256": checked["sha256"]}
 
 
-def settle_predecessors(facts, lane: str, lanes: dict) -> None:
+# -- fix 3: dropping the straggler's shard (user ruling 2026-12-17) ----------------------------------------------------
+
+DROPPED_SHARDS = (20012,)  # the ruling: the shard dx2-lab-s timed out on, twice, leaves the labelled set
+DROP_RULING = ("user ruling 2026-12-17, 'Drop 20012, finish M2': dx2-lab-s timed out on shard 20012 at its 14,400 s "
+               "bound (as dx2-lab's job had at 4,380 s), so the shard's 256 planned fights leave the labelled set; "
+               "dx2-lab-r labels the 23 unstarted shards and M2 finishes as planned")
+_STRAGGLER_JOB_FAILED = re.compile(rf"lane {re.escape(STRAGGLER)}: job ({re.escape(STRAGGLER)}\.[^ ]+) failed "
+                                   r"\(([^()]*)\)\Z")
+TIMEOUT_EXIT = 124  # the runner's exit status for a job it timed out
+
+
+def straggler_drop(facts, lanes: dict | None = None) -> dict:
+    """The drop mode's evidence (fix 3): a resumed ``dx2-lab`` (``lab_partial``) whose straggler failed as the ruling
+    describes. ``dx2-lab-s`` is closed, its stored spec the one regenerated now and admitted with its limits; exactly
+    one HALT in the ledger's history names it, ``lane dx2-lab-s: job <jid> failed (<outcome>)`` of its one scheduled
+    job; the ledger booked exactly that job, whose host record passes ``cpu_budget.validate_job_record`` against its
+    booking and is the rendering of its scheduled job; the record's end status and the booking's are both ``failed``,
+    and the end shows a runner timeout (exit 124 in the record and ``timed_out`` in its digested
+    ``manifest-final.json``); ``dx2-lab``'s failed job also timed out the same way; both failed jobs' learners
+    were clean at ``--g-run`` (``_learner_at_g_run``); and the straggler's shards are exactly ``DROPPED_SHARDS``. Any
+    breach is a STOP (the mode does not hold). With all of that standing, a ledger HALTed now is ``DropHalted``: the
+    drop holds only on a clear ledger, the same for every command."""
+    plan = facts.plan
+    lanes = facts.lanes() if lanes is None else lanes
+    if not lab_resumed(facts, lanes):
+        raise Stop(f"lane {LAB} is not resumed: there is no straggler to drop")
+    partial = lab_partial(facts, lanes)
+    status = (lanes.get(STRAGGLER) or {}).get("status")
+    if status != "closed":
+        raise Stop(f"lane {STRAGGLER} is {'not admitted' if status is None else status}, not closed: its shard is "
+                   "not dropped")
+    ledger = ledger_view(plan)
+    named = [reason for reason in ledger["halts"] if _halted_lane([reason], STRAGGLER) is not None]
+    if len(named) != 1:
+        raise Stop(f"lane {STRAGGLER}: the ledger's history holds {len(named)} HALTs naming it, not exactly one failed "
+                   "job")
+    match = _STRAGGLER_JOB_FAILED.match(named[0])
+    if match is None:
+        raise Stop(f"lane {STRAGGLER}'s HALT ({named[0]}) names no failed job")
+    jid = match.group(1)
+    spec, _, _ = build_lane(plan, facts, STRAGGLER, lanes)
+    _stored_spec(plan, STRAGGLER, spec)
+    scheduled = {cb.job_id(STRAGGLER, job["label"]): job for job in spec["jobs"]}
+    if list(scheduled) != [jid]:
+        raise Stop(f"lane {STRAGGLER}'s HALT names job {jid}, not its one scheduled job {sorted(scheduled)}")
+    booked = facts.booked(STRAGGLER)
+    if booked != [jid]:
+        raise Stop(f"lane {STRAGGLER}: the ledger booked {booked}, not exactly {jid}")
+    try:
+        records = facts.records(STRAGGLER)
+    except rss.StepsError as error:
+        raise Stop(f"lane {STRAGGLER}: {error}") from None
+    if [rec["job_id"] for rec in records] != [jid]:
+        raise Stop(f"lane {STRAGGLER}: its host records {[rec['job_id'] for rec in records]} are not exactly {jid}")
+    header = _admitted_as_specced(ledger, STRAGGLER, spec)
+    booking = ledger["jobs"].get(jid)
+    checked = cb.validate_job_record(records[0], jid, booking, logs_dir=nr.state_directory() / cb.LOGS_SUBDIR)
+    if not isinstance(checked, cb.ValidRecord):
+        raise Stop(f"lane {STRAGGLER}: job {jid}'s host record contradicts its booking ({checked})")
+    rec = checked.rec
+    _check_job(plan, STRAGGLER, jid, scheduled[jid], rec, header, success=False)
+    end = rec.get("end") if isinstance(rec.get("end"), dict) else {}
+    outcome = (booking or {}).get("end_status")
+    if (rec.get("phase") != "ended" or rec.get("expected_failure") is not None or end.get("status") != "failed"
+            or outcome != "failed"):
+        raise Stop(f"lane {STRAGGLER}: job {jid}'s record (end status {end.get('status')!r}) and booking (end status "
+                   f"{outcome!r}) do not both show the failure its HALT names")
+    if not (_exact(end.get("final_exit_status"), TIMEOUT_EXIT) and pl.timed_out(rec)):
+        raise Stop(f"lane {STRAGGLER}: job {jid} failed without a runner timeout (exit "
+                   f"{end.get('final_exit_status')!r}): only a timed-out straggler is dropped")
+    original = partial["failed"]
+    original_end = original["record"].get("end") if isinstance(original["record"].get("end"), dict) else {}
+    if not (_exact(original_end.get("final_exit_status"), TIMEOUT_EXIT) and original["timed_out"]):
+        raise Stop(f"lane {LAB}: job {original['job']} failed without a runner timeout (exit "
+                   f"{original_end.get('final_exit_status')!r}): only a shard that timed out twice is dropped")
+    for name, failed_rec in ((LAB, original["record"]), (STRAGGLER, rec)):
+        _learner_at_g_run(plan, name, failed_rec)
+    shards = tuple(sorted(_shard_of(job) for job in spec["jobs"]))
+    if shards != DROPPED_SHARDS:
+        raise Stop(f"lane {STRAGGLER} labelled shards {list(shards)}, not the ruling's {list(DROPPED_SHARDS)}")
+    if ledger["halted"]:  # the drop is a ruling's state: under any HALT nothing that depends on it proceeds
+        raise DropHalted(f"the ledger is HALTed: the drop of shards {list(DROPPED_SHARDS)} needs the user's ruling "
+                         "recorded by clear-halt before anything that depends on it proceeds")
+    return {"job": jid, "lab_job": original["job"], "shards": list(shards), "outcome": match.group(2),
+            "timed_out": True, "charge_cpu_s": booking.get("charge_cpu_s"), "ruling": DROP_RULING}
+
+
+class DropHalted(Stop):
+    """The drop's evidence stands but the ledger is HALTed now: a STOP everywhere, never a fallback to fix 2."""
+
+
+def _learner_at_g_run(plan: rss.Plan, lane: str, rec: dict) -> None:
+    """A failed job's recorded learner (``require_success``'s revision evidence, without its success checks): clean
+    and unchanged, and every recorded revision (registration, end, start, finish) ``--g-run`` with no dirty path."""
+    jid, end = rec["job_id"], rec.get("end") if isinstance(rec.get("end"), dict) else {}
+    if end.get("learner_clean") is not True or end.get("learner_changed") is not False:
+        raise Stop(f"lane {lane}: job {jid}'s learner was not clean and unchanged (learner_clean "
+                   f"{end.get('learner_clean')!r}, learner_changed {end.get('learner_changed')!r})")
+    for label, state in (("registration", rec.get("revision")), ("end", end.get("revision")),
+                         ("start", end.get("learner_start")), ("finish", end.get("learner_end"))):
+        if not (isinstance(state, dict) and state.get("head") == plan.g_run and state.get("dirty") == []):
+            raise Stop(f"lane {lane}: job {jid}'s learner at {label} is {state!r}, not clean at --g-run {plan.g_run}")
+
+
+def straggler_dropped(facts, lanes: dict | None = None) -> dict | None:
+    """``straggler_drop``'s evidence when the drop mode holds, else None: every other state keeps fix 2's reading
+    (``dx2-lab-s`` must settle). A drop whose evidence stands while the ledger is HALTed raises ``DropHalted``, a STOP
+    for every command that depends on it."""
+    try:
+        return straggler_drop(facts, lanes)
+    except DropHalted:
+        raise
+    except Stop:
+        return None
+
+
+def settle_predecessors(facts, lane: str, lanes: dict) -> dict | None:
     """Every M2 lane before ``lane`` (a base lane) settled, each as its effective lane; a resumed ``dx2-lab``
-    (``lab_resumed``) through its partial evidence, and the resume lanes only then (otherwise they are skipped)."""
+    (``lab_resumed``) through its partial evidence, and the resume lanes only then (otherwise they are skipped). In
+    the drop mode (fix 3, ``straggler_dropped``) ``dx2-lab-s`` stands for its drop evidence, never settled. Returns
+    that evidence (None outside the drop mode), read once here."""
     resumed = lab_resumed(facts, lanes)
+    dropped = (straggler_dropped(facts, lanes) if resumed and STRAGGLER in M2_ORDER[:M2_ORDER.index(lane)]
+               else None)
     for earlier in M2_ORDER[:M2_ORDER.index(lane)]:
         if earlier == LAB and resumed:
             lab_partial(facts, lanes)
         elif earlier in RESUME_LANES and not resumed:
             continue
+        elif earlier == STRAGGLER and dropped is not None:
+            continue  # straggler_dropped checked its evidence
         else:
             _settled(facts, effective_lane(facts, earlier, lanes), lanes)
+    return dropped
 
 
 # -- the label rule and the serial booking forecast ------------------------------------------------------------------
@@ -1892,33 +2021,42 @@ def _prerequisite_bulk_labels(plan, facts):
     return {**projection, "checked_collection_sha256": checked["sha256"]}
 
 
-def label_union(facts, *, smoke: bool = False) -> tuple[tuple[str, ...], list[dict]]:
-    """The label lanes' chunks every dataset read takes (``labels_contract``), and the lanes read: the smoke's, or
-    ``dx2-lab1`` and ``dx2-lab``. A resumed ``dx2-lab`` (fix 2) gives its successful jobs' chunks, then
-    ``dx2-lab-s``'s and ``dx2-lab-r``'s, which together must cover ``dx2-lab``'s scheduled shards exactly once and
-    never hold its failed job; otherwise VOID."""
+def label_union(facts, *, smoke: bool = False) -> tuple[tuple[str, ...], list[dict], dict | None]:
+    """The lanes read, the label lanes' chunks every dataset read takes (``labels_contract``) and the drop evidence:
+    the smoke's lanes, or ``dx2-lab1`` and ``dx2-lab``, with no drop (None). A resumed ``dx2-lab`` (fix 2) gives
+    ``dx2-lab1``'s chunk and ``resumed_bulk_labels``: its successful jobs' chunks, then ``dx2-lab-s``'s and
+    ``dx2-lab-r``'s, which together must cover ``dx2-lab``'s scheduled shards exactly once and never hold its failed
+    job; in the drop mode (fix 3) ``dx2-lab-r``'s alone, every shard but ``DROPPED_SHARDS``, with ``straggler_drop``'s
+    evidence as the third item. Otherwise VOID."""
     if smoke or not lab_resumed(facts):
         lanes = LABEL_LANES[smoke]
-        return lanes, [job for lane in lanes for job in labels_contract(facts, lane)]
+        return lanes, [job for lane in lanes for job in labels_contract(facts, lane)], None
     first = labels_contract(facts, "dx2-lab1")
-    return ("dx2-lab1", LAB, *RESUME_LANES), first + resumed_bulk_labels(facts)
+    lanes, bulk, dropped = resumed_bulk_labels(facts)
+    return ("dx2-lab1", *lanes), first + bulk, dropped
 
 
-def resumed_bulk_labels(facts) -> list[dict]:
+def resumed_bulk_labels(facts) -> tuple[tuple[str, ...], list[dict], dict | None]:
     """A resumed ``dx2-lab``'s bulk labels (fix 2), as ``label_union`` and ``labels dx2-lab`` read them: its
     successful jobs' chunks (``lab_partial_chunks``), then the settled ``dx2-lab-s``'s and ``dx2-lab-r``'s (an
     unsettled resume lane is a STOP), covering ``dx2-lab``'s scheduled shards exactly once and never its failed job
-    (otherwise VOID)."""
+    (otherwise VOID). In the drop mode (fix 3, ``straggler_dropped``) ``dx2-lab-s`` is never read: the successes and
+    ``dx2-lab-r`` cover every scheduled shard but ``DROPPED_SHARDS`` exactly once, and no job of a dropped shard
+    (either failed job's) is read. Returns the lanes read, the chunks and the drop evidence (None outside the mode)."""
     evidence = lab_partial(facts)
-    bulk = [job for lane in (LAB, *RESUME_LANES) for job in labels_contract(facts, lane)]
-    wanted = sorted(_shard_of(job) for job in evidence["spec"]["jobs"])
+    dropped = straggler_dropped(facts)
+    lanes = (LAB, REST) if dropped is not None else (LAB, *RESUME_LANES)
+    bulk = [job for lane in lanes for job in labels_contract(facts, lane)]
+    skipped = set(DROPPED_SHARDS) if dropped is not None else set()
+    wanted = sorted(_shard_of(job) for job in evidence["spec"]["jobs"] if _shard_of(job) not in skipped)
     found = [job["shard"] for job in bulk]
     if sorted(found) != wanted or len(set(found)) != len(found):
-        raise _void(f"the resumed {LAB}'s successful jobs, {STRAGGLER} and {REST} label shards {sorted(found)}, not "
-                    f"{LAB}'s scheduled {wanted} exactly once")
-    if any(job["job"] == evidence["failed"]["job"] for job in bulk):
-        raise _void(f"the resumed {LAB}'s labels hold its failed job {evidence['failed']['job']}")
-    return bulk
+        raise _void(f"the resumed {LAB}'s bulk labels ({', '.join(lanes)}) label shards {sorted(found)}, not "
+                    f"{LAB}'s scheduled {wanted} exactly once{' (its dropped shards excluded)' if skipped else ''}")
+    failed = {evidence["failed"]["job"], *([dropped["job"]] if dropped is not None else [])}
+    if any(job["job"] in failed for job in bulk):
+        raise _void(f"the resumed {LAB}'s labels hold a failed job ({', '.join(sorted(failed))})")
+    return lanes, bulk, dropped
 
 
 def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
@@ -1928,10 +2066,11 @@ def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
     SHA-256 the job record's digest of ``label/chunk-manifest.json``."""
     plan = facts.plan
     collection = collection_contract(facts, collection_manifest(plan, smoke=smoke), smoke=smoke)
-    label_lanes, jobs = label_union(facts, smoke=smoke)
+    label_lanes, jobs, dropped = label_union(facts, smoke=smoke)
     pin = {"manifest": collection_manifest(plan, smoke=smoke), "sha256": collection["sha256"],
            "shards": [(shard["index"], shard["split"], shard["entries"]) for shard in collection["shards"]]}
-    wanted = smoke_label_shards(pin) if smoke else [shard["index"] for shard in collection["shards"]]
+    wanted = smoke_label_shards(pin) if smoke else [shard["index"] for shard in collection["shards"]
+                                                    if dropped is None or shard["index"] not in DROPPED_SHARDS]
     for job in jobs:  # each verified chunk was labelled from the collection checked here, not one read elsewhere
         if job["run_cases_sha256"] != collection["sha256"]:
             raise _void(f"job {job['job']}'s chunk was labelled from collection {job['run_cases_sha256']}, not the "
@@ -1963,6 +2102,17 @@ def derive_dataset(facts, *, smoke: bool = False) -> tuple[dict, bytes]:
         "decision_rows_note": "the decision's about 224k rows are its total-row figure (train plus validation)",
         "steps": STEPS, "batch_rows": BATCH_ROWS,
         "projected_passes": STEPS * BATCH_ROWS / train_rows if train_rows else None}
+    if dropped is not None:  # fix 3: the labelled set without the dropped shards; the collection is unchanged
+        kept = [shard for shard in collection["shards"] if shard["index"] not in DROPPED_SHARDS]
+        document.update({
+            "dropped_shards": list(DROPPED_SHARDS),
+            "dropped_fights": sum(shard["entries"] for shard in collection["shards"]
+                                  if shard["index"] in DROPPED_SHARDS),
+            "dropped_jobs": sorted([dropped["lab_job"], dropped["job"]]),  # never read
+            "planned_fights": sum(shard["entries"] for shard in kept),
+            "planned_fights_by_split": {split: sum(shard["entries"] for shard in kept if shard["split"] == split)
+                                        for split in ("train", "validation")},
+            "drop_ruling": dropped["ruling"]})
     return document, data
 
 
@@ -2694,6 +2844,8 @@ def derive_gate(facts) -> dict:
         arms = {}
         for player, lane in GATE_LANES:
             arms.update(arm_contract(facts, lane, panel, cases, student=student if player == "s1b" else None))
+    except DropHalted:  # fix 3: a HALT under the drop is a STOP for the user, not VOID evidence
+        raise
     except Stop as stop:  # the gate reads only settled evidence: anything else is no evidence
         raise _void(f"gate DISTILL-10X: {stop}") from None
     for player in GATE_PLAYERS:
@@ -2928,7 +3080,7 @@ def cmd_spec_m2(facts, lane: str) -> dict:
     base = M2_REPLAYS.get(lane, lane)
     if base in RESUME_LANES:
         resume_refusal(facts, lane, lanes)
-    settle_predecessors(facts, base, lanes)
+    dropped = settle_predecessors(facts, base, lanes)  # carried forward: nothing is read after the spec is written
     m1 = m1_evidence(plan)
     if lane in lanes:
         raise Stop(f"lane {lane} was already admitted ({lanes[lane]['status']}); lane names are never reused")
@@ -2985,6 +3137,8 @@ def cmd_spec_m2(facts, lane: str) -> dict:
         out["prerequisite"] = checked
     if base != lane:
         out["replay_of"] = base
+    if dropped is not None:  # fix 3: dx2-lab-s stood for its drop evidence among the predecessors
+        out["dropped_straggler"] = dropped
     return out
 
 
@@ -3062,9 +3216,11 @@ def main(argv=None) -> int:
                 out = collection_contract(facts, args.manifest, smoke=args.smoke)
             elif args.command == "labels":
                 if args.lane == LAB and lab_resumed(facts):  # fix 2: the logical dx2-lab is the bulk union
-                    jobs = resumed_bulk_labels(facts)
-                    out = {"lane": args.lane, "resumed": True, "lanes": [LAB, *RESUME_LANES], "jobs": jobs,
+                    read, jobs, dropped = resumed_bulk_labels(facts)
+                    out = {"lane": args.lane, "resumed": True, "lanes": list(read), "jobs": jobs,
                            "totals": label_totals(jobs)}
+                    if dropped is not None:
+                        out["dropped_shards"] = list(DROPPED_SHARDS)
                 else:
                     jobs = labels_contract(facts, args.lane)
                     out = {"lane": args.lane, "jobs": jobs, "totals": label_totals(jobs)}

@@ -2880,7 +2880,7 @@ class ChainEnv(M2Env):
         c1 = 2.2 * 2 * rss.bound_core_h(8, 3600) * 3600 / (0.5 * figures["rest"] + figures["last2"])
         return c1 * figures["first"]
 
-    def partial_lab(self, case, *, fail_at: int = 2, after: int = 2) -> dict:
+    def partial_lab(self, case, *, fail_at: int = 2, after: int = 2, timed_out: bool = True) -> dict:
         """``spec dx2-lab`` and its admission, then the lane stops as M2's did (fix 2): its first ``fail_at`` jobs
         succeed, the next times out (exit 124; the supervisor HALTs the ledger naming it), the ``after`` jobs running
         beside it succeed, and the rest never start (no booking). The lane stays open and the HALT stands."""
@@ -2892,7 +2892,7 @@ class ChainEnv(M2Env):
             self.record("dx2-lab", job, build=self.label_output(int(flag(job["args"], "--shards").split(":")[0]),
                                                                 smoke=False))
         failed = jobs[fail_at]
-        self.record("dx2-lab", failed, build=self.trivial_output(failed), status="failed", timed_out=True)
+        self.record("dx2-lab", failed, build=self.trivial_output(failed), status="failed", timed_out=timed_out)
         with self.ledger() as ledger:
             ledger.halt(f"lane dx2-lab: job {cb.job_id('dx2-lab', failed['label'])} failed (failed)")
         return out
@@ -2906,7 +2906,33 @@ class ChainEnv(M2Env):
         got["rest"] = self.label_lane(case, "dx2-lab-r")
         return got
 
-    def through(self, case, stage: str, *, replays=(), resume: dict | None = None) -> dict:
+    def straggler_fails(self, case, *, timed_out: bool = True, real_output: bool = False) -> dict:
+        """After ``partial_lab`` and the ruling (fix 3): ``spec dx2-lab-s`` and its admission, then its one job fails
+        (by a runner timeout, exit 124, unless ``timed_out`` is false; its output a real label chunk of its shard with
+        ``real_output``) and the supervisor HALTs naming it. The lane stays open and the HALT stands."""
+        code, out, err = self.call2("spec", "dx2-lab-s")
+        case.assertEqual(code, dx.EXIT_OK, f"spec dx2-lab-s: {err}")
+        self.budget(out["commands"][0])
+        (job,) = out["lane_spec"]["jobs"]
+        build = (self.label_output(int(flag(job["args"], "--shards").split(":")[0]), smoke=False) if real_output
+                 else self.trivial_output(job))
+        self.record("dx2-lab-s", job, build=build, status="failed", timed_out=timed_out)
+        with self.ledger() as ledger:
+            ledger.halt(f"lane dx2-lab-s: job {cb.job_id('dx2-lab-s', job['label'])} failed (failed)")
+        return out
+
+    def dropped(self, case, *, rest: bool = True, real_output: bool = True) -> dict:
+        """Fix 3's runbook: ``partial_lab``, the resume ruling, the straggler times out, then close-lane dx2-lab-s and
+        clear-halt with the drop ruling, then (with ``rest``) lane ``dx2-lab-r``."""
+        got = {"lab": self.partial_lab(case)}
+        self.rule(got["lab"], "test: fix PR, then resume (user ruling 2026-12-16)")
+        got["straggler"] = self.straggler_fails(case, real_output=real_output)
+        self.rule(got["straggler"], "test: drop the shard, finish M2 (user ruling 2026-12-17)")
+        if rest:
+            got["rest"] = self.label_lane(case, "dx2-lab-r")
+        return got
+
+    def through(self, case, stage: str, *, replays=(), resume: dict | None = None, drop: dict | None = None) -> dict:
         """The chain up to ``stage``: ``m1``, ``collection``, ``lab1``, ``lab``, ``dataset``, ``train``, ``admit``.
         Each lane in ``replays`` fails first (``M2Env.fail``), the user rules (``rule``) and its replay runs. With
         ``resume`` (``resume``'s options), ``dx2-lab`` stops on one failed chunk and the resume lanes label the
@@ -2939,7 +2965,9 @@ class ChainEnv(M2Env):
         case.assertEqual(code, dx.EXIT_OK, err)
         if stage == "lab1":
             return got
-        if resume is not None:
+        if drop is not None:
+            got.update(self.dropped(case, **drop))
+        elif resume is not None:
             got.update(self.resume(case, **resume))
         else:
             got["lab"] = run("dx2-lab", self.label_lane)
@@ -3678,6 +3706,26 @@ class ResumeRunbookTests(unittest.TestCase):
         self.assertNotIn("Resuming bulk labelling", text.split("# DISTILL-10X M2 runbook (S1b)", 1)[0])
 
 
+class DropRunbookTests(unittest.TestCase):
+    def test_runbook_drop_section(self):
+        """Fix 3's section: close-lane dx2-lab-s, clear-halt, the controller-only pin move recorded as G_C2 with set
+        -C, lane dx2-lab-r, dx labels dx2-lab, dx dataset and M2-R5, in that order; the results doc reports the drop
+        and the unknown stuck fight; M1's text is untouched."""
+        text = (REPO / "docs/neural-distill-10x.md").read_text()
+        m1, m2 = text.split("# DISTILL-10X M2 runbook (S1b)", 1)
+        section = m2.split("## Dropping shard 20012 (user ruling 2026-12-17)", 1)[1].split("\n## ", 1)[0]
+        steps = ["--name dx2-lab-s", "clear-halt", "distill-10x/G_C2", "`dx spec dx2-lab-r`", "`dx labels dx2-lab`",
+                 "`dx dataset`", "M2-R5"]
+        positions = [section.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("(set -C; printf '%s\\n' \"$G_C2\" > ~/scratch/spire-learn/distill-10x/G_C2)", section)
+        self.assertNotIn('git -C "$G" switch', section)
+        self.assertNotIn('G_RUN="$G_C2"', section)
+        self.assertIn("results doc must report the drop", section)
+        self.assertIn("unknown", section)
+        self.assertNotIn("Dropping shard 20012", m1)
+
+
 @contextlib.contextmanager
 def ledger_seen(**edits):
     """``ledger_view`` with ``edits[key](value)`` applied to its view: a test's other ledger history."""
@@ -3693,7 +3741,7 @@ def ledger_seen(**edits):
         yield
 
 
-class ResumeTests(_ChainCase):
+class _RefusalCase(_ChainCase):
     def refused(self, env, lane: str, text: str) -> None:
         """``spec <lane>`` STOPs naming ``text``, writing no spec and booking nothing."""
         path = dx.spec_path(env.plan2, lane)
@@ -3705,6 +3753,8 @@ class ResumeTests(_ChainCase):
         with env.ledger() as ledger:
             self.assertEqual((path.read_bytes() if path.exists() else None, ledger.snapshot()["lanes"]), before)
 
+
+class ResumeTests(_RefusalCase):
     def test_resume_lanes_and_admission_through_the_union(self):
         with self.chain() as env:
             got = env.through(self, "admit", resume={})
@@ -3790,6 +3840,10 @@ class ResumeTests(_ChainCase):
                 self.refused(env, lane, "never replayed")
             self.refused(env, "dx2-lab-2", "resumed through dx2-lab-s, dx2-lab-r")
             self.refused(env, "dx2-lab-s", "already admitted")
+            with env.facts2() as facts, patch.object(dx, "DROPPED_SHARDS", (20003,)):
+                self.assertIsNone(dx.straggler_dropped(facts))  # a straggler that settled is never dropped (fix 3)
+                with self.assertRaisesRegex(dx.Stop, "0 HALTs naming it"):
+                    dx.straggler_drop(facts)
             with env.facts2() as facts:
                 self.assertTrue(dx.lab_resumed(facts))
                 with self.assertRaisesRegex(dx.Stop, "lane dx2-lab: "):
@@ -3929,10 +3983,10 @@ class ResumeTests(_ChainCase):
                     return [{**jobs[0], "job": "dx2-lab.s-20003.a1"}]
                 return jobs
 
-            union = "dx2-lab's successful jobs, dx2-lab-s and dx2-lab-r label shards"
+            union = "dx2-lab's bulk labels (dx2-lab, dx2-lab-s, dx2-lab-r) label shards"
             for case, labels, text in (("a shard twice", rest_edited(lambda jobs: jobs + jobs[:1]), union),
                                        ("a shard missing", rest_edited(lambda jobs: jobs[1:]), union),
-                                       ("the failed job", failed_job, "hold its failed job")):
+                                       ("the failed job", failed_job, "hold a failed job")):
                 with self.subTest(case=case), patch.object(dx, "labels_contract", labels):
                     code, out, err = env.call2("dataset")
                     self.assertEqual((code, out), (dx.EXIT_VOID, None), err)
@@ -3952,9 +4006,309 @@ class ResumeTests(_ChainCase):
             self.assertEqual(code, dx.EXIT_OK, err)
             self.assertNotIn("dx2-lab.s-20003.a1", document["jobs"])
             with env.facts2() as facts:
-                lanes, jobs = dx.label_union(facts)
+                lanes, jobs, dropped = dx.label_union(facts)
+                self.assertIsNone(dropped)  # dx2-lab-s settled: no drop mode
                 self.assertEqual(lanes, ("dx2-lab1", "dx2-lab", "dx2-lab-s", "dx2-lab-r"))
                 self.assertEqual(dx.derive_dataset(facts)[0], document)
+
+
+
+# -- fix 3: dropping the straggler's shard ---------------------------------------------------------------------------
+
+class DropTests(_RefusalCase):
+    """The chain's straggler is shard 20003 (the real one is 20012): the ruling's constant stands patched to it."""
+
+    @contextlib.contextmanager
+    def chain(self):
+        with super().chain() as env, patch.object(dx, "DROPPED_SHARDS", (20003,)):
+            yield env
+
+    def test_drop_union_dataset_and_admission(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            lab = env.partial_lab(self)
+            env.rule(lab, "test: fix PR, then resume")
+            fix2_rest = dx.spec_text(env.build2("dx2-lab-r")[0])  # the rest as fix 2 renders it
+            straggler = env.straggler_fails(self, real_output=True)  # a chunk of 20003 exists in its output
+            env.rule(straggler, "test: drop 20003, finish M2")
+            with env.facts2() as facts:
+                dropped = dx.straggler_dropped(facts)
+            self.assertEqual({key: dropped[key] for key in ("job", "lab_job", "shards", "outcome", "timed_out")},
+                             {"job": "dx2-lab-s.s-20003.a1", "lab_job": "dx2-lab.s-20003.a1", "shards": [20003],
+                              "outcome": "failed", "timed_out": True})
+            self.assertEqual(dropped["ruling"], dx.DROP_RULING)
+            code, out, err = env.call2("labels", "dx2-lab")  # waits for dx2-lab-r
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            self.assertIn("lane dx2-lab-r is not admitted", err)
+            self.refused(env, "dx2-train", "lane dx2-lab-r is not admitted")
+            rest = env.label_lane(self, "dx2-lab-r")
+            # dx2-lab-r: fix 2's bytes; dx2-lab-s is no predecessor, and its charge stays in C.
+            self.assertEqual(dx.spec_path(env.plan2, "dx2-lab-r").read_text(), fix2_rest)
+            self.assertEqual(rest["dropped_straggler"]["job"], "dx2-lab-s.s-20003.a1")
+            self.assertEqual([item["lane"] for item in rest["forecast"]["later"]][:1], ["dx2-train"])
+            with env.facts2() as facts:
+                lanes = facts.lanes()
+            self.assertEqual((lanes["dx2-lab-s"]["status"], lanes["dx2-lab-s"]["reconciled_cpu_s"]), ("closed", CHARGE))
+            f_u = sum(dx.planned_entries()[shard] for shard in (20006, 20007))
+            self.assertEqual(rest["reservation_core_h"],
+                             rss.ceil_core_h(1.5 * rest["prerequisite"]["c1_cpu_s_per_fight"] * f_u / 3600))
+            # labels dx2-lab: dx2-lab's successes and dx2-lab-r, every shard but 20003 once.
+            code, labels, err = env.call2("labels", "dx2-lab")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual((labels["lanes"], labels["dropped_shards"]), (["dx2-lab", "dx2-lab-r"], [20003]))
+            self.assertEqual(sorted(item["shard"] for item in labels["jobs"]), [20001, 20002, 20004, 20005, 20006,
+                                                                              20007])
+            # The union is VOID on a shard twice or missing, or a dropped shard's chunk, even a real one.
+            real = dx.labels_contract
+
+            def rest_edited(edit):
+                def labels_of(facts, lane):
+                    jobs = real(facts, lane)
+                    return edit(jobs) if lane == "dx2-lab-r" else jobs
+                return labels_of
+
+            straggler_chunk = {"job": "dx2-lab-s.s-20003.a1", "shard": 20003}
+            for case, labels_of in (("a shard twice", rest_edited(lambda jobs: jobs + jobs[:1])),
+                                    ("a shard missing", rest_edited(lambda jobs: jobs[1:])),
+                                    ("the dropped shard", rest_edited(lambda jobs: jobs + [{**jobs[0],
+                                                                                           **straggler_chunk}]))):
+                with self.subTest(case=case), patch.object(dx, "labels_contract", labels_of):
+                    code, out, err = env.call2("dataset")
+                    self.assertEqual((code, out), (dx.EXIT_VOID, None), err)
+                    self.assertIn("(its dropped shards excluded)", err)
+                    self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+                    self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_VOID)
+            with patch.object(dx, "labels_contract", rest_edited(lambda jobs: [{**jobs[0], "job": dropped["job"]},
+                                                                               *jobs[1:]])):
+                code, _, err = env.call2("dataset")
+                self.assertEqual(code, dx.EXIT_VOID, err)
+                self.assertIn("hold a failed job", err)
+            # A HALT now (a later one) blocks every command that depends on the drop, until a ruling clears it.
+            def halted(case_name):
+                with env.ledger() as ledger:
+                    ledger.halt(f"test: a later HALT ({case_name})")
+
+            def cleared():
+                env.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(env.state), "--reason",
+                            "test: the user's ruling on the later HALT"])
+
+            halted("before the dataset")
+            for argv in (("labels", "dx2-lab"), ("dataset",)):
+                code, out, err = env.call2(*argv)
+                self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+                self.assertIn("the ledger is HALTed: the drop of shards [20003]", err)
+            self.assertFalse(os.path.lexists(dx.dataset_path(env.plan2, smoke=False)))
+            self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "dataset.json")))
+            with env.facts2() as facts, self.assertRaises(dx.DropHalted):
+                dx.straggler_dropped(facts)
+            cleared()
+            # The dataset document records the drop; the collection itself is still PLANNED (unchanged).
+            code, document, err = env.call2("dataset")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            manifest = json.loads(dx.collection_manifest(env.plan2, smoke=False).read_text())
+            entries = {block["index"]: (block["split"], block["entries"]) for block in manifest["shards"]}
+            kept = {index: value for index, value in entries.items() if index != 20003}
+            self.assertEqual(document["dropped_shards"], [20003])
+            self.assertEqual(document["dropped_fights"], entries[20003][1])
+            self.assertEqual(document["dropped_jobs"], ["dx2-lab-s.s-20003.a1", "dx2-lab.s-20003.a1"])
+            self.assertEqual(document["planned_fights"], sum(n for _, n in kept.values()))
+            self.assertEqual(document["planned_fights"], dx.planned_fights()["total"] - entries[20003][1])
+            self.assertEqual(document["planned_fights_by_split"],
+                             {split: sum(n for s, n in kept.values() if s == split) for split in ("train",
+                                                                                                  "validation")})
+            self.assertEqual(document["drop_ruling"], dx.DROP_RULING)
+            self.assertEqual(document["fights"], document["planned_fights"])
+            self.assertEqual(document["projected_passes"], dx.STEPS * dx.BATCH_ROWS / document["rows"]["train"])
+            self.assertEqual(sorted(item["shard"] for item in document["jobs"].values()),
+                             sorted(set(entries) - {20003}))
+            self.assertFalse({"dx2-lab-s.s-20003.a1", "dx2-lab.s-20003.a1"} & set(document["jobs"]))
+            with env.facts2() as facts:
+                self.assertEqual(dx.collection_contract(facts, dx.collection_manifest(env.plan2, smoke=False))
+                                 ["counts"]["fights"], dx.planned_fights()["total"])
+                self.assertEqual(dx.derive_dataset(facts)[0], document)
+                with self.assertRaisesRegex(dx.Stop, "lane dx2-lab-s HALTed the ledger"):
+                    dx.settled(facts, "dx2-lab-s")  # the straggler is never settled
+            # Train, admit and the student through the union; the later lanes need no dx2-lab-s.
+            env.lane(self, "dx2-train", build_for=lambda job: env.train_output(document["dataset_sha256"]))
+            halted("before admit")
+            with rss.bind_root(env.root):
+                registry = ei.registry_path(dx.EPOCH)
+            before = registry.read_bytes() if registry.exists() else None
+            for argv in (("admit",), ("spec", "dx2-rs-s1b")):
+                code, out, err = env.call2(*argv)
+                self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+                self.assertIn("the ledger is HALTed", err)
+            self.assertEqual(registry.read_bytes() if registry.exists() else None, before)
+            cleared()
+            code, admitted, err = env.call2("admit")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(admitted["dataset_sha256"], document["dataset_sha256"])
+            self.assertEqual(env.call2("student")[0], dx.EXIT_OK)
+            halted("before the gate")
+            self.assertEqual(env.call2("student")[0], dx.EXIT_STOP)
+            panel = ({"panel": "rs129", "manifest": "m", "panel_sha256": dx.RS129_PANEL_SHA256, "cases": 0}, {})
+            with patch.object(dx, "_panel_contract", lambda *args, **kwargs: panel):  # the gate reaches student
+                code, out, err = env.call2("gate")
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)  # a STOP for the user, never VOID
+            self.assertIn("the ledger is HALTed", err)
+            self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "gate.json")))
+            stand_in = dx.gate_document(env.plan2, "gate.json")  # report re-derives the gate before reading it
+            stand_in.write_text("{}")
+            with patch.object(dx, "_panel_contract", lambda *args, **kwargs: panel):
+                code, out, err = env.call2("report")
+            self.assertEqual((code, out), (dx.EXIT_STOP, None), err)
+            self.assertIn("the ledger is HALTed", err)
+            self.assertFalse(os.path.lexists(dx.gate_document(env.plan2, "report.json")))
+            stand_in.unlink()
+            cleared()
+            env.lane(self, "dx2-rs-s1b")
+
+    def test_drop_mode_refusals(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            env.rule(env.partial_lab(self), "test: fix PR, then resume")
+            straggler = env.straggler_fails(self)
+            self.refused(env, "dx2-lab-r", "the ledger is HALTed")  # dx2-lab-s open, the HALT standing
+            with env.facts2() as facts, self.assertRaisesRegex(dx.Stop, "dx2-lab-s is open, not closed"):
+                dx.straggler_drop(facts)
+            env.budget(straggler["commands"][2])
+            self.refused(env, "dx2-lab-r", "the ledger is HALTed")  # closed, the ruling not yet recorded
+            env.budget(["python3.12", "cpu_budget.py", "clear-halt", "--state-dir", str(env.state), "--reason",
+                        "test: drop the shard"])
+            failed = "dx2-lab-s.s-20003.a1"
+            jobs_dir = env.state / cb.JOBS_SUBDIR
+
+            @contextlib.contextmanager
+            def edited(edit):
+                path = jobs_dir / f"{failed}.json"
+                original = path.read_text()
+                record = json.loads(original)
+                edit(record)
+                path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+                try:
+                    yield
+                finally:
+                    path.write_text(original)
+
+            def never_booked(record):
+                record.update(phase="ended", spawn_intent=None, runner=None, deadline_t=None, manifest=None,
+                              container=None, absence_t=None, polls=[], manifest_overdue=False)
+                record["end"] = {"t": record["end"]["t"], "status": "never_booked", "runner_success": False,
+                                 "charge_cpu_s": 0.0, "charged_cpu_s": 0.0, "digests": {}, "digest_errors": []}
+
+            def at_revision(revision):
+                def edit(record):
+                    for state in (record["revision"], record["end"]["revision"], record["end"]["learner_start"],
+                                  record["end"]["learner_end"], record["manifest"]["learner"]):
+                        state["head"] = revision
+                return edit
+
+            def booking(status):
+                def edit(jobs):
+                    jobs[failed]["end_status"] = status
+                    return jobs
+                return edit
+
+            cases = {
+                "another shard than the ruling's": (patch.object(dx, "DROPPED_SHARDS", (20012,)),
+                                                    "not the ruling's [20012]"),
+                "a contradictory record (never_booked on the booked job)": (edited(never_booked),
+                                                                            "contradicts its booking"),
+                "the booking not failed": (ledger_seen(jobs=booking("success")), "do not both show the failure"),
+                "a non-timeout exit": (edited(lambda record: record["end"].update(final_exit_status=1)),
+                                       "without a runner timeout"),
+                "no timeout in manifest-final.json": (patch.object(pl, "timed_out", lambda rec: False),
+                                                      "without a runner timeout"),
+                "two HALTs naming it": (ledger_seen(halts=lambda halts: halts + [halts[-1]]), "2 HALTs naming it"),
+                "a straggler run from a foreign revision": (edited(at_revision(G_1)),
+                                                            f"not clean at --g-run {G_2}"),
+                "a straggler whose learner changed": (edited(lambda record: record["end"].update(
+                    learner_changed=True)), "not clean and unchanged"),
+                "a HALT naming no failed job": (
+                    ledger_seen(halts=lambda halts: [h.replace(f"job {failed} failed (failed)", "x") for h in halts]),
+                    "names no failed job"),
+            }
+            for case, (context, text) in cases.items():
+                with self.subTest(case=case), context:
+                    with env.facts2() as facts:
+                        self.assertIsNone(dx.straggler_dropped(facts))
+                        with self.assertRaisesRegex(dx.Stop, re.escape(text)):
+                            dx.straggler_drop(facts)
+                    self.refused(env, "dx2-lab-r", "lane dx2-lab-s")  # fix 2's reading: dx2-lab-s must settle
+                    code, _, err = env.call2("labels", "dx2-lab")
+                    self.assertEqual(code, dx.EXIT_STOP, err)
+            # Every refusal left nothing behind: the drop mode holds and the rest specs. Its spec reads nothing after
+            # the exclusive create (every read after it fails here), so it is never stranded without its commands.
+            with env.facts2() as facts:
+                self.assertIsNotNone(dx.straggler_dropped(facts))
+            written = []
+            real_write = dx.write_spec
+
+            def write(path, spec):
+                real_write(path, spec)
+                written.append(path)
+
+            def after_write(name):
+                real = getattr(dx, name)
+
+                def read(*args, **kwargs):
+                    if written:
+                        raise OSError(f"test: {name} read after the spec was written")
+                    return real(*args, **kwargs)
+                return patch.object(dx, name, read)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(dx, "write_spec", write))
+                for name in ("straggler_drop", "lab_partial", "lab_resumed", "ledger_view", "collection_contract",
+                             "c1_of", "build_lane", "_settled", "resume_handoff"):
+                    stack.enter_context(after_write(name))
+                code, out, err = env.call2("spec", "dx2-lab-r")
+            self.assertEqual(code, dx.EXIT_OK, err)
+            self.assertEqual(written, [dx.spec_path(env.plan2, "dx2-lab-r")])
+            self.assertEqual(out["dropped_straggler"]["job"], failed)
+            self.assertEqual(len(out["commands"]), 3)
+            env.budget(out["commands"][0])
+            for job in out["lane_spec"]["jobs"]:
+                env.record("dx2-lab-r", job, build=env.label_output(shard_of(job), smoke=False))
+            env.budget(out["commands"][2])
+            self.assertEqual(env.call2("labels", "dx2-lab")[0], dx.EXIT_OK)
+            self.refused(env, "dx2-lab-s-2", "never replayed")
+
+    def test_a_straggler_failed_without_a_timeout_is_not_dropped(self):
+        with self.chain() as env:
+            env.through(self, "lab1")
+            env.rule(env.partial_lab(self), "test: fix PR, then resume")
+            env.rule(env.straggler_fails(self, timed_out=False), "test: drop the shard")
+            with env.facts2() as facts, self.assertRaisesRegex(dx.Stop, "without a runner timeout"):
+                dx.straggler_drop(facts)
+            self.refused(env, "dx2-lab-r", "lane dx2-lab-s HALTed the ledger")
+            self.assertEqual(env.call2("dataset")[0], dx.EXIT_STOP)
+
+    def test_an_original_that_failed_without_a_timeout_is_not_dropped(self):
+        """The ruling's shard timed out twice: an original dx2-lab job that exited 1 is no drop, even when its
+        straggler then timed out."""
+        with self.chain() as env:
+            env.through(self, "lab1")
+            env.rule(env.partial_lab(self, timed_out=False), "test: fix PR, then resume")
+            env.rule(env.straggler_fails(self), "test: drop the shard")
+            with env.facts2() as facts, self.assertRaisesRegex(
+                    dx.Stop, "dx2-lab.s-20003.a1 failed without a runner timeout \\(exit 1\\)"):
+                dx.straggler_drop(facts)
+            self.refused(env, "dx2-lab-r", "lane dx2-lab-s HALTed the ledger")
+
+    def test_drop_forecast_at_the_real_state(self):
+        """The rest's forecast in the drop mode: dx2-lab-r first, then dx2-train, no straggler lane."""
+        resume = dx.resume_figures(resume_evidence(ResumeFigureTests.C1, 4380, 20012, 20015))["estimates"]
+        c = 91.202422 + 23736.946722 / 3600  # C after close-lane dx2-lab-s (its charge stays in C)
+        fc = dx.forecast_values("dx2-lab-r", commitment=c, ledger_committed=664.5, ledger_cap=800.0,
+                                c=ResumeFigureTests.C1, reservation=resume["dx2-lab-r"][1], resume=resume)
+        self.assertEqual([item["lane"] for item in fc["later"]],
+                         ["dx2-train", "dx2-rs-s1b", "dx2-rep-s1", "dx2-rep-s1b", "dx2-rep-10x"])
+        self.assertEqual(fc["peak_lane"], "dx2-train")
+        self.assertAlmostEqual(fc["need_core_h"], c + resume["dx2-lab-r"][0] + 32.666667, places=9)
+        self.assertTrue(fc["project_fits"] and fc["ledger_fits"])
+        self.assertEqual(dx.DROPPED_SHARDS, (20012,))
+        self.assertEqual(dx.planned_entries()[20012], 256)
 
 
 # == DISTILL-10X M2 Task 7: report chunks, the smoke, gate DISTILL-10X and the report =================================
